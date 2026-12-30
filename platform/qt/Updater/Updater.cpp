@@ -74,6 +74,16 @@ void Updater::cancel( void )
     m_inFlight = false;
     if( wasInFlight && m_manager )
     {
+        // The answer has come and only its result still waits, which is not reported any more. Without an update in it the
+        // answer keeps its success and its day. An update in it was never shown: that check does not count, and nothing
+        // of it is left, so a startup check that is owed stays owed and finds the update again.
+        if( m_manager->resultWaits() && readAnswer( m_manager->downloadSuccess() ) )
+        {
+            m_changelog.clear();
+            m_downloadUrl.clear();
+            m_checkSucceeded = false;
+            m_answeredOn = QDate();
+        }
         m_manager->abortDownloads();
     }
 }
@@ -85,29 +95,22 @@ void Updater::onDownloadsFinished( bool success )
         return;
     }
     m_inFlight = false;
+    const bool available = readAnswer( success );
+    emit checkFinished( available, m_checkSucceeded );
+}
 
-    if( !success )
-    {
-        m_changelog.clear();
-        m_downloadUrl.clear();
-        emit checkFinished( false, false );
-        return;
-    }
-
-    // Read before the parsing, which can run past midnight.
-    const QDate arrivedOn = m_today();
-    bool parsedOk = false;
-    const QJsonArray releases = parseReleaseList( m_manager->body(), &parsedOk );
-    if( !parsedOk )
-    {
-        m_changelog.clear();
-        m_downloadUrl.clear();
-        emit checkFinished( false, false );
-        return;
-    }
-
+// Takes over what the answer says, and returns whether it has an update.
+bool Updater::readAnswer( bool received )
+{
     m_changelog.clear();
     m_downloadUrl.clear();
+    m_checkSucceeded = false;
+    if( !received ) return false;
+
+    bool parsedOk = false;
+    const QJsonArray releases = parseReleaseList( m_manager->body(), &parsedOk );
+    if( !parsedOk ) return false;
+
     bool available = false;
     // An empty list has nothing to offer. A list without one version in its tags says nothing about the latest one.
     bool usable = releases.isEmpty();
@@ -135,8 +138,9 @@ void Updater::onDownloadsFinished( bool success )
     }
 
     m_checkSucceeded = usable;
-    if( usable ) m_answeredOn = arrivedOn;
-    emit checkFinished( available, usable );
+    // Not today: midnight can pass while the result waits for its turn, and during the parsing.
+    if( usable ) m_answeredOn = m_manager->bodyDay();
+    return available;
 }
 
 QJsonArray Updater::parseReleaseList( const QByteArray &answer, bool *ok )
