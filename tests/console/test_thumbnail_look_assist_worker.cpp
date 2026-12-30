@@ -162,6 +162,11 @@ struct IconSession
             if (reinterpret_cast<quintptr>(clip.get()) != result.clipPtrKey) continue;
             ++found;
             const bool iconOwed = graded.owed(result.clipPtrKey);
+            if (look_assist_lifecycle::landedIconIsPaid(result.gradedReceipt, iconOwed))
+            {
+                graded.dropped(result.clipPtrKey);
+                continue;
+            }
             const bool standsIn = iconOwed && !clip->receipt.lookAssistGradePasted()
                 && look_assist_lifecycle::sameThumbnailLook(result.gradedReceipt, clip->receipt, defaultFlavor);
             if (!keepThumbnailResult(result.gradedReceipt, clip->receipt, standsIn))
@@ -1146,6 +1151,8 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
         "if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return; "
         "ReceiptSettings *targetReceipt = targetClip->getReceipt(); "
         "const bool iconOwed = m_preGradedThumbnailClips.owed( result.clipPtrKey ); "
+        "if( look_assist_lifecycle::landedIconIsPaid( result.gradedReceipt, iconOwed ) ) "
+        "{ m_preGradedThumbnailClips.dropped( result.clipPtrKey ); return; } "
         "const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted() "
         "&& look_assist_lifecycle::sameThumbnailLook( result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor ); "
         "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn ) ) "
@@ -1161,7 +1168,11 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     ASSERT_TRUE(paint >= 0);
     ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
-    ASSERT_EQ(5, code.count(QStringLiteral("m_preGradedThumbnailClips")));
+    ASSERT_EQ(6, code.count(QStringLiteral("m_preGradedThumbnailClips")));
+    // The same three answers as short texts, which the static check of the policy calls can match in the unfolded source.
+    for (const QString &answer : {QStringLiteral("result.gradedReceipt, iconOwed ) )"), QStringLiteral("*targetReceipt, standsIn ) )"),
+                                  QStringLiteral("*targetReceipt, iconOwed ) )")})
+        ASSERT_EQ(1, code.count(answer));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
     // Who gets a job: a clip whose own landed grade is owed its icon gets one. The rows above quote the rest of it and what it starts from.
     ASSERT_TRUE(code.contains(QStringLiteral(

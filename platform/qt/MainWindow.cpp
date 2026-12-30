@@ -26808,6 +26808,11 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
                 const bool iconOwed = m_preGradedThumbnailClips.owed( result.clipPtrKey );
+                if( look_assist_lifecycle::landedIconIsPaid( result.gradedReceipt, iconOwed ) )
+                {
+                    m_preGradedThumbnailClips.dropped( result.clipPtrKey );
+                    return;
+                }
                 const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted()
                     && look_assist_lifecycle::sameThumbnailLook( result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor );
                 if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn ) )

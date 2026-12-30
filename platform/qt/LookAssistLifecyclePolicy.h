@@ -1056,6 +1056,14 @@ inline bool thumbnailWaitsForSwitch( const Receipt &made, Receipt &current, bool
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
+/*! True when a result was made for a landed grade that is owed no icon any more: an earlier result has painted it, and this one shows
+ *  nothing new, also when the landed flag was cleared in between. Only the job for an owed icon starts from a receipt with that flag. */
+template<class Receipt>
+inline bool landedIconIsPaid( const Receipt &made, bool iconOwed )
+{
+    return made.lookAssistGradeLanded() && !iconOwed;
+}
+
 /*! True when a result that was put aside shows the look that the clip asks for now: the same flavor and the same Dynamic switch.
  *  A receipt without a flavor of its own asks for the default flavor, and the job has filled that in on its copy. */
 template<class Receipt>
