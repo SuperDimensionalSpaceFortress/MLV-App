@@ -274,7 +274,7 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
 {
     uint32_t state = 12345u;
     const auto next = [&state](uint32_t range) { state = state * 1664525u + 1013904223u; return (state >> 16) % range; };
-    int trusted = 0, refused = 0;
+    int trusted = 0, refused = 0, open = 0;
     for (int round = 0; round < 20000; ++round)
     {
         const uint32_t step = next(4), offset = next(4), base = next(2) ? next(100) : 0xfffffff0u;
@@ -297,20 +297,20 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
             if (set.size() > 16) set.erase(set.begin());
         }
         const uint32_t asked = base + next(60);
-        int expected = 0;
+        int allowed = 0;
         if (set.size() >= 8)
-            for (uint32_t s = 0; s < 4 && expected >= 0; ++s)
-                for (uint32_t o = 0; o < 4 && expected >= 0; ++o)
+            for (uint32_t s = 0; s < 4; ++s)
+                for (uint32_t o = 0; o < 4; ++o)
                 {
                     bool fits = true;
                     for (const auto & v : set) fits = fits && lawPattern(o, s, v.first) == v.second;
-                    if (!fits) continue;
-                    const int p = lawPattern(o, s, asked) + 1;
-                    expected = (expected && expected != p) ? -1 : p;
+                    if (fits) allowed |= 1 << lawPattern(o, s, asked);
                 }
-        if (expected < 0) expected = 0;
+        const int expected = allowed == 1 ? 1 : allowed == 2 ? 2 : allowed == 4 ? 3 : allowed == 8 ? 4 : 0;
+        ASSERT_EQ(allowed, dualiso_phase_model_allowed(&model, kFull, asked));
         ASSERT_EQ(expected, dualiso_phase_model_predict(&model, kFull, asked));
         if (expected) ++trusted; else ++refused;
+        if (allowed && !expected) ++open;
 
         for (int order = 0; order < 3; ++order)
         {
@@ -322,6 +322,7 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
     }
     ASSERT_TRUE(trusted > 1000);
     ASSERT_TRUE(refused > 1000);
+    ASSERT_TRUE(open > 100);
 }
 
 TEST(DualIsoPhaseModel, OutOfRangeVotesAndNullModelsAreIgnored)

@@ -459,10 +459,13 @@ void dualiso_debug_set_gpu_recon_state_capture_enabled(int enabled);
 void dualiso_debug_reset_phase_verify_env_cache(void);
 /* The row-pattern law (dualiso_phase_model_t), source = DUALISO_PHASE_SOURCE_*: vote with the
  * serial of the run and its measured pattern index 0..3, known = this source has voted for
- * that pair before (the model itself forgets old ones); predict returns 0 = none, 1..4 =
- * pattern index + 1. */
+ * that pair before (the model itself forgets old ones). allowed returns the patterns that fit
+ * the law on that frame (bit 0..3 = index), 0 = there is no trusted law. More than one bit is
+ * set as long as the votes fit more than one step. predict returns the pattern index + 1 when
+ * it is the only one, else 0. */
 void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
                               int pattern_index, int known);
+int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 
 /* Test-only: counts how many times the HQ recon entered AMaZE (which == 0)

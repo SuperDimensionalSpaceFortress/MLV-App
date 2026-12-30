@@ -7237,7 +7237,7 @@ void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_
     model->count[source] = count + 1;
 }
 
-int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
+int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
 {
     if (!model || source < 0 || source > 1 || model->count[source] < DUALISO_PHASE_VOTES_TRUSTED) return 0;
     const int skip = MAX(model->count[source] - DUALISO_PHASE_VOTES, 0);
@@ -7246,8 +7246,7 @@ int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source,
     const int count_others = model->count[1 - source] - skip_others;
     const dualiso_phase_vote_t * votes = model->votes[source] + skip;
     const dualiso_phase_vote_t * others = model->votes[1 - source] + skip_others;
-    int predicted = 0;
-    int ambiguous = 0;
+    int allowed = 0;
     int uncontradicted = 0;
     for (uint32_t s = 0; s < 4; s++)
     {
@@ -7257,9 +7256,7 @@ int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source,
             if (dualiso_phase_vote_offset(&votes[i], s) != offset) fits = 0;
         if (!fits) continue;
 
-        const int p = (int)((offset + s * camera_frame) & 3u) + 1;
-        if (predicted && predicted != p) ambiguous = 1;
-        predicted = p;
+        allowed |= 1 << ((offset + s * camera_frame) & 3u);
 
         /* The other source can only take trust away; it never picks between two steps. */
         int agrees = 1;
@@ -7268,7 +7265,15 @@ int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source,
                 && dualiso_phase_vote_offset(&others[i], s) != offset) agrees = 0;
         if (agrees) uncontradicted = 1;
     }
-    return (uncontradicted && !ambiguous) ? predicted : 0;
+    return uncontradicted ? allowed : 0;
+}
+
+int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
+{
+    const int allowed = dualiso_phase_model_allowed(model, source, camera_frame);
+    for (int i = 0; i < 4; i++)
+        if (allowed == 1 << i) return i + 1;
+    return 0;
 }
 
 /* What the probe looked at, for the MLVAPP_LOG_DISO_PHASE line only. */
@@ -7620,8 +7625,9 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
 /* The resolver, plus one summary line per call without an explicit pattern (1..5) under
  * MLVAPP_LOG_DISO_PHASE, unless the per-frame phase is switched off. A re-detect prints its own
  * line as before, and a frame whose GPU run is declined and falls back to the CPU gives two
- * summaries. Patterns are printed as index 0..3 (iso_patterns order), -1 = none. gap and ratio
- * are the second brightest row group against the third. */
+ * summaries. Patterns are printed as index 0..3 (iso_patterns order), -1 = none. frame is the
+ * camera number, -1 when it is not known whose pixels these are. gap and ratio are the second
+ * brightest row group against the third. */
 static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
                                        uint16_t * image_data,
                                        int rggb,
@@ -7645,7 +7651,7 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
     fprintf(stderr,
             "[DISO_PHASE] frame=%lld path=%s size=%dx%d stage=%s levels=%.2f,%.2f,%.2f,%.2f gap=%.2f ratio=%.2f "
             "probe=%d cached=%d hint=%d final=%d source=%d\n",
-            scratch->phase_has_camera_frame ? (long long)scratch->phase_camera_frame : -1LL,
+            scratch->phase_has_camera_frame && !scratch->phase_held ? (long long)scratch->phase_camera_frame : -1LL,
             t->path_kind == DUALISO_FULL20_PATH_GPU_PREPARE ? "gpu" : "cpu",
             raw_info.width, raw_info.height, report.stage,
             report.levels[0], report.levels[1], report.levels[2], report.levels[3],

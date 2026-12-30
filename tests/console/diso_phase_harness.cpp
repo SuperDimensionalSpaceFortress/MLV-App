@@ -137,7 +137,8 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps, const Di
         dualiso_debug_reset_full20bit_timing();
         scratch.phase_answer = 0;
         scratch.phase_hint = dim ? dualiso_phase_model_predict(&model, DUALISO_PHASE_SOURCE_FULL, (uint32_t)step) : 0;
-        scratch.phase_doubt = scratch.phase_hint ? 15 & ~(1 << (scratch.phase_hint - 1)) : 0;
+        const int allowed = dim ? dualiso_phase_model_allowed(&model, DUALISO_PHASE_SOURCE_FULL, (uint32_t)step) : 0;
+        scratch.phase_doubt = allowed ? 15 & ~allowed : 0;
         scratch.phase_has_camera_frame = 1;
         scratch.phase_camera_frame = (uint32_t)step;
         const int prepared =

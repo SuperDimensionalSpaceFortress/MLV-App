@@ -6549,9 +6549,9 @@ static int llrawproc_diso_phase_ask(const llrawprocObject_t * shared, int reduce
  * llrawproc_mutex held. */
 static int llrawproc_diso_phase_doubt(const llrawprocObject_t * shared, uint32_t camera_frame)
 {
-    const int full = dualiso_phase_model_predict(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL, camera_frame);
-    const int reduced = dualiso_phase_model_predict(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED, camera_frame);
-    return (full ? 15 & ~(1 << (full - 1)) : 0) | (reduced ? 15 & ~(1 << (reduced - 1)) : 0);
+    const int full = dualiso_phase_model_allowed(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL, camera_frame);
+    const int reduced = dualiso_phase_model_allowed(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED, camera_frame);
+    return (full ? 15 & ~full : 0) | (reduced ? 15 & ~reduced : 0);
 }
 
 /* Called with llrawproc_mutex held, on every frame: sets or clears the worker's hint, answer and camera frame number. The
