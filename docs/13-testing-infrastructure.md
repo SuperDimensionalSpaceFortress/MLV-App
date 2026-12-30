@@ -88,9 +88,12 @@ suite. The `perf_tests` workflow specifically is documented separately in
 - Of several filters the last one counts, and each has to select a test.
 - A name that does not exist adds nothing beside one that does. Give
   `--expect-selected` to notice it.
-- `--expect-selected <n>` ends the run with exit 8 when another number of tests
-  is selected, or when `<n>` is not a whole number above 0. Use it for a RED run
-  and for a narrow GREEN run.
+- `--expect-selected=<n>` ends the run with exit 8 when another number of tests
+  is selected, or when `<n>` is not a whole number above 0. The form without `=`
+  is refused with exit 8 too. Use the option for a RED run and for a narrow
+  GREEN run.
+- Both options are read after the Qt application took its own options out of the
+  command line.
 - Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
 - In the `[SUMMARY]` line, `tests=` is the size of the registry (a filter with a
   list or an exclusion shrinks it, a single name or prefix does not), `selected=`
