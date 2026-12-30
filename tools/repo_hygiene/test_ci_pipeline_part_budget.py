@@ -1415,8 +1415,9 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: re-pinned for the split Python setup; a hosted part does the same work as before.
-PART_JOB_SHA256 = "bfe31cb801b527537437487e0bdee289558aff1f9e969c93482a571b56113085"
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: re-pinned for the split Python setup, and in r6 for a runs-on that keeps part 1
+# hosted; a hosted part does the same work as before.
+PART_JOB_SHA256 = "194400483d9862d31cb447ff7129433e677e7efe50834a43188c7c7a136d2763"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
@@ -1774,7 +1775,7 @@ class PartJobStructureTests(unittest.TestCase):
         )
         env_anchor = "    env:\n      QT_VERSION: 6.10.2\n"
         self.assertIn(env_anchor, self.part_job)
-        runs_on = "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}\n"
+        runs_on = "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}\n"
         self.assertIn(runs_on, self.part_job)
         mutated = (
             self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1)
@@ -1786,6 +1787,11 @@ class PartJobStructureTests(unittest.TestCase):
             ("job name only", self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
             ("artifact only", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
             ("job name moved down", self.part_job.replace(job_name, "", 1).replace(runs_on, runs_on + job_name, 1)),
+            ("runner for every part", self.part_job.replace(runs_on, runs_on.replace(" && matrix.part != 1", ""), 1)),
+            ("runner for other parts", self.part_job.replace(runs_on, runs_on.replace("!= 1", "!= 2"), 1)),
+            ("runner line in a step", self.part_job.replace(runs_on, "    runs-on: windows-latest\n", 1).replace(
+                "      - name: Build console_tests\n", "      - name: Build console_tests\n    " + runs_on, 1)),
+            ("runner line twice", self.part_job.replace(runs_on, runs_on * 2, 1)),
             ("artifact name under path", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(
                 "          path: |\n", "          path: |\n            " + UPLOAD_NAME.strip() + "\n", 1)),
             ("guard line nested", self.part_job.replace(

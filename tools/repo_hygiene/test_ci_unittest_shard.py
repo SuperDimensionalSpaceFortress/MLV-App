@@ -776,10 +776,8 @@ class HeavySetTests(unittest.TestCase):
                           "        if: runner.environment == 'github-hosted'",
                           "        if: runner.environment == 'self-hosted'"])
         self.assertNotRegex(plain, r"--heavy-part\s+(?!\$\{\{ matrix\.part \}\})")
-        self.assertIn(
-            "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}\n",
-            job,
-        )
+        # Hosted in every event since CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6.
+        self.assertEqual(re.findall(r"(?m)^    [\"']?runs-on\b.*$", plain), ["    runs-on: windows-latest"])
 
     def test_the_shard_job_never_runs_a_heavy_part(self) -> None:
         self.assertNotIn("--heavy-part", _windows_shard_job())

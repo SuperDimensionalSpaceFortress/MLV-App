@@ -2,6 +2,7 @@ import concurrent.futures
 import hashlib
 import http.server
 import io
+import itertools
 import json
 import os
 import re
@@ -198,12 +199,20 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
     return timeouts
 
 
-# CI-MQ-SELF-HOSTED-RUNNERS-1 r3: the one runner selector of every Windows job in tests.yml. The repository
-# variable is an on switch; the self-hosted labels are a literal, so no value can name another runner.
-WINDOWS_RUNS_ON = (
-    "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && "
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r3: the one runner selector in tests.yml. The repository variable is an on
+# switch; the self-hosted labels are a literal, so no value can name another runner.
+SELF_HOSTED_SELECTOR = (
+    "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && "
     "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}"
 )
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: the jobs that the switch moves, each with the seconds it took on our own runners
+# in merge group run 52813042528, where all seven passed. Three runners must be able to finish all of them in 45
+# minutes, in whatever order they are started. Every other Windows job is hosted. One that is added here must have
+# passed there and brings its measured time, and the limit must still hold.
+SELF_HOSTED_JOB = "windows-product-oracles-part"
+SELF_HOSTED_PART_SECONDS = {2: 732, 3: 773, 4: 681, 5: 785, 6: 720, 7: 835, 8: 706}
+SELF_HOSTED_RUNNERS = 3
+SELF_HOSTED_LIMIT_SECONDS = 45 * 60
 SELF_HOSTED_LABELS = ["self-hosted", "Windows", "X64", "mlv-win-fast"]
 WINDOWS_RUNNER_JOBS = {
     "repo-hygiene-python-windows-shard",
@@ -216,6 +225,17 @@ WINDOWS_RUNNER_JOBS = {
     "windows-gui-pilot",
     "batch-compile",
 }
+WINDOWS_RUNS_ON = dict.fromkeys(WINDOWS_RUNNER_JOBS, "windows-latest") | {SELF_HOSTED_JOB: SELF_HOSTED_SELECTOR}
+
+
+def windows_matrix(workflow_text: str) -> list[tuple[str, dict[str, int]]]:
+    """Every Windows job of tests.yml with its matrix values, one entry per job that GitHub starts."""
+    started: list[tuple[str, dict[str, int]]] = []
+    for job in sorted(WINDOWS_RUNNER_JOBS):
+        block = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow_text[workflow_text.index(f"\n  {job}:\n") + 1 :])[1]
+        axis = re.search(r"(?m)^      matrix:\n        (\w+): \[([0-9, ]+)\]$", block)
+        started += [(job, {axis[1]: int(n)}) for n in axis[2].split(",")] if axis else [(job, {})]
+    return started
 
 
 def workflow_runners(workflow_text: str) -> dict[str, list[str]]:
@@ -239,24 +259,27 @@ def workflow_runners(workflow_text: str) -> dict[str, list[str]]:
 
 
 def windows_runner_problems(workflow_text: str) -> list[str]:
-    """Why the runner of a tests.yml job is not the pinned one: the nine Windows jobs carry WINDOWS_RUNS_ON, every other job ubuntu-latest."""
+    """Why the runner of a tests.yml job is not the pinned one: WINDOWS_RUNS_ON for the nine Windows jobs, ubuntu-latest for every other."""
     runners = workflow_runners(workflow_text)
     problems = [f"{job}: this Windows job is missing" for job in sorted(WINDOWS_RUNNER_JOBS - set(runners))]
     for job, values in runners.items():
-        want = WINDOWS_RUNS_ON if job in WINDOWS_RUNNER_JOBS else "ubuntu-latest"
+        want = WINDOWS_RUNS_ON.get(job, "ubuntu-latest")
         if values != [want]:
             problems.append(f"{job}: runs-on is {values}, not {[want]}")
     return problems
 
 
-def evaluate_runs_on(value: str, event: str, variables: dict[str, str]):
-    """GitHub's result for a ``${{ }}`` runs-on scalar: only the operators and names the nine selectors use.
+def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int]):
+    """GitHub's result for a runs-on scalar: a plain label, or a ``${{ }}`` with the operators and names the selector uses.
 
     ``&&`` and ``||`` return an operand and stop early, strings compare without regard to case, an unset
-    variable reads as an empty string, and an array is true even when it is empty.
+    variable reads as an empty string, and an array is true even when it is empty. A matrix value and a number
+    compare as numbers; a matrix value the job does not have is an error here.
     """
+    if re.fullmatch(r"[\w-]+", value):
+        return value
     source = value.strip().removeprefix("${{").removesuffix("}}").strip()
-    tokens = re.findall(r"'(?:[^']|'')*'|==|!=|&&|\|\||[()]|[A-Za-z_][\w.-]*", source)
+    tokens = re.findall(r"'(?:[^']|'')*'|==|!=|&&|\|\||[()]|[A-Za-z_][\w.-]*|\d+", source)
     if "".join(tokens) != re.sub(r"\s+(?=(?:[^']*'[^']*')*[^']*$)", "", source):
         raise ValueError(f"not an expression this reader knows: {source}")
     at = 0
@@ -282,13 +305,22 @@ def evaluate_runs_on(value: str, event: str, variables: dict[str, str]):
             return lambda: event
         if token.startswith("vars."):
             return lambda: variables.get(token.removeprefix("vars."), "")
+        if token.startswith("matrix."):
+            return lambda: matrix[token.removeprefix("matrix.")]
+        if token.isdigit():
+            return lambda: int(token)
         raise ValueError(f"unknown name {token}")
+
+    def same(left, right) -> bool:
+        if type(left) is not type(right):
+            raise ValueError(f"this reader does not compare {left!r} with {right!r}")
+        return left.casefold() == right.casefold() if isinstance(left, str) else left == right
 
     def comparison():
         left = primary()
         if at < len(tokens) and tokens[at] in ("==", "!="):
             operator, right = take(), primary()
-            return lambda: (left().casefold() == right().casefold()) is (operator == "==")
+            return lambda: same(left(), right()) is (operator == "==")
         return left
 
     def chain(operator: str, operand, stop_on: bool):
@@ -547,33 +579,59 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
 
-    def test_every_switch_value_gives_hosted_windows_or_the_fixed_label_set(self) -> None:
+    def test_the_switch_moves_only_the_listed_jobs_whatever_its_value(self) -> None:
+        # r6: each of the 47 Windows jobs that GitHub starts, not only each job id. A job outside the list never gets the
+        # self-hosted labels. A new oracle part is outside the list until it has a measured time.
         runners = workflow_runners(self.workflow)
-        for job in sorted(WINDOWS_RUNNER_JOBS):
+        started = windows_matrix(self.workflow)
+        self.assertEqual(len(started), 47)
+        moved = set()
+        for job, matrix in started:
             for event in ("merge_group", "pull_request", "workflow_dispatch"):
                 for value, switched_on in self.SWITCH_VALUES:
-                    with self.subTest(job=job, event=event, value=value):
+                    with self.subTest(job=job, matrix=matrix, event=event, value=value):
                         # Both names: the row is about what a value of the workflow's own variable can do.
                         variables = {} if value is None else {"CI_MQ_SELF_HOSTED": value, "CI_RUNS_ON": value}
-                        want = SELF_HOSTED_LABELS if switched_on and event == "merge_group" else "windows-latest"
-                        self.assertEqual(evaluate_runs_on(runners[job][0], event, variables), want,
-                                         "contract: `on` in any letter case switches merge_group runs on, and nothing else does")
+                        listed = job == SELF_HOSTED_JOB and matrix["part"] in SELF_HOSTED_PART_SECONDS
+                        want = SELF_HOSTED_LABELS if listed and switched_on and event == "merge_group" else "windows-latest"
+                        got = evaluate_runs_on(runners[job][0], event, variables, matrix)
+                        if got != "windows-latest":
+                            moved.add((job, *matrix.values()))
+                        self.assertEqual(got, want, "contract: `on` in any letter case moves the listed jobs of a merge_group run, and nothing else")
+        self.assertEqual(moved, {(SELF_HOSTED_JOB, part) for part in SELF_HOSTED_PART_SECONDS})
 
-    def test_exactly_nine_jobs_carry_the_windows_selector_and_every_other_job_is_ubuntu(self) -> None:
+    def test_the_listed_jobs_fit_on_three_runners_in_45_minutes_in_any_order(self) -> None:
+        seconds = SELF_HOSTED_PART_SECONDS.values()
+        # The last job to end starts when every runner is busy, so at the latest after a third of all the other work.
+        latest_end = max((sum(seconds) - last) / SELF_HOSTED_RUNNERS + last for last in seconds)
+        self.assertLessEqual(latest_end, SELF_HOSTED_LIMIT_SECONDS)
+        slowest_order = 0
+        for order in itertools.permutations(seconds):
+            free = [0] * SELF_HOSTED_RUNNERS
+            for job in order:
+                free[free.index(min(free))] += job
+            slowest_order = max(slowest_order, max(free))
+        self.assertLessEqual(slowest_order, latest_end)
+
+    def test_every_windows_job_carries_its_pinned_runner_and_every_other_job_is_ubuntu(self) -> None:
         self.assertEqual(windows_runner_problems(self.workflow), [])
         self.assertEqual(len(WINDOWS_RUNNER_JOBS), 9)
-        self.assertEqual(self.workflow.count(f"\n    runs-on: {WINDOWS_RUNS_ON}\n"), 9)
+        self.assertEqual(self.workflow.count(f"\n    runs-on: {SELF_HOSTED_SELECTOR}\n"), 1)
+        self.assertEqual(self.workflow.count("\n    runs-on: windows-latest\n"), 8)
 
     def test_a_changed_or_added_windows_runner_is_refused(self) -> None:
-        line = f"    runs-on: {WINDOWS_RUNS_ON}\n"
+        selector, hosted = f"    runs-on: {SELF_HOSTED_SELECTOR}\n", "    runs-on: windows-latest\n"
         for job in sorted(WINDOWS_RUNNER_JOBS):
             start = self.workflow.index(f"\n  {job}:\n")
+            line = f"    runs-on: {WINDOWS_RUNS_ON[job]}\n"
             at = self.workflow.index(line, start)
             for label, changed in (
-                ("back to hosted", "    runs-on: windows-latest\n"),
-                ("another event", line.replace("'merge_group'", "'pull_request'")),
+                ("hosted where the selector belongs, or the other way round", selector if line == hosted else hosted),
+                ("the selector for every part", selector.replace(" && matrix.part != 1", "")),
+                ("the selector for other parts", selector.replace("!= 1", "!= 2")),
+                ("another event", selector.replace("'merge_group'", "'pull_request'")),
                 ("hard-coded self-hosted", "    runs-on: [self-hosted, Windows, X64, mlv-win-fast]\n"),
-                ("labels from the variable", line.replace("fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]')", "fromJSON(vars.CI_RUNS_ON)")),
+                ("labels from the variable", selector.replace("fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]')", "fromJSON(vars.CI_RUNS_ON)")),
                 ("block list", "    runs-on:\n      - self-hosted\n"),
                 ("quoted key twice", line + "    \"runs-on\": windows-latest\n"),
             ):
@@ -583,7 +641,7 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
                     self.assertTrue(len(problems) == 1 and problems[0].startswith(f"{job}: "), problems)
         for label, job, extra in (
             ("tenth hosted Windows job", "extra-windows", "    runs-on: windows-latest\n"),
-            ("tenth job with the selector", "extra-windows", line),
+            ("tenth job with the selector", "extra-windows", selector),
             ("tenth job, self-hosted", "Extra_Job", "    runs-on: self-hosted\n"),
             ("job with a matrix runner", "extra-matrix", "    runs-on: ${{ matrix.os }}\n"),
             ("job that calls a workflow", "extra-call", "    uses: ./.github/workflows/Windows.yml\n"),
@@ -597,7 +655,8 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
         self.assertEqual([p.split(":")[0] for p in windows_runner_problems(moved)], ["windows-dispatch-order"])
 
 
-# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: the two halves of the Python setup in every job that can move to our own runners.
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: the two halves of the Python setup in the nine Windows jobs. The hosted ones keep
+# both, so that a changed runs-on alone brings one back to our own runners.
 # The first is the step every other job has, less its `if:`; the second never runs an installer.
 SETUP_PYTHON_BODY = (
     "        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6\n"
@@ -622,16 +681,16 @@ COMPILER_STEP = (
 
 
 def python_setup_problems(workflow_text: str) -> list[str]:
-    """Where a job's Python setup is not the one its runner needs: split in a job that can move, plain in every other."""
+    """Where a job's Python setup is not the one it needs: split in the nine Windows jobs and in any other that can move, plain elsewhere."""
     workflow = re.sub(r"(?m)^[ \t]*#.*\n", "", workflow_text.replace("\r\n", "\n"))
     problems: list[str] = []
     for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]:
         job = block.split(":", 1)[0]
         uses, portable = block.count("actions/setup-python@"), block.count("install-portable-tool.ps1 -Tool python")
-        if "self-hosted" in " ".join(workflow_runners("\njobs:\n  " + block)[job]) or "vars.CI_MQ_SELF_HOSTED" in block:
+        if job in WINDOWS_RUNNER_JOBS or "self-hosted" in " ".join(workflow_runners("\njobs:\n  " + block)[job]) or "vars.CI_MQ_SELF_HOSTED" in block:
             split = HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP
             if (uses, portable, block.count(split)) != (1, 1, 1):
-                problems.append(f"{job}: can run on our own runner and does not carry the split Python setup once")
+                problems.append(f"{job}: is a Windows job or can run on our own runner, and does not carry the split Python setup once")
             # Python with an argument or inside brackets, or as all that a `run:` or a line of its block holds.
             elif re.search(
                 r"(?im)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]?(?:[ \t]+\S|\))"
@@ -650,7 +709,7 @@ class PythonSetupStepTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
 
-    def test_every_job_that_can_move_splits_the_python_setup(self) -> None:
+    def test_every_windows_job_splits_the_python_setup(self) -> None:
         self.assertEqual(python_setup_problems(self.workflow), [])
         self.assertEqual(self.workflow.count(HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP), len(WINDOWS_RUNNER_JOBS))
         self.assertEqual(self.workflow.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY), 2)
@@ -677,7 +736,7 @@ class PythonSetupStepTests(unittest.TestCase):
                     at = self.workflow.index(old, start)
                     problems = python_setup_problems(self.workflow[:at] + new + self.workflow[at + len(old) :])
                     self.assertEqual([p.split(":")[0] for p in problems], [job])
-        for label, runs_on in (("selector", WINDOWS_RUNS_ON), ("labels", "[self-hosted, Windows]")):
+        for label, runs_on in (("selector", SELF_HOSTED_SELECTOR),("labels", "[self-hosted, Windows]")):
             with self.subTest(added_job=label):
                 added = f"\n  extra-windows:\n    runs-on: {runs_on}\n    steps:\n{plain}"
                 self.assertEqual([p.split(":")[0] for p in python_setup_problems(self.workflow + added)], ["extra-windows"])
@@ -2466,7 +2525,7 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(required_context_skip_problems(workflow), [])
 
         # The shape r3 shipped, built from the real file: Batch Compile behind the gate, skippable.
-        runs_on = f"    runs-on: {WINDOWS_RUNS_ON}\n"
+        runs_on = "    runs-on: windows-latest\n"
         skippable = workflow.replace(
             f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30",
             "    needs: windows-dispatch-order\n    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}\n"
