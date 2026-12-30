@@ -256,9 +256,7 @@ TEST(PlaybackRunIdentityWiring, ALookAssistValueOfAnotherClipIsNeverPrinted)
         ASSERT_EQ(1, static_cast<int>(block.count(QString::fromLatin1(fact))));
     }
     // the flavor is the expression gui_smoke.visual_state prints
-    const QString flavor = QStringLiteral("m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback\n"
-                                          "                  && !m_lookAssistFlavorOutcome.appliedName().isEmpty()\n"
-                                          "                  ? m_lookAssistFlavorOutcome.appliedName()\n");
+    const QString flavor = QStringLiteral(" lookFlavorForReport()");
     ASSERT_TRUE(gated.contains(flavor));
     ASSERT_EQ(2, static_cast<int>(source.count(flavor)));
 }

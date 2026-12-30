@@ -656,7 +656,7 @@ TEST(LookAssistFlavors, GuiSelectorAndEnvironmentBothReachTheAnalysis)
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("gpu_preview_processing_reject_reason=%47 \"\n            \"look_assist_flavor=%48\"") ) );
     // The venue report names a flavor only for a look that is on screen: not after the safety fallback restored the baseline.
-    ASSERT_TRUE( window.contains( QStringLiteral(".arg( m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback\n                  && !m_lookAssistFlavorOutcome.appliedName().isEmpty()\n                  ? m_lookAssistFlavorOutcome.appliedName()") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral(": m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback;\n    return shown && !m_lookAssistFlavorOutcome.appliedName().isEmpty() ? m_lookAssistFlavorOutcome.appliedName()") ) );
 
     // Changing the selector re-runs Look Assist the way switching it on does; it persists as an app setting
     // (default Classic) and a receipt that declares a flavor shows it.
