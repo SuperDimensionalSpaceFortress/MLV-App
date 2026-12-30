@@ -897,13 +897,11 @@ works on Linux/macOS. On Windows the binary is `release\<binary>.exe`. Where
 a single command shows both forms, run the one that matches your shell.
 
 **Selective test execution.** The `minitest` runner (`tests/common/minitest.h`)
-iterates the entire registered-test list — there is **no name-filter command
-line argument**. To run a single test in isolation, comment out the others'
-`TEST(...)` macros locally or split the suite. Each `--check-golden` invocation
-runs the full registered set against the bundled golden manifest. (The
-`gui_tests` suite uses Qt's `QtTest` which *does* accept test selectors via
-positional arguments — e.g. `./release/gui_tests TestHistogram` — but the
-console and pipeline suites do not.)
+runs the whole registered-test list unless `--gtest_filter=<filter>` selects a
+part of it. [Testing infrastructure](13-testing-infrastructure.md) describes the
+filter, the exit code of a filter that selects nothing, and `--expect-selected`.
+(The `gui_tests` suite uses Qt's `QtTest`, which takes test names as positional
+arguments, e.g. `./release/gui_tests TestHistogram`.)
 
 ### 13.1 `console_tests --check-golden`
 

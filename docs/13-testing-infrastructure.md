@@ -74,6 +74,22 @@ suite. The `perf_tests` workflow specifically is documented separately in
   plus a hash of the processed frame. `--synthetic` drives the resolver with a
   phase-rotating 1920x804 scene at a chosen signal level.
 
+### Selecting tests (`console_tests` and `pipeline_tests`)
+
+- `--gtest_filter=<filter>` means the same in both programs: names or prefixes
+  with one trailing `*`, joined with `:`, then optionally `-` and a list to
+  leave out. A comma does not separate names.
+- A filter that selects no test ends the run with exit 7 and the line
+  `[ERROR] filter selected no test: <filter>`.
+- `--expect-selected <n>` ends the run with exit 8 when another number of tests
+  is selected, or when `<n>` is not a whole number above 0. Use it for a RED run
+  and for a narrow GREEN run.
+- Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
+- In the `[SUMMARY]` line, `tests=` is the size of the registry (a filter with a
+  list or an exclusion shrinks it, a single name or prefix does not), `selected=`
+  is the number of tests the filter selected, and `executed=` leaves the skipped
+  ones out.
+
 ### `pipeline_tests`
 
 - Run the complete pipeline suite without `--check-golden`. It emits diagnostic

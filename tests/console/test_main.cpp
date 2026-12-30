@@ -276,11 +276,9 @@ int main(int argc, char ** argv)
         return code;
     }
 
-    // Every mode that starts this executable again must return above: the destructor writes the user's settings back.
-    PlaybackSettingsSnapshot playback_settings_snapshot;
-
     std::string hash_output_path;
     std::string test_filter;
+    std::vector<std::string> expected_selected;
     QString golden_input_path;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
@@ -296,12 +294,23 @@ int main(int argc, char ** argv)
             test_filter = argv[++index];
         } else if (argument.rfind("--gtest_filter=", 0) == 0) {
             test_filter = argument.substr(std::string("--gtest_filter=").size());
+        } else if (argument == "--expect-selected") {
+            expected_selected.push_back((index + 1) < argc ? argv[++index] : "");
+        } else if (argument.rfind("--expect-selected=", 0) == 0) {
+            expected_selected.push_back(argument.substr(std::string("--expect-selected=").size()));
         }
     }
 
-    if (!test_filter.empty()) {
+    if (!test_filter.empty() && !minitest::apply_complex_filter_to_registry(test_filter)) {
         minitest::set_filter(test_filter);
     }
+    const int selection_exit = minitest::check_selection(test_filter, expected_selected);
+    if (selection_exit != 0) {
+        return selection_exit;
+    }
+
+    // Every mode that starts this executable again must return above: the destructor writes the user's settings back.
+    PlaybackSettingsSnapshot playback_settings_snapshot;
 
     const int failed = minitest::run_all();
 

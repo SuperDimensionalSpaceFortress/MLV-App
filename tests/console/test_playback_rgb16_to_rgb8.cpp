@@ -300,7 +300,9 @@ TEST(PlaybackRgb16ToRgb8, TheHelperModeIsReadBeforeQtEditsTheArguments)
     ASSERT_TRUE(readBeforeQt(readRepoText(QStringLiteral("tests/console/test_main.cpp"))));
 }
 
-// Class pin: a relaunch with a test filter runs main() past the snapshot, so only test_main.cpp may spell that option.
+// Class pin: a relaunch with a test filter runs main() past the snapshot, so only test_main.cpp may spell that option. The one
+// relaunch with a filter is WrongTestSelection.EndsTheRunWithItsOwnCode (rows in tests/common/selection_rows.h): each of its children
+// is refused before the snapshot, which WrongTestSelection.IsRefusedBeforeThePlaybackSettingsSnapshot pins.
 TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
 {
     const QString option = QStringLiteral("--gtest") + QStringLiteral("_filter");

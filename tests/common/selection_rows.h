@@ -28,6 +28,7 @@ struct Row
 // still ends.
 const char kChildVariable[] = "MLVAPP_TEST_SELECTION_CHILD";
 
+// Written out, not taken from minitest.h: callers outside these programs read the numbers.
 const int kSelectedNoTest = 7;
 const int kSelectedAnotherNumber = 8;
 

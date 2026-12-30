@@ -1,6 +1,7 @@
 #ifndef MLV_APP_MINITEST_H
 #define MLV_APP_MINITEST_H
 
+#include <algorithm>
 #include <exception>
 #include <iostream>
 #include <sstream>
@@ -98,32 +99,184 @@ std::string stringify(const T & value)
     throw Skip(stream.str());
 }
 
+struct ParsedTestFilter {
+    std::vector<std::string> include;
+    std::vector<std::string> exclude;
+};
+
+inline std::vector<std::string> split_filter_patterns(const std::string & value)
+{
+    std::vector<std::string> patterns;
+    std::size_t start = 0;
+    while (start <= value.size()) {
+        const std::size_t end = value.find(':', start);
+        const std::string pattern =
+            value.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (!pattern.empty()) {
+            patterns.push_back(pattern);
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return patterns;
+}
+
+inline ParsedTestFilter parse_test_filter(const std::string & value)
+{
+    ParsedTestFilter filter;
+    const std::size_t negative_separator = value.find('-');
+    const std::string include_part = negative_separator == std::string::npos
+        ? value
+        : value.substr(0, negative_separator);
+    const std::string exclude_part = negative_separator == std::string::npos
+        ? std::string()
+        : value.substr(negative_separator + 1);
+
+    filter.include = split_filter_patterns(include_part);
+    if (filter.include.empty()) {
+        filter.include.push_back("*");
+    }
+    filter.exclude = split_filter_patterns(exclude_part);
+    return filter;
+}
+
+inline bool pattern_matches_test_name(const std::string & test_name,
+                                      const std::string & pattern)
+{
+    if (pattern == "*") {
+        return true;
+    }
+    const bool suffix_wildcard =
+        !pattern.empty() && pattern[pattern.size() - 1] == '*';
+    if (!suffix_wildcard) {
+        return test_name == pattern;
+    }
+
+    const std::string prefix = pattern.substr(0, pattern.size() - 1);
+    bool matches = test_name.compare(0, prefix.size(), prefix) == 0;
+    if (!matches && !prefix.empty() && prefix[prefix.size() - 1] == '_') {
+        std::string dotted_prefix = prefix;
+        dotted_prefix[dotted_prefix.size() - 1] = '.';
+        matches = test_name.compare(0, dotted_prefix.size(), dotted_prefix) == 0;
+    }
+    return matches;
+}
+
+inline bool test_matches_filter(const TestCase & test,
+                                const ParsedTestFilter & filter)
+{
+    const std::string test_name =
+        std::string(test.suite) + "." + std::string(test.name);
+    const bool included =
+        std::any_of(filter.include.begin(),
+                    filter.include.end(),
+                    [&](const std::string & pattern) {
+                        return pattern_matches_test_name(test_name, pattern);
+                    });
+    if (!included) {
+        return false;
+    }
+    return std::none_of(filter.exclude.begin(),
+                        filter.exclude.end(),
+                        [&](const std::string & pattern) {
+                            return pattern_matches_test_name(test_name, pattern);
+                        });
+}
+
+inline void keep_in_registry(const ParsedTestFilter & filter)
+{
+    std::vector<TestCase> selected;
+    for (const TestCase & test : registry()) {
+        if (test_matches_filter(test, filter)) {
+            selected.push_back(test);
+        }
+    }
+    registry() = selected;
+}
+
+inline bool apply_complex_filter_to_registry(const std::string & value)
+{
+    const ParsedTestFilter filter = parse_test_filter(value);
+    const bool needs_registry_filter =
+        !filter.exclude.empty() || filter.include.size() > 1;
+    if (!needs_registry_filter) {
+        return false;
+    }
+    keep_in_registry(filter);
+    return true;
+}
+
+// Whether the filter set with set_filter() selects this test; without one every test is selected.
+inline bool is_selected(const TestCase & test)
+{
+    return active_filter().empty() ||
+        pattern_matches_test_name(std::string(test.suite) + "." + std::string(test.name), active_filter());
+}
+
+inline int selected_count()
+{
+    return static_cast<int>(std::count_if(registry().begin(), registry().end(), is_selected));
+}
+
+// The number of an --expect-selected value, or 0 when it is not a whole number above 0 (up to nine digits).
+inline int parse_expected_selected(const std::string & value)
+{
+    const bool digits = !value.empty() && value.size() <= 9 &&
+        value.find_first_not_of("0123456789") == std::string::npos;
+    return digits ? std::stoi(value) : 0;
+}
+
+const int kSelectedNoTestExitCode = 7;
+const int kExpectSelectedExitCode = 8;
+
+// Call after the filter is applied and before any test runs. filter: the --gtest_filter text; expected: every --expect-selected value.
+// Returns 0 when the run may start, else the exit code, with one line on stderr that says why.
+inline int check_selection(const std::string & filter, const std::vector<std::string> & expected)
+{
+    for (const std::string & value : expected) {
+        if (parse_expected_selected(value) == 0) {
+            std::cerr << "[ERROR] --expect-selected needs a whole number above 0, not: " << value << "\n";
+            return kExpectSelectedExitCode;
+        }
+    }
+    const int selected = selected_count();
+    // A filter that starts with -- is the next option, taken as the filter because the filter is missing. It would select every test.
+    if (!filter.empty() && (selected == 0 || filter.compare(0, 2, "--") == 0)) {
+        std::cerr << "[ERROR] filter selected no test: " << filter << "\n";
+        return kSelectedNoTestExitCode;
+    }
+    for (const std::string & value : expected) {
+        if (parse_expected_selected(value) != selected) {
+            std::cerr << "[ERROR] --expect-selected " << value << ", but " << selected << " selected "
+                      << (filter.empty() ? "without a filter" : "by the filter: " + filter) << "\n";
+            return kExpectSelectedExitCode;
+        }
+    }
+    return 0;
+}
+
+// Tools read this line: new fields go at the end. tests= is the size of the registry, not the number of tests that ran.
+inline void print_summary(int selected, int failed)
+{
+    std::cout << "[SUMMARY] tests=" << registry().size()
+              << " assertions=" << assertion_count()
+              << " skipped=" << skip_count()
+              << " failed=" << failed
+              << " selected=" << selected
+              << " executed=" << selected - skip_count() << "\n";
+}
+
 inline int run_all()
 {
+    int selected = 0;
     int failed = 0;
     for (const TestCase & test : registry()) {
-        const std::string test_name =
-            std::string(test.suite) + "." + std::string(test.name);
-        if (!active_filter().empty()) {
-            const std::string & filter = active_filter();
-            const bool suffix_wildcard =
-                !filter.empty() && filter[filter.size() - 1] == '*';
-            const std::string prefix =
-                suffix_wildcard ? filter.substr(0, filter.size() - 1) : filter;
-            if (suffix_wildcard) {
-                bool matches = test_name.compare(0, prefix.size(), prefix) == 0;
-                if (!matches && !prefix.empty() && prefix[prefix.size() - 1] == '_') {
-                    std::string dotted_prefix = prefix;
-                    dotted_prefix[dotted_prefix.size() - 1] = '.';
-                    matches = test_name.compare(0, dotted_prefix.size(), dotted_prefix) == 0;
-                }
-                if (!matches) {
-                    continue;
-                }
-            } else if (test_name != filter) {
-                continue;
-            }
+        if (!is_selected(test)) {
+            continue;
         }
+        selected += 1;
         try {
             test.fn();
             std::cout << "[PASS] " << test.suite << "." << test.name << "\n";
@@ -146,10 +299,7 @@ inline int run_all()
         }
     }
 
-    std::cout << "[SUMMARY] tests=" << registry().size()
-              << " assertions=" << assertion_count()
-              << " skipped=" << skip_count()
-              << " failed=" << failed << "\n";
+    print_summary(selected, failed);
     return failed;
 }
 
