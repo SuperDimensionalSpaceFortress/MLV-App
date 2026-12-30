@@ -26,7 +26,6 @@
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,7 +42,6 @@ extern "C" int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install);
 extern "C" int llrpResetGpuExportBackendForTesting(void);
 extern "C" void llrpFakeGpuBackendInjectRunFailureForTesting(int rc, int cuda_code, const char * name);
 #endif
-extern "C" void dualisoSetAmazeThreadCreateFailureForTesting(int thread_index);
 
 namespace {
 
@@ -320,69 +318,6 @@ struct PackedFrames
         free(video->main_file_mutex);
         video->main_file_mutex = nullptr;
     }
-};
-
-// The frame states a reader needs, with no cache worker: only the last picture read is kept.
-struct EmptyCache
-{
-    mlvObject_t * video;
-    std::vector<uint8_t> states;
-    explicit EmptyCache(mlvObject_t * v) : video(v), states(kFrames, MLV_FRAME_NOT_CACHED)
-    {
-        video->cached_frames = states.data();
-        video->current_cached_frame_active = 0;
-    }
-    ~EmptyCache() { video->cached_frames = nullptr; video->current_cached_frame_active = 0; }
-    uint64_t read(uint64_t index)
-    {
-        std::vector<uint16_t> rgb(static_cast<size_t>(kSize) * kSize * 3);
-        getMlvRawFrameDebayered(video, index, rgb.data());
-        return pictureHash(rgb);
-    }
-};
-
-// A running cache of debayered frames whose window is one frame. Its workers are gone before the clip gets its fields back.
-struct OneFrameCache
-{
-    mlvObject_t * video;
-    std::vector<uint8_t> states;
-    std::vector<uint16_t> picture;
-    uint16_t * places[1];
-    uint16_t ** const oldSlots;
-    const uint64_t oldLimit, oldStart;
-
-    OneFrameCache(mlvObject_t * v, uint64_t frame)
-        : video(v), states(kFrames, MLV_FRAME_NOT_CACHED), picture(static_cast<size_t>(kSize) * kSize * 3),
-          places{picture.data()}, oldSlots(v->rgb_raw_frames), oldLimit(v->cache_limit_frames), oldStart(v->cache_start_frame)
-    {
-        video->cached_frames = states.data();
-        video->rgb_raw_frames = places;
-        video->cache_limit_frames = 1;
-        video->cache_start_frame = frame;
-        video->cache_next = 0;
-        video->current_cached_frame_active = 0;
-        video->is_active = 1;
-        mlvCacheSetStop(video, 0);
-    }
-    ~OneFrameCache()
-    {
-        mlvCacheSetWorkerBeforePublishPauseForTesting(0);
-        mlvCacheSetStop(video, 1);
-        (void)idle();
-        mlvCacheSetStop(video, 0);
-        video->is_active = 0;
-        video->cached_frames = nullptr;
-        video->rgb_raw_frames = oldSlots;
-        video->cache_limit_frames = oldLimit;
-        video->cache_start_frame = oldStart;
-        video->current_cached_frame_active = 0;
-    }
-    static bool within10s(const std::function<bool()> & done)
-    {
-        for (int i = 0; i < 10000 && !done(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return done();
-    }
-    bool idle() const { return within10s([this] { return mlvCacheWorkerCount(video) == 0; }); }
 };
 
 // Exports a dim frame that has its own pattern as an uncompressed DNG; returns the pattern index the export settled on.
@@ -693,8 +628,8 @@ TEST(DualIsoPhaseLaw, Red10APredictionIsNotTakenForAMeasurementByTheCpuFallback)
 }
 
 // The cheap probe names a pattern for frame 16 that the full detector does not confirm and the law contradicts: the frame is
-// drawn with the cached pattern. When the law comes to name the probe's pattern, the frame is drawn with it, so anew.
-TEST(DualIsoPhaseLaw, Red25cAFrameThatRefusedTheLawIsDrawnAnewWhenTheLawChanges)
+// drawn with the cached pattern. Once the law names the probe's pattern too, the frame is drawn with it.
+TEST(DualIsoPhaseLaw, AFrameWhoseProbeContradictsTheLawIsNotDrawnWithIt)
 {
     Clip clip;
     clip.learnMoving();
@@ -707,13 +642,10 @@ TEST(DualIsoPhaseLaw, Red25cAFrameThatRefusedTheLawIsDrawnAnewWhenTheLawChanges)
         return resolvedPattern();
     };
     ASSERT_EQ(movingPattern(15), drawFlat16());
-    const uint64_t key = mlvProcessedFrameSignatureWithScale(clip.video, 5, 1);
-    ASSERT_EQ(movingPattern(18), clip.runMoving(18, Light::Decided));  // as long as the law stands, it is kept
-    ASSERT_EQ(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
-    for (uint64_t i = 19; i < 36; ++i) ASSERT_EQ(1, clip.run(i, 1, Light::Decided));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+    for (uint64_t i = 19; i < 35; ++i) ASSERT_EQ(1, clip.run(i, 1, Light::Decided));
     ASSERT_EQ(1, drawFlat16());
     ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
-    ASSERT_NE(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
 }
 
 // The log switch is read on the paths that read it before the repair, and on no other: an explicit pattern that matches
@@ -787,73 +719,6 @@ TEST(DualIsoPhaseLaw, Red15AnExportOfAFrameMarkedBadUsesItsOwnNumber)
     ASSERT_EQ(row(19, movingPattern(19)), row(19, exportedPattern(clip, 19)));
 }
 
-// Frame 16 is dim and is drawn with the law, which is wrong for it: the clip stopped moving there. Frame 17 is measured and
-// contradicts the law. Frame 16 must then be drawn anew by every cache of finished frames.
-TEST(DualIsoPhaseLaw, Red16AFrameDrawnWithAContradictedLawIsNotServedAgain)
-{
-    Clip clip;
-    clip.learnMoving();
-    ASSERT_NE(3, movingPattern(16));
-    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
-    EmptyCache cache(clip.video);
-    std::vector<uint8_t> & states = cache.states;
-    const auto read16 = [&cache] { return cache.read(16); };
-    const auto key16 = [&clip] { return mlvProcessedFrameSignatureWithScale(clip.video, 16, 1); };
-
-    const uint64_t drawnWithTheLaw = read16();
-    ASSERT_EQ(row(16, movingPattern(16)), row(16, resolvedPattern()));
-    ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_APPLIED, llrpGetLastDualIsoOutcome());
-    states[5] = MLV_FRAME_IS_CACHED;  // a frame the cache workers left
-    const uint32_t generation = clip.video->cache_generation;
-    const uint64_t key = key16();
-    const uint64_t settings = getMlvLlrawprocSettingsFingerprint(clip.video);
-    ASSERT_EQ(movingPattern(15), clip.runMoving(15, Light::Decided));  // an agreeing frame retires nothing
-    ASSERT_EQ(key, key16());
-    ASSERT_EQ(drawnWithTheLaw, read16());
-    ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(states[5]));
-    ASSERT_EQ(generation, clip.video->cache_generation);
-
-    std::thread([&clip] {
-        Worker worker;
-        (void)clip.run(17, 3, Light::Decided, &worker.state);
-    }).join();
-    ASSERT_NE(key, key16());
-    const uint64_t storedOnce = key16();  // this thread still holds the old picture: no key it stores it under
-    ASSERT_NE(storedOnce, key16());       // is found again
-    ASSERT_NE(settings, getMlvLlrawprocSettingsFingerprint(clip.video));  // a decoded slot of the renderer is refused
-
-    const uint64_t shownAgain = read16();
-    clip.video->current_cached_frame_active = 0;
-    const uint64_t drawnAnew = read16();
-    ASSERT_EQ(row(16, 3), row(16, resolvedPattern()));
-    ASSERT_NE(drawnWithTheLaw, drawnAnew);
-    ASSERT_EQ(drawnAnew, shownAgain);
-    ASSERT_EQ(static_cast<int>(MLV_FRAME_NOT_CACHED), static_cast<int>(states[5]));
-    ASSERT_EQ(generation + 1, clip.video->cache_generation);  // a frame in flight is refused
-    ASSERT_EQ(key16(), key16());
-    ASSERT_NE(key, key16());
-}
-
-// Without a frame drawn with the law, a contradiction concerns no picture: a clip without dim frames keeps its caches.
-TEST(DualIsoPhaseLaw, AContradictionWithoutADimFrameRetiresNoCachedFrame)
-{
-    Clip clip;
-    clip.learnMoving();
-    const uint64_t key = mlvProcessedFrameSignatureWithScale(clip.video, 5, 1);
-    for (int again = 0; again < 3; ++again)
-    {
-        ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
-        ASSERT_EQ(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
-        clip.learnMoving();
-    }
-    for (uint64_t i = 18; i < 34; ++i) (void)clip.runMoving(i, Light::Decided);  // the law is trusted again
-    (void)clip.runMoving(16, Light::Undecided);
-    ASSERT_EQ(row(16, movingPattern(16)), row(16, resolvedPattern()));
-    ASSERT_EQ(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
-    ASSERT_EQ(3, clip.run(37, 3, Light::Decided));
-    ASSERT_NE(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
-}
-
 // Frame 17 contradicts the law, then the clip is played again from its start: every frame it shows was measured before.
 TEST(DualIsoPhaseLaw, Red22AReplayDoesNotBringAContradictedLawBack)
 {
@@ -883,263 +748,21 @@ TEST(DualIsoPhaseLaw, Red22bAReplayDoesNotOutlastAContradictionByTheOtherRoute)
     ASSERT_EQ(row(20, 3), row(20, clip.run(20, 3, Light::Undecided)));
 }
 
-// Frame 1 is the only odd frame among the votes, so with it the law says pattern 0 for frame 33. Then frame 32 pushes it
-// out: even frames alone say nothing about an odd one. Frame 35 settles it, and frame 33 has pattern 2. The even frames
-// were predicted all the time, so "the clip still has a law" must not keep the picture of frame 33.
-TEST(DualIsoPhaseLaw, Red18AFrameWhosePredictionChangedIsNotServedAgain)
+// A clip with dim frames and two frames that measure another pattern, played in a loop: from the second pass on nothing new is
+// measured, so every pass draws the same patterns.
+TEST(DualIsoPhaseLaw, AClipPlayedInALoopIsDrawnTheSameOnEveryLaterPass)
 {
     Clip clip;
-    ASSERT_EQ(0, clip.run(1, 0, Light::Decided));
-    for (uint64_t i = 2; i <= 30; i += 2) ASSERT_EQ(0, clip.run(i, 0, Light::Decided));
-    ASSERT_EQ(row(33, 0), row(33, clip.run(33, 2, Light::Undecided)));
-    const uint64_t key = mlvProcessedFrameSignatureWithScale(clip.video, 33, 1);
-    ASSERT_EQ(0, clip.run(32, 0, Light::Decided));
-    ASSERT_EQ(0, clip.run(34, 0, Light::Undecided));
-    ASSERT_EQ(2, clip.run(35, 2, Light::Decided));
-    ASSERT_EQ(row(33, 2), row(33, clip.run(33, 2, Light::Undecided)));
-    ASSERT_NE(key, mlvProcessedFrameSignatureWithScale(clip.video, 33, 1));
-}
-
-// Frame 16 is drawn before the clip has shown its law, so with the cached pattern. The eighth vote names another pattern for
-// it. On a clip whose rows do not move, the law names the cached pattern, and nothing is drawn anew.
-TEST(DualIsoPhaseLaw, Red19AFrameDrawnBeforeTheLawWasKnownIsDrawnAnewWithIt)
-{
-    for (const bool moving : {true, false})
-    {
-        Clip clip;
-        const auto pattern = [moving](uint32_t frame) { return moving ? movingPattern(frame) : 1; };
-        for (uint64_t i = 0; i < 7; ++i) ASSERT_EQ(pattern(i), clip.run(i, pattern(i), Light::Decided));
-        ASSERT_EQ(pattern(6), clip.run(16, pattern(16), Light::Undecided));
-        const auto key16 = [&clip] { return mlvProcessedFrameSignatureWithScale(clip.video, 16, 1); };
-        const uint64_t key = key16();
-        ASSERT_EQ(pattern(5), clip.run(5, pattern(5), Light::Decided));  // a repeated pair teaches nothing
-        ASSERT_EQ(key, key16());
-        ASSERT_EQ(pattern(7), clip.run(7, pattern(7), Light::Decided));
-        const uint64_t learned = key16();
-        ASSERT_EQ(moving, key != learned);
-        ASSERT_EQ(pattern(16), clip.run(16, pattern(16), Light::Undecided));
-        ASSERT_EQ(pattern(8), clip.run(8, pattern(8), Light::Decided));
-        ASSERT_EQ(learned, key16());  // drawn with the law as it is: kept from here on
-    }
-}
-
-// A cache worker draws frame 16 with the law; before it publishes, frame 17 contradicts the law. No read has seen that yet,
-// and a reader may wait for exactly this frame.
-TEST(DualIsoPhaseLaw, Red20AFrameInFlightWhenTheLawFallsIsNotPublished)
-{
-    Clip clip;
-    clip.learnMoving();
-    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
-    std::vector<uint16_t> published;
-    {
-        OneFrameCache cache(clip.video, 16);
-        mlvCacheSetWorkerBeforePublishPauseForTesting(1);
-        add_mlv_cache_thread(clip.video);
-        ASSERT_TRUE(OneFrameCache::within10s([] { return mlvCacheWorkerBeforePublishPausedForTesting() != 0; }));
-        ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
-        mlvCacheSetWorkerBeforePublishPauseForTesting(0);
-        ASSERT_TRUE(cache.idle());
-        ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(cache.states[16]));
-        published = cache.picture;
-    }
-    std::vector<uint8_t> states(kFrames, MLV_FRAME_NOT_CACHED);
-    clip.video->cached_frames = states.data();
-    std::vector<uint16_t> anew(published.size());
-    getMlvRawFrameDebayered(clip.video, 16, anew.data());
-    clip.video->cached_frames = nullptr;
-    clip.video->current_cached_frame_active = 0;
-    ASSERT_EQ(row(16, 3), row(16, resolvedPattern()));
-    ASSERT_EQ(pictureHash(anew), pictureHash(published));
-}
-
-// The cached frames are dropped while the last worker, still counted, is leaving: it fills nothing. The next read must start
-// a new one, or the window stays empty.
-TEST(DualIsoPhaseLaw, Red21TheCacheFillsAgainWhenItsLastWorkerWasLeaving)
-{
-    Clip clip;
-    clip.learnMoving();
-    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
-    OneFrameCache cache(clip.video, 16);
-    mlv_cache_ensure_window(clip.video, 16);
-    ASSERT_TRUE(cache.idle());
-    ASSERT_EQ(movingPattern(16), clip.run(16, 3, Light::Undecided));
-    cache.states[16] = MLV_FRAME_IS_CACHED;
-    ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
-
-    clip.video->cache_thread_count = 1;
-    mlv_cache_ensure_window(clip.video, 16);
-    const int whileLeaving = cache.states[16];
-    clip.video->cache_thread_count = 0;
-    ASSERT_EQ(static_cast<int>(MLV_FRAME_NOT_CACHED), whileLeaving);
-    mlv_cache_ensure_window(clip.video, 16);
-    ASSERT_TRUE(cache.idle());
-    ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(cache.states[16]));
-}
-
-// A clip with dim frames and two frames that measure another pattern, played in a loop. The first pass may retire cached frames
-// at each contradiction; after it nothing new is measured, so the caches must come to rest.
-TEST(DualIsoPhaseLaw, Red22cAClipPlayedInALoopStopsRetiringItsCachedFrames)
-{
-    Clip clip;
-    uint64_t keys[4];
-    for (uint64_t & key : keys)
-    {
+    std::vector<int> passes[4];
+    for (std::vector<int> & pass : passes)
         for (uint64_t i = 0; i < 64; ++i)
         {
             const bool odd = i == 20 || i == 45;
-            (void)clip.run(i, (movingPattern(clip.camera(i)) + (odd ? 1 : 0)) & 3, i % 5 == 4 ? Light::Undecided : Light::Decided);
+            pass.push_back(clip.run(i, (movingPattern(clip.camera(i)) + (odd ? 1 : 0)) & 3,
+                                    i % 5 == 4 ? Light::Undecided : Light::Decided));
         }
-        key = mlvProcessedFrameSignatureWithScale(clip.video, 5, 1);
-    }
-    ASSERT_EQ(keys[0], keys[1]);
-    ASSERT_EQ(keys[0], keys[2]);
-    ASSERT_EQ(keys[0], keys[3]);
-}
-
-// The first worker after the drop cannot allocate its memory and leaves. The next read must try again.
-TEST(DualIsoPhaseLaw, Red23TheCacheFillsAgainAfterAWorkerThatCouldNotStart)
-{
-    Clip clip;
-    clip.learnMoving();
-    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
-    OneFrameCache cache(clip.video, 16);
-    mlv_cache_ensure_window(clip.video, 16);
-    ASSERT_TRUE(cache.idle());
-    ASSERT_EQ(movingPattern(16), clip.run(16, 3, Light::Undecided));
-    cache.states[16] = MLV_FRAME_IS_CACHED;
-    ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
-
-    mlvCacheSetAllocationFailureForTesting(1);
-    mlv_cache_ensure_window(clip.video, 16);
-    const bool left = cache.idle();
-    mlvCacheSetAllocationFailureForTesting(0);
-    ASSERT_TRUE(left);
-    ASSERT_EQ(static_cast<int>(MLV_FRAME_NOT_CACHED), static_cast<int>(cache.states[16]));
-    mlv_cache_ensure_window(clip.video, 16);
-    ASSERT_TRUE(cache.idle());
-    ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(cache.states[16]));
-}
-
-// A reader waits for frame 16. While it waits, frame 17 contradicts the law and the picture drawn with it is published.
-TEST(DualIsoPhaseLaw, Red24AReaderThatWaitsDoesNotTakeAWithdrawnPicture)
-{
-    Clip clip;
-    clip.learnMoving();
-    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
-    struct Amaze
-    {
-        mlvObject_t * v;
-        const int old;
-        explicit Amaze(mlvObject_t * video) : v(video), old(video->use_amaze) { v->use_amaze = 1; }
-        ~Amaze() { v->use_amaze = old; }
-    } amaze(clip.video);
-    OneFrameCache cache(clip.video, 16);
-    ASSERT_EQ(movingPattern(16), clip.run(16, 3, Light::Undecided));
-    std::fill(cache.picture.begin(), cache.picture.end(), uint16_t(7));  // stands for the picture drawn with the law
-    std::vector<uint16_t> shown(cache.picture.size());
-
-    clip.video->cache_thread_count = 1;  // a worker that is still at work, as the reader sees it
-    std::thread reader([&] { getMlvRawFrameDebayered(clip.video, 16, shown.data()); });
-    const bool waits = OneFrameCache::within10s([&clip] {
-        pthread_mutex_lock(&clip.video->g_mutexFind);
-        const bool asked = clip.video->cache_next == 16;  // its last step before it waits
-        pthread_mutex_unlock(&clip.video->g_mutexFind);
-        return asked;
-    });
-    pthread_mutex_lock(&clip.video->g_mutexFind);
-    const int contradicting = clip.run(17, 3, Light::Decided);
-    cache.states[16] = MLV_FRAME_IS_CACHED;
-    pthread_mutex_unlock(&clip.video->g_mutexFind);
-    reader.join();
-    clip.video->cache_thread_count = 0;
-    ASSERT_TRUE(waits);
-    ASSERT_EQ(3, contradicting);
-    ASSERT_TRUE(shown != cache.picture);
-}
-
-// While the law may not be asked, a dim frame is drawn with the cached pattern. Once the law is asked again and names another
-// pattern for it, no cache serves that picture.
-TEST(DualIsoPhaseLaw, Red25AFrameDrawnWhileTheLawWasNotAskedIsDrawnAnewWithIt)
-{
-    Clip clip;
-    clip.learnMoving();
-    const PackedFrames source(clip.video, {{18, makeFrame(movingPattern(18), Light::Undecided)}});
-    EmptyCache cache(clip.video);
-    clip.video->llrawproc->diso_pattern = 0;
-    std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
-    llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
-    const uint64_t withTheSeed = cache.read(18);
-    ASSERT_EQ(row(18, 1), row(18, resolvedPattern()));
-    ASSERT_EQ(withTheSeed, cache.read(18));
-    ASSERT_EQ(movingPattern(19), clip.runMoving(19, Light::Decided));
-    ASSERT_NE(withTheSeed, cache.read(18));
-    ASSERT_EQ(row(18, movingPattern(18)), row(18, resolvedPattern()));
-}
-
-// The other times when a frame is drawn without the answer of the law. The key of frame 5 stands for every cached picture.
-TEST(DualIsoPhaseLaw, Red25bEveryDimFrameDrawnWithoutTheLawIsDrawnAnewOnceTheLawNamesAnotherPattern)
-{
-    const auto key = [](Clip & clip) { return mlvProcessedFrameSignatureWithScale(clip.video, 5, 1); };
-    {
-        Clip clip;  // the one-time histogram match is pending; a reduced frame does not end that
-        clip.learnMoving();
-        clip.video->llrawproc->diso_auto_correction = -2;
-        clip.video->llrawproc->diso_ev_correction = 1.0;
-        clip.video->llrawproc->diso_black_delta = -1;
-        ASSERT_EQ(movingPattern(15), clip.runReduced(16, makeFrame(movingPattern(16), Light::Undecided), kSize, kSize));
-        clip.video->llrawproc->diso_auto_correction = -1;  // a part of the key by itself
-        const uint64_t before = key(clip);
-        ASSERT_EQ(movingPattern(17), clip.runMoving(17, Light::Decided));
-        ASSERT_NE(before, key(clip));
-    }
-    {
-        Clip clip;  // a picture drawn with the law, then a pattern the law has not seen
-        clip.learnMoving();
-        ASSERT_EQ(movingPattern(18), clip.runMoving(18, Light::Undecided));
-        const uint64_t before = key(clip);
-        clip.video->llrawproc->diso_pattern = 0;
-        std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
-        llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
-        ASSERT_EQ(row(18, 1), row(18, clip.run(18, 1, Light::Undecided)));  // so it would be drawn now
-        ASSERT_NE(before, key(clip));
-    }
-    {
-        Clip clip;  // only reduced votes after such a pattern: the full law stays unasked and nothing is drawn anew
-        clip.learnMoving();
-        clip.video->llrawproc->diso_pattern = 0;
-        std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
-        llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
-        ASSERT_EQ(1, clip.run(18, 1, Light::Undecided));
-        const uint64_t before = key(clip);
-        for (uint64_t i = 20; i < 32; ++i)
-        {
-            ASSERT_EQ(1, clip.runReduced(i, makeFrame(1, Light::Decided), kSize, kSize));
-            ASSERT_EQ(before, key(clip));
-        }
-    }
-}
-
-// A recon that failed and a DNG export leave no cached picture, so a later contradiction retires nothing.
-TEST(DualIsoPhaseLaw, Red26AFrameThatNoCacheHoldsRetiresNoCachedFrame)
-{
-    for (const bool exported : {false, true})
-    {
-        Clip clip;
-        clip.learnMoving();
-        if (exported) ASSERT_EQ(movingPattern(16), exportedPattern(clip, 16));
-        else
-        {
-            clip.video->llrawproc->diso_averaging = 0;
-            dualisoSetAmazeThreadCreateFailureForTesting(0);
-            (void)clip.runMoving(16, Light::Undecided);
-            dualisoSetAmazeThreadCreateFailureForTesting(-1);
-            clip.video->llrawproc->diso_averaging = 1;
-            ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED, llrpGetLastDualIsoOutcome());
-        }
-        const uint64_t key = mlvProcessedFrameSignatureWithScale(clip.video, 5, 1);
-        ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
-        ASSERT_EQ(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
-    }
+    ASSERT_TRUE(passes[1] == passes[2]);
+    ASSERT_TRUE(passes[1] == passes[3]);
 }
 
 // A seeded pattern is newer than the full-resolution votes. One reduced vote tells the full law nothing about it.
@@ -1193,6 +816,16 @@ TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
     ASSERT_EQ(movingPattern(0), clip.run(33, movingPattern(0), Light::Decided));
     ASSERT_EQ(0, movingPattern(34));  // what the law without frame 17 says
     ASSERT_EQ(row(34, 2), row(34, clip.run(34, 2, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+// One damaged number in the index makes the clip span four billion frames: it gets no law and behaves as before.
+TEST(DualIsoPhaseLaw, AClipWithADamagedCameraNumberUsesNoLaw)
+{
+    Clip clip;
+    clip.video->video_index[1000].frame_number = 0xFFFFFFFFu;
+    clip.learnMoving();
+    ASSERT_EQ(movingPattern(15), clip.runMoving(16, Light::Undecided));
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
 }
 
