@@ -189,7 +189,41 @@ typedef struct
      * calibration, independent of previous frame analyses and DNG levels. */
     llrawproc_runtime_state_t analysis_calibration;
 
+    /* A live run writes the match it found into the same diso_* fields that hold the calibration the clip asks for.
+     * diso_found is the last match so written (valid when diso_found_published is set), and diso_requested is what the
+     * fields held before it. Only the four diso_* values count. */
+    llrawproc_runtime_state_t diso_requested;
+    llrawproc_runtime_state_t diso_found;
+    int diso_found_published;
+
 } llrawprocObject_t;
+
+/* The four diso_* fields as they are now. */
+static inline llrawproc_runtime_state_t llrawproc_shared_calibration(const llrawprocObject_t *shared)
+{
+    const llrawproc_runtime_state_t now = { shared->diso_pattern, shared->diso_auto_correction,
+                                            shared->diso_ev_correction, shared->diso_black_delta, 0, 0, 0 };
+    return now;
+}
+
+/* Whether the fields still hold the match of a live run. Anything else was set since then: it is a request. */
+static inline int llrawproc_shared_calibration_is_found(const llrawprocObject_t *shared)
+{
+    return shared->diso_found_published
+        && shared->diso_pattern == shared->diso_found.diso_pattern
+        && shared->diso_auto_correction == shared->diso_found.diso_auto_correction
+        && shared->diso_ev_correction == shared->diso_found.diso_ev_correction
+        && shared->diso_black_delta == shared->diso_found.diso_black_delta;
+}
+
+/* Called with llrawproc_mutex held: by a live run when it takes the fields and again before it writes its match, and by
+ * llrpResetFpmStatus, which follows every edit. */
+static inline void llrawproc_note_requested_calibration(llrawprocObject_t *shared)
+{
+    if (llrawproc_shared_calibration_is_found(shared)) return;
+    shared->diso_requested = llrawproc_shared_calibration(shared);
+    shared->diso_found_published = 0;
+}
 
 static inline llrawproc_runtime_state_t llrawproc_analysis_seed(const llrawprocObject_t *shared)
 {
@@ -203,6 +237,17 @@ static inline llrawproc_runtime_state_t llrawproc_analysis_seed(const llrawprocO
     }
     if (shared->analysis_calibration.diso_auto_correction)
         return shared->analysis_calibration;
+    /* A forced clip in HQ mode (diso_validity 1, dual_iso 1) has equal ISOs, so matching by ISO cannot merge it: it
+     * starts from the calibration the clip asks for, never from the match a live run found, so the order of the runs
+     * does not count. A negative pattern is always a detection. */
+    if (shared->diso_validity == 1 && shared->dual_iso == 1)
+    {
+        llrawproc_runtime_state_t forced = llrawproc_shared_calibration_is_found(shared)
+            ? shared->diso_requested
+            : llrawproc_shared_calibration(shared);
+        if (forced.diso_pattern < 0) forced.diso_pattern = 0;
+        return forced;
+    }
     const llrawproc_runtime_state_t automatic = { 0, -1, 1.0, -1, 0, 0, 0 };
     return automatic;
 }

@@ -6502,6 +6502,7 @@ static void llrawproc_publish_worker_results(mlvObject_t * video,
 {
     if (!video || !video->llrawproc || !runtime_state) return;
 
+    llrawproc_note_requested_calibration(video->llrawproc);
     video->llrawproc->diso_pattern = runtime_state->diso_pattern;
     if (publish_auto_correction)
     {
@@ -6509,6 +6510,8 @@ static void llrawproc_publish_worker_results(mlvObject_t * video,
     }
     video->llrawproc->diso_ev_correction = runtime_state->diso_ev_correction;
     video->llrawproc->diso_black_delta = runtime_state->diso_black_delta;
+    video->llrawproc->diso_found = llrawproc_shared_calibration(video->llrawproc);
+    video->llrawproc->diso_found_published = 1;
     video->llrawproc->dng_bit_depth = runtime_state->dng_bit_depth;
     video->llrawproc->dng_black_level = runtime_state->dng_black_level;
     video->llrawproc->dng_white_level = runtime_state->dng_white_level;
@@ -7109,6 +7112,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         worker_diso_black_delta = analysis_seed.diso_black_delta;
         worker->seeded_runtime_state = analysis_seed;
     }
+    else llrawproc_note_requested_calibration(shared);
     dark_frame_mode = shared->dark_frame;
     vertical_stripes_mode = shared->vertical_stripes;
 
@@ -8774,6 +8778,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
         worker_diso_black_delta = analysis_seed.diso_black_delta;
         worker->seeded_runtime_state = analysis_seed;
     }
+    else llrawproc_note_requested_calibration(shared);
     dark_frame_mode = shared->dark_frame;
     chroma_smooth_mode =
         llrawproc_analysis_chroma_smooth_method(shared->chroma_smooth,
@@ -9644,6 +9649,9 @@ void llrpResetFpmStatus(mlvObject_t * video)
     pthread_mutex_lock(&video->llrawproc_mutex);
     reset_fpm_status(&(video->llrawproc->focus_pixel_map), &(video->llrawproc->fpm_status));
     llrawproc_bump_focus_map_version(video->llrawproc);
+    /* Every control that edits the dual ISO calibration calls this after its write. Noted here, an edit stays a request
+     * when the next one sets the found value again before any live run. */
+    llrawproc_note_requested_calibration(video->llrawproc);
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 

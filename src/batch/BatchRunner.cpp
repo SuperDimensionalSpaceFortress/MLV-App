@@ -1467,6 +1467,7 @@ int BatchRunner::exportRenderedVideoFile(
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
     bool writeFailed = false;
     bool reconstructionFailed = false;
+    bool mergeRefused = false; /* reconstructionFailed because a forced merge did not apply, not because a render failed */
     uint32_t framesWritten = 0;
     /* EXPORT-RENDER-PIPE-TIMING-1: under MLVAPP_STAGE_TIMING only (the flag read once, here), export_scale and
      * export_pipe_write per frame on the index processed16_total is noted with, export_pipe_drain and export_verify
@@ -1517,6 +1518,7 @@ int BatchRunner::exportRenderedVideoFile(
                     {
                         BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
                             .arg(baseName, QString::number(frameIndex)));
+                        mergeRefused = true;
                         reconstructionFailed = true;
                         break;
                     }
@@ -1640,9 +1642,11 @@ int BatchRunner::exportRenderedVideoFile(
     if( reconstructionFailed )
     {
         const QString removed = removeRenderedPartial( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=%1 frames=%2/%3 partial_removed=%4\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 removed.isEmpty() ? QStringLiteral("none") : removed));
+        /* Only a refused merge is a dual ISO stop in the JSON progress. A failed render keeps its log line as it was
+         * (clip=<name>), and its RENDER_FRAME_FAILED error above is its event. */
+        BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED %1 frames=%2/%3 partial_removed=%4\n")
+            .arg(mergeRefused ? baseName : QStringLiteral("clip=") + baseName, QString::number(framesWritten),
+                 QString::number(framesToExport), removed.isEmpty() ? QStringLiteral("none") : removed), mergeRefused);
         return 4;
     }
 

@@ -31,11 +31,16 @@ static void runStageTimingHookOnce(void (*&hook)())
 
 #include "mlv_pipeline_fixture.h"
 
+#include "live_display_meter.h"
+
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptSafety.h"
 #include "../../src/debug/StageTiming.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -49,6 +54,7 @@ static void runStageTimingHookOnce(void (*&hook)())
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -392,6 +398,497 @@ TEST(DualIsoAppliedOutcome, ResetIsUnknownAndSaveRestoreRoundTripsTheOutcome)
     ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED), run_dual_iso_outcome(fixture, false, source, out));
     llrpRestoreLastRunTimingForCurrentThread();
     ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), llrpGetLastDualIsoOutcome());
+}
+
+// BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1: an isolated analysis render (the Look Assist display meter) of a forced HQ
+// clip starts from the calibration the live render uses. A forced clip has equal ISOs, so the match by ISO every other
+// clip starts from gives 0 EV and the reconstruction refuses to merge: the meter read an unmerged picture.
+struct ForcedHqCalibration
+{
+    const char * name;
+    int ev;      // the receipt's slider value: 1 is automatic, else EV * 200
+    int black;   // -1 is automatic
+};
+
+static const ForcedHqCalibration kForcedHqCalibrations[] = { { "manual", -800, 0 }, { "automatic", 1, -1 } };
+
+// The fixture above as a forced HQ clip, prepared as the batch runner prepares one. The receipt's own raw levels are
+// another clip's; a detected clip is given the clip's levels by the receipt sanitizer, so a forced one gets them here.
+static void open_forced_hq_fixture(MlvPipelineFixture & fixture, const ForcedHqCalibration & calibration)
+{
+    open_dual_iso_outcome_fixture(fixture);
+    mlvObject_t * video = fixture.video();
+    llrpSetDualIsoValidity(video, 1);
+    fixture.receipt().setDualIsoForced(1);
+    fixture.receipt().setDualIso(1);
+    fixture.receipt().setDualIsoEvCorrection(calibration.ev);
+    fixture.receipt().setDualIsoBlackDelta(calibration.black);
+    fixture.receipt().setRawBlack(getMlvOriginalBlackLevel(video) * 10);
+    fixture.receipt().setRawWhite(getMlvOriginalWhiteLevel(video));
+    QString error_message;
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&fixture.receipt(), video));
+    ASSERT_EQ(1, llrpGetDualIsoValidity(video));
+    ASSERT_EQ(1, llrpGetDualIsoMode(video));
+    ASSERT_EQ(video->llrawproc->diso1, video->llrawproc->diso2);
+}
+
+// Frame 0 through llrawproc: the isolated analysis entry or the live one. `outcome` is that run's dual-ISO outcome.
+static std::vector<uint16_t> processed_raw_frame(MlvPipelineFixture & fixture, bool isolated, int * outcome)
+{
+    std::vector<uint16_t> raw(static_cast<std::size_t>(fixture.width()) * static_cast<std::size_t>(fixture.height()));
+    int bit_shift = -1;
+    llrpResetLastRunTimingForCurrentThread();
+    ASSERT_EQ(0, isolated ? getMlvRawFrameProcessedUint16Direct(fixture.video(), 0, raw.data(), &bit_shift)
+                          : getMlvRawFrameProcessedUint16(fixture.video(), 0, raw.data(), &bit_shift));
+    *outcome = llrpGetLastDualIsoOutcome();
+    return raw;
+}
+
+static std::size_t differing_pixels(const std::vector<uint16_t> & a, const std::vector<uint16_t> & b)
+{
+    ASSERT_EQ(a.size(), b.size());
+    std::size_t differing = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) differing += a[i] != b[i] ? 1 : 0;
+    return differing;
+}
+
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipMergesAsTheLiveRunDoes)
+{
+    // The detected clip sets the standard: its isolated run equals its live run byte for byte.
+    {
+        MlvPipelineFixture isolated_fixture;
+        MlvPipelineFixture live_fixture;
+        open_dual_iso_outcome_fixture(isolated_fixture);
+        open_dual_iso_outcome_fixture(live_fixture);
+        int isolated_outcome = -1;
+        int live_outcome = -1;
+        const std::vector<uint16_t> isolated = processed_raw_frame(isolated_fixture, true, &isolated_outcome);
+        const std::vector<uint16_t> live = processed_raw_frame(live_fixture, false, &live_outcome);
+        std::printf("[FORCED-SEED] detected isolated=%d live=%d differing=%zu\n", isolated_outcome, live_outcome,
+                    differing_pixels(isolated, live));
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), live_outcome);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), isolated_outcome);
+        ASSERT_TRUE(isolated == live);
+    }
+    bool as_live = true;
+    for (const ForcedHqCalibration & calibration : kForcedHqCalibrations)
+    {
+        MlvPipelineFixture isolated_fixture;
+        MlvPipelineFixture live_fixture;
+        open_forced_hq_fixture(isolated_fixture, calibration);
+        open_forced_hq_fixture(live_fixture, calibration);
+        // First with no live render before it, then after one (which has published what it measured). The isolated run equals
+        // the first live render both times. A second live render starts from the published match, whose black delta is in
+        // whole steps, so it is printed beside the first one and not compared.
+        std::vector<uint16_t> first_live;
+        for (const bool after_live : { false, true })
+        {
+            int outcome = -1;
+            if (after_live)
+            {
+                processed_raw_frame(isolated_fixture, false, &outcome);
+                ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), outcome);
+            }
+            int isolated_outcome = -1;
+            int live_outcome = -1;
+            const std::vector<uint16_t> isolated = processed_raw_frame(isolated_fixture, true, &isolated_outcome);
+            const std::vector<uint16_t> live = processed_raw_frame(live_fixture, false, &live_outcome);
+            if (!after_live) first_live = live;
+            const std::size_t differing = differing_pixels(isolated, first_live);
+            std::printf("[FORCED-SEED] forced %s after_live=%d isolated=%d live=%d differing=%zu this_live_differs_from_first=%zu "
+                        "isolated_differs_from_this_live=%zu\n", calibration.name, after_live ? 1 : 0, isolated_outcome,
+                        live_outcome, differing, differing_pixels(live, first_live), differing_pixels(isolated, live));
+            ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), live_outcome);
+            as_live = as_live && isolated_outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED && differing == 0;
+        }
+    }
+    ASSERT_TRUE(as_live);
+}
+
+TEST(DualIsoAppliedOutcome, DisplayMeterOfAForcedHqClipReadsTheMergedPicture)
+{
+    const int downscale = 8;   // what Look Assist takes for this 1808x2268 clip
+    // The meter averages a reduced picture and the live render a debayered one, so their medians may differ a little.
+    // The detected clip sets how much.
+    double tolerance = -1.0;
+    {
+        MlvPipelineFixture meter_fixture;
+        MlvPipelineFixture live_fixture;
+        open_dual_iso_outcome_fixture(meter_fixture);
+        open_dual_iso_outcome_fixture(live_fixture);
+        lookassist::LookAssistStats meter;
+        ASSERT_TRUE(ReceiptApplier::lookAssistDisplayMeter(meter_fixture.video(), 0, downscale, 1, &meter));
+        lookassist::LookAssistStats live;
+        ASSERT_TRUE(liveDisplayMeter(live_fixture.video(), downscale, true, &live));
+        tolerance = std::abs(meter.median - live.median);
+        std::printf("[FORCED-METER] detected meter=%.3f live=%.3f\n", meter.median, live.median);
+        ASSERT_TRUE(live.median > 0.0);
+    }
+    bool as_live = true;
+    for (const ForcedHqCalibration & calibration : kForcedHqCalibrations)
+    {
+        MlvPipelineFixture meter_fixture;
+        MlvPipelineFixture live_fixture;
+        open_forced_hq_fixture(meter_fixture, calibration);
+        open_forced_hq_fixture(live_fixture, calibration);
+        lookassist::LookAssistStats meter;
+        ASSERT_TRUE(ReceiptApplier::lookAssistDisplayMeter(meter_fixture.video(), 0, downscale, 1, &meter));
+        lookassist::LookAssistStats live;
+        ASSERT_TRUE(liveDisplayMeter(live_fixture.video(), downscale, true, &live));
+        std::printf("[FORCED-METER] forced %s meter=%.3f live=%.3f tolerance=%.3f\n", calibration.name, meter.median,
+                    live.median, tolerance);
+        ASSERT_TRUE(live.median > 0.0);
+        as_live = as_live && std::abs(meter.median - live.median) <= tolerance;
+    }
+    ASSERT_TRUE(as_live);
+}
+
+// Only a forced clip in HQ mode starts from the shared calibration. Every other isolated run is the same bytes whatever a
+// live render left in the shared fields (the values below merge a detected clip visibly wrong when they are used). In Fast
+// mode a positive pattern is the one chosen on the controls, which an isolated run does take (LOOK-ASSIST-DYNAMIC-1), so
+// what a render left there is a negative one.
+TEST(DualIsoAppliedOutcome, IsolatedRunOfEveryOtherClipIgnoresTheSharedCalibration)
+{
+    struct Case { const char * name; bool forced; int mode; int pattern; };
+    const Case cases[] = { { "detected_hq", false, 1, 3 }, { "detected_fast", false, 2, -3 }, { "detected_off", false, 0, 3 },
+                           { "forced_fast", true, 2, -3 }, { "forced_off", true, 0, 3 } };
+    bool same = true;
+    for (const Case & c : cases)
+    {
+        std::vector<uint16_t> outputs[2];
+        int outcomes[2] = { -1, -1 };
+        for (const int odd : { 0, 1 })
+        {
+            MlvPipelineFixture fixture;
+            if (c.forced) open_forced_hq_fixture(fixture, kForcedHqCalibrations[1]);
+            else open_dual_iso_outcome_fixture(fixture);
+            llrpSetDualIsoMode(fixture.video(), c.mode);
+            llrawprocObject_t * shared = fixture.video()->llrawproc;
+            shared->diso_auto_correction = -1;
+            shared->diso_pattern = odd ? c.pattern : 0;
+            shared->diso_ev_correction = odd ? -2.0 : 1.0;
+            shared->diso_black_delta = odd ? 40 : -1;
+            outputs[odd] = processed_raw_frame(fixture, true, &outcomes[odd]);
+            ASSERT_EQ(odd ? c.pattern : 0, shared->diso_pattern);   // an isolated run publishes nothing
+            ASSERT_EQ(odd ? 40 : -1, shared->diso_black_delta);
+        }
+        for (const int odd : { 0, 1 })
+        {
+            const QByteArray digest = QCryptographicHash::hash(
+                QByteArray::fromRawData(reinterpret_cast<const char *>(outputs[odd].data()),
+                                        static_cast<int>(outputs[odd].size() * sizeof(uint16_t))),
+                QCryptographicHash::Sha256).toHex();
+            std::printf("[SEED-UNCHANGED] %s fields=%s outcome=%d sha256=%s\n", c.name, odd ? "odd" : "default",
+                        outcomes[odd], digest.constData());
+        }
+        same = same && outputs[0] == outputs[1] && outcomes[0] == outcomes[1];
+    }
+    ASSERT_TRUE(same);
+}
+
+// r4 (adversary A2): a live run writes the match it found into the shared fields that also hold what a forced HQ clip asks
+// for. An isolated run that starts from that match gives another answer than one made before the live run. The clip and its
+// frames are made in memory: only the raw processing object is under test.
+namespace
+{
+
+constexpr int kMemoryWidth = 256;
+constexpr int kMemoryHeight = 192;
+
+struct MemoryCalibration
+{
+    const char * name;
+    int autoCorrection;   // -2 matches by histogram, -1 by ISO
+    double ev;            // 1 is automatic
+    int black;            // -1 is automatic
+};
+
+const MemoryCalibration kMemoryAutomatic = { "automatic", -2, 1.0, -1 };
+const MemoryCalibration kMemoryRequests[] = { kMemoryAutomatic,
+                                              { "automatic_ev", -2, 1.0, 0 },
+                                              { "automatic_black", -2, -2.0, -1 },
+                                              { "manual", -2, -2.0, 0 } };
+
+struct ForcedHqMemoryClip
+{
+    mlvObject_t * video = initMlvObject();
+
+    explicit ForcedHqMemoryClip(const MemoryCalibration & request)
+    {
+        video->RAWI.xRes = kMemoryWidth;
+        video->RAWI.yRes = kMemoryHeight;
+        video->RAWI.raw_info.width = kMemoryWidth;
+        video->RAWI.raw_info.height = kMemoryHeight;
+        video->RAWI.raw_info.pitch = kMemoryWidth;
+        video->RAWI.raw_info.frame_size = kMemoryWidth * kMemoryHeight * 14 / 8;
+        video->RAWI.raw_info.bits_per_pixel = 14;
+        video->RAWI.raw_info.black_level = 2048;
+        video->RAWI.raw_info.white_level = 15000;
+        video->RAWI.raw_info.cfa_pattern = 0x02010100;
+        llrawprocObject_t * shared = video->llrawproc;
+        shared->fix_raw = 1;
+        shared->vertical_stripes = 0;
+        shared->focus_pixels = 0;
+        shared->bad_pixels = 0;
+        shared->pattern_noise = 0;
+        shared->chroma_smooth = 0;
+        shared->dark_frame = 0;
+        shared->diso_validity = 1;   // forced, so both ISOs are the same
+        shared->dual_iso = 1;
+        shared->diso1 = 100;
+        shared->diso2 = 100;
+        shared->diso_averaging = 1;
+        shared->diso_alias_map = 0;
+        shared->diso_frblending = 0;
+        ask(request);
+    }
+    ~ForcedHqMemoryClip() { freeMlvObject(video); }
+    ForcedHqMemoryClip(const ForcedHqMemoryClip &) = delete;
+    ForcedHqMemoryClip & operator=(const ForcedHqMemoryClip &) = delete;
+
+    void ask(const MemoryCalibration & request)
+    {
+        video->llrawproc->diso_pattern = 0;
+        video->llrawproc->diso_auto_correction = request.autoCorrection;
+        video->llrawproc->diso_ev_correction = request.ev;
+        video->llrawproc->diso_black_delta = request.black;
+    }
+};
+
+// Frame 0 has two exposures that a match by histogram can pair. Frame 1 has two exposures of one value each, which give the
+// match nothing to work on: it merges only with a match found elsewhere. Frame 2 is one value, with no exposures at all.
+const char * const kMemoryFrameNames[] = { "ramps", "two_values", "flat" };
+
+std::vector<uint16_t> memoryFrame(int index)
+{
+    std::vector<uint16_t> raw;
+    raw.reserve(static_cast<std::size_t>(kMemoryWidth) * kMemoryHeight);
+    for (int y = 0; y < kMemoryHeight; ++y)
+    {
+        const bool bright = y % 4 < 2;
+        for (int x = 0; x < kMemoryWidth; ++x)
+        {
+            const int value = index == 0 ? (bright ? 2048 + 160 + 16 * x + 4 * y : 2048 + 40 + 4 * x + y)
+                            : index == 1 ? (bright ? 6000 : 3000)
+                                         : 4000;
+            raw.push_back(static_cast<uint16_t>(value));
+        }
+    }
+    return raw;
+}
+
+struct MemoryRun
+{
+    int outcome = -1;
+    std::vector<uint16_t> raw;
+    bool operator==(const MemoryRun & other) const { return outcome == other.outcome && raw == other.raw; }
+};
+
+MemoryRun isolatedMemoryRun(ForcedHqMemoryClip & clip, int frame)
+{
+    MemoryRun run;
+    run.raw = memoryFrame(frame);
+    const llrawprocObject_t before = *clip.video->llrawproc;
+    llrawprocWorkerState_t worker;
+    llrpInitWorkerState(&worker);
+    llrpResetLastRunTimingForCurrentThread();
+    applyLLRawProcObjectWorkerIsolatedAnalysis(clip.video, run.raw.data(), run.raw.size() * sizeof(run.raw[0]), &worker, 0);
+    run.outcome = llrpGetLastDualIsoOutcome();
+    llrpFreeWorkerState(&worker);
+    const llrawprocObject_t & after = *clip.video->llrawproc;   // an isolated run publishes nothing
+    ASSERT_EQ(before.diso_pattern, after.diso_pattern);
+    ASSERT_EQ(before.diso_auto_correction, after.diso_auto_correction);
+    ASSERT_EQ(before.diso_ev_correction, after.diso_ev_correction);
+    ASSERT_EQ(before.diso_black_delta, after.diso_black_delta);
+    return run;
+}
+
+MemoryRun liveMemoryRun(ForcedHqMemoryClip & clip, int frame, bool with_dims)
+{
+    MemoryRun run;
+    run.raw = memoryFrame(frame);
+    const std::size_t bytes = run.raw.size() * sizeof(run.raw[0]);
+    llrpResetLastRunTimingForCurrentThread();
+    if (with_dims) applyLLRawProcObject_with_dims(clip.video, run.raw.data(), bytes, kMemoryWidth, kMemoryHeight);
+    else applyLLRawProcObject(clip.video, run.raw.data(), bytes);
+    run.outcome = llrpGetLastDualIsoOutcome();
+    return run;
+}
+
+void printMemoryRun(const char * request, const char * step, int frame, const ForcedHqMemoryClip & clip, const MemoryRun & run,
+                    const MemoryRun & expected)
+{
+    const llrawprocObject_t * shared = clip.video->llrawproc;
+    std::printf("[FORCED-ORDER] %s %s frame=%s outcome=%d expected=%d differing=%zu shared=%d/%d/%.4f/%d\n", request, step,
+                kMemoryFrameNames[frame], run.outcome, expected.outcome, differing_pixels(run.raw, expected.raw),
+                shared->diso_pattern, shared->diso_auto_correction, shared->diso_ev_correction, shared->diso_black_delta);
+}
+
+} // namespace
+
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipIsTheSameBeforeAndAfterALiveRun)
+{
+    bool same = true;
+    for (const bool with_dims : { false, true })
+    {
+        for (const MemoryCalibration & request : kMemoryRequests)
+        {
+            // Isolated first: this clip never has a live run.
+            ForcedHqMemoryClip isolated_only(request);
+            MemoryRun first[3];
+            for (int frame = 0; frame < 3; ++frame) first[frame] = isolatedMemoryRun(isolated_only, frame);
+
+            // Live first, on frame 0 and then on frame 1. The isolated runs come after each of them.
+            ForcedHqMemoryClip live_first(request);
+            for (const int live_frame : { 0, 1 })
+            {
+                const MemoryRun live = liveMemoryRun(live_first, live_frame, with_dims);
+                const char * const step = live_frame == 0 ? "live_ramps" : "live_two_values";
+                printMemoryRun(request.name, step, live_frame, live_first, live, first[live_frame]);
+                // Frame 1 merges too, with the match that frame 0 left: the shared fields do hold a usable match.
+                ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), live.outcome);
+                if (live_frame == 0 && !with_dims) ASSERT_TRUE(live == first[0]);   // the first live run and the isolated run agree
+                for (int frame = 0; frame < 3; ++frame)
+                {
+                    const MemoryRun after = isolatedMemoryRun(live_first, frame);
+                    printMemoryRun(request.name, live_frame == 0 ? "after_live_ramps" : "after_live_two_values", frame, live_first,
+                                   after, first[frame]);
+                    same = same && after == first[frame];
+                }
+            }
+            ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), first[0].outcome);
+            if (request.ev == 1.0)   // no match of its own and none asked for: the picture stays unmerged
+                ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), first[1].outcome);
+        }
+    }
+    ASSERT_TRUE(same);
+}
+
+// (adversary 6af47160 A1) A batch run meters before its first live render. A frame that gives the match nothing to work on is then
+// metered unmerged, while the export merges it with the match of the frames before it. That is so for what the clip asks for and
+// for the match by ISO that every isolated run started from before this card. Each row stands beside what the export makes.
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipBeforeAnyLiveRunMergesOnlyAFrameWithItsOwnMatch)
+{
+    const MemoryCalibration by_iso = { "match_by_iso", -1, 1.0, -1 };
+    ForcedHqMemoryClip exported(kMemoryAutomatic);
+    MemoryRun live[2];
+    for (const int frame : { 0, 1 })
+    {
+        live[frame] = liveMemoryRun(exported, frame, false);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), live[frame].outcome);
+    }
+    for (const MemoryCalibration & request : { kMemoryAutomatic, by_iso })
+    {
+        ForcedHqMemoryClip clip(request);
+        MemoryRun run[2];
+        for (const int frame : { 0, 1 })
+        {
+            run[frame] = isolatedMemoryRun(clip, frame);
+            printMemoryRun(request.name, "before_any_live", frame, clip, run[frame], live[frame]);
+        }
+        const bool asked = request.autoCorrection == kMemoryAutomatic.autoCorrection;
+        ASSERT_EQ(static_cast<int>(asked ? LLRP_DUAL_ISO_OUTCOME_APPLIED : LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), run[0].outcome);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), run[1].outcome);
+    }
+}
+
+// The row pattern that the scaled playback path detects ahead of its first render is a detection too, not a request.
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipIgnoresADetectedRowPattern)
+{
+    ForcedHqMemoryClip clip(kMemoryAutomatic);
+    MemoryRun first[3];
+    for (int frame = 0; frame < 3; ++frame) first[frame] = isolatedMemoryRun(clip, frame);
+    std::vector<uint16_t> ramps = memoryFrame(0);
+    llrpEnsureDualIsoPatternSeeded(clip.video, ramps.data(), kMemoryWidth, kMemoryHeight);
+    ASSERT_TRUE(clip.video->llrawproc->diso_pattern < 0);
+    bool same = true;
+    for (const bool after_live : { false, true })
+    {
+        if (after_live) ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), liveMemoryRun(clip, 0, false).outcome);
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            const MemoryRun after = isolatedMemoryRun(clip, frame);
+            printMemoryRun("automatic", after_live ? "seeded_then_live" : "seeded", frame, clip, after, first[frame]);
+            same = same && after == first[frame];
+        }
+    }
+    ASSERT_TRUE(same);
+}
+
+// What is set after a live run is a request again, and the next isolated run starts from it: it equals the isolated run of a
+// clip that asked for these values from the start.
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipTakesWhatIsSetAfterALiveRun)
+{
+    ForcedHqMemoryClip clip(kMemoryAutomatic);
+    llrawprocObject_t * shared = clip.video->llrawproc;
+    const MemoryRun automatic = isolatedMemoryRun(clip, 0);
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), liveMemoryRun(clip, 0, false).outcome);
+    const MemoryCalibration found = { "back_to_found", shared->diso_auto_correction, shared->diso_ev_correction,
+                                      shared->diso_black_delta };
+    ASSERT_TRUE(found.ev < 0.0 && found.black >= 0);
+
+    bool as_asked = true;
+    const auto check = [&](const char * name, int frame) {
+        const MemoryCalibration asked = { name, shared->diso_auto_correction, shared->diso_ev_correction, shared->diso_black_delta };
+        ForcedHqMemoryClip fresh(asked);
+        const MemoryRun expected = isolatedMemoryRun(fresh, frame);
+        const MemoryRun run = isolatedMemoryRun(clip, frame);
+        printMemoryRun(name, "edited", frame, clip, run, expected);
+        as_asked = as_asked && run == expected;
+        return run;
+    };
+
+    shared->diso_ev_correction = -3.0;   // one slider moved, the rest is still the match
+    ASSERT_FALSE(check("ev_edit", 0) == automatic);
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), check("ev_edit", 1).outcome);
+
+    // A live run at the moved value, and then the found values set by hand: they are a request now.
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), liveMemoryRun(clip, 0, false).outcome);
+    shared->diso_auto_correction = found.autoCorrection;
+    shared->diso_ev_correction = found.ev;
+    shared->diso_black_delta = found.black;
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), check(found.name, 1).outcome);
+
+    shared->diso_black_delta = found.black + 20;
+    ASSERT_FALSE(check("black_edit", 0) == automatic);
+
+    clip.ask({ "match_by_iso", -1, 1.0, -1 });   // equal ISOs: nothing to match by
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), check("match_by_iso", 1).outcome);
+
+    clip.ask(kMemoryAutomatic);
+    ASSERT_TRUE(check("match_again", 0) == automatic);
+    ASSERT_TRUE(as_asked);
+}
+
+// (adversary c2764304 A3) A slider that is moved and set back to the found value before any live run has set that value: it is
+// a request. The sliders write the field and then reset the pixel maps (MainWindow.cpp, the EV and black delta sliders). A
+// reset alone, as every other raw control makes one, sets nothing.
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipTakesASliderSetBackToTheFoundValue)
+{
+    for (const char * const slider : { "none", "ev", "black" })
+    {
+        ForcedHqMemoryClip clip(kMemoryAutomatic);
+        llrawprocObject_t * shared = clip.video->llrawproc;
+        const MemoryRun automatic = isolatedMemoryRun(clip, 1);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), liveMemoryRun(clip, 0, false).outcome);
+        const MemoryCalibration found = { "found", shared->diso_auto_correction, shared->diso_ev_correction, shared->diso_black_delta };
+        const bool ev = std::strcmp(slider, "ev") == 0;
+        const bool black = std::strcmp(slider, "black") == 0;
+        for (const bool back : { false, true })
+        {
+            if (ev) shared->diso_ev_correction = back ? found.ev : -3.0;
+            if (black) shared->diso_black_delta = back ? found.black : found.black + 1;
+            llrpResetFpmStatus(clip.video);
+            llrpResetBpmStatus(clip.video);
+        }
+        ForcedHqMemoryClip fresh(found);
+        const MemoryRun expected = ev || black ? isolatedMemoryRun(fresh, 1) : automatic;
+        const MemoryRun run = isolatedMemoryRun(clip, 1);
+        printMemoryRun(slider, "set_back", 1, clip, run, expected);
+        ASSERT_EQ(static_cast<int>(ev || black ? LLRP_DUAL_ISO_OUTCOME_APPLIED : LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), expected.outcome);
+        ASSERT_TRUE(run == expected);
+    }
 }
 
 namespace
