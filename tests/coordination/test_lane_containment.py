@@ -6127,6 +6127,9 @@ RESOLVER_SAYS = {"normal": (RESOLVER_GOOD, "", 0), "no-spaces": (RESOLVER_GOOD.r
                  "odd-stamp": (RESOLVER_GOOD.replace("28Z", "28+00:60"), "", 0), "in-a-list": ("[" + RESOLVER_GOOD + "]", "", 0), "text-before": ("note\n" + RESOLVER_GOOD, "", 0),
                  "not-json": ('"resolvedModel": "gpt-6.2-TIER"', "", 0), "nothing": ("", "", 0), "exit-1": (RESOLVER_GOOD, "", 1), "error-text": (RESOLVER_GOOD, "warning", 0),
                  "vertical-tab": (RESOLVER_GOOD, "\x0b\n", 0),  # r35
+                 # r36 (sol r35 1): 4097 spaces of error text lost the answer; only what JSON does not call white space may.
+                 "blank-4096": (RESOLVER_GOOD, " " * 4096, 0), "blank-4097": (RESOLVER_GOOD, " " * 4097, 0), "blank-long": (RESOLVER_GOOD, " " * 70000, 0),
+                 "blank-then-warning": (RESOLVER_GOOD, " " * 5000 + "warning", 0),
                  "typed-failure": ('{"ok": false, "tier": "TIER", "error": "no-tier-match:TIER"}', "", 1),
                  "ok-and-error": (OK_AND_ERROR.replace('"sol"', '"TIER"').replace("-sol", "-TIER"), "", 0)}
 
@@ -6166,7 +6169,52 @@ def test_workstation_verify_and_the_launcher_read_every_resolver_answer_alike(tm
             assert verify[tier]["Version"] == lane[tier], (name, lane[tier], verify[tier])
             assert bool(verify[tier]["Unverified"]) is (lane[tier] == ""), (name, verify[tier])
             if lane[tier]: taken.add(name)
-    assert taken == {"normal", "no-spaces", "line-feeds"}, taken
+    assert taken == {"normal", "no-spaces", "line-feeds", "blank-4096", "blank-4097", "blank-long"}, taken
+
+
+def test_workstation_check_judges_the_error_text_by_json_white_space_at_any_length(tmp_path):
+    # r36 (sol r35 1). The oracle: with -NoStderr an answer counts when stripping JSON's four white-space characters leaves nothing of the
+    # error text, whatever its length. Without -NoStderr a text that names no version takes no answer back.
+    rng = random.Random(36)
+    texts = [""]
+    for size in (1, 2, 4095, 4096, 4097, 4098, 8192, 65535, 65536, 65537, 200000):
+        blank = "".join(rng.choice(" \t\r\n") for _ in range(size))
+        texts += [blank, " " * size]
+        for other in ("x", "\x0b", "\x0c", "\xa0", "\u3000", "\x00"):
+            for at in {0, min(4095, size - 1), min(4096, size - 1), size - 1, rng.randrange(size)}:
+                texts.append(blank[:at] + other + blank[at + 1:])
+    cases = [[30, text, clean] for text in texts for clean in (True, False)]
+    body = ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
+            + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
+            "  $script:now=0.0; $script:errText=$c[1]\n"
+            "  $r=Get-CodexCmdVersion -Exe 'x' -TimeoutSec $c[0] -NoStderr:$c[2]; ,@($r.Version,$r.Unverified)\n}\n"
+            "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
+    for (_, text, clean), (version, why) in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        good = not clean or not text.strip(" \t\r\n")
+        assert version == ("1.0.0" if good else "") and (why == "") is good, (len(text), repr(text.strip(" \t\r\n")[:20]), clean, version, why)
+
+
+def test_workstation_refuses_a_codex_pin_version_that_no_codex_can_report(tmp_path):
+    # r36 (sol r35 2): -CodexPinVersion '' compared equal to the '' of a codex.cmd that is not there, so both callers said installed.
+    # The script's own param block is bound, so nothing of the setup runs. The oracle: the pin's version form, on the whole text.
+    values = ["", " ", "latest", "0.168", "0.168.0", "0.180.0", "1.2.3-alpha.4", "0.168.0\n", " 0.168.0", "0.168.0 ", "0.168.0;x", "0.168.0\\..", "v0.168.0", "0.168.0-"]
+    rng = random.Random(36)
+    values += ["".join(rng.choice(["0", "1", "12", ".", ".", "-", "a", "B", " ", "\n", "/"]) for _ in range(rng.randrange(1, 9))) for _ in range(200)]
+    (tmp_path / "values.json").write_text(json.dumps(values), encoding="utf-8")
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n"
+                      "$ast=[System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$null,[ref]$null)\n"
+                      "$bind=[scriptblock]::Create($ast.ParamBlock.Extent.Text + \"`n`$CodexPinVersion\")\n"
+                      "$out=foreach($v in (Get-Content -LiteralPath $args[1] -Raw | ConvertFrom-Json)){ $r=$null; try { $r=[string](& $bind -CodexPinVersion $v) } catch { }; ,@($r) }\n"
+                      "[IO.File]::WriteAllText($args[2], (ConvertTo-Json -InputObject @{default=[string](& $bind); bound=@($out)} -Depth 4 -Compress))\n", encoding="utf-8")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(SETUP_SCRIPT), str(tmp_path / "values.json"), str(tmp_path / "out.json")],
+                       text=True, capture_output=True, timeout=60)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads((tmp_path / "out.json").read_text(encoding="utf-8-sig"))
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", got["default"]), got["default"]
+    assert len(got["bound"]) == len(values)
+    for value, (bound,) in zip(values, got["bound"]):
+        assert bound == (value if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?", value) else None), (value, bound)
 
 
 @pytest.mark.parametrize("case", ["normal", "sol-literal", "ok-false", "another-tier", "string-ok", "ok-and-error"])
