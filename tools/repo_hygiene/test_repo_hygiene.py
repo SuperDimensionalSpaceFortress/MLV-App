@@ -628,7 +628,7 @@ def python_setup_problems(workflow_text: str) -> list[str]:
             split = HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP
             if (uses, portable, block.count(split)) != (1, 1, 1):
                 problems.append(f"{job}: can run on our own runner and does not carry the split Python setup once")
-            elif re.search(r"(?i)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]? +\S", block[block.index("\n    steps:\n") : block.index(split)]):
+            elif re.search(r"(?i)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]?[ \t]+\S", block[block.index("\n    steps:\n") : block.index(split)]):
                 problems.append(f"{job}: calls python before the setup")
         elif portable or uses != block.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY):
             problems.append(f"{job}: a hosted job does not carry the plain Python setup")
@@ -657,7 +657,7 @@ class PythonSetupStepTests(unittest.TestCase):
                 ("self-hosted step never runs", "if: runner.environment == 'self-hosted'\n", "if: false\n"),
                 *(
                     (f"before the setup: {call}", HOSTED_PYTHON_STEP, f"      - run: {call}\n\n" + HOSTED_PYTHON_STEP)
-                    for call in ("python -V", "PYTHON.EXE -V", "py -3 -V", "\"& 'python.exe' -V\"")
+                    for call in ("python -V", "PYTHON.EXE -V", "py -3 -V", "python\t-V", "\"& 'python.exe' -V\"")
                 ),
             ):
                 with self.subTest(job=job, mutant=label):
@@ -737,6 +737,8 @@ class PortableToolScriptTests(unittest.TestCase):
             ("no RUNNER_TEMP", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": ""}),
             ("a list where the hash belongs", "PORTABLE_TOOL_PIN", {"sha256": []}),
             ("a folder that PATH would split", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": str(self.root / "a;b")}),
+            ("a folder that a cp1252 pipe cannot carry", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": str(self.root / "\u6784\u5efa")}),
+            ("a version that is no text", "PORTABLE_TOOL_PIN", {"pin": True, "wanted": self.VERSION}),
             ("RUNNER_TEMP is a file", "PORTABLE_TOOL_ERROR", {"RUNNER_TEMP": str(archive)}),
         ):
             with self.subTest(case=label):
@@ -764,6 +766,15 @@ class PortableToolScriptTests(unittest.TestCase):
             with self.subTest(selector=selector):
                 ran = subprocess.run([py, *selector, "-c", program, *arguments], input="in", capture_output=True, text=True, timeout=60)
                 self.assertEqual((ran.returncode, ran.stdout), (7, f"{folder} {arguments} in\n"), ran.stderr)
+        # Windows looks beside the calling program before its own folders, so a bare `py` of this Python never reaches a
+        # C:\Windows\py.exe. Shown with the name of a program that every Windows has in System32.
+        shutil.copyfile(py, Path(folder) / "hostname.exe")
+        system_only = {**os.environ, "PATH": str(Path(os.environ["SystemRoot"]) / "System32")}
+        for name in ("py", "hostname"):
+            with self.subTest(bare_name=name):
+                nested = f"import subprocess; subprocess.run(['{name}', '-3', '-c', 'import sys; print(sys.prefix)'], check=True)"
+                ran = subprocess.run([str(Path(folder) / "python.exe"), "-c", nested], env=system_only, capture_output=True, text=True, timeout=60)
+                self.assertEqual((ran.returncode, ran.stdout.strip()), (0, folder), ran.stderr)
         for selector in ("-2", "-3.1", "-V:3.1", "--list"):
             with self.subTest(selector=selector):
                 self.assertEqual(subprocess.run([py, selector, "-c", "pass"], capture_output=True, timeout=60).returncode, 103)
@@ -779,6 +790,8 @@ class PortableToolScriptTests(unittest.TestCase):
                 self.assertEqual((self.root / "env").read_text(encoding="utf-8"), f"{name}=\nPYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
 
     def test_the_tool_is_published_whole_or_not_at_all(self) -> None:
+        import msvcrt
+
         archive = self.make_archive(pip=True)
         for blocked, other in (("GITHUB_PATH", "env"), ("GITHUB_ENV", "path")):
             with self.subTest(cannot_be_written=blocked):
@@ -787,6 +800,26 @@ class PortableToolScriptTests(unittest.TestCase):
                 self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
                 left = self.root / other
                 self.assertEqual(left.read_bytes() if left.exists() else b"", b"")
+        # A file that opens and then cannot be written, like one on a full disk: the settings go first, so no path is left.
+        (self.root / "env").write_bytes(b"")
+        with open(self.root / "env", "rb") as held:
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 4096)
+            done = self.run_script(archive)
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 4096)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+        self.assertEqual((self.root / "path").read_bytes(), b"")
+
+    def test_a_python_that_also_reads_another_folder_is_refused(self) -> None:
+        # The registry of the machine can add folders to sys.path; a .pth file does the same without touching the registry.
+        archive = self.make_archive(pip=True)
+        with zipfile.ZipFile(archive, "a") as target:
+            target.writestr("tools/Lib/site-packages/elsewhere.pth", f"{self.runner_temp}\n")
+        done = self.run_script(archive)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("PORTABLE_PYTHON_FOLDER:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+        self.assertFalse((self.root / "path").exists())
 
 
 class PortableToolPinTests(unittest.TestCase):

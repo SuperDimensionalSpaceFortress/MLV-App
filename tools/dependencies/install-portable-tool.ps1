@@ -23,12 +23,13 @@ trap { if ("$_" -clike 'PORTABLE_*') { break }; throw "PORTABLE_TOOL_ERROR: $_" 
 foreach ($name in 'RUNNER_TEMP', 'GITHUB_PATH', 'GITHUB_ENV') {
     if (-not [Environment]::GetEnvironmentVariable($name)) { throw "PORTABLE_TOOL_ENV: $name is not set" }
 }
-if ($env:RUNNER_TEMP.Contains(';')) { throw "PORTABLE_TOOL_ENV: PATH would split RUNNER_TEMP at its semicolon: $env:RUNNER_TEMP" }
+# PATH splits at a semicolon; tar.exe and a cp1252 pipe lose a letter outside ASCII.
+if ($env:RUNNER_TEMP -cnotmatch '^[ -:<-~]+\z') { throw "PORTABLE_TOOL_ENV: RUNNER_TEMP holds a semicolon or a letter outside ASCII: $env:RUNNER_TEMP" }
 $pin = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'portable-tools.json') -Raw | ConvertFrom-Json).$Tool
 if ("$($pin.sha256)" -cnotmatch '^[0-9a-f]{64}\z') { throw "PORTABLE_TOOL_PIN: portable-tools.json holds no SHA-256 for $Tool" }
 if ($Tool -eq 'python') {
     $wanted = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\.python-version') -Raw).Trim()
-    if ($pin.version -cne $wanted) { throw "PORTABLE_TOOL_PIN: .python-version names $wanted, portable-tools.json pins $($pin.version)" }
+    if ("$($pin.version)" -cne $wanted) { throw "PORTABLE_TOOL_PIN: .python-version names $wanted, portable-tools.json pins $($pin.version)" }
 }
 
 $folder = Join-Path $env:RUNNER_TEMP ("portable-$Tool-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
@@ -61,6 +62,9 @@ if ($Tool -eq 'mingw') {
     $python = Join-Path $root 'python.exe'
     $found = [string](& $python -c "import sys; print('.'.join(map(str, sys.version_info[:3])), sys.maxsize > 2**32)")
     if ($LASTEXITCODE -ne 0 -or $found -cne "$($pin.version) True") { throw "PORTABLE_PYTHON_VERSION: python.exe reports '$found', not 64-bit $($pin.version)" }
+    # The registry of the machine can add folders to sys.path, and no variable turns that off.
+    $foreign = [string](& $python -c "import sys; print(*(p for p in sys.path if p and not (p + chr(92)).lower().startswith(sys.argv[1].lower())))" "$root\")
+    if ($LASTEXITCODE -ne 0 -or $foreign) { throw "PORTABLE_PYTHON_FOLDER: this Python also reads '$foreign' outside $root" }
     $pip = [string](& $python -m pip --version)
     if ($LASTEXITCODE -ne 0 -or -not $pip.Contains(" from $root\", [StringComparison]::OrdinalIgnoreCase)) { throw "PORTABLE_PYTHON_PIP: this Python has no pip of its own: '$pip'" }
     # The archive holds no py.exe, and hosted runners have one.
@@ -74,9 +78,10 @@ if ($Tool -eq 'mingw') {
     $paths = @($scripts, $root)
     Write-Output $pip
 }
-# Both files are open before either is written, so that a tool is published whole or not at all.
-$files = foreach ($file in $env:GITHUB_PATH, $env:GITHUB_ENV) { [IO.StreamWriter]::new([IO.File]::Open($file, 'Append', 'Write', 'Read')) }
-$files[0].Write((@($paths) + '') -join "`n")
-$files[1].Write((@($settings) + '') -join "`n")
+# Both files are open before either is written, and the path goes last: without it the settings publish no tool.
+$files = foreach ($file in $env:GITHUB_ENV, $env:GITHUB_PATH) { [IO.StreamWriter]::new([IO.File]::Open($file, 'Append', 'Write', 'Read')) }
+$files[0].Write((@($settings) + '') -join "`n")
+$files[0].Flush()
+$files[1].Write((@($paths) + '') -join "`n")
 $files.Dispose()
 Write-Output "PORTABLE_TOOL_READY tool=$Tool version=$($pin.version) folder=$root"
