@@ -553,9 +553,11 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         texts, spelled = [], []
         for nonce, *fields in itertools.product(("n", "m"), pids, dirs, purposes, expiries):
             named = zip(("ownerPid", "runDir", "purpose", "expiresUtc"), fields)
-            texts.append('{"schema":"s",' + "".join(f'"{name}":{raw},' for name, raw in named if raw is not None) + f'"nonce":"{nonce}"}}\n')
-            spelled.append(tuple(fields))
-        unread = ["", "{", "{'purpose':'p'}", '[{"purpose":"p"}]', '"x"']   # no object that JsonDocument reads: the whole text is the key
+            body = '{"schema":"s",' + "".join(f'"{name}":{raw},' for name, raw in named if raw is not None) + f'"nonce":"{nonce}"}}'
+            for text in (body + "\n", f"[{body}]", f"[ [{body}] ]\n"):   # adversary 8f1a2f9b A1: ConvertFrom-Json takes a claim out of an array of one, so such a claim is live, and its nonce counted
+                texts.append(text)
+                spelled.append(tuple(fields))
+        unread = ["", "{", "{'purpose':'p'}", "[]", '[{"purpose":"p"},{"purpose":"p"}]', '"x"']   # no one object that JsonDocument reads: the whole text is the key
         source = self.case / "texts.json"
         source.write_text(json.dumps(texts + unread), encoding="utf-8")
         got = self.ps("$WarningPreference = 'Stop'\n"

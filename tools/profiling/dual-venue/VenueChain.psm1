@@ -777,15 +777,17 @@ function Format-VenueLogText {
 
 function Get-VenueClaimHolderKey {
     # The holder a claim's text names, as one string to compare ordinally: the raw JSON of each -Field as the file spells it. Never the parsed values: ConvertFrom-Json makes one date of two spellings
-    # of an instant, and ConvertTo-Json warns about a deeply nested value and cuts it. It throws nothing and warns of nothing: a text JsonDocument reads no object from is its own key, whole.
+    # of an instant, and ConvertTo-Json warns about a deeply nested value and cuts it. It throws nothing and warns of nothing: a text JsonDocument reads no one object from is its own key, whole, its nonce included.
     param([AllowNull()][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string[]]$Field)
     $doc = $null
     try {
         $opt = [System.Text.Json.JsonDocumentOptions]::new()
         $opt.MaxDepth = 4096; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip   # ConvertFrom-Json reads 1024 levels, trailing commas and comments
         $doc = [System.Text.Json.JsonDocument]::Parse($Text, $opt)
+        $root = $doc.RootElement
+        while ($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Array -and $root.GetArrayLength() -eq 1) { $root = $root[0] }   # ConvertFrom-Json takes a claim out of an array of one too
         $raw = @{}   # names in any letter case, the last one of a name wins: as a caller reads them from the parsed claim
-        foreach ($p in $doc.RootElement.EnumerateObject()) { $raw[$p.Name] = $p.Value.GetRawText() }
+        foreach ($p in $root.EnumerateObject()) { $raw[$p.Name] = $p.Value.GetRawText() }
         return '[' + (@($Field | ForEach-Object { [string]$raw[$_] }) -join ',') + ']'
     } catch { return $Text }
     finally { if ($null -ne $doc) { $doc.Dispose() } }
