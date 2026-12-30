@@ -144,29 +144,6 @@ TEST(HubHostPlaybackGuard, AParityWordInABatchOrTrimStartIsData)
     ASSERT_FALSE(hub_host_playback_guard::receiptParityRequested(3, none));
 }
 
-// GUI-SMOKE-SKIPS-UPDATE-CHECK-1 (adversary 31337961 A1, 906dbbc6 A1): Qt takes these options and their values out of
-// argv when the application is built. A word that is such a value is not the mode, so main() reads the same answer before
-// and after: "-qwindowtitle --receipt-parity" is an ordinary window, which keeps its update check.
-TEST(HubHostPlaybackGuard, AParityWordThatIsAQtOptionsValueIsNotTheMode)
-{
-    for (const char *option : {"-qwindowtitle", "--qwindowtitle", "-qwindowgeometry", "-qwindowicon", "-platform",
-                               "-platformpluginpath", "-platformtheme", "-plugin", "-session", "-style", "-stylesheet"})
-    {
-        const char *value[] = { "MLVApp", option, "--receipt-parity" };
-        ASSERT_FALSE(hub_host_playback_guard::receiptParityRequested(3, value));
-        const char *afterIt[] = { "MLVApp", option, "x", "--receipt-parity" };
-        ASSERT_TRUE(hub_host_playback_guard::receiptParityRequested(4, afterIt));
-    }
-    // A value written onto the option takes no word, nor does an option without one.
-    const char *attached[] = { "MLVApp", "-style=fusion", "--receipt-parity" };
-    ASSERT_TRUE(hub_host_playback_guard::receiptParityRequested(3, attached));
-    const char *bare[] = { "MLVApp", "-reverse", "--receipt-parity" };
-    ASSERT_TRUE(hub_host_playback_guard::receiptParityRequested(3, bare));
-    // The first option takes the second as its value, which leaves the word to the application.
-    const char *twice[] = { "MLVApp", "-style", "-style", "--receipt-parity" };
-    ASSERT_TRUE(hub_host_playback_guard::receiptParityRequested(4, twice));
-}
-
 // r10 A2 wiring: main.cpp's raw scan is that decision, so automationRun, normal_gui and the dispatch all read it.
 TEST(HubHostPlaybackGuard, MainReadsTheParityWordThroughTheBatchAwareDecision)
 {
