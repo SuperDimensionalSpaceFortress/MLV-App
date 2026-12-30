@@ -167,9 +167,9 @@ struct IconSession
                 graded.dropped(result.clipPtrKey);
                 continue;
             }
-            const bool standsIn = iconOwed && !clip->receipt.lookAssistGradePasted()
-                && look_assist_lifecycle::sameThumbnailLook(result.gradedReceipt, clip->receipt, defaultFlavor);
-            if (!keepThumbnailResult(result.gradedReceipt, clip->receipt, standsIn))
+            const bool sameLook = look_assist_lifecycle::sameThumbnailLook(result.gradedReceipt, clip->receipt, defaultFlavor);
+            const bool standsIn = iconOwed && !clip->receipt.lookAssistGradePasted() && sameLook;
+            if (!keepThumbnailResult(result.gradedReceipt, clip->receipt, standsIn, sameLook))
             {
                 graded.dropped(result.clipPtrKey);
                 if (keeper && look_assist_lifecycle::thumbnailWaitsForSwitch(result.gradedReceipt, clip->receipt, iconOwed))
@@ -1195,9 +1195,9 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
         "const bool iconOwed = m_preGradedThumbnailClips.owed( result.clipPtrKey ); "
         "if( look_assist_lifecycle::landedIconIsPaid( result.gradedReceipt, iconOwed ) ) "
         "{ m_preGradedThumbnailClips.dropped( result.clipPtrKey ); return; } "
-        "const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted() "
-        "&& look_assist_lifecycle::sameThumbnailLook( result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor ); "
-        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn ) ) "
+        "const bool sameLook = look_assist_lifecycle::sameThumbnailLook( result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor ); "
+        "const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted() && sameLook; "
+        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn, sameLook ) ) "
         "{ m_preGradedThumbnailClips.dropped( result.clipPtrKey ); "
         "if( look_assist_lifecycle::thumbnailWaitsForSwitch( result.gradedReceipt, *targetReceipt, iconOwed ) ) "
         "m_sessionThumbnailLookAssistWorker.keepForSwitch( result ); return; } "
@@ -1212,7 +1212,7 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     ASSERT_TRUE(decide < paint);
     ASSERT_EQ(7, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     // The same three answers as short texts, which the static check of the policy calls can match in the unfolded source.
-    for (const QString &answer : {QStringLiteral("result.gradedReceipt, iconOwed ) )"), QStringLiteral("*targetReceipt, standsIn ) )"),
+    for (const QString &answer : {QStringLiteral("result.gradedReceipt, iconOwed ) )"), QStringLiteral("*targetReceipt, standsIn, sameLook ) )"),
                                   QStringLiteral("*targetReceipt, iconOwed ) )")})
         ASSERT_EQ(1, code.count(answer));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));

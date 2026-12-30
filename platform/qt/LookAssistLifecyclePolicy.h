@@ -1041,11 +1041,13 @@ inline bool shouldCopyClipLocalBaselineOnPaste( const void *targetReceipt,
 /*! True when the session icon of a finished thumbnail job may still be painted. `made` is the job's own copy of the clip's
  *  receipt, `current` the receipt the clip has now. A grade that landed in between raised the serial, even if it was cleared
  *  again. The settings are not compared: a clip switch rewrites most of them without changing the look.
- *  A landed grade paints its own icon, so it wins. standsInForLanded: that icon could not be rendered, and this result shows its look. */
+ *  A landed grade paints its own icon, so it wins. standsInForLanded: that icon could not be rendered, and this result shows its look.
+ *  sameLook: what sameThumbnailLook() says. A result that was made for a landed grade needs it, also when the flag was cleared since. */
 template<class Receipt>
-inline bool keepThumbnailResult( const Receipt &made, Receipt &current, bool standsInForLanded = false )
+inline bool keepThumbnailResult( const Receipt &made, Receipt &current, bool standsInForLanded = false, bool sameLook = true )
 {
     return current.lookAssistEnabled() && ( !current.lookAssistGradeLanded() || standsInForLanded )
+        && ( sameLook || !made.lookAssistGradeLanded() )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 

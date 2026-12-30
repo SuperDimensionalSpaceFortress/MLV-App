@@ -26813,9 +26813,10 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     m_preGradedThumbnailClips.dropped( result.clipPtrKey );
                     return;
                 }
-                const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted()
-                    && look_assist_lifecycle::sameThumbnailLook( result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor );
-                if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn ) )
+                const bool sameLook = look_assist_lifecycle::sameThumbnailLook(
+                    result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor );
+                const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted() && sameLook;
+                if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn, sameLook ) )
                 {
                     m_preGradedThumbnailClips.dropped( result.clipPtrKey );
                     if( look_assist_lifecycle::thumbnailWaitsForSwitch( result.gradedReceipt, *targetReceipt, iconOwed ) )
