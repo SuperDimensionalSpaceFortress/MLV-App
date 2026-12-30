@@ -10,6 +10,7 @@
 
 #include <QByteArray>
 #include <QFileInfo>
+#include <QHash>
 #include <QImage>
 #include <QMetaObject>
 #include <QObject>
@@ -124,8 +125,26 @@ public:
         if (!paused) m_cv.notify_all();
     }
 
+    // A delivered result that its clip could not take because Look Assist was off there. At most one per clip, the newest. Only the
+    // receiver's thread uses the kept results. cancelAll() and requestStop() free them, so none outlives its generation.
+    void keepForSwitch(const Result &result) { m_kept.insert(result.clipPtrKey, result); }
+    void forgetKept(quintptr clipPtrKey) { m_kept.remove(clipPtrKey); }
+
+    // The switch of that clip is on again: its kept result goes to the callback a second time if it shows the wanted look, and is
+    // freed in either case. No job is started.
+    void deliverKept(quintptr clipPtrKey, const std::function<bool(const ReceiptSettings &)> &showsWantedLook)
+    {
+        if (!m_kept.contains(clipPtrKey)) return;
+        const Result result = m_kept.take(clipPtrKey);
+        if (m_onComplete && showsWantedLook(result.gradedReceipt)) m_onComplete(result);
+    }
+#ifdef MLV_THUMBNAIL_JOB_TEST
+    int keptCount() const { return int(m_kept.size()); }
+#endif
+
     void cancelAll()
     {
+        m_kept.clear();
         std::lock_guard<std::mutex> lock(m_mutex);
         m_generation->fetch_add(1, std::memory_order_acq_rel);
         m_queue.clear();
@@ -134,6 +153,7 @@ public:
 
     void requestStop()
     {
+        m_kept.clear();
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_stopped->load(std::memory_order_acquire))
         {
@@ -728,6 +748,7 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::deque<Job> m_queue;
+    QHash<quintptr, Result> m_kept;
     bool m_paused = false;
     QObject *m_rawReceiver = nullptr;
     QPointer<QObject> m_receiverGuard;

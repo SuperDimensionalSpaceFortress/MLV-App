@@ -26794,6 +26794,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) )
                 {
                     m_preGradedThumbnailClips.dropped( result.clipPtrKey );
+                    if( look_assist_lifecycle::thumbnailWaitsForSwitch( result.gradedReceipt, *targetReceipt ) )
+                        m_sessionThumbnailLookAssistWorker.keepForSwitch( result );
                     return;
                 }
 
@@ -26822,6 +26824,23 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.initialReceipt = *clipReceipt;
     job.rawPolicy = rawLevelsImportPolicy( false );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
+}
+
+// Called after each place that can switch Look Assist on again. A clip that is on asks the callback above once more about the result
+// that came while it was off. No job is started.
+void MainWindow::showKeptSessionThumbnails( void )
+{
+    for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
+    {
+        ReceiptSettings *receipt = GET_RECEIPT( i );
+        if( !receipt || !receipt->lookAssistEnabled() ) continue;
+        m_sessionThumbnailLookAssistWorker.deliverKept(
+            reinterpret_cast<quintptr>( GET_CLIP( i ) ),
+            [this, receipt]( const ReceiptSettings &made )
+            {
+                return look_assist_lifecycle::sameThumbnailLook( made, *receipt, m_defaultLookAssistFlavor );
+            } );
+    }
 }
 
 //Sets the preview mode
@@ -33712,6 +33731,7 @@ void MainWindow::on_actionResetReceipt_triggered()
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "disabled_default_reset" );
     if( resetLookAssistEnabled ) setSliders( ACTIVE_RECEIPT, false );
     delete receipt;
+    showKeptSessionThumbnails();
 }
 
 //Copy receipt to clipboard
@@ -33757,6 +33777,7 @@ void MainWindow::on_actionPasteReceipt_triggered()
     {
         pasteReceiptFromClipboardTo( SESSION_ACTIVE_CLIP_ROW );
     }
+    showKeptSessionThumbnails();
 }
 
 //New Session
@@ -34890,6 +34911,7 @@ void MainWindow::deleteFileFromSession( void )
         int delrow = m_pProxyModel->mapFromSource( m_pModel->index( row, 0, QModelIndex() ) ).row();
         //Remove item from Session List & Remove slider memory
         m_lookAssistDependsOnDynamic.remove( GET_RECEIPT( row ) );
+        m_sessionThumbnailLookAssistWorker.forgetKept( reinterpret_cast<quintptr>( clip ) );
         m_pModel->removeRow( row, QModelIndex() );
         //influences actual loaded clip?
         if( currentRow > delrow ) currentRow--;
@@ -44240,6 +44262,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
         updateLookLabel();
 
         setReceipt( ACTIVE_RECEIPT );
+        showKeptSessionThumbnails();
 
         ReceiptSettings *activeReceiptAtToggle = ACTIVE_RECEIPT;
         const int baselineFrame = ui->horizontalSliderPosition->value();

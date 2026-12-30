@@ -326,7 +326,7 @@ public:
     int rawLevelsValidatorVersion( void ) {return m_rawLevelsValidatorVersion;}
     QString rawLevelsClipKey( void ) {return m_rawLevelsClipKey;}
     bool lookAssistEnabled( void ) {return m_lookAssistEnabled;}
-    QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
+    QString lookAssistFlavor( void ) const {return m_lookAssistFlavor;}
     bool lookAssistDynamic( void ) const {return m_lookAssistDynamic;}
     QString lookAssistKeyframes( void ) const {return m_lookAssistKeyframes;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}

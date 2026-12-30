@@ -2782,6 +2782,7 @@ private:
     bool previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );   // false: the icon was written, but not with this frame
     void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
     void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
+    void showKeptSessionThumbnails( void );
     void setPreviewMode( void );
     double getFramerate( void );
     double getPlaybackFramerate( void );

@@ -139,6 +139,8 @@ struct IconSession
 {
     std::vector<std::unique_ptr<IconClip>> clips;
     look_assist_lifecycle::GradedThumbnailClips graded;
+    Pool *keeper = nullptr;   // where a result waits for the switch; the rows without one only ask what is painted
+    QString defaultFlavor = QStringLiteral("classic");
     int delivered = 0, found = 0, painted = 0;
     std::function<void()> onDelivered;
 
@@ -152,11 +154,14 @@ struct IconSession
         ++delivered;
         for (auto &clip : clips)
         {
+            if (!result.success || result.thumbnailImage.isNull()) break;
             if (reinterpret_cast<quintptr>(clip.get()) != result.clipPtrKey) continue;
             ++found;
             if (!keepThumbnailResult(result.gradedReceipt, clip->receipt))
             {
                 graded.dropped(result.clipPtrKey);
+                if (keeper && look_assist_lifecycle::thumbnailWaitsForSwitch(result.gradedReceipt, clip->receipt))
+                    keeper->keepForSwitch(result);
                 continue;
             }
             ++painted;
@@ -164,6 +169,16 @@ struct IconSession
             graded.painted(result.clipPtrKey);
         }
         if (onDelivered) onDelivered();
+    }
+    // What the window does after a paste, a reset and a click on the check box.
+    void showKept()
+    {
+        for (auto &clip : clips)
+        {
+            if (!clip->receipt.lookAssistEnabled()) continue;
+            keeper->deliverKept(reinterpret_cast<quintptr>(clip.get()), [&](const ReceiptSettings &made)
+                { return look_assist_lifecycle::sameThumbnailLook(made, clip->receipt, defaultFlavor); });
+        }
     }
     // What the smoke asks about a clip.
     bool counts(IconClip &clip) const
@@ -198,16 +213,45 @@ Pool::Job iconJob(const IconClip &clip, int number)
     return task;
 }
 
-// The real job hands back the serial of that copy (pinned below). This one does the same without a decode.
+// The real job hands back the serial of that copy, and the default flavor where the clip has none (both pinned below).
+// This one does the same without a decode.
 Pool::Result iconResult(const Pool::Job &task)
 {
     Pool::Result result;
     result.clipPtrKey = task.clipPtrKey;
     result.gradedReceipt = task.initialReceipt;
+    if (result.gradedReceipt.lookAssistFlavor().isEmpty()) result.gradedReceipt.setLookAssistFlavor(QStringLiteral("classic"));
     result.analysisFrame = task.clipPath.toInt();
+    result.thumbnailImage = QImage(1, 1, QImage::Format_RGB888);
     result.success = true;
     return result;
 }
+
+// A session with its icon worker. No thread runs until a job is queued, so a row may also hand a result over by itself.
+struct KeptSession
+{
+    QObject receiver;
+    IconSession session;
+    Pool pool;
+
+    KeptSession()
+    {
+        session.keeper = &pool;
+        pool.setCallback(&receiver, [this](const Pool::Result &result) { session.deliver(result); });
+    }
+    IconClip &clip() { return *session.clips.back(); }
+    // Look Assist goes off, and the result of the job that was made before arrives.
+    void deliverWhileOff(const Pool::Job &task)
+    {
+        clip().receipt.setLookAssistEnabled(false);
+        session.deliver(iconResult(task));
+    }
+    void switchOn()
+    {
+        clip().receipt.setLookAssistEnabled(true);
+        session.showKept();
+    }
+};
 
 // Look Assist off and on again after a grade has landed, as the check box does it.
 void landThenToggleOffAndOn(ReceiptSettings &receipt)
@@ -221,7 +265,13 @@ void landThenToggleOffAndOn(ReceiptSettings &receipt)
 // What a paste writes of the fields that the decision reads. The window's own call is pinned below.
 void pasteLook(ReceiptSettings &target, ReceiptSettings &source, const export_receipt::LookAssistPasteMask &mask)
 {
-    if (mask.rawCorrectEnable) target.setLookAssistEnabled(source.lookAssistEnabled());
+    if (mask.rawCorrectEnable)
+    {
+        target.setLookAssistEnabled(source.lookAssistEnabled());
+        target.setLookAssistFlavor(look_assist_lifecycle::flavorForReceiptCopy(
+            source.lookAssistFlavor(), source.lookAssistBaselineValid(), source.lookAssistGradeLanded()));
+        target.setLookAssistDynamic(source.lookAssistDynamic());
+    }
     target.setLookAssistGradeLanded(export_receipt::lookAssistGradeLandedAfterPaste(
         target.lookAssistGradeLanded(), source.lookAssistGradeLanded(), false, true, mask), false);
 }
@@ -460,7 +510,177 @@ TEST(ThumbnailStaleResult, ResultOfARemovedClipIsDeliveredAndTouchesNothing)
     ASSERT_EQ(0, session.clips.front()->icon);
 }
 
-// The window cannot be built headless, so the next six rows read source text. Each one catches a change of the text it quotes,
+// An inactive clip has a plain preview and a pending Classic job. Look Assist Off is pasted onto it, the job delivers its good
+// result, and the original settings are pasted back. The one graded picture must come back, without a second job.
+TEST(ThumbnailStaleResult, ResultThatCameWhileLookAssistWasOffComesBackWithTheSwitch)
+{
+    QSemaphore entered, release;
+    std::atomic<int> jobs{0};
+    KeptSession kept;
+    kept.pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
+    {
+        ++jobs;
+        entered.release();
+        release.tryAcquire(1, 10000);
+        return iconResult(task);
+    };
+    IconClip &clip = kept.clip();
+    clip.receipt.setLookAssistFlavor(QStringLiteral("classic"));
+    export_receipt::LookAssistPasteMask rawCorrection;
+    rawCorrection.rawCorrectEnable = true;
+    ReceiptSettings original = clip.receipt, off;
+    off.setLookAssistEnabled(false);
+
+    kept.pool.enqueue(iconJob(clip, 1));
+    const bool started = entered.tryAcquire(1, 5000);
+    pasteLook(clip.receipt, off, rawCorrection);
+    kept.session.showKept();
+    release.release();
+    const bool arrived = kept.session.waitForDelivered(1);
+    ASSERT_TRUE(started && arrived);
+    ASSERT_EQ(0, clip.icon);   // off: the plain preview stays
+    ASSERT_FALSE(kept.session.counts(clip));
+
+    pasteLook(clip.receipt, original, rawCorrection);
+    kept.session.showKept();
+    ASSERT_EQ(1, clip.icon);
+    ASSERT_EQ(1, kept.session.painted);
+    ASSERT_TRUE(kept.session.counts(clip));
+    ASSERT_EQ(0, kept.pool.keptCount());
+    kept.pool.shutdown();
+    ASSERT_EQ(1, jobs.load());
+}
+
+// The look that is wanted when the switch comes back is another one: the result is thrown away, and it stays away.
+TEST(ThumbnailStaleResult, KeptResultOfAnotherLookIsThrownAway)
+{
+    const auto flavor = [](const char *name) { return [name](ReceiptSettings &receipt) { receipt.setLookAssistFlavor(QString::fromLatin1(name)); }; };
+    const std::vector<std::function<void(ReceiptSettings &)>> changes = {
+        flavor("film"), flavor("cinematic"), [](ReceiptSettings &receipt) { receipt.setLookAssistDynamic(true); }};
+    for (const auto &change : changes)
+    {
+        KeptSession kept;
+        const ReceiptSettings original = kept.clip().receipt;
+        kept.deliverWhileOff(iconJob(kept.clip(), 1));
+        ASSERT_EQ(1, kept.pool.keptCount());
+        change(kept.clip().receipt);
+        kept.switchOn();
+        ASSERT_EQ(0, kept.clip().icon);
+        ASSERT_EQ(0, kept.pool.keptCount());
+        kept.clip().receipt = original;
+        kept.switchOn();
+        ASSERT_EQ(0, kept.session.painted);
+    }
+
+    // The same look under another spelling, and as the default flavor of a clip that names none.
+    for (const char *same : {"classic", " Classic", ""})
+    {
+        KeptSession kept;
+        kept.deliverWhileOff(iconJob(kept.clip(), 1));
+        flavor(same)(kept.clip().receipt);
+        kept.switchOn();
+        ASSERT_EQ(1, kept.clip().icon);
+    }
+    // A clip that names no flavor does not want the kept Classic when the default is Film.
+    KeptSession other;
+    other.deliverWhileOff(iconJob(other.clip(), 1));
+    other.session.defaultFlavor = QStringLiteral("film");
+    other.switchOn();
+    ASSERT_EQ(0, other.clip().icon);
+}
+
+TEST(ThumbnailStaleResult, KeptResultIsThrownAwayAfterAGrade)
+{
+    // A grade landed and was cleared while the result was waiting, or its flag is there when the switch comes back on.
+    for (const bool cleared : {true, false})
+    {
+        KeptSession kept;
+        kept.deliverWhileOff(iconJob(kept.clip(), 1));
+        ASSERT_EQ(1, kept.pool.keptCount());
+        kept.clip().receipt.setLookAssistGradeLanded(true, cleared);
+        if (cleared) kept.clip().receipt.setLookAssistGradeLanded(false);
+        kept.switchOn();
+        ASSERT_EQ(0, kept.clip().icon);
+        ASSERT_EQ(0, kept.pool.keptCount());
+    }
+    // It landed before the result came: such a result is not put aside at all.
+    for (const bool cleared : {true, false})
+    {
+        KeptSession kept;
+        const Pool::Job early = iconJob(kept.clip(), 1);
+        kept.clip().receipt.setLookAssistGradeLanded(true, cleared);
+        if (cleared) kept.clip().receipt.setLookAssistGradeLanded(false);
+        kept.deliverWhileOff(early);
+        ASSERT_EQ(0, kept.pool.keptCount());
+    }
+    // With the switch on there is nothing to wait for.
+    ReceiptSettings receipt;
+    const ReceiptSettings made = receipt;
+    ASSERT_FALSE(look_assist_lifecycle::thumbnailWaitsForSwitch(made, receipt));
+    receipt.setLookAssistEnabled(false);
+    ASSERT_TRUE(look_assist_lifecycle::thumbnailWaitsForSwitch(made, receipt));
+}
+
+// A deleted session and a new default look both start a new generation. A closing window stops the worker.
+TEST(ThumbnailStaleResult, KeptResultEndsWithItsGeneration)
+{
+    for (const bool stop : {false, true})
+    {
+        KeptSession kept;
+        kept.deliverWhileOff(iconJob(kept.clip(), 1));
+        ASSERT_EQ(1, kept.pool.keptCount());
+        if (stop) kept.pool.requestStop(); else kept.pool.cancelAll();
+        ASSERT_EQ(0, kept.pool.keptCount());
+        kept.switchOn();
+        ASSERT_EQ(0, kept.clip().icon);
+    }
+}
+
+TEST(ThumbnailStaleResult, KeptResultOfARemovedClipIsFreedAndTouchesNothing)
+{
+    KeptSession kept;
+    const quintptr removed = reinterpret_cast<quintptr>(&kept.clip());
+    kept.deliverWhileOff(iconJob(kept.clip(), 1));
+    kept.pool.forgetKept(removed);
+    kept.session.clips.pop_back();   // frees it
+    ASSERT_EQ(0, kept.pool.keptCount());
+    kept.switchOn();
+    ASSERT_EQ(0, kept.session.painted);
+    ASSERT_EQ(0, kept.clip().icon);
+}
+
+TEST(ThumbnailStaleResult, KeptResultIsPaintedAtMostOnce)
+{
+    KeptSession kept;
+    kept.deliverWhileOff(iconJob(kept.clip(), 1));
+    kept.session.deliver(iconResult(iconJob(kept.clip(), 2)));
+    ASSERT_EQ(1, kept.pool.keptCount());   // one per clip, the newest
+    kept.session.showKept();               // still off: it goes on waiting
+    ASSERT_EQ(1, kept.pool.keptCount());
+    kept.switchOn();
+    ASSERT_EQ(2, kept.clip().icon);
+    kept.clip().receipt.setLookAssistEnabled(false);
+    kept.session.showKept();
+    kept.switchOn();
+    ASSERT_EQ(1, kept.session.painted);
+    ASSERT_EQ(0, kept.session.clips.front()->icon);
+}
+
+TEST(ThumbnailStaleResult, FailedOrEmptyResultIsNeverKept)
+{
+    KeptSession kept;
+    Pool::Result failed = iconResult(iconJob(kept.clip(), 1)), empty = failed;
+    failed.success = false;
+    empty.thumbnailImage = QImage();
+    kept.clip().receipt.setLookAssistEnabled(false);
+    kept.session.deliver(failed);
+    kept.session.deliver(empty);
+    ASSERT_EQ(0, kept.pool.keptCount());
+    kept.switchOn();
+    ASSERT_EQ(0, kept.clip().icon);
+}
+
+// The window cannot be built headless, so the other rows read source text. Each one catches a change of the text it quotes,
 // and nothing else: text that is there can still be skipped at run time (an `if( false )` in front of the icon write is not seen).
 // This row: the quoted decision, that it comes before the one icon write, and that the mark and its null check stand right behind it.
 TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
@@ -472,7 +692,9 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
         "if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return; "
         "ReceiptSettings *targetReceipt = targetClip->getReceipt(); "
         "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) "
-        "{ m_preGradedThumbnailClips.dropped( result.clipPtrKey ); return; } "
+        "{ m_preGradedThumbnailClips.dropped( result.clipPtrKey ); "
+        "if( look_assist_lifecycle::thumbnailWaitsForSwitch( result.gradedReceipt, *targetReceipt ) ) "
+        "m_sessionThumbnailLookAssistWorker.keepForSwitch( result ); return; } "
         "const double hStretch = "));
     const int paint = code.indexOf(QStringLiteral(
         "m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole ); "
@@ -484,6 +706,37 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     ASSERT_EQ(3, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
     ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt;")));
+}
+
+// This row: that a failed or empty result leaves the callback first, the whole function that asks again, the three places that call
+// it behind a switch, and that a removed clip gives its kept result up.
+TEST(ThumbnailStaleResult, WindowAsksAgainBehindEachSwitch)
+{
+    const char *window = "platform/qt/MainWindow.cpp";
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("[this]( const SessionThumbnailLookAssistWorker::Result &result )"),
+        QStringLiteral("int targetRow = -1;")).endsWith(QStringLiteral(
+        "&result ) { if( !result.success || result.thumbnailImage.isNull() ) return;")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::showKeptSessionThumbnails( void )"),
+        QStringLiteral("//Sets the preview mode")) == QStringLiteral(
+        "void MainWindow::showKeptSessionThumbnails( void ) { for( int i = 0; i < SESSION_CLIP_COUNT; ++i ) { "
+        "ReceiptSettings *receipt = GET_RECEIPT( i ); if( !receipt || !receipt->lookAssistEnabled() ) continue; "
+        "m_sessionThumbnailLookAssistWorker.deliverKept( reinterpret_cast<quintptr>( GET_CLIP( i ) ), "
+        "[this, receipt]( const ReceiptSettings &made ) { "
+        "return look_assist_lifecycle::sameThumbnailLook( made, *receipt, m_defaultLookAssistFlavor ); } ); } }"));
+    const QString paste = codeBetween(window, QStringLiteral("void MainWindow::on_actionPasteReceipt_triggered()"),
+        QStringLiteral("//New Session"));
+    ASSERT_EQ(2, paste.count(QStringLiteral("pasteReceiptFromClipboardTo(")));
+    ASSERT_TRUE(paste.endsWith(QStringLiteral("} showKeptSessionThumbnails(); }")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()"),
+        QStringLiteral("//Copy receipt to clipboard")).endsWith(QStringLiteral("delete receipt; showKeptSessionThumbnails(); }")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )"),
+        QStringLiteral("look_assist.toggle.defer_until_frame_ready")).contains(
+        QStringLiteral("setReceipt( ACTIVE_RECEIPT ); showKeptSessionThumbnails(); ")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::deleteFileFromSession( void )"),
+        QStringLiteral("//if there is at least one...")).contains(QStringLiteral(
+        "m_sessionThumbnailLookAssistWorker.forgetKept( reinterpret_cast<quintptr>( clip ) ); m_pModel->removeRow( row, QModelIndex() );")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::deleteSession()"),
+        QStringLiteral("m_pModel->clear();")).contains(QStringLiteral("m_sessionThumbnailLookAssistWorker.cancelAll();")));
 }
 
 // This row: the icon write of a landed grade with its mark behind it, the smoke's question, and what a new default look does.
@@ -554,6 +807,8 @@ TEST(ThumbnailStaleResult, JobHandsBackTheSerialItWasGiven)
     ASSERT_EQ(1, code.count(QStringLiteral("result.gradedReceipt = ")));
     ASSERT_TRUE(code.contains(QStringLiteral(
         "{ Result result; result.clipPtrKey = job.clipPtrKey; result.sessionGeneration = job.sessionGeneration; "
-        "result.gradedReceipt = job.initialReceipt; ")));
+        "result.gradedReceipt = job.initialReceipt; "
+        "if (result.gradedReceipt.lookAssistFlavor().trimmed().isEmpty() && !job.defaultFlavor.trimmed().isEmpty()) "
+        "{ result.gradedReceipt.setLookAssistFlavor(job.defaultFlavor.trimmed()); }")));
     ASSERT_FALSE(code.contains(QStringLiteral("setLookAssistGradeLanded")));
 }

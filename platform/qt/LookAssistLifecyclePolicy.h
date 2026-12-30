@@ -1045,6 +1045,24 @@ inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
+/*! True when that decision says no only because Look Assist is off. Such a result is put aside until the switch comes back on. */
+template<class Receipt>
+inline bool thumbnailWaitsForSwitch( const Receipt &made, Receipt &current )
+{
+    return !current.lookAssistEnabled() && !current.lookAssistGradeLanded()
+        && made.lookThumbnailSerial() == current.lookThumbnailSerial();
+}
+
+/*! True when a result that was put aside shows the look that the clip asks for now: the same flavor and the same Dynamic switch.
+ *  A receipt without a flavor of its own asks for the default flavor, and the job has filled that in on its copy. */
+template<class Receipt>
+inline bool sameThumbnailLook( const Receipt &made, const Receipt &current, const QString &defaultFlavor )
+{
+    const QString own = current.lookAssistFlavor().trimmed();
+    return normalizeDefaultLookAssistFlavor( made.lookAssistFlavor() ) == normalizeDefaultLookAssistFlavor( own.isEmpty() ? defaultFlavor : own )
+        && made.lookAssistDynamic() == current.lookAssistDynamic();
+}
+
 /*! Which clips have a graded session icon, and which of them the session smoke counts as done. Both places that write a graded icon
  *  say how it went. A write whose picture could not be made replaces the icon all the same, so it takes an older mark away.
  *  A dropped result counts its clip only when a graded icon is there already. */
