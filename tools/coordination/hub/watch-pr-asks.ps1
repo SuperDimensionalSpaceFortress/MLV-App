@@ -659,6 +659,8 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
 # r13: whether a line is lazy is asked of the CommonMark parser itself (Markdig, the one the scan uses), never of line patterns: only paragraph text left open takes a lazy
 # line, so a heading, a fence and its content, an HTML block or comment, indented code, a setext underline or a line that starts a block of its own all end the quote
 # (pass 7 A8, r10 sol r8 B5, r12 A6). A document the parser refuses (nested deeper than 128) reads the line as quoted: a doubt keeps the ask open.
+# The quote marks of a quoted line, with any list markers in front of them ("- > a", "1. - > a"), taken off before the line is compared or searched.
+$script:QuoteMarkRx = '^(?:(?:[-*+]|\d{1,9}[.)])\s+)*(?:>\s*)+'
 # The character spans of the outermost quotes, in text order: read once per body, so a long body costs one walk, never one per line.
 function Get-QuoteSpans($Document) {
     $spans = [Collections.Generic.List[object]]::new()
@@ -677,14 +679,15 @@ function Get-QuoteFlags([string[]]$Lines) {
         $line = [string]$Lines[$i]; $t = $line.TrimStart()
         if ($t.StartsWith('>')) { $flags[$i] = $true; $run = $true }
         elseif ($t -eq '') { $run = $false }
-        elseif ($run) {
-            # parsed once, and only when some line could be lazy; a position is a character offset in the lines joined by one LF each
+        elseif ($run -or $t.IndexOf('>') -gt 0) {
+            # parsed once, and only when some line could be lazy or could open a quote past its start ("- > a", r15); a position is a character offset in the lines joined by one LF each
             if (-not $parsed) { $parsed = $true; try { $spans = Get-QuoteSpans ([Markdig.Markdown]::Parse(($Lines -join "`n"))) } catch { $spans = $null } }
             if ($null -eq $spans) { $flags[$i] = $true }
             else {
                 $at = $pos + $line.Length - $t.Length
                 while ($next -lt $spans.Count -and $spans[$next].End -lt $at) { $next++ }
-                $flags[$i] = $next -lt $spans.Count -and $spans[$next].Start -le $at
+                # a quote that holds the line's first character, or starts later on the same line
+                $flags[$i] = $next -lt $spans.Count -and $spans[$next].Start -lt $pos + $line.Length
             }
             $run = $flags[$i]
         }
@@ -696,7 +699,7 @@ function Split-AuthoredQuoted([string]$Body) {
     $a = [Collections.Generic.List[string]]::new(); $q = [Collections.Generic.List[string]]::new()
     $lines = @($Body -split '\r?\n'); $flags = Get-QuoteFlags $lines
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($flags[$i]) { $q.Add(($lines[$i].TrimStart() -replace '^(?:>\s*)+', '')) } else { $a.Add($lines[$i]) }
+        if ($flags[$i]) { $q.Add(($lines[$i].TrimStart() -replace $script:QuoteMarkRx, '')) } else { $a.Add($lines[$i]) }
     }
     return @{ authored = ($a -join "`n"); quoted = ($q -join "`n") }
 }
@@ -727,7 +730,7 @@ function Get-LineHashes([string]$Body, [bool]$Quoted) {
         $t = $lines[$i].TrimStart()
         $isQuote = $flags[$i]
         if ($isQuote -ne $Quoted) { continue }
-        if ($isQuote) { $t = $t -replace '^(?:>\s*)+', '' }
+        if ($isQuote) { $t = $t -replace $script:QuoteMarkRx, '' }
         $s = ($t.ToLowerInvariant() -replace '\s+', ' ').Trim()
         if ($s.Length -lt 20) { continue }
         # the whole line is hashed: two long lines that differ only after some prefix are different lines (A5)

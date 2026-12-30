@@ -2966,5 +2966,74 @@ class TestAdversaryR13(WatchCase):
         self.assertEqual(int(m.group(2)), 0, r.stdout)
 
 
+# Same oracle for quotes that do not start their line: every token line (ZZ...) is quoted exactly when the renderer has a <blockquote> open where it prints the token.
+NESTED_QUOTE_ORACLE_HARNESS = r'''
+param([string]$Watcher)
+$ErrorActionPreference = 'Stop'
+$tok = $null; $perr = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Watcher, [ref]$tok, [ref]$perr)
+foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-QuoteFlags', 'Get-QuoteSpans' }, $true)) { . ([scriptblock]::Create($fn.Extent.Text)) }
+$before = @(@(), @('a'), @('a', ''), @('- item'), @('- item', ''), @('> q', ''), @('```', 'x', '```'), @('# h'))
+$heads = @('', '- ', '* ', '+ ', '1. ', '12) ', "-`t", '- - ', '1. - ', '  - ', '   * ', '- a ', '-', '- `', '- \', '# ', '1.5 ', 'a -')
+$quotes = @('> ', '>', '>> ', '> > ')
+$after = @(@(), @('ZZTWO lazy'), @('', 'ZZTWO apart'))
+$bad = [Collections.Generic.List[string]]::new(); $points = 0; $quoted = 0; $nested = 0
+foreach ($b in $before) { foreach ($h in $heads) { foreach ($q in $quotes) { foreach ($t in $after) {
+    $lines = [string[]](@($b) + "$h${q}ZZONE" + @($t))
+    $html = (ConvertFrom-Markdown -InputObject ($lines -join "`n")).Html
+    $flags = Get-QuoteFlags $lines
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $m = [regex]::Match($lines[$i], 'ZZ(ONE|TWO)')
+        if (-not $m.Success) { continue }
+        $at = $html.IndexOf($m.Value)
+        if ($at -lt 0) { continue }
+        $pre = $html.Substring(0, $at)
+        $want = ([regex]::Matches($pre, '<blockquote').Count -gt [regex]::Matches($pre, '</blockquote>').Count)
+        $points++
+        if ($want) { $quoted++; if (-not $lines[$i].TrimStart().StartsWith('>') -and $m.Value -eq 'ZZONE') { $nested++ } }
+        if ([bool]$flags[$i] -ne $want) { $bad.Add("want=$want line=$i " + ($lines -join '\n')) }
+    }
+} } } }
+"POINTS $points QUOTED $quoted NESTED $nested BAD $($bad.Count)"
+$bad | Select-Object -First 15
+'''
+
+
+class TestAdversaryR15(WatchCase):
+    """Adversary pass on b14656933 (A1): a quote nested in a list item ("- > ...") is a quote, so a comment link or a line inside it is not authored text."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+
+    def test_r15_a1_a_link_quoted_inside_a_list_item_names_no_ask(self):
+        for k, head in enumerate(['- ', '* ', '1. ', '- - ']):
+            with self.subTest(head=head):
+                pr = 880 + k
+                link = f'https://github.com/{REPO}/pull/{pr}#issuecomment-{ID_A}'
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.pulls(pr, [])
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0),
+                                 comment(5000003, OWNER, f'ACK: see the quoted context.\n\n{head}> {link}', created=T2)])
+                self.both_modes(pr, [ID_A])
+
+    def test_r15_a1_a_line_quoted_inside_a_list_item_names_its_ask(self):
+        pr = 885
+        line = ASK_B.split('\n\n')[1]
+        self.two_asks(pr, comment(5000003, OWNER, f'ACK: fixing this one.\n\n- > {line}', created=T2))
+        self.both_modes(pr, [ID_A])
+
+    def test_r15_a1_oracle_nested_quote_flags_match_the_rendered_blockquote(self):
+        script = self.tmp / 'nested-quote-oracle.ps1'
+        script.write_text(NESTED_QUOTE_ORACLE_HARNESS, encoding='ascii', newline='\n')
+        r = subprocess.run([*PWSH, '-File', str(script), '-Watcher', str(WATCHER)], text=True, capture_output=True, timeout=540, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        m = re.search(r'POINTS (\d+) QUOTED (\d+) NESTED (\d+) BAD (\d+)', r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertGreater(int(m.group(1)), 2000)
+        self.assertGreater(int(m.group(3)), 200, 'the generator must build quotes that do not start their line')
+        self.assertEqual(int(m.group(4)), 0, r.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()
