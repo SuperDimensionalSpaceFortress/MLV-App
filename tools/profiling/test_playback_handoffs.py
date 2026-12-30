@@ -1193,6 +1193,8 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
                 counted.append(time)
                 time += rng.randint(20, 90)
             end, stop, trace = at, counted[-1] + rng.randint(2, 40), rng.random() < .5
+            if rng.random() < .1:
+                end = max(1, shown[-1] - rng.randint(0, 3))     # what stops Play puts the slider back
             corrections = rng.choice([(0, 0)] * 8 + [(7, 0), (0, 7), (-7, 0), (0, -7), (9, -4)])
             first = abs(sliders[0] - start - corrections[0])
             claim = first if rng.random() < .8 else max(0, first + rng.choice((-7, -1, 1, 7)))
@@ -1294,7 +1296,7 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
     def test_the_help_names_every_such_case(self):
         from tools.profiling import playback_handoffs
         text = " ".join(playback_handoffs.__doc__.split())
-        for part in ("unknown_timeline_travel", "Two such corrections that cancel each other show only in the timing trace",
+        for part in ("unknown_timeline_travel", "Two corrections by the app that cancel each other show only in the timing trace",
                      "It is the net travel between the two moments", "render_input of a row is not a place of the slider",
                      "Without that trace the figure rests on the catch-up alone"):
             self.assertIn(part, text)

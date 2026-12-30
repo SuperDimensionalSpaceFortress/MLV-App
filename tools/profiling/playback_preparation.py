@@ -36,9 +36,9 @@ from pathlib import Path
 import re
 
 if __package__:
-    from .playback_handoffs import LIMIT, number, physical_lines, record_at, record_fields, require
+    from .playback_handoffs import LIMIT, check_nonce, number, physical_lines, record_at, record_fields, require
 else:
-    from playback_handoffs import LIMIT, number, physical_lines, record_at, record_fields, require
+    from playback_handoffs import LIMIT, check_nonce, number, physical_lines, record_at, record_fields, require
 
 
 SAMPLE = "look_assist.dynamic.sample_start"
@@ -169,8 +169,7 @@ def verify(raw, digest, *, nonce, require_measured=False, require_play_scale=Fal
     require(len(rows) >= len(order) - 1, "incomplete preparation or missing Play")
     # A summary in the last line may be cut short, and then it does not count.
     require(len(rows) == len(order) and whole, "the log does not show that the measured Play went on and ended")
-    # The app keeps the letter case of its nonce, so two that differ only in it are two runs.
-    require(rows[-1].get("run_nonce") == nonce, "wrong run or a nonce cut short: not shown that this Play went on and ended")
+    check_nonce(rows[-1], "summary", nonce, "wrong run or a nonce cut short, so not shown that this Play went on and ended")
     sampling, done, initial, settle, measured, reserved, play, timed, ended = (
         row for name, row in zip(order, rows) if name in ORDER)
 

@@ -36,7 +36,7 @@ handoff_us of each row. That is the time at which the swap returned when the app
 which the presenter returned otherwise. handoff_at_swap of each row says which (1 or 0). These are two moments of one frame, so
 compare only figures of the same kind: first_present_time names the kind of the first hand-over, and a presented rate is given
 only when all rows are of that kind. A log with rows of both kinds gives null for the rate. An older log that does not say the
-kind gives null for the window as well. unknown_handoff_times gives the reason in both cases. The app's own first_present_ms,
+kind gives null for the window as well. unknown_handoff_times gives the reason for these and the next two cases. The app's own first_present_ms,
 paced_elapsed_ms and rates run from the time a frame was counted, which is later; they are checked, not reported.
 submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out. When a hand-over falls in the
 microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null.
@@ -49,21 +49,32 @@ which renders failed. That is not a run without failures: render_failed_frames a
 unknown_render_status gives the reason. A frame the app already knows to be unreadable is not counted as a failed render.
 timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
 the first wait at that count. Travel that repays that wait after the first count is in it. The app leaves it out of its own figure
-of this name and adds it to first_present_catchup_frames; slip_summary says how much it was. The figure is null where the travel,
-read when the session closes, need not be the travel up to the stop: a frame was handed over after the stop, the slider stands before the last frame shown or on cut-in, where the toolbar
-Stop puts it, or cut-in moved during Play, also when it was put back. A log that does not say so, or does not say where
-cut-in stood at the close, gives null too, and so does one without that part of the slip_summary.
+of this name and adds it to first_present_catchup_frames; slip_summary says how much it was.
 It is the net travel between the two moments. A slider that was moved back in between and stands further on at the close counts as
 its net way, and a stop that puts the slider back on the last frame shown takes those frames off.
-The app writes how far the slider was from the start of Play at the first count, but not on which side. The figure is therefore
-also null, and unknown_timeline_travel gives the reason, when the slider or a display number was before the start position of Play,
-when the slider stood before it at the close, when the slider stood further on at the first count than at the close, and when the
-log does not say where Play started. It is null, too, when the app itself put the slider back into the cut (or onto its last frame):
-timeline_delta is then not the way from start_position to current_position, and the log does not say whether that was before the first
-count. Two such corrections that cancel each other are not noticed. The render_input of a row is not a place of the slider: a frame that stands in for a damaged
-one is the issue substituted, and leaves this figure as it is. The timing trace names the slider position of every count. Without that trace, a slider that was put back during the
-first wait and moved on again before any frame there was shown is not noticed, and the figure is then too low. The app's
-own figure of this name ignores the direction. It is checked against the app's own arithmetic only, and never reported.
+When it is null, unknown_timeline_travel gives the first of these reasons that holds.
+The log does not hold what the figure needs: "the log does not say when a frame was handed over", "the log does not say where Play
+started", "the log does not say where the slider stood at the close", "the log does not say how much of the catch-up came after the first
+count" (slip_summary says it).
+The travel up to the first count has no known size or side: "the app put the slider back into the cut and left that out of the travel,
+and the log does not say when" (timeline_delta is then not the way from start_position to current_position; the same holds for a
+slider put onto the last frame of the cut), "the log holds two values for the slider's way up to the first count", "the slider stood
+before the start position of Play at the close", "the slider or a display number was before the start position of Play", "the slider
+stood further on at the first count than at the close".
+The travel is read when the session closes and need not be the one up to the stop, or there is no time to divide by: "a frame was
+handed over in the microsecond of the stop or the next one", "a frame was handed over after the stop", "the stop is less than 2
+microseconds after the first count" (the smallest interval that gives a figure), "the log does not say where cut-in stood at the
+close", "the log does not say whether cut-in moved during Play", "cut-in moved during Play" (also when it was put back), "the slider
+stood on cut-in at the close, where the toolbar Stop puts it", "the slider stood before the last frame shown at the close".
+The app writes the size of the travel up to the first count, not its side, in first_present_catchup_frames less the part after that
+count. Two other places can hold it: timeline_delta_at_first_present in slip_summary, and the first row of the timing trace, which names
+the slider position of every count. This reader does not choose between them: when one differs from the catch-up there is no figure, and
+the reason names both values. Without that trace the figure rests on the catch-up alone, or on it and slip_summary. A slider that was put
+back during the first wait and moved on again before any frame there was shown is then not noticed, and the figure is too low. The trace
+without the catch-up gives no figure. Two corrections by the app that cancel each other show only in the timing trace.
+The render_input of a row is not a place of the slider: a frame that stands in for a damaged one is the issue substituted, and leaves
+this figure as it is. The app's own figure of this name ignores the direction. It is checked against the app's own arithmetic only, and
+never reported.
 Qt can repaint the frame of before Play until the first new one is painted. Its serial is below start_serial. Such swaps
 are checked with the app's totals and then left out of every figure; repaints_before_first_frame counts them.
 A swap's own time is the moment it returned. The app reads that moment for the swaps it makes itself. For a swap that Qt makes
@@ -120,6 +131,7 @@ TIMED_COLUMNS = CPU_COLUMNS + ",handoff_us"
 KIND_COLUMNS = TIMED_COLUMNS + ",handoff_at_swap"
 RENDER_COLUMNS = KIND_COLUMNS + ",render_failed"
 HANDOFF_TIMES = ("presenter_return", "swap_return")     # by handoff_at_swap
+NO_SIDE = "a frame was handed over in the microsecond of the stop or the next one"
 SWAP_COLUMNS = "serial,qpc_ms,presented_serial,valid"
 CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
 PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown", "amaze_texture")
@@ -229,6 +241,13 @@ def records(raw, marker=MARKER, side=None):
     require(measured, "the log names no measured Play")
 
 
+def check_nonce(fields, record, nonce, reason):
+    """Both checkers bind a record to its launch here. The app keeps the letter case of the nonce, so another case is another run."""
+    found = fields.get("run_nonce")
+    require(found == nonce, f"{reason}: run_nonce of playback_smoke.{record} is {'missing' if found is None else ascii(found)[:80]}, "
+                            f"expected {ascii(nonce)}")
+
+
 def thousandths(value):
     require(re.fullmatch(r"(?:0|[1-9][0-9]{0,19})\.[0-9]{3}", value), "invalid fixed-point field")
     return int(value.replace(".", ""))
@@ -252,32 +271,57 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def unknown_travel(start, end, delta, first, earliest):
-    """Why the log does not give the slider's net travel since the first count, or None. start is its position at Play and end the one at
-    the close, delta its signed travel up to the close, first the size of its travel up to the first count, and earliest the lowest place
-    the log shows. A slider that was never before the start was past it at the first count, so first then has a direction. That holds only
-    when travel and position tell the same: the app takes its own corrections of the position out of delta and first."""
+def unknown_travel(start, end, delta, first, others, earliest):
+    """Why the log does not give the slider's net travel from the first count to the close, or None. start is its position at Play and end
+    the one at the close, both as text, delta its signed travel up to the close, first the size of its travel up to the first count, others
+    what other records say that travel was, by name, and earliest the lowest place the log shows. A slider that was never before the start
+    was past it at the first count, so first then has a direction. That holds only when travel and position tell the same: the app takes its
+    own corrections of the position out of delta and first."""
     if start is None:
         return "the log does not say where Play started"
-    if end is not None and number(end) - number(start) != delta:
+    if end is None:
+        return "the log does not say where the slider stood at the close"
+    if number(end) - number(start) != delta:
         return "the app put the slider back into the cut and left that out of the travel, and the log does not say when"
+    if first is None:
+        return "the log does not say how much of the catch-up came after the first count"
+    for name, travel in others.items():
+        if abs(travel) != first:
+            return f"the log holds two values for the slider's way up to the first count: the catch-up says {first}, {name} says {travel}"
     if delta < 0:
         return "the slider stood before the start position of Play at the close"
     if earliest < number(start):
         return "the slider or a display number was before the start position of Play"
-    return "the slider stood further on at the first count than at the close" if first is not None and delta < first else None
+    return "the slider stood further on at the first count than at the close" if delta < first else None
 
 
-def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, repaid, earliest):
+def not_the_stop(end, last, after, counted, cut_in, cut_in_unknown):
+    """Why the slider's place at the close, end, need not be its place at the stop, or why there is no time to divide by, or None. last is
+    the last frame shown, after the number of frames handed over after the stop, or None when the log does not say, counted the time from
+    the first count to the stop, and cut_in_unknown why cut_in is None."""
+    if after is None:
+        return NO_SIDE
+    if after:
+        return "a frame was handed over after the stop"
+    if counted <= 1:
+        return "the stop is less than 2 microseconds after the first count"
+    if cut_in is None:
+        return cut_in_unknown
+    if end == cut_in:
+        return "the slider stood on cut-in at the close, where the toolbar Stop puts it"
+    return "the slider stood before the last frame shown at the close" if end < last else None
+
+
+def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, cut_in_unknown, repaid, others, earliest):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates start where the first frame was counted and run to the close of the session, after
     the work that stopping does. They are only checked. What is reported runs from the first hand-over to Play stop. handed
     holds the hand-over times on the Play clock, and is empty for a log without them. kinds holds the handoff_at_swap of each, and is
     empty for a log that does not say it. failed says of each row whether its render failed, and is None for a log
-    that does not say it. cut_in is the first source frame of the cut, from 0, or None when it moved or the log does not say. repaid is the part of the app's catch-up made after the first count,
-    or None when the log does not say. earliest is the lowest display number or slider position in the log. A figure the log cannot date
-    is None, never a guess."""
+    that does not say it. cut_in is the first source frame of the cut, from 0, or None for the reason in cut_in_unknown. repaid is the part
+    of the app's catch-up made after the first count, or None when the log does not say. others and earliest are those of unknown_travel().
+    A figure the log cannot date is None, never a guess, and every rate that is None has a reason in the report."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
     span = thousandths(timing.get("paced_elapsed_ms", ""))
@@ -299,14 +343,18 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
     require(repaid is None or repaid <= catchup, "more catch-up after the first frame than in all")
     lead = window = after = presented = timeline = None
     extra = {}
-    if handed:
+    undated, travel_unknown = [], "the log does not say when a frame was handed over"
+    if not handed:
+        undated.append(travel_unknown)
+    else:
         start, stop, _ = clock
         lead, window = handed[0] - start, stop - handed[0]
         require(window > 1, "Play stopped before the first present")
         # The two times are rounded on their own. Of a hand-over in the microsecond of the stop, or the next one, the log does not
         # say on which side it was.
-        near = any(stop <= t <= stop + 1 for t in handed)
-        if not near:
+        if any(stop <= t <= stop + 1 for t in handed):
+            undated.append(NO_SIDE)
+        else:
             after = sum(t > stop for t in handed)
             if failed is not None:
                 good = sum(t <= stop and not bad for t, bad in zip(handed, failed))
@@ -315,20 +363,22 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
         # that read. Only the toolbar Stop moves the slider, to cut-in, just before it switches Play off. A slider that
         # stands there says nothing.
         counted = stop - start - first
-        position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
+        position = summary.get("current_position")
         to_first = None if repaid is None else catchup - repaid
-        reason = unknown_travel(summary.get("start_position"), position, int(summary["timeline_delta"]), to_first, earliest)
-        if reason:
-            extra["unknown_timeline_travel"] = reason
-        elif (after == 0 and counted > 1 and None not in (cut_in, position, to_first)
-                and cut_in != number(position) >= number(last)):
+        travel_unknown = (unknown_travel(summary.get("start_position"), position, int(summary["timeline_delta"]), to_first, others, earliest)
+                          or not_the_stop(number(position), number(summary["last_presented_frame"]), after, counted, cut_in, cut_in_unknown))
+        if not travel_unknown:
             timeline = round((moved - to_first) * 1_000_000 / counted, 3)
-    if handed and len(set(kinds)) != 1:
-        # The count and the travel stand: the app stops Play on the same thread, so a stop never falls between the two moments of a frame.
-        presented = None
-        extra["unknown_handoff_times"] = (
-            f"{sum(kinds)} of {n} hand-over times are the return of the swap, the others the return of the presenter" if kinds else
-            "the log does not say whether a hand-over time is the return of the swap or of the presenter")
+        if len(set(kinds)) != 1:
+            # The count and the travel stand: the app stops Play on the same thread, so a stop never falls between the two moments of a frame.
+            presented = None
+            undated.append(
+                f"{sum(kinds)} of {n} hand-over times are the return of the swap, the others the return of the presenter" if kinds else
+                "the log does not say whether a hand-over time is the return of the swap or of the presenter")
+    if travel_unknown:
+        extra["unknown_timeline_travel"] = travel_unknown
+    if undated:
+        extra["unknown_handoff_times"] = "; ".join(undated)
     return dict(play_to_first_present_ms=lead / 1000 if kinds else None, first_present_to_stop_ms=window / 1000 if kinds else None,
                 window_end="play_stop" if kinds else None, first_present_time=HANDOFF_TIMES[kinds[0]] if kinds else None,
                 submitted_after_play_stop=after,
@@ -574,8 +624,8 @@ def check_play_settings(start, summary, first_source, expected):
 def check_side_records(side, rows, summary):
     """Compare what else the app wrote about this Play with the frame record and the summary, in the fields read here.
     rows holds (serial, display, scale, image width, image height) of every frame. Returns the frames of the catch-up that were made
-    after the first count, or None when the log does not say."""
-    indexes, identities, slips, repaid = set(), 0, 0, None
+    after the first count, and the slider's travel up to that count, each None when the slip summary does not say."""
+    indexes, identities, slips, repaid, to_first = set(), 0, 0, None, None
     for tag, fields in side:
         if tag == "frame":
             # A HEAVY arm writes one of these for a frame, counted from 1, out of the same values as its row.
@@ -595,11 +645,13 @@ def check_side_records(side, rows, summary):
             require(slips == 1, "two slip summaries")
             if "startup_catchup_after_first" in fields:
                 repaid = number(fields["startup_catchup_after_first"])
+            if "timeline_delta_at_first_present" in fields:
+                to_first = number(fields["timeline_delta_at_first_present"])
         else:
             # Both recon summaries, CPU and GPU, count a frame as reduced only at a scale above 1.
             require(fields.get("reduced_recon_frames") == "0",
                     "a reduced reconstruction contradicts full-resolution playback")
-    return repaid
+    return repaid, to_first
 
 
 def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
@@ -630,14 +682,13 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(pace in ("paced", "unpaced"), "invalid pacing")
     if pace == "unpaced":
         unpaced = take("pace_unpaced")
-        require(unpaced.get("active") == "1" and unpaced.get("drop_frame") == start.get("drop_frame") == "0"
-                and unpaced.get("run_nonce") == nonce, "unpaced binding")
+        require(unpaced.get("active") == "1" and unpaced.get("drop_frame") == start.get("drop_frame") == "0", "unpaced binding")
+        check_nonce(unpaced, "pace_unpaced", nonce, "unpaced binding")
     timing_summary = take("pace_summary")
     gpu = take("gpu_summary")
     header = take("handoffs")
     require(summary.get("reason") in ("play-stop", "visual-capture"), "abnormal stop")
-    # The app keeps the letter case of the nonce, so another case is another run, as in the preparation checker.
-    require(summary.get("run_nonce") == nonce, "wrong run")
+    check_nonce(summary, "summary", nonce, "wrong run")
     require(start.get("position") == summary.get("start_position"), "start and summary disagree on the first position")
     require(start.get("frame_telemetry") == summary.get("frame_telemetry") == "1" and start.get("scale_request") == "1"
             and all(summary.get(k) == "1" for k in
@@ -652,6 +703,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     low = number(start.get("cut_in", "")) - 1
     high = number(start.get("cut_out", "")) - 1
     require(0 <= low <= high < number(summary.get("total_frames", "")), "invalid cut")
+    require("native_fps" in summary, "the log does not say the native rate")
     n = number(summary.get("presented_frames", ""), 4096)
     require(n >= 2 and str(n) == header.get("rows") == header.get("seen"), "missing or capped rows")
     require(header.get("cols") in (COLUMNS, CPU_COLUMNS, TIMED_COLUMNS, KIND_COLUMNS, RENDER_COLUMNS), "unknown columns")
@@ -667,7 +719,14 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     # One moved and moved back stands where it stood, so the app also says whether it moved.
     moved = header.get("cut_in_moved")
     require(moved in (None, "0", "1"), "invalid cut-in flag")
-    cut_in = low if number(header.get("closed_cut_in", "0")) == low + 1 and moved == "0" else None
+    closed_cut_in = number(header.get("closed_cut_in", "0"))
+    cut_in, cut_in_unknown = None, "cut-in moved during Play"
+    if "closed_cut_in" not in header:
+        cut_in_unknown = "the log does not say where cut-in stood at the close"
+    elif moved is None:
+        cut_in_unknown = "the log does not say whether cut-in moved during Play"
+    elif closed_cut_in == low + 1 and moved == "0":
+        cut_in = low
     if set(header) - {"closed_cut_in", "cut_in_moved"} == required | {"start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"}:
         clock = tuple(thousandths(header[key]) for key in ("start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"))
         require(clock[0] < clock[1] <= clock[2] and
@@ -764,8 +823,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     # For unpaced legs each recorded display index must agree with the
     # corresponding timing row. The slider position can lead the display.
     tag, trace = next(stream, (None, None))
-    times = []
-    earliest = min(displays)
+    times, positions = [], []
     timing_checked = tag == "present_trace_header"
     if pace == "unpaced" or timing_checked:
         require(tag == "present_trace_header" and trace.get("rows") == str(n), "missing timing trace")
@@ -775,7 +833,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             require(TRACE_ROW.fullmatch(row), "incomplete or invalid timing row")
             tokens = row.split(",")
             require(tokens[:2] == [str(i), str(display)], "timing trace and handoffs disagree")
-            earliest = min(earliest, number(tokens[2]))
+            positions.append(number(tokens[2]))
             times.append(thousandths(tokens[3]))
         # Row times and the summary come from the same clock reads, each rounded on its own.
         require(abs(times[0] - thousandths(summary.get("first_present_ms", ""))) <= 1
@@ -799,8 +857,13 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             events, trace, serials, sources, failed, compact, clock, thousandths(summary["native_fps"]), floor)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
-    repaid = check_side_records(side, shown, summary)
-    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, kinds, failed, cut_in, repaid, earliest)
+    repaid, to_first = check_side_records(side, shown, summary)
+    # The slider's travel up to the first count, wherever the app writes it besides the catch-up.
+    others = {} if to_first is None else {"timeline_delta_at_first_present": to_first}
+    if positions and "start_position" in summary:
+        others["the timing trace"] = positions[0] - number(summary["start_position"])
+    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, kinds, failed, cut_in, cut_in_unknown,
+                                                       repaid, others, min(displays + positions))
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     if failed is None:
