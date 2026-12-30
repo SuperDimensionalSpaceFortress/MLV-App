@@ -645,7 +645,7 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
     const int latch = src.indexOf(QStringLiteral("if( g_probeTimedOut.load() )"));
     // r13 (adversary pass 22 A1): the worker also carries the tests-only install check (setInstalledCheckForTesting)
     // r18 (adversary 383db220:A6): ...and the shared deadline, read before each blocking stage
-    const int thread = src.indexOf(QStringLiteral("std::thread( [run, runProbe, installedCheck, deadline]() {"));
+    const int thread = src.indexOf(QStringLiteral("startDetached( [run, runProbe, installedCheck, deadline]() {"));
     const int installed = src.indexOf(
         QStringLiteral("const int installed = installedCheck ? installedCheck() : llrpGpuPlaybackReconBackendInstalled();"));
     // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1): the bound is the steady poll, never a wall-clock wait_until
