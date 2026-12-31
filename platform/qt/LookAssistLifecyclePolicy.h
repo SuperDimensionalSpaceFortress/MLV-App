@@ -957,7 +957,7 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
  *  user's own choice. White space or capital letters in a digest are no other picture. One that is missing, could not be read or is
  *  damaged decides nothing. */
 template<class Receipt>
-inline bool curveOfAnotherDarkFrame( Receipt &r, const QString &savedName, const QString &savedDigest )
+inline bool curveOfAnotherDarkFrame( Receipt &r, int /*savedMode*/, const QString &savedName, const QString &savedDigest )
 {
     // The 64 hexadecimal digits, or nothing. fromHex() alone skips a strange character and pads an odd number of digits.
     const auto wholeDigest = []( const QString &text ) {

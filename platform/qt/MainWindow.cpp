@@ -26029,13 +26029,14 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // (reset values, or an export job's settings); nothing is saved from them until setSliders runs.
     if( m_slidersDetachedFromReceipt ) return;
     // The capture below names the external dark frame that is loaded now. The saved Dynamic keys belong to the one named before it.
+    const int savedDarkMode = receipt->darkFrameEnabled();
     const QString savedDarkName = receipt->darkFrameFileName();
     const QString savedDarkDigest = receipt->darkFrameDigest();
     captureReceiptControls( receipt );
     // No invalidateGpuPreviewProcessingConfigCache() here: that cache describes m_pProcessingObject, which a curve never writes to. Its
     // per-frame values go into clones, and nothing looks those up once the curve is gone.
     if( receipt == m_activeDynamicLookReceipt
-     && look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkName, savedDarkDigest ) )
+     && look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkMode, savedDarkName, savedDarkDigest ) )
     {
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;

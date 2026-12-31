@@ -1958,10 +1958,11 @@ TEST(LookAssistSamplerProcess, ASaveAfterARefusedOpenLeavesNoCurveOfTheOldDarkFr
     ASSERT_FALSE(ReceiptApplier::matchesDarkFrame(receipt, again.clip));   // the refusal
 
     // The save, as in MainWindow::setReceipt().
+    const int savedMode = receipt.darkFrameEnabled();
     const QString savedName = receipt.darkFrameFileName();
     const QString savedDigest = receipt.darkFrameDigest();
     receipt.setDarkFrameDigest(digestB);
-    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedName, savedDigest);
+    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedMode, savedName, savedDigest);
     const QString keys = export_receipt::serializedDynamicKeyframesForSetReceipt(
         receipt.lookAssistEnabled(), receipt.lookAssistDynamic(), active, active ? receipt.lookAssistKeyframes() : QString());
 

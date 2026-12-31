@@ -1406,12 +1406,13 @@ ReceiptSettings refusedReceipt()
 // The keys that setReceipt() leaves in the active receipt when these controls are on screen, in its order.
 QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int mode = 1, const QString &name = kDarkFrame)
 {
+    const int savedMode = receipt.darkFrameEnabled();
     const QString savedName = receipt.darkFrameFileName();
     const QString savedDigest = receipt.darkFrameDigest();
     receipt.setDarkFrameDigest(loadedDigest);
     receipt.setDarkFrameFileName(name);
     receipt.setDarkFrameEnabled(mode);
-    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedName, savedDigest);
+    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedMode, savedName, savedDigest);
     return export_receipt::serializedDynamicKeyframesForSetReceipt(
         true, true, active, active ? receipt.lookAssistKeyframes() : QString());
 }
@@ -1495,6 +1496,18 @@ TEST(LookAssistDynamic, SavedKeysStayWhenADigestIsDamaged)
     }
 }
 
+// The digest is left over in a receipt that did not use the external dark frame. The clip still opens with it on screen when the saved mode
+// is none of the known ones, because the file name selects that button. The app never writes such a receipt.
+TEST(LookAssistDynamic, SavedKeysStayWhenTheReceiptDidNotUseItsExternalDarkFrame)
+{
+    for (int mode : {-1, 0, 2, 3})
+    {
+        ReceiptSettings receipt = refusedReceipt();
+        receipt.setDarkFrameEnabled(mode);
+        ASSERT_EQ(kDynamicKeys.toStdString(), keysAfterSave(receipt, kDigestB).toStdString());
+    }
+}
+
 // Every place of a digest, changed in every way that matters. What each change means is known from how it was made.
 TEST(LookAssistDynamic, OnlyAWholeDigestOfAnotherPictureDropsTheSavedKeys)
 {
@@ -1538,14 +1551,15 @@ TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOn
     ASSERT_TRUE(from > 0 && end > from);
     const QString body = window.mid(from, end - from);
     const int detached = body.indexOf(QStringLiteral("if( m_slidersDetachedFromReceipt ) return;"));
+    const int mode = body.indexOf(QStringLiteral("const int savedDarkMode = receipt->darkFrameEnabled();"));
     const int name = body.indexOf(QStringLiteral("const QString savedDarkName = receipt->darkFrameFileName();"));
     const int digest = body.indexOf(QStringLiteral("const QString savedDarkDigest = receipt->darkFrameDigest();"));
     const int capture = body.indexOf(QStringLiteral("captureReceiptControls( receipt );"));
-    ASSERT_TRUE(detached > 0 && name > detached && digest > detached);
-    ASSERT_TRUE(capture > name && capture > digest);
+    ASSERT_TRUE(detached > 0 && mode > detached && name > detached && digest > detached);
+    ASSERT_TRUE(capture > mode && capture > name && capture > digest);
     const int drop = body.indexOf(QStringLiteral(
         "if( receipt == m_activeDynamicLookReceipt "
-        "&& look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkName, savedDarkDigest ) ) "
+        "&& look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkMode, savedDarkName, savedDarkDigest ) ) "
         "{ m_activeDynamicLookCurve.keyframes.clear(); m_activeDynamicLookReceipt = nullptr;"));
     const int match = body.indexOf(QStringLiteral("const bool activeCurveMatchesReceipt ="));
     const int keys = body.indexOf(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt("));
