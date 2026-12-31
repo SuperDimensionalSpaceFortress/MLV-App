@@ -15,6 +15,7 @@
 #include "../../src/mlv/llrawproc/llrawproc_object.h"
 
 #include <algorithm>
+#include <clocale>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -199,8 +200,9 @@ inline Readings read(const ResolverInput & input, Scratch & scratch)
 }
 
 // The readings of a frame that was drawn. taken = false: there is nothing to read, and the readings stay empty.
-// agrees: on this input the probe and the resolver answer as they did while the frame was drawn, down to the rows that were taken
-// as bright: a stored pattern of 5 (detect on every frame) does not tell them.
+// agrees: on this input the resolver gives the answers it gave while the frame was drawn: the probe's, the stored pattern, where it
+// came from, and the rows taken as bright (a stored pattern of 5, detect on every frame, does not tell them). The same answers do
+// not prove the same samples.
 struct FrameReading
 {
     Readings readings;
@@ -208,8 +210,13 @@ struct FrameReading
     bool agrees = false;
 };
 
-// decodeStatus: what getMlvRawFrameUint16 returned; it leaves the buffer alone when it fails, so the buffer then holds another
-// frame. drawn: the timing of the render of this frame, reset before it: without a resolver in it, no pattern was asked for.
+// decodeStatus: what getMlvRawFrameUint16 returned; when it fails the buffer does not hold this frame, or not all of it.
+// drawn: the timing of the render of this frame, reset before it: without a resolver in it, no pattern was asked for.
+//
+// This runs the product's raw corrections and its resolver a second time, on a copy of the samples but on the same open clip. It
+// may move four things: the version counter of the bad-pixel map, the run counters, the shared timing (of the last run on this
+// thread, and of the corrections in the clip) and the mix-curve cache of the process. It must not change the picture or a column
+// of a later frame: the row ReaderPassBetweenTwoFramesChangesNothingInTheSecond draws with and without it.
 inline FrameReading readFrame(mlvObject_t * video, int decodeStatus, const uint16_t * decoded,
                               const dualiso_full20bit_timing_t & drawn, Scratch & scratch)
 {
@@ -227,6 +234,10 @@ inline FrameReading readFrame(mlvObject_t * video, int decodeStatus, const uint1
                 && again.pattern_result == drawn.pattern_result;
     return frame;
 }
+
+// printf writes the decimal sign of the C locale, and on Unix a Qt application object takes that locale from the environment. A
+// comma would split a CSV value in two. To be called once, after that object is made.
+inline void useDecimalPoint() { std::setlocale(LC_NUMERIC, "C"); }
 
 inline std::string csvHeader() { return "iq0,iq1,iq2,iq3,spread0,spread1,spread2,spread3,detector"; }
 

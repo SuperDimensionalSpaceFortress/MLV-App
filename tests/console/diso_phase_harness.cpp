@@ -42,9 +42,14 @@ static const char * const kColumnHelp =
     "  detector          the pattern the full detector names, -1 = none, -2 = the product did not ask it\n"
     "The last nine columns read the frame as the resolver gets it: after the raw corrections and, on a lossless clip with\n"
     "a restricted range, after the range scaling; a GBRG frame has lost its first row, as in the\n"
-    "resolver. nan, -1 and -2 in all nine: nothing to read, because the frame was not decoded (its g and truth columns are\n"
-    "then left from another frame) or was drawn without the resolver. stderr counts these frames, and the frames on which\n"
-    "the probe answers differently here than in the render.\n";
+    "resolver. nan, -1 and -2 in all nine: nothing to read, because the frame was not decoded or was drawn without the\n"
+    "resolver. The g and truth columns of a frame that was not decoded hold the samples of an earlier frame, or zeros when\n"
+    "it is the first one; a lossless frame that broke off on the way has left its own first part there too.\n"
+    "stderr counts the frames with nothing to read, and the frames on which the resolver answers differently here than in\n"
+    "the render. A frame that agrees gave the same answers, which does not prove the same samples.\n"
+    "Reading a frame runs the raw corrections and the resolver a second time on the open clip. That moves the version\n"
+    "counter of the bad-pixel map, the run counters, the shared timing and the mix-curve cache of the process, and must\n"
+    "not change the picture or a column of a later frame.\n";
 
 // Truth: green-site means per y%4 over the whole frame, black subtracted. Returns the
 // iso_patterns index of the two brightest groups (or -1 when they are not adjacent).
@@ -176,6 +181,7 @@ int main(int argc, char ** argv)
     }
     test_runtime::force_single_threaded_pipeline();
     QApplication app(argc, argv);
+    dual_iso_row_readers::useDecimalPoint();
 
     const uint64_t start = strtoull(argv[3], nullptr, 10);
     const uint64_t count = strtoull(argv[4], nullptr, 10);
@@ -258,7 +264,7 @@ int main(int argc, char ** argv)
                 dual_iso_row_readers::csvValues(reader.readings).c_str());
         fflush(out);
     }
-    fprintf(stderr, "reader input: the probe answers differently on %u of %u frames, %u frames not read%s\n", reading_differs,
+    fprintf(stderr, "reader input: the resolver answers differently on %u of %u frames, %u frames not read%s\n", reading_differs,
             frames_read, frames_not_read, reading_differs ? "; do not use the last nine columns" : "");
     if (out != stdout) fclose(out);
     freeMlvObject(video);
