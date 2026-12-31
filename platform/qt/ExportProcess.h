@@ -22,6 +22,13 @@ inline std::function<void( int &timeoutMs )> &pipelineWaitHookForTests()
     static std::function<void( int & )> hook;
     return hook;
 }
+
+// The same for StreamingPipeline::captureDiagnostics: called once the output is appended and before the tail is cut to its size.
+inline std::function<void()> &pipelineCaptureHookForTests()
+{
+    static std::function<void()> hook;
+    return hook;
+}
 #endif
 
 struct Invocation
@@ -292,6 +299,9 @@ private:
             m_diagnosticTail.append( process->readAllStandardError() );
             m_diagnosticTail.append( process->readAllStandardOutput() );
         }
+#ifdef MLV_EXPORT_PROCESS_WAIT_SEAM
+        if( pipelineCaptureHookForTests() ) pipelineCaptureHookForTests()();
+#endif
         static const int kMaxDiagnosticBytes = 8192;
         if( m_diagnosticTail.size() > kMaxDiagnosticBytes )
             m_diagnosticTail = m_diagnosticTail.right( kMaxDiagnosticBytes );

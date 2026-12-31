@@ -82,9 +82,14 @@ static void ignore_polite_end()
 #endif
 }
 
+/* It first leaves 9000 bytes on its error output, more than the 8192 that the pipeline keeps of it. */
 static int run_pipeline_stubborn_helper(const QString & id_file)
 {
     ignore_polite_end();
+    const std::string noise(9000, 'x');
+    if (std::fwrite(noise.data(), 1, noise.size(), stderr) != noise.size() || std::fflush(stderr) != 0) {
+        return 14;
+    }
     if (!write_file_at_once(id_file, QByteArray::number(QCoreApplication::applicationPid()))) {
         return 11;
     }
@@ -92,7 +97,8 @@ static int run_pipeline_stubborn_helper(const QString & id_file)
     return 0;
 }
 
-/* Its process id goes to FILE.pid, because FILE itself is the marker that says it read its input to the end. */
+/* Its process id goes to FILE.pid, because FILE itself is the marker that says it read its input to the end. The 600 ms before it
+ * stand for an encoder that finishes its file: a stage that gets less than that of its own after the end of its input leaves none. */
 static int run_pipeline_eof_marker_helper(const QString & marker_file)
 {
     ignore_polite_end();
@@ -106,6 +112,7 @@ static int run_pipeline_eof_marker_helper(const QString & marker_file)
     char buffer[4096];
     while (std::fread(buffer, 1, sizeof(buffer), stdin) > 0) {
     }
+    QThread::msleep(600);
     return write_file_at_once(marker_file, QByteArrayLiteral("EOF")) ? 0 : 13;
 }
 

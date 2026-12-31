@@ -5,11 +5,13 @@
 #include <QFile>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QThread>
 
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -52,7 +54,7 @@ public:
             }
             CloseHandle( helper.handle );
 #else
-            // Not ended means waitpid() still knows it as a child of this process, so the id is not one of another process.
+            // Not ended means waitid() still knows it as a child of this process, so the id is not one of another process.
             if( !ended( helper, 0 ) )
             {
                 ::kill( helper.id, SIGKILL );
@@ -74,11 +76,8 @@ public:
     {
         QElapsedTimer timer;
         timer.start();
-        while( !QFile::exists( idFile ) )
-        {
-            if( timer.elapsed() >= 10000 ) return false;
-            QThread::msleep( 20 );
-        }
+        while( timer.elapsed() < 10000 && !QFile::exists( idFile ) ) QThread::msleep( 20 );
+        if( timer.elapsed() >= 10000 ) return false;
         QFile file( idFile );
         if( !file.open( QIODevice::ReadOnly ) ) return false;
         Helper helper;
@@ -97,7 +96,11 @@ public:
     bool ended( size_t index, int timeoutMs = 5000 ) { return ended( m_helpers.at( index ), timeoutMs ); }
 
     template <typename Hook> void setHook( Hook hook ) { export_process::pipelineWaitHookForTests() = hook; }
-    void clearHook() { export_process::pipelineWaitHookForTests() = nullptr; }
+    void clearHook()
+    {
+        export_process::pipelineWaitHookForTests() = nullptr;
+        export_process::pipelineCaptureHookForTests() = nullptr;
+    }
 
     int waits = 0; // here and not in the row, because the hook can still run while the pipeline goes
 
@@ -121,8 +124,11 @@ private:
         timer.start();
         while( !helper.gone )
         {
-            const pid_t answer = ::waitpid( helper.id, nullptr, WNOHANG );
-            helper.gone = answer == helper.id || ( answer < 0 && errno == ECHILD );
+            // WNOWAIT leaves the child to Qt, which may still signal its id: once reaped, that id can be another process.
+            siginfo_t info;
+            info.si_pid = 0;
+            const int answer = ::waitid( P_PID, static_cast<id_t>( helper.id ), &info, WEXITED | WNOHANG | WNOWAIT );
+            helper.gone = answer == 0 ? info.si_pid == helper.id : errno == ECHILD;
             if( helper.gone || timer.elapsed() >= timeoutMs ) break;
             QThread::msleep( 20 );
         }
@@ -140,6 +146,37 @@ bool exceptionLeavesCancel( export_process::StreamingPipeline &pipeline )
     catch( ... ) { return true; }
     return false;
 }
+
+// Finds the QProcess that Qt gives a notice to (its senders are children of it) and says whether that QProcess acted on one:
+// it took output into its buffer or saw the end of its child.
+class NoticeWatch : public QObject
+{
+public:
+    NoticeWatch() { QCoreApplication::instance()->installEventFilter( this ); }
+
+    bool eventFilter( QObject *receiver, QEvent * ) override
+    {
+        if( auto *process = qobject_cast<QProcess *>( receiver->parent() ) ) m_process = process;
+        return false;
+    }
+
+    // An event loop of at most 500 ms, as the message box of a failed GUI export runs one.
+    bool actedInAnEventLoop()
+    {
+        QElapsedTimer timer;
+        timer.start();
+        while( timer.elapsed() < 500 )
+        {
+            QCoreApplication::processEvents();
+            if( m_process && ( m_process->state() != QProcess::Running || !m_process->readAllStandardError().isEmpty() ) ) return true;
+            QThread::msleep( 10 );
+        }
+        return false;
+    }
+
+private:
+    QPointer<QProcess> m_process;
+};
 
 // Collects what Qt prints until it goes.
 class MessageCapture
@@ -435,6 +472,64 @@ TEST( ExportProcess, DestroyedPipelineLeavesNoRunningProcessToQt )
     ASSERT_TRUE( helpers.waits >= 1 );
     ASSERT_TRUE( printed.find( "Destroyed while process" ) == std::string::npos );
     ASSERT_TRUE( dead );
+}
+
+// Every wait throws and the encoder has output pending. Qt must not go on telling the QProcess about it: the next event loop would
+// read it with the same lack of memory and outside of every guard. First after cancel(), then after the pipeline is gone.
+TEST( ExportProcess, AStageThatCouldNotBeWaitedForGetsNoMoreNoticesFromQt )
+{
+    PipelineHelpers helpers;
+    const QString first = helpers.file( "first" );
+    const QString second = helpers.file( "second" );
+    MessageCapture messages;
+    const auto throwAlways = [&helpers]( int & ) { ++helpers.waits; throw std::bad_alloc(); };
+
+    auto pipeline = std::make_unique<export_process::StreamingPipeline>();
+    ASSERT_TRUE( pipeline->start( { PipelineHelpers::invocation( "--pipeline-stubborn-helper", first ) } ) );
+    ASSERT_TRUE( helpers.adopt( first ) );
+    helpers.setHook( throwAlways );
+    exceptionLeavesCancel( *pipeline );
+    const bool actedAfterCancel = NoticeWatch().actedInAnEventLoop();
+    // Without the throw the pipeline still ends that stage itself, and at once.
+    helpers.clearHook();
+    QElapsedTimer timer;
+    timer.start();
+    pipeline.reset();
+    const qint64 endMs = timer.elapsed();
+
+    pipeline = std::make_unique<export_process::StreamingPipeline>();
+    ASSERT_TRUE( pipeline->start( { PipelineHelpers::invocation( "--pipeline-stubborn-helper", second ) } ) );
+    ASSERT_TRUE( helpers.adopt( second ) );
+    helpers.setHook( throwAlways );
+    exceptionLeavesCancel( *pipeline );
+    pipeline.reset();
+    const bool actedAfterRelease = NoticeWatch().actedInAnEventLoop();
+    helpers.clearHook();
+
+    const bool dead = helpers.ended( 0 ) && helpers.ended( 1 );
+    std::cout << "[INFO] acted_after_cancel=" << actedAfterCancel << " end_ms=" << endMs << " acted_after_release=" << actedAfterRelease
+              << " dead=" << dead << " qt=[" << messages.text().toStdString() << "]\n";
+    ASSERT_FALSE( actedAfterCancel );
+    ASSERT_FALSE( actedAfterRelease );
+    ASSERT_TRUE( endMs < 5000 );
+    ASSERT_TRUE( dead );
+}
+
+// The hook throws where the cut of the tail once needed memory of its own.
+TEST( ExportProcess, DiagnosticsStayCappedWhenTheirCaptureThrows )
+{
+    PipelineHelpers helpers;
+    const QString id = helpers.file( "encoder" );
+    export_process::StreamingPipeline pipeline;
+    ASSERT_TRUE( pipeline.start( { PipelineHelpers::invocation( "--pipeline-stubborn-helper", id ) } ) );
+    ASSERT_TRUE( helpers.adopt( id ) );
+    export_process::pipelineCaptureHookForTests() = []() { throw std::bad_alloc(); };
+
+    const bool escaped = exceptionLeavesCancel( pipeline );
+    const QString kept = pipeline.diagnostics();
+    std::cout << "[INFO] escaped=" << escaped << " kept=" << kept.size() << "\n";
+    ASSERT_FALSE( escaped );
+    ASSERT_EQ( 8192, static_cast<int>( kept.size() ) );
 }
 
 // The ordinary way: the first stage is killed when its 2 s are over, and the last stage then reads the end of its input and
