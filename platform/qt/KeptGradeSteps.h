@@ -55,16 +55,8 @@ inline bool gradeOnFrame( lookassist::LookAssistAppliedMarker &applied, Active a
     return true;
 }
 
-// The first icon of a clip whose session is opened. The ordinary icon has no saved curve, so a kept grade is owed its icon until the
-// clip is shown and idle.
-template<class MayBeDrawn, class Draw>
-inline void firstIcon( bool takeThumbnail, bool kept, MayBeDrawn mayBeDrawn, Draw draw )
-{
-    if( takeThumbnail && ( !kept || mayBeDrawn() ) ) draw( kept );
-}
-
 // What came of one attempt to draw an icon.
-enum class IconDraw { Installed, Failed, Deferred };
+enum class IconDraw { Installed, Failed };
 
 // The end of a draw. For a kept grade only a picture of that grade is shown and counted: when nothing was drawn the buffer holds another
 // picture, and a frame that is known to be unreadable comes back black and as a success. install puts the picture in the list and says
@@ -80,52 +72,48 @@ inline IconDraw iconDrawn( bool kept, int drawn, bool unreadable, Install instal
     return IconDraw::Installed;
 }
 
-// The icon that is owed to one visit of a clip with its receipt, and how many draws of it have failed.
+// The icon that is owed to one visit of a clip with its receipt, whatever its modes are.
 struct OwedIcon
 {
-    static constexpr int mostDraws = 5;   // the first draw and four more
     look_assist_lifecycle::LookTarget visit;
-    int failed = 0;
 };
 
-// No grade lands for a kept receipt, so nothing else draws its icon with the edit. shown: the visit whose kept grade is on screen, or none.
-// Only an installed icon pays the debt. While the clip is busy, and after a draw that failed (no memory, for one), askAgain has this step
-// run once more later, so the icon comes without another action of the user. It is given up after mostDraws draws that failed, and at
-// once for a frame that is known to be unreadable. A debt of another visit is dropped.
+// No grade lands for a kept receipt, so nothing else draws its icon with the edit. An installed icon pays the debt, and a frame that is
+// known to be unreadable ends it. While the clip is busy, askAgain has this step run once more later. Nothing repeats a draw that failed:
+// the icon stays owed until the next action on the clip asks for it.
 template<class MayBeDrawn, class Draw, class Unreadable, class AskAgain>
 inline void owedIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, MayBeDrawn mayBeDrawn, Draw draw,
                       Unreadable unreadable, AskAgain askAgain )
 {
-    // Stub: a click on Dynamic ends the debt, as it does in the window, which asks keptGradeIsActive().
-    if( !owed.visit.sameVisit( shown ) || owed.visit.dynamic != shown.dynamic ) return;
-    const IconDraw result = mayBeDrawn() ? draw() : IconDraw::Deferred;
-    if( result == IconDraw::Failed ) ++owed.failed;
-    if( result == IconDraw::Installed
-     || ( result == IconDraw::Failed && ( owed.failed >= OwedIcon::mostDraws || unreadable() ) ) )
-        owed = OwedIcon();
-    else askAgain();
+    if( !owed.visit.sameVisit( shown ) ) return;
+    if( !mayBeDrawn() ) askAgain();
+    else if( unreadable() || draw() == IconDraw::Installed || unreadable() ) owed = OwedIcon();
 }
 
-// The draw of the icon of the clip on screen, for the debt or for a grade that landed. draw gets whether the rule of a kept grade applies.
-// Stub: the receipt alone decides that, and a landing leaves the debt as it is.
+// The draw of the icon of the clip on screen, for the debt or for a grade that landed. draw gets whether the rule of a kept grade applies:
+// for a debt it always does, also after a mode went off that kept the edit.
 template<class Draw>
-inline IconDraw activeIcon( OwedIcon &, const look_assist_lifecycle::LookTarget &, bool keepsEdit, Draw draw )
+inline IconDraw activeIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, bool keepsEdit, Draw draw )
 {
-    return draw( keepsEdit );
+    const bool pays = owed.visit.sameVisit( shown );
+    const IconDraw result = draw( pays || keepsEdit );
+    if( pays && result == IconDraw::Installed ) owed = OwedIcon();
+    return result;
 }
 
-// Whether a new grade was asked for and is still to come. analysed: its analysis has ended. Stub: nobody asks.
-inline bool gradeIsComing( ReceiptSettings &, bool )
+// Whether a new grade was asked for and is still to come: its landing draws the icon. analysed: its analysis has ended.
+inline bool gradeIsComing( ReceiptSettings &receipt, bool analysed )
 {
-    return false;
+    return receipt.lookAssistEnabled() && !receipt.lookAssistGradeLanded() && !look_assist_lifecycle::keepsEditedGrade( receipt ) && !analysed;
 }
 
 // Whether an icon may be drawn now. It is worth no wait, and it reads a frame, which can take longer than the time that is left to start
-// the next clip. So it comes after that start is decided, whatever the decision is. idle is asked last.
+// a playback. So it comes after an automatic start (startOpen) and that of the next clip are decided, whatever the decision is. idle is
+// asked last.
 template<class Idle>
-inline bool iconMayBeDrawn( const look_assist_lifecycle::NextClipAdmission &next, bool timeLeft, int workers, Idle idle )
+inline bool iconMayBeDrawn( const look_assist_lifecycle::NextClipAdmission &next, bool startOpen, int workers, Idle idle )
 {
-    return !next.pending() && timeLeft && workers <= 0 && idle();
+    return !next.pending() && !startOpen && workers <= 0 && idle();
 }
 
 // Whether neither the preparation of a frame nor the renderer works on the clip. It waits for nothing. The preparation is asked first,

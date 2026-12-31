@@ -2786,7 +2786,7 @@ private:
     void scheduleClipReopenRetry( int row, unsigned long long generation, int deferrals );
     void resetExportOpenAbortRetries( void );
     bool addClipToExportQueue( int row, QString fileName );
-    kept_grade::IconDraw previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );
+    kept_grade::IconDraw previewPicture( int row, int frameIndex = 0, bool keepRawFix = false, bool keptRule = false );
     int activeIconFrame( void ) const;
     kept_grade::IconDraw refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
     bool keptIconMayBeDrawn( void );

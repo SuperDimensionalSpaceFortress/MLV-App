@@ -4858,16 +4858,6 @@
     },
     {
       "path": "tests/console/test_look_assist_scene.cpp",
-      "anchor": "const bool timeLeft = ! admission . pending ( ) || admission . remainingMs ( ) > 0 ;",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "LOOK-ASSIST-REOPEN-KEEPS-MANUAL-EDIT-1 r15 unit test: stands in for automatedLookBudgetAvailable() of the window, which allows work while the Auto Play Next ticket has time left. The clock of the ticket is a variable that the test moves; no stage runs.",
-      "lines": [
-        15227
-      ]
-    },
-    {
-      "path": "tests/console/test_look_assist_scene.cpp",
       "anchor": "ASSERT_EQ ( ready && leftMs > 0 ? 1 : 0 , plays ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",

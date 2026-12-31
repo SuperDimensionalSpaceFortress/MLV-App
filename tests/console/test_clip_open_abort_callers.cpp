@@ -277,8 +277,8 @@ TEST(ClipOpenAbortCallersWiring, OpenSessionGatesSlidersThumbnailAndActiveRowOnT
     const int plan = body.indexOf(QStringLiteral("sessionClipOpenPlan( openResult, lastOpenedRow );"));
     ASSERT_TRUE(plan >= 0);
     ASSERT_TRUE(body.indexOf(QStringLiteral("if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );")) > plan);
-    const int icon = body.indexOf(QStringLiteral("kept_grade::firstIcon( plan.takeThumbnail, "));   // draws nothing when that is false
-    ASSERT_TRUE(icon > plan && body.indexOf(QStringLiteral("{ previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade ); }")) > icon);
+    const int icon = body.indexOf(QStringLiteral("if( plan.takeThumbnail && look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) )"));
+    ASSERT_TRUE(icon > plan && body.indexOf(QStringLiteral("else if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );")) > icon);
     ASSERT_TRUE(body.indexOf(QStringLiteral("else if( plan.restoreLastOpened ) m_pModel->setActiveRow( lastOpenedRow );")) > plan);
     ASSERT_EQ(body.count(QStringLiteral("setSliders( SESSION_LAST_CLIP, false );")), 1);
     ASSERT_EQ(body.count(QStringLiteral("previewPicture(")), 1);
@@ -544,7 +544,10 @@ TEST(ClipOpenAbortR4Wiring, PasteAndResetWhileDetachedNeverTouchTheLoadedClip)
     const QString importBody = bodyBetween(source, QStringLiteral("bool MainWindow::importNewMlv(QString fileName)"),
                                            QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"));
     ASSERT_TRUE(importBody.contains(QStringLiteral(
-        "if( !keptPrevious ) m_slidersDetachedFromReceipt = true;")));
+        "if( plan.detachSliders ) m_slidersDetachedFromReceipt = true;")));
+    for (const int refused : {kClipOpenAbortedPrepBusy, kClipOpenAbortedPrepBusyAfterFree})
+        for (const bool loaded : {false, true})
+            ASSERT_EQ(refusedImportPlan(refused, loaded).detachSliders, !(clipOpenFailureKeptRetainedClip(refused) && loaded));
 }
 
 // A3: the retry budget is per job: abort, completion and a new batch all reset it, and a retry timer from an
@@ -1002,7 +1005,7 @@ TEST(ClipOpenAbortR5Wiring, EveryImportCallerShowsTheLastRowOnlyFromTheBatchOutc
     const int removed = importBody.indexOf(QStringLiteral("m_pModel->removeRow( importedRow, QModelIndex() );"));
     ASSERT_TRUE(lookup >= 0 && removed > lookup);
     ASSERT_TRUE(importBody.contains(QStringLiteral(
-        "const bool keptPrevious = clipOpenFailureKeptRetainedClip( ret ) && loadedClipIsRow( previousRow );")));
+        "const RefusedImportPlan plan = refusedImportPlan( ret, loadedClipIsRow( previousRow ) );")));
     ASSERT_TRUE(importBody.contains(QStringLiteral("    }\n    return true;\n}")));
 
     const QString show = QStringLiteral("if( SESSION_CLIP_COUNT && imports.showLastRow() ) showFileInEditor( SESSION_CLIP_COUNT - 1 );");
@@ -1139,7 +1142,7 @@ TEST(ClipOpenAbortR7Wiring, RefusedImportFindsItsRowAndThePreviousClipByPathAndR
     const int removed = importBody.indexOf(QStringLiteral("if( importedRow >= 0 ) m_pModel->removeRow( importedRow, QModelIndex() );"));
     const int found = importBody.indexOf(QStringLiteral("if( GET_CLIP( i ) == previousClip ) { previousRow = i; break; }"));
     const int kept = importBody.indexOf(QStringLiteral(
-        "const bool keptPrevious = clipOpenFailureKeptRetainedClip( ret ) && loadedClipIsRow( previousRow );"));
+        "const RefusedImportPlan plan = refusedImportPlan( ret, loadedClipIsRow( previousRow ) );"));
     const int retry = importBody.indexOf(QStringLiteral(
         "if( m_slidersDetachedFromReceipt && SESSION_CLIP_COUNT > 0 ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );"));
     ASSERT_TRUE(removed >= 0);

@@ -135,13 +135,14 @@ inline int refusedImportActiveRow( int previousActive, int activeBeforeRemoval, 
 struct RefusedImportPlan
 {
     bool detachSliders = false;   // the clip was freed, or another one opened meanwhile: the sliders do not describe it
-    bool oweKeptIcon = false;     // Stub: nobody asks for its icon
+    bool oweKeptIcon = false;     // it is on screen without an open: the icon that its kept grade is still owed is asked for here
 };
 
 inline RefusedImportPlan refusedImportPlan( int openResult, bool previousLoaded )
 {
     RefusedImportPlan plan;
-    plan.detachSliders = !( clipOpenFailureKeptRetainedClip( openResult ) && previousLoaded );
+    plan.oweKeptIcon = clipOpenFailureKeptRetainedClip( openResult ) && previousLoaded;
+    plan.detachSliders = !plan.oweKeptIcon;
     return plan;
 }
 

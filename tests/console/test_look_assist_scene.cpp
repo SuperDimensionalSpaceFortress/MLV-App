@@ -14996,10 +14996,6 @@ TEST(LookAssistScene, ABusySessionOpenLeavesTheIconOfAKeptGradeOwed)
             } );
         };
         std::string icon = "none";
-        const auto first = [&]( bool keptGrade ) {
-            icon = "none";
-            kept_grade::firstIcon( true, keptGrade, mayBeDrawn, [&]( bool withGrade ) { icon = withGrade ? "graded" : "ordinary"; } );
-        };
         std::function<void()> later;                    // what the window's timer runs
         std::function<void()> drawOwed;
         const look_assist_lifecycle::LookTarget visit{ 1, &clip, true, true };
@@ -15008,7 +15004,11 @@ TEST(LookAssistScene, ABusySessionOpenLeavesTheIconOfAKeptGradeOwed)
             kept_grade::owedIcon( owed, visit, mayBeDrawn, [&]() { icon = "graded"; return kept_grade::IconDraw::Installed; },
                                   []() { return false; }, [&]() { later = drawOwed; } );
         };
-        const auto showClip = [&]() { owed = kept_grade::OwedIcon(); owed.visit = visit; drawOwed(); };
+        const auto showClip = [&]() { owed.visit = visit; drawOwed(); };
+        const auto first = [&]( bool keptGrade ) {      // openSession; its text is pinned in TheWindowAsksWhetherAGradeWasEdited
+            icon = keptGrade ? "none" : "ordinary";
+            if( keptGrade ) showClip();
+        };
         const auto timer = [&]() {
             const std::function<void()> asked = later;
             later = nullptr;
@@ -15091,7 +15091,6 @@ struct OwedIconWindow
     void show( const Visit &visit )
     {
         shown = visit;
-        owed = kept_grade::OwedIcon();
         owed.visit = visit;
         step();
     }
@@ -15114,7 +15113,8 @@ struct OwedIconWindow
 
 } // namespace
 
-// The clip is idle, but the draw fails (no memory, for one). Nobody shows the clip again: the timer alone brings the icon.
+// The clip is idle, but the draw fails (no memory, for one). No timer repeats it: the icon stays owed, and the next action on the clip
+// brings it.
 TEST(LookAssistScene, AFailedDrawOfAnOwedIconIsTriedAgain)
 {
     const int receipt = 0;
@@ -15123,7 +15123,9 @@ TEST(LookAssistScene, AFailedDrawOfAnOwedIconIsTriedAgain)
     window.show( { 1, &receipt, true, true } );
     ASSERT_EQ( std::string("none"), window.icon );
     ASSERT_EQ( 0, window.counted );
-    window.timer();
+    ASSERT_EQ( 0, window.runTimer() );
+    ASSERT_EQ( 1, window.drawsOf( 1 ) );
+    window.step();
     ASSERT_EQ( std::string("graded"), window.icon );
     ASSERT_EQ( 1, window.counted );
     ASSERT_EQ( 2, window.drawsOf( 1 ) );
@@ -15131,26 +15133,30 @@ TEST(LookAssistScene, AFailedDrawOfAnOwedIconIsTriedAgain)
     ASSERT_EQ( 1, window.counted );
 }
 
-// The pixels are drawn, but no picture for the list can be made of them (no memory again). That is a failed draw too, with the same bound.
+// The pixels are drawn, but no picture for the list can be made of them (no memory again). That is a failed draw too: one for each action,
+// until one of them brings the icon.
 TEST(LookAssistScene, AnOwedIconThatBecameNoPictureIsTriedAgain)
 {
     const int receipt = 0;
-    const int most = kept_grade::OwedIcon::mostDraws;
-    for( int lost = 0; lost <= most + 1; ++lost )
+    for( int lost = 0; lost <= 6; ++lost )
     {
         OwedIconWindow window;
         window.withoutPicture = lost;
-        window.show( { 1, &receipt, true, true } );
-        window.runTimer();
-        ASSERT_EQ( std::string( lost < most ? "graded" : "none" ), window.icon );
-        ASSERT_EQ( lost < most ? 1 : 0, window.counted );
-        const int tries = std::min( lost + 1, most );
-        ASSERT_EQ( tries, window.drawsOf( 1 ) );
+        for( int action = 0; action <= lost + 1; ++action )
+        {
+            if( action == 0 ) window.show( { 1, &receipt, true, true } );
+            else window.step();
+            ASSERT_EQ( 0, window.runTimer() );
+            ASSERT_EQ( std::string( action >= lost ? "graded" : "none" ), window.icon );
+            ASSERT_EQ( action >= lost ? 1 : 0, window.counted );
+            const int tries = std::min( action, lost ) + 1;
+            ASSERT_EQ( tries, window.drawsOf( 1 ) );
+        }
     }
 }
 
 // The draw at the session open failed, and the next clip of the session cannot be opened, so the kept clip is on screen again without
-// an open. Its icon arrives in every case in which it is still loaded: it is opened again, or its icon is owed from then on.
+// an open. Its icon arrives in every case in which it is still loaded: it is opened again, or the icon that is still owed is asked for.
 TEST(LookAssistScene, AFailedFirstIconArrivesThoughTheNextClipCannotBeOpened)
 {
     const int receipt = 0;
@@ -15161,30 +15167,29 @@ TEST(LookAssistScene, AFailedFirstIconArrivesThoughTheNextClipCannotBeOpened)
                     for( const bool stillLoaded : { true, false } )
                     {
                         OwedIconWindow window;
-                        kept_grade::firstIcon( true, true, []() { return true; }, [&]( bool kept ) {
-                            kept_grade::iconDrawn( kept, 0, false, [&]() { window.icon = "graded"; return true; }, [&]() { ++window.counted; } );
-                        } );
+                        window.failing = 1;
+                        window.show( { 1, &receipt, true, true } );   // the session open
                         ASSERT_EQ( std::string("none"), window.icon );
 
                         const ShowFileOpenFailurePlan plan = showFileOpenFailurePlan( openResult, 1, 0, selected, 2, neverLoaded, stillLoaded, detached );
                         const bool onScreen = stillLoaded && openResult != kClipOpenAbortedPrepBusyAfterFree;
                         ASSERT_EQ( onScreen && !plan.reopenOld, plan.oweKeptIcon );   // never both, and not for another clip that is loaded
                         if( !plan.reopenOld && !plan.oweKeptIcon ) continue;
-                        window.show( { 1, &receipt, true, true } );
+                        if( plan.reopenOld ) window.show( { 2, &receipt, true, true } );
+                        if( plan.oweKeptIcon ) window.step();
                         window.runTimer();
                         ASSERT_EQ( std::string("graded"), window.icon );
                         ASSERT_EQ( 1, window.counted );
                     }
 }
 
-// The tries end. Every number of failures on both sides of the bound, with the clip busy for 0 to 3 turns before each draw: a busy turn
-// is no try. A frame that is known to be unreadable stays so, and is tried once.
+// Each action tries once. Every number of failures, with the clip busy for 0 to 3 turns before each draw: the timer waits out the busy
+// turns and never repeats a draw. A frame that is known to be unreadable stays so: it is tried once at most, and not at all if that was
+// known before.
 TEST(LookAssistScene, AnOwedIconThatCannotBeDrawnIsGivenUp)
 {
     const int receipt = 0;
-    const int most = kept_grade::OwedIcon::mostDraws;
-    ASSERT_EQ( 5, most );
-    for( int failing = 0; failing <= 3 * most; ++failing )
+    for( int failing = 0; failing <= 15; ++failing )
         for( int busyTurns = 0; busyTurns <= 3; ++busyTurns )
         {
             OwedIconWindow window;
@@ -15192,26 +15197,35 @@ TEST(LookAssistScene, AnOwedIconThatCannotBeDrawnIsGivenUp)
             window.failing = failing;
             window.mayBeDrawn = [&]() { return busy-- <= 0; };
             window.whileDrawing = [&]() { busy = busyTurns; };
-            window.show( { 1, &receipt, true, true } );
-            const int runs = window.runTimer();
-            const int tries = std::min( failing + 1, most );
-            ASSERT_EQ( tries, window.drawsOf( 1 ) );
-            ASSERT_EQ( failing < most ? 1 : 0, window.counted );
-            ASSERT_EQ( std::string( failing < most ? "graded" : "none" ), window.icon );
-            ASSERT_EQ( tries * ( busyTurns + 1 ) - 1, runs );
+            for( int action = 0; action <= failing + 1; ++action )
+            {
+                if( action == 0 ) window.show( { 1, &receipt, true, true } );
+                else window.step();
+                const int runs = window.runTimer();
+                const int tries = std::min( action, failing ) + 1;
+                ASSERT_EQ( tries, window.drawsOf( 1 ) );
+                ASSERT_EQ( action >= failing ? 1 : 0, window.counted );
+                ASSERT_EQ( std::string( action >= failing ? "graded" : "none" ), window.icon );
+                ASSERT_EQ( action <= failing ? busyTurns : 0, runs );
+            }
         }
 
-    OwedIconWindow bad;
-    bad.unreadable = true;
-    bad.show( { 1, &receipt, true, true } );
-    ASSERT_EQ( 0, bad.runTimer() );
-    ASSERT_EQ( 1, bad.drawsOf( 1 ) );
-    ASSERT_EQ( 0, bad.counted );
-    ASSERT_EQ( std::string("none"), bad.icon );
+    for( const bool knownBefore : { false, true } )
+    {
+        OwedIconWindow bad;
+        bad.unreadable = knownBefore;
+        bad.whileDrawing = [&]() { bad.unreadable = true; };
+        bad.show( { 1, &receipt, true, true } );
+        ASSERT_EQ( 0, bad.runTimer() );
+        bad.step();
+        ASSERT_EQ( knownBefore ? 0 : 1, bad.drawsOf( 1 ) );
+        ASSERT_EQ( 0, bad.counted );
+        ASSERT_EQ( std::string("none"), bad.icon );
+    }
 }
 
-// The debt belongs to one visit of a clip with its receipt. What was owed there draws nothing on what is shown next, and that starts
-// with a count of its own.
+// The debt belongs to one visit of a clip with its receipt. What was owed there draws nothing on what is shown next, neither by the timer
+// nor by an action.
 TEST(LookAssistScene, AnOwedIconBelongsToOneVisitOfAClip)
 {
     const int receipts[2] = { 0, 0 };
@@ -15235,6 +15249,7 @@ TEST(LookAssistScene, AnOwedIconBelongsToOneVisitOfAClip)
             left( window );
             window.shown = next;                 // something else is on screen when the timer comes
             window.runTimer();
+            window.step();
             ASSERT_EQ( 0, window.drawsOf( next.generation ) );
             ASSERT_EQ( 0, window.counted );
 
@@ -15250,7 +15265,7 @@ TEST(LookAssistScene, AnOwedIconBelongsToOneVisitOfAClip)
             failing.failing = 1000;
             failing.show( next );
             failing.runTimer();
-            ASSERT_EQ( int( kept_grade::OwedIcon::mostDraws ), failing.drawsOf( next.generation ) );
+            ASSERT_EQ( 1, failing.drawsOf( next.generation ) );
         }
     // The same visit with another receipt, and a visit that keeps nothing.
     for( const Visit &next : { Visit{ 1, &receipts[1], true, true }, Visit() } )
@@ -15260,6 +15275,7 @@ TEST(LookAssistScene, AnOwedIconBelongsToOneVisitOfAClip)
         window.show( first );
         window.shown = next;
         window.runTimer();
+        window.step();
         ASSERT_EQ( 1, static_cast<int>( window.draws.size() ) );
         ASSERT_EQ( 0, window.counted );
     }
@@ -15282,10 +15298,7 @@ TEST(LookAssistScene, AnOwedIconNeverCostsAutoPlayNextItsStart)
                 bool playing = false;
                 int plays = 0, refusals = 0;
                 OwedIconWindow window;
-                window.mayBeDrawn = [&]() {
-                    const bool timeLeft = !admission.pending() || admission.remainingMs() > 0;
-                    return !playing && kept_grade::iconMayBeDrawn( admission, timeLeft, 0, []() { return true; } );
-                };
+                window.mayBeDrawn = [&]() { return !playing && kept_grade::iconMayBeDrawn( admission, false, 0, []() { return true; } ); };
                 window.whileDrawing = [&]() { now += Ms( drawMs ); };
 
                 const quint64 ticket = admission.begin();
@@ -15799,14 +15812,14 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     rule( "that a grade fell back is known in one place, the receipt",
         !src.contains( QStringLiteral("SafetyFallbackReceipts") ) && src.count( QStringLiteral("->setLookAssistFellBack( true );") ) == 3
         && !readRepoFile( QStringLiteral("platform/qt/MainWindow.h") ).contains( QStringLiteral("SafetyFallbackReceipts") ) );
-    rule( "openSession draws the first icon of a kept grade with its RAW fixes", open.contains( QStringLiteral(
-        "kept_grade::firstIcon( plan.takeThumbnail, look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ), "
-        "[this]() { return keptIconMayBeDrawn(); }, "
-        "[this]( bool keptGrade ) { previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade ); } );") )
+    rule( "openSession owes a kept grade its first icon, and draws the ordinary one for every other clip", open.contains( QStringLiteral(
+        "if( plan.takeThumbnail && look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) ) "
+        "{ m_owedKeptIcon.visit = automatedLookTarget(); drawOwedKeptIcon(); } "
+        "else if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );") )
         && open.count( QStringLiteral("previewPicture(") ) == 1 );
     const QString picture = body( "kept_grade::IconDraw MainWindow::previewPicture(", "int MainWindow::activeIconFrame() const" );
     rule( "the icon of a kept Dynamic grade has the values of its frame", inOrder( picture, {
-        "keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;",
+        "= keptRule && row >= 0 && row < SESSION_CLIP_COUNT ? GET_RECEIPT( row ) : nullptr;",
         "= kept_grade::drawIcon( m_pMlvObject, kept, keepRawFix, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );" } )
         && inOrder( steps, {
         "inline int drawIcon(", "keepRawFix ? processingCloneForAnalysis( video->processing ) : nullptr;", "if( !clone ) { if( kept ) return 0;",
@@ -15895,22 +15908,24 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         && tint.contains( QStringLiteral("{ const int dTint = position - m_lastSliderTintValue; if( dTint != 0 ) invalidateLookAssistAsyncOnManualEdit( \"tint\" ); m_lastSliderTintValue = position;") ) );
     // No grade lands for a kept receipt, so nothing else draws its icon with the edit.
     const QString icon = body( "void MainWindow::refreshKeptGradeThumbnail()", "void MainWindow::enqueueSessionThumbnailLookAssist(" );
-    rule( "a clip that is shown owes its icon to that visit, with a new count", icon.contains( QStringLiteral(
-        "void MainWindow::refreshKeptGradeThumbnail() { m_owedKeptIcon = kept_grade::OwedIcon(); "
+    rule( "a clip that is shown owes its icon to that visit", icon.contains( QStringLiteral(
+        "void MainWindow::refreshKeptGradeThumbnail() { "
         "if( keptGradeIsActive() ) m_owedKeptIcon.visit = automatedLookTarget(); drawOwedKeptIcon(); }") ) );
-    rule( "the icon of a kept grade is drawn on an idle core, or not at all", icon.contains( QStringLiteral(
-        "{ kept_grade::owedIcon( m_owedKeptIcon, keptGradeIsActive() ? automatedLookTarget() : look_assist_lifecycle::LookTarget(), "
-        "[this]() { return !ui->actionPlay->isChecked() && keptIconMayBeDrawn(); }, "
+    rule( "the icon that is owed to the visit is drawn on an idle core, whatever the modes are, and left to a grade that is coming", icon.contains( QStringLiteral(
+        "{ kept_grade::owedIcon( m_owedKeptIcon, automatedLookTarget(), "
+        "[this]() { return !ui->actionPlay->isChecked() && !kept_grade::gradeIsComing( *ACTIVE_RECEIPT, "
+        "m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) && m_lookAssistAsyncTarget != ACTIVE_RECEIPT ) && keptIconMayBeDrawn(); }, "
         "[this]() { return refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); }, "
         "[this]() { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( activeIconFrame() ) ) != 0; }, "
         "[this]() { if( m_keptIconAskedAgain ) return; m_keptIconAskedAgain = true; "
         "QTimer::singleShot( 250, this, [this]() { m_keptIconAskedAgain = false; if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } ); } ); }") ) );
     rule( "the draw of the active icon says what came of it", src.contains( QStringLiteral(
-        "return previewPicture( SESSION_ACTIVE_CLIP_ROW, activeIconFrame(), true ); }") )
+        "return kept_grade::activeIcon( m_owedKeptIcon, automatedLookTarget(), look_assist_lifecycle::keepsEditedGrade( *targetReceipt ), "
+        "[this]( bool keptRule ) { return previewPicture( SESSION_ACTIVE_CLIP_ROW, activeIconFrame(), true, keptRule ); } ); }") )
         && src.count( QStringLiteral("return IconDraw::Failed;") ) == 3 );
     const QString idle = body( "bool MainWindow::keptIconMayBeDrawn()", "void MainWindow::refreshKeptGradeThumbnail()" );
-    rule( "it asks for the start of the next clip, the time of an automated start, the workers, the preparation and the renderer", inOrder( idle, {
-        "return kept_grade::iconMayBeDrawn( m_nextClipAdmission, automatedLookBudgetAvailable(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ), [this]()",
+    rule( "it asks for the start of the next clip, an automatic start, the workers, the preparation and the renderer", inOrder( idle, {
+        "return kept_grade::iconMayBeDrawn( m_nextClipAdmission, currentLookTimer().isValid(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ), [this]()",
         "return kept_grade::clipIsIdle( m_playbackPrepMutex, m_playbackPrepInFlight, m_playbackPrepPendingValid, [this]()",
         "m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued" } )
         && inOrder( steps, { "inline bool clipIsIdle(", "std::unique_lock<std::mutex> lk( prepMutex, std::try_to_lock );",
@@ -15943,13 +15958,17 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         "const auto look = automatedLookState(); return !look.ready() && !( look.failed && keptGradeIsActive() ) && m_nextClipAdmission.remainingMs() > 0; }",
         "void MainWindow::scheduleAutoPlayNextClip( void )", "if( nextClipLookMayBecomeReady() )",
         "scheduleAutoPlayNextSafetyTimeout( pendingReceipt, ticket );", "maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );" } ) );
-    rule( "a switch, one that failed, a rename, a paste and the end of an export draw it",
-        src.contains( QStringLiteral("if( plan.reopenOld ) showFileInEditor( oldActive ); if( plan.oweKeptIcon ) refreshKeptGradeThumbnail(); return 1;") )
+    rule( "a switch, one that failed, a refused import, a rename, a paste and the end of an export ask for it",
+        src.contains( QStringLiteral("if( plan.reopenOld ) showFileInEditor( oldActive ); if( plan.oweKeptIcon ) drawOwedKeptIcon(); return 1;") )
+        && src.contains( QStringLiteral(
+            "const RefusedImportPlan plan = refusedImportPlan( ret, loadedClipIsRow( previousRow ) ); "
+            "if( plan.detachSliders ) m_slidersDetachedFromReceipt = true; if( plan.oweKeptIcon ) drawOwedKeptIcon(); "
+            "if( m_slidersDetachedFromReceipt && SESSION_CLIP_COUNT > 0 ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );") )
         && src.contains( QStringLiteral("setSliders( GET_RECEIPT( row ), false ); refreshKeptGradeThumbnail();") )
         && src.contains( QStringLiteral("if( !clipOpenAbortedForPrep( reopenResult ) ) { setSliders( ACTIVE_RECEIPT, false ); refreshKeptGradeThumbnail(); }") )
         && src.contains( QStringLiteral("setSliders( GET_RECEIPT(row), true ); refreshKeptGradeThumbnail();") )
         && src.contains( QStringLiteral("SET_ACTIVE_CLIP_IDX( m_lastClipBeforeExport ); if( !reopenResult ) refreshKeptGradeThumbnail();") )
-        && src.count( QStringLiteral("refreshKeptGradeThumbnail();") ) == 5 && src.count( QStringLiteral("drawOwedKeptIcon();") ) == 2 );
+        && src.count( QStringLiteral("refreshKeptGradeThumbnail();") ) == 4 && src.count( QStringLiteral("drawOwedKeptIcon();") ) == 5 );
     const QString reset = body( "void MainWindow::on_actionResetReceipt_triggered()", "void MainWindow::on_actionCopyRecept_triggered()" );
     rule( "Reset Receipt clears the mark", inOrder( reset, {
         "ACTIVE_RECEIPT->setLookAssistManualEdit( 0 );", "setSliders( ACTIVE_RECEIPT, false );" } ) );

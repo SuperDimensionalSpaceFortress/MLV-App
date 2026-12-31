@@ -3,7 +3,7 @@
 //  (a) A look with the RAW mask is pasted onto it: once the frame is ready, the new analysis runs and its grade is on the picture.
 //  (b) The renderer is busy while the session is opened: no ordinary icon takes the place of the graded one, and the graded one
 //      arrives when the busy state has ended.
-//  (c) The clip is idle, but the first draw of the owed icon fails: the graded one arrives without another action, and is counted once.
+//  (c) The clip is idle, but the first draw of the owed icon fails: the next action brings the graded one, and it is counted once.
 //  (d) Dynamic is switched off while the icon is owed: it still comes, and shows the edited sliders.
 // The steps are the ones that MainWindow.cpp calls (KeptGradeSteps.h), over the real receipt reader, marker, analysis, processing and
 // thumbnail code. The window itself cannot be linked here. In its place this file has the reader of the mark, the mark that
@@ -256,13 +256,9 @@ TEST(KeptGradeSteps, ABusySessionOpenOwesTheGradedIconAndItArrivesAfterwards)
     const auto mayBeDrawn = [&]() { return kept_grade::clipIsIdle( prepMutex, prep, prepPending, [&]() { return renderer.idle(); } ); };
     const auto draw = [&]( bool kept ) { shown = icon( clip, kept ); };
 
+    // The session is opened and the clip is shown while the renderer still works: the icon stays owed, and the step asks to be run again.
+    // later is what the window's timer runs.
     renderer.working = true;
-    kept_grade::firstIcon( true, look_assist_lifecycle::keepsEditedGrade( clip.receipt() ), mayBeDrawn, draw );
-    ASSERT_TRUE( shown != ordinary );
-    ASSERT_TRUE( shown.empty() );
-
-    // The clip is shown while the renderer still works: the icon stays owed, and the step asks to be run again. later is what the
-    // window's timer runs.
     std::function<void()> later;
     std::function<void()> drawOwed;
     kept_grade::OwedIcon owed;
@@ -272,7 +268,8 @@ TEST(KeptGradeSteps, ABusySessionOpenOwesTheGradedIconAndItArrivesAfterwards)
         kept_grade::owedIcon( owed, visit, mayBeDrawn, [&]() { draw( true ); return kept_grade::iconDrawn( true, !shown.empty(), false, []() { return true; }, []() {} ); },
                               []() { return false; }, [&]() { later = drawOwed; } );
     };
-    drawOwed();
+    for( int step = 0; step < 2; ++step ) drawOwed();   // openSession, then showFileInEditor
+    ASSERT_TRUE( shown != ordinary );
     ASSERT_TRUE( shown.empty() );
 
     // Nobody shows the clip again once the renderer is idle: the timer alone brings the icon.
@@ -312,12 +309,10 @@ TEST(KeptGradeSteps, AFailedDrawOfTheOwedIconIsTriedAgainAndTheGradedIconArrives
     ASSERT_TRUE( shown.empty() );
     ASSERT_EQ( 0, counted );
 
+    ASSERT_FALSE( asked );                            // no timer repeats a failed draw
+
     scale = kDownscale;
-    for( int turn = 0; turn < 10 && asked; ++turn )   // the timer; nobody shows the clip again
-    {
-        asked = false;
-        drawOwed();
-    }
+    drawOwed();                                       // the next action on the clip
     ASSERT_TRUE( shown == graded );
     ASSERT_EQ( 2, draws );
     ASSERT_EQ( 1, counted );

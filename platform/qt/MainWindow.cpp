@@ -14897,8 +14897,9 @@ bool MainWindow::importNewMlv(QString fileName)
             else deleteSession();
             // r4 (adversary A1 sibling): refused after the free, an empty object is loaded, not previousActive.
             // r6: so is any clip that opened inside this import; the sliders then describe no restored receipt.
-            const bool keptPrevious = clipOpenFailureKeptRetainedClip( ret ) && loadedClipIsRow( previousRow );
-            if( !keptPrevious ) m_slidersDetachedFromReceipt = true;
+            const RefusedImportPlan plan = refusedImportPlan( ret, loadedClipIsRow( previousRow ) );
+            if( plan.detachSliders ) m_slidersDetachedFromReceipt = true;
+            if( plan.oweKeptIcon ) drawOwedKeptIcon();
             // r5 (adversary 4b41aa22 A1): the caller shows no other row, so the restored clip is reopened later
             // (a no-op once any other clip opens first).
             // r7 (adversary 7fd2d2f1 A1): also when an open inside this import's event pumps detached them already.
@@ -19254,9 +19255,13 @@ void MainWindow::openSession(QString fileNameSession)
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
                         if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );
-                        kept_grade::firstIcon( plan.takeThumbnail, look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ),
-                            [this]() { return keptIconMayBeDrawn(); },
-                            [this]( bool keptGrade ) { previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade ); } );
+                        // The ordinary icon has no saved curve, so a kept grade is owed its own.
+                        if( plan.takeThumbnail && look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) )
+                        {
+                            m_owedKeptIcon.visit = automatedLookTarget();
+                            drawOwedKeptIcon();
+                        }
+                        else if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );
                         if( plan.takeThumbnail ) enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         if( plan.activateClip )
@@ -26544,7 +26549,7 @@ int MainWindow::showFileInEditor( int row, quint64 nextTicket )
             m_pSelectionModel->setCurrentIndex( m_pProxyModel->mapFromSource( m_pModel->index( oldActive, 0, QModelIndex() ) ), QItemSelectionModel::ClearAndSelect );
         }
         if( plan.reopenOld ) showFileInEditor( oldActive );
-        if( plan.oweKeptIcon ) refreshKeptGradeThumbnail();
+        if( plan.oweKeptIcon ) drawOwedKeptIcon();
         return 1;
     }
     //Now set it was loaded once
@@ -26753,10 +26758,9 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 }
 
 //Handles preview pictures - make sure that right clip for row is loaded before!
-kept_grade::IconDraw MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
+kept_grade::IconDraw MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix, bool keptRule )
 {
-    const ReceiptSettings *const kept = keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row )
-        && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;
+    const ReceiptSettings *const kept = keptRule && row >= 0 && row < SESSION_CLIP_COUNT ? GET_RECEIPT( row ) : nullptr;
 
     //disable low level raw fixes for preview
     if( !keepRawFix && m_pMlvObject->llrawproc->fix_raw != 0 )
@@ -26848,13 +26852,14 @@ kept_grade::IconDraw MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSe
     if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return IconDraw::Failed;
     ClipInformation *activeClip = GET_CLIP( SESSION_ACTIVE_CLIP_ROW );
     if( !activeClip || activeClip->getReceipt() != targetReceipt ) return IconDraw::Failed;
-    return previewPicture( SESSION_ACTIVE_CLIP_ROW, activeIconFrame(), true );
+    return kept_grade::activeIcon( m_owedKeptIcon, automatedLookTarget(), look_assist_lifecycle::keepsEditedGrade( *targetReceipt ),
+        [this]( bool keptRule ) { return previewPicture( SESSION_ACTIVE_CLIP_ROW, activeIconFrame(), true, keptRule ); } );
 }
 
 // An icon is worth no wait: it is drawn if nothing works on the clip now, and left as it is otherwise.
 bool MainWindow::keptIconMayBeDrawn()
 {
-    return kept_grade::iconMayBeDrawn( m_nextClipAdmission, automatedLookBudgetAvailable(),
+    return kept_grade::iconMayBeDrawn( m_nextClipAdmission, currentLookTimer().isValid(),
                                        m_lookAssistWorkersInFlight.load( std::memory_order_acquire ), [this]()
     {
         return kept_grade::clipIsIdle( m_playbackPrepMutex, m_playbackPrepInFlight, m_playbackPrepPendingValid, [this]()
@@ -26868,16 +26873,18 @@ bool MainWindow::keptIconMayBeDrawn()
 // The clip was shown, or its receipt changed: its icon is owed from now on.
 void MainWindow::refreshKeptGradeThumbnail()
 {
-    m_owedKeptIcon = kept_grade::OwedIcon();
     if( keptGradeIsActive() ) m_owedKeptIcon.visit = automatedLookTarget();
     drawOwedKeptIcon();
 }
 
+// For the visit that owes it, whatever the modes are now. A new grade that was asked for draws the icon itself when it lands.
 void MainWindow::drawOwedKeptIcon()
 {
     // Not between two frames of a playback either. An open that runs meanwhile asks itself once it has ended.
-    kept_grade::owedIcon( m_owedKeptIcon, keptGradeIsActive() ? automatedLookTarget() : look_assist_lifecycle::LookTarget(),
-                          [this]() { return !ui->actionPlay->isChecked() && keptIconMayBeDrawn(); },
+    kept_grade::owedIcon( m_owedKeptIcon, automatedLookTarget(),
+                          [this]() { return !ui->actionPlay->isChecked() && !kept_grade::gradeIsComing( *ACTIVE_RECEIPT,
+                                         m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) && m_lookAssistAsyncTarget != ACTIVE_RECEIPT )
+                                     && keptIconMayBeDrawn(); },
                           [this]() { return refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); },
                           [this]() { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( activeIconFrame() ) ) != 0; },
                           [this]()
