@@ -67,6 +67,11 @@ int mlvAnalysisStopped(void)
     return analysis_budget.stop && analysis_budget.stop(analysis_budget.context);
 }
 
+int mlvAnalysisBudgeted(void)
+{
+    return analysis_budget.stop != NULL;
+}
+
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_disk_read_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_decompress_ms = 0.0;
