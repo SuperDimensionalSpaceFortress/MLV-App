@@ -319,7 +319,17 @@ def _gate(path: Path, window: float, start_frame: int = 0) -> dict:
     return json.loads(proc.stdout)
 
 
-class _TmpCase(unittest.TestCase):
+class _RowCase(unittest.TestCase):
+    """Every test class of this file. An exception that a row leaves active in the thread stays there: each later test of
+    the same process then runs inside it, and every traceback it makes gets a chained part (19 failures in another file of
+    the same CI shard). So the row that leaves one is failed, by its name."""
+
+    def tearDown(self) -> None:
+        left = sys.exc_info()[1]
+        self.assertIsNone(left, f"{self.id()} left an exception active in the thread: {type(left).__name__}")
+
+
+class _TmpCase(_RowCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="clip-length-gate-")
         self.addCleanup(self._tmp.cleanup)
@@ -1696,7 +1706,7 @@ def _record_of(script: str) -> str:
 
 
 @requires_pwsh
-class RuntimeBackstopBehaviourTests(unittest.TestCase):
+class RuntimeBackstopBehaviourTests(_RowCase):
     """3. The runtime backstop, EXECUTED: the app's real summary format goes through the runner's real
     parser and decision function (sol hardening: a text match passed under inverted/disabled guards)."""
 
@@ -3796,7 +3806,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
 
 @requires_pwsh
-class SourceFramesOracleParityTests(unittest.TestCase):
+class SourceFramesOracleParityTests(_RowCase):
     """ENFORCE-3: the attribution job cannot dot-source the gate (the emitted-template lint forbids it), so it embeds
     Get-AttrCudaSourceFramesVerdict from AttrCudaArtifacts.psm1. Both implementations are EXECUTED on the same
     summary lines and must agree -- one rule, two carriers."""
@@ -4029,7 +4039,7 @@ class SourceFramesOracleParityTests(unittest.TestCase):
 
 
 @requires_pwsh
-class LogRecordBodyParityTests(unittest.TestCase):
+class LogRecordBodyParityTests(_RowCase):
     """ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 (r19 adversary af002fce A1, the length-gate sibling #811 left open): the gate's
     Convert-PlaybackLogLineToObject tokenizes only the record BODY (Get-GuiSmokeLogRecordBody, a mirror of DualVenueRunner.psm1
     Get-DvLogRecordBody), so a key=value inside the Qt location path CrashForensics::writeLogLine appends never overrides the record's own
@@ -5544,7 +5554,7 @@ def _dv_block(summary: dict, conform: str | None) -> dict:
 
 
 @requires_pwsh
-class ConformAwareReceiptOracleTests(unittest.TestCase):
+class ConformAwareReceiptOracleTests(_RowCase):
     """HFR-CONFORM-AWARE-RECEIPT-ORACLES-1: one case table, executed through all three receipt oracles."""
 
     MODULE = SourceFramesOracleParityTests.MODULE
@@ -5770,7 +5780,7 @@ class ConformAwareReceiptOracleTests(unittest.TestCase):
                     self.assertNotEqual([(g["invalid"], g["paceRule"]) for g in got], wanted, f"mutant '{name}' survived the case table")
 
 
-class JobGeneratorContractTests(unittest.TestCase):
+class JobGeneratorContractTests(_RowCase):
     """4. The job generator passes the play window through and never hard-codes 40."""
 
     def test_the_emitted_command_uses_the_play_window_not_a_literal(self) -> None:
@@ -5837,7 +5847,7 @@ def _pass_through(arguments: list[str], context: str = "gui-smoke") -> dict:
 
 
 @requires_pwsh
-class AppOptionClassTests(unittest.TestCase):
+class AppOptionClassTests(_RowCase):
     """The class: enumerate EVERY option the app's playback parsers accept and pin which are refused."""
 
     def test_the_smoke_policy_classifies_exactly_the_options_the_app_declares(self) -> None:
@@ -6133,7 +6143,7 @@ OLD_PROFILE_WRAPPER_EXCERPT = """
 """
 
 
-class PlaybackLauncherScanTests(unittest.TestCase):
+class PlaybackLauncherScanTests(_RowCase):
     def test_no_script_launches_playback_without_the_gate_or_an_allowlist_entry(self) -> None:
         files = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8", errors="replace") for p in _tool_files()}
         self.assertEqual(
@@ -6352,7 +6362,7 @@ def _load_play_sources() -> dict[str, str]:
     return sources
 
 
-class AppPlayGateStaticClassTests(unittest.TestCase):
+class AppPlayGateStaticClassTests(_RowCase):
     """5. The static class test: no programmatic Play and no Loop-enable outside the reviewed gate."""
 
     MAIN_WINDOW = "platform/qt/MainWindow.cpp"
