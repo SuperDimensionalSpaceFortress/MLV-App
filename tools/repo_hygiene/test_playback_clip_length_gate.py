@@ -39,7 +39,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_all
 from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
@@ -86,6 +86,7 @@ def _q(value: object) -> str:
 _ROW_CLEANUP_S = 10   # one limit for the whole clean-up of a timed-out row: the tree stop, the reap and the drain together
 _TASKKILL_S = 30      # the tree stop's own limit for taskkill, its way without a job; it cannot be shortened from here
 _OWN_END_S = 300      # how long a live row's blocker lasts by itself: far past any start of a process. A cut is judged by it
+_DRAIN_GAVE_UP = "the drain gave up on the row's pipes"   # the report did not wait for whatever still holds them
 
 
 def _not_confirmed(unended: str) -> str:
@@ -144,6 +145,7 @@ def _shorten(owner, name: str, left) -> None:
 # The two modules that start a process, and what in each starts one (or hands the module's names out as data).
 _LAUNCHERS = {"subprocess": r"Popen|run|call|check_call|check_output|getoutput|getstatusoutput|__dict__|__getattribute__",
               "os": r"system|popen|startfile|fork|forkpty|spawn\w*|exec\w*|posix_spawnp?|__dict__|__getattribute__"}
+_STARTERS = ("asyncio", "multiprocessing", "pty")   # these start processes under names of their own
 
 
 def _launches_outside_run(source: str) -> list[int]:
@@ -160,12 +162,26 @@ def _launches_outside_run(source: str) -> list[int]:
         for hint in (getattr(node, "annotation", None), getattr(node, "returns", None)):
             if hint is not None:
                 allowed.update(ast.walk(hint))
+        # A stand-in that borrows a launcher's methods: it has its own __init__ and calls no other, so it starts nothing.
+        if (isinstance(node, ast.ClassDef)
+                and any(isinstance(part, ast.FunctionDef) and part.name == "__init__" for part in node.body)
+                and not any(isinstance(part, ast.Name) and part.id == "super"
+                            or isinstance(part, ast.Attribute) and part.attr == "__init__" for part in ast.walk(node))):
+            for base in node.bases:
+                allowed.update(ast.walk(base))
         if isinstance(node, ast.Attribute):
             allowed.add(node.value)   # a module named to reach one of its attributes is not a second name for it
         elif isinstance(node, ast.Call) and ast.unparse(node.func) == "mock.patch.object" and node.args:
             allowed.add(node.args[0])
     found = []
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):   # a module of _STARTERS is not imported here at all
+            modules = [name.name for name in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            if (any(module.split(".")[0] in _STARTERS for module in modules)
+                    or any(name.name == "ProcessPoolExecutor" for name in node.names)):
+                found.append(node.lineno)
+        if isinstance(node, ast.Attribute) and node.attr == "ProcessPoolExecutor":
+            found.append(node.lineno)
         if (isinstance(node, ast.ImportFrom) and any(name.name in ("subprocess", "os", "_os") for name in node.names)
                 or isinstance(node, ast.Attribute) and node.attr in ("subprocess", "os", "_os")):
             found.append(node.lineno)   # one of the two under another module's name for it
@@ -180,7 +196,7 @@ def _launches_outside_run(source: str) -> list[int]:
             found.append(node.lineno)
         elif (isinstance(node, ast.Call) and ast.unparse(node.func) in ("__import__", "importlib.import_module")
                 or isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
-                and node.slice.value in ("subprocess", "os")):
+                and node.slice.value in ("subprocess", "os", *_STARTERS)):
             found.append(node.lineno)
     return found
 
@@ -205,12 +221,19 @@ def _end_row_tree(proc: subprocess.Popen, job) -> str:
         problems.append(repr(error))
     try:
         proc.communicate(timeout=min(_ROW_CLEANUP_S, left()))   # the pipes close only once every process holding them is gone
+    except subprocess.TimeoutExpired as error:
+        problems.append(f"{_DRAIN_GAVE_UP}: {error!r}")
     except Exception as error:
         problems.append(repr(error))
     finally:
         if job is not None:
             job.close()
     return "; ".join(problems)
+
+
+class _Interrupted(BaseException):
+    """A Ctrl+C on its way out of a row's wait; its cause is the KeyboardInterrupt. communicate() reaps an ended leader as
+    a KeyboardInterrupt leaves it, and a reaped row's group is never signalled; this passes it by."""
 
 
 @contextlib.contextmanager
@@ -230,7 +253,10 @@ def _interrupts_held():
         while waiting is not None and waiting.f_code is not _await_output.__code__:
             waiting = waiting.f_back
         if waiting is not None and callable(before):
-            before(number, frame)
+            try:
+                before(number, frame)
+            except KeyboardInterrupt as interrupt:
+                raise _Interrupted() from interrupt
         else:
             held.append(number)
 
@@ -278,9 +304,11 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
                 raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
                                   getattr(proc, "job_refused", False)) from expired
             except BaseException as error:   # any other failure, decoding the output too: by then a POSIX row is reaped
+                # a Ctrl+C from the wait, which communicate() has now been left by without reaping the row
+                failure = error.__cause__ if isinstance(error, _Interrupted) else error
                 if proc is not None:
-                    error.add_note(_not_confirmed(_end_row_tree(proc, job)))
-                raise
+                    failure.add_note(_not_confirmed(_end_row_tree(proc, job)))
+                raise failure
         finally:
             # A failure inside a handler above, or in the clean-up it called: closing the job still ends what is in it.
             # Closing it twice does nothing.
@@ -299,7 +327,10 @@ def _json_once(text: str):
         if len(dict(pairs)) != len(pairs):   # no `assert` in a verdict check: python -O drops it
             raise AssertionError(f"a field is doubled: {text!r}")
         return dict(pairs)
-    return json.loads(text, object_pairs_hook=fields)
+    def constant(name: str):
+        raise AssertionError(f"{name} is not JSON: {text!r}")
+
+    return json.loads(text, object_pairs_hook=fields, parse_constant=constant)
 
 
 def src_slice(src: str, start: str, end: str, skip: int = 0) -> str:
@@ -1170,12 +1201,15 @@ def _row_values(rows: list[tuple], names: list[str] | None = None) -> list:
 
 def _each_row(calls: list) -> list[tuple]:
     # Accepted limit: an interrupt reaches only this thread, and nothing here stops a row that another thread runs. So an
-    # interrupted batch can leave a row's child running until the row's own limit, where its thread cleans it up. No row
-    # still queued is started.
+    # interrupted batch can leave a row's child running until the row's own limit, where its thread cleans it up. Once
+    # this thread is handling the interrupt no queued row is started: a worker may take the next one at any moment, so
+    # the mark it reads is set before anything is cancelled.
+    stopped = threading.Event()
     with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
         try:
-            return list(pool.map(_settled, calls))
+            return list(pool.map(lambda call: None if stopped.is_set() else _settled(call), calls))
         except BaseException:
+            stopped.set()
             pool.shutdown(wait=False, cancel_futures=True)
             raise
 
@@ -1457,6 +1491,10 @@ $L = 'System.Management.Automation.Language'
 $cmdlets = @('Where-Object')
 $newObjects = @('System.Collections.Generic.List[string]')
 $held = @([powershell]::Create().AddScript('(Get-Variable).Name').Invoke())   # what a session starts with
+# The ones a verdict may read: plain values of this process. Others are objects whose members can read the machine at
+# that moment ($PWD.Drive.Free reads the disk).
+$plain = @('true', 'false', 'null', 'args', 'input', 'ErrorActionPreference', 'IsCoreCLR', 'IsLinux', 'IsMacOS',
+    'IsWindows', 'PSCommandPath', 'PSScriptRoot')
 $types = @('bool', 'char', 'decimal', 'double', 'int', 'int64', 'long', 'single', 'string', 'string[]', 'void', 'ref', 'ordered',
     'pscustomobject', 'Math', 'regex', 'StringComparison', 'Numerics.BigInteger', 'Globalization.CultureInfo',
     'Globalization.NumberStyles', 'System.Globalization.CultureInfo', 'System.Globalization.NumberStyles',
@@ -1606,7 +1644,9 @@ $reports = foreach ($path in $Gate) {
             } elseif ($n -is "$L.MemberExpressionAst") {
                 if ($n.Static -and $n.Expression -isnot "$L.TypeExpressionAst") { $bad = 'static member' }
             } elseif ($n -is "$L.VariableExpressionAst") {
+                $name = $n.VariablePath.UserPath -replace '^.*:'
                 if ($n.VariablePath.IsDriveQualified) { $bad = 'drive variable' }
+                elseif ($held -contains $name -and $plain -notcontains $name) { $bad = 'session variable' }
             } elseif ($n -is "$L.RedirectionAst") { $bad = 'redirection' }
             elseif ($n -is "$L.SwitchStatementAst") { if ($n.Flags -band [System.Management.Automation.Language.SwitchFlags]::File) { $bad = 'switch -File' } }
             elseif ($n -is "$L.BinaryExpressionAst") { if ($n.Operator -eq 'As' -and $n.Right -isnot "$L.TypeExpressionAst") { $bad = '-as' } }
@@ -1647,7 +1687,8 @@ def _gone_within(pid: int, seconds: float, born: str = "") -> bool:
             kernel.CloseHandle(handle)
     while True:
         try:
-            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            # the process's name is in it, in whatever bytes it was given
+            stat = Path(f"/proc/{pid}/stat").read_text(errors="replace").rsplit(")", 1)[1].split()
             ended = stat[0] == "Z" or (born != "" and stat[19] != born)   # field 22: when this process started
         except (FileNotFoundError, ProcessLookupError):
             ended = True
@@ -1965,19 +2006,18 @@ class RuntimeBackstopBehaviourTests(_RowCase):
         blocker = ("[IO.File]::WriteAllText(\"$PSCommandPath.began\", ''); "
                    f"[Threading.Thread]::Sleep({_OWN_END_S * 1000}); "
                    "[IO.File]::WriteAllText(\"$PSCommandPath.ran-out\", '')\n")
-        mutated = self.tmp_gate(source.replace(needle, blocker + needle, 1))
         # A row cut before it reached its blocker shows nothing. A slow machine that had not is given the longer limits
-        # in turn, up to the most a row may have.
-        unended = []
+        # in turn, up to the most a row may have. Each attempt has a gate of its own, so its marks and its report are
+        # its own (sol r15 hardening).
         for limit in (5, 30, _ROW_LIMIT_S):
+            mutated = self.tmp_gate(source.replace(needle, blocker + needle, 1))
             with self.assertRaises(subprocess.TimeoutExpired) as caught:
                 _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=limit)
-            unended.append(caught.exception.unended)
             if Path(f"{mutated}.began").is_file():
                 break
         self.assertTrue(Path(f"{mutated}.began").is_file(), "no row reached its blocker within its limit")
         # A row whose tree could not be ended may still be blocked: that report is no cut (sol r11 2).
-        self.assertEqual(unended, [""] * len(unended), "a row was not ended")
+        self.assertEqual(caught.exception.unended, "", "a row was not ended")
         # The row was cut before its blocker ended by itself. No number of seconds is asked: starting a process, its job
         # and its tree stop have no limit here, so an elapsed bound would charge them to the row (sol r10 2).
         self.assertFalse(Path(f"{mutated}.ran-out").exists(), "the blocked row ran to its own end")
@@ -2003,15 +2043,18 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             # The healthy row beside it has a limit of its own: how long pwsh takes to start is not what this row is about.
             rows = _each_row([held, lambda: _pwsh("1", timeout=_ROW_LIMIT_S)])
             control = rows[1]
-            # sol r13 4: the worker looks after its report, by as long as it is off, so a mark seen here cannot be put
-            # before or after the report: the attempt decides nothing and the next one is made. A report that waits for
-            # its child shows the mark every time.
-            if record.is_file() and ran_out == [False]:
+            # sol r15 5: a report whose drain gave up on the pipes did not wait for what held them, whenever it is looked
+            # at. (A launcher that waits after its drain, closing a pipe, is caught on the stand-in clock below.)
+            gave_up = isinstance(rows[0][1], _RowTimeout) and _DRAIN_GAVE_UP in rows[0][1].unended
+            # sol r13 4: the worker looks after its report, by as long as it is off, so otherwise a mark seen here cannot
+            # be put before or after the report: the attempt decides nothing and the next one is made. A report that
+            # waits for its child drains its pipes and shows the mark every time.
+            if record.is_file() and (gave_up or ran_out == [False]):
                 break
         self.assertTrue(record.is_file(), "no row started its child within its limit")
         # The report came before the child ran out its own time. No number of seconds is asked: the OS calls that start
         # and end a process have no limit here (sol r10 2).
-        self.assertEqual(ran_out, [False], "the report waited for the child to end by itself, on every attempt")
+        self.assertTrue(gave_up or ran_out == [False], "the report waited for the child to end by itself, on every attempt")
         self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
         self.assertEqual((control[1], control[0] and (control[0].returncode, control[0].stdout.strip())),
                          (None, (0, "1")), control)
@@ -2024,7 +2067,9 @@ class RuntimeBackstopBehaviourTests(_RowCase):
 
         class Popen:
             def __init__(self, args, *, stdout=None, **_options):
-                self.args, self.returncode, self.stdout, self.stderr = args, 0, None, None
+                self.args, self.returncode = args, 0
+                # closing a pipe on Windows waits for the thread still reading it, so until its holders let go
+                self.stdout = self.stderr = SimpleNamespace(close=lambda: clock.append(self.ends))
                 takes, held = (float(part) for part in args[-1].split())
                 self.ends = max(takes, held) if stdout == subprocess.PIPE else takes
 
@@ -2050,6 +2095,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                 return self
 
             def __exit__(self, *_exc):
+                self.stdout.close()
                 return False
 
         seconds = [0, 0.001, 4.999, 5, 5.001, 30, 119.999, 120, 120.001, 130, 3600]
@@ -2450,6 +2496,178 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                 if error is not None:
                     self.assertIsInstance(error, subprocess.TimeoutExpired)
                     self.assertIn("timed out", str(error))
+
+    def test_a_row_launched_as_its_limit_ran_out_is_ended_with_no_wait(self) -> None:
+        # sol r15 1: no check can be one act with the launch (a thread can be held inside the OS call itself). So the limit
+        # holds after it: a launch that ends late is given no wait, and its tree is ended. Swept: limit x how late it ends.
+        for limit, late in itertools.product((0.001, 5, 120), (0, 0.001, 1, 30)):
+            now, waits, ended = [0.0], [], []
+
+            class Popen:
+                pid, returncode = 0, None
+
+                def __init__(self, args, **_options):
+                    self.args, now[0] = args, limit + late
+
+                def communicate(self, input=None, timeout=None):
+                    waits.append(timeout)
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+
+            with self.subTest(limit=limit, late=late), mock.patch.object(subprocess, "Popen", Popen), \
+                    mock.patch(f"{__name__}._row_job", lambda _proc: None), \
+                    mock.patch(f"{__name__}._end_row_tree", lambda proc, _job: ended.append(proc.args) or ""), \
+                    mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
+                _proc, error = _settled(lambda: _pwsh("x", timeout=limit))
+                self.assertEqual((waits, len(ended), type(error)), ([0], 1, _RowTimeout))
+
+    def test_an_interrupted_wait_stops_the_group_before_the_row_is_reaped(self) -> None:
+        # sol r15 2: communicate() reaps an ended leader as a KeyboardInterrupt leaves it, and a reaped row's group is
+        # never signalled, so a child that held the pipes ran on. The communicate() here is CPython's own.
+        for where in ("while the output is read", "before the wait"):
+            stopped = []
+
+            class Popen(subprocess.Popen):
+                def __init__(self, args, **_options):   # no process: only what communicate() itself reads
+                    self.args, self.pid, self.returncode, self.stdin = args, 4242, None, None
+                    self.stdout, self.stderr = object(), object()
+                    self._child_created, self._communication_started, self.cut = False, False, False
+
+                def _communicate(self, input, endtime, orig_timeout):
+                    if where == "while the output is read" and not self.cut:
+                        self.cut = True
+                        signal.raise_signal(signal.SIGINT)
+                    return "", ""
+
+                def _wait(self, timeout):
+                    self.returncode = 0   # the leader has ended; a child of its own still holds the pipes
+                    return 0
+
+            def job(_proc):
+                if where == "before the wait":
+                    signal.raise_signal(signal.SIGINT)
+
+            before = signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with self.subTest(where), mock.patch.object(subprocess, "Popen", Popen), \
+                        mock.patch(f"{__name__}._row_job", job), \
+                        mock.patch(f"{__name__}.os", SimpleNamespace(name="posix")), \
+                        mock.patch.object(doctrine_outbox, "_kill_route_tree",
+                                          lambda proc, _job: stopped.append(proc.returncode)):
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        _run(["x"], timeout=5)
+                    self.assertEqual((stopped, type(caught.exception)), ([None], KeyboardInterrupt))
+            finally:
+                signal.signal(signal.SIGINT, before)
+
+    def test_a_batch_interrupted_anywhere_starts_no_queued_row(self) -> None:
+        # sol r15 3: a worker that finished its row before the queue was cancelled took the next one. Swept over where the
+        # interrupt lands; the running row is always let go just before anything is cancelled.
+        for interrupted_at in ("submit 1", "submit 3", "submit 5", "the first result"):
+            started, submitted, began, release = [], [], threading.Event(), threading.Event()
+
+            class Pool(ThreadPoolExecutor):
+                def submit(self, fn, /, *args):
+                    submitted.append(super().submit(fn, *args))
+                    began.wait(30)
+                    if interrupted_at == f"submit {len(submitted)}":
+                        raise KeyboardInterrupt
+                    if interrupted_at == "the first result" and len(submitted) == 1:
+                        def interrupted(timeout=None):
+                            raise KeyboardInterrupt
+                        submitted[0].result = interrupted
+                    return submitted[-1]
+
+                def shutdown(self, wait=True, *, cancel_futures=False):
+                    if cancel_futures:   # the worker goes on before anything is cancelled
+                        release.set()
+                        wait_all(submitted, timeout=30)
+                    super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+            def row(index: int):
+                return lambda: started.append(index) or began.set() or release.wait(30)
+
+            with self.subTest(interrupted_at), mock.patch(f"{__name__}.ThreadPoolExecutor", Pool), \
+                    mock.patch(f"{__name__}._ROW_WORKERS", 1):
+                with self.assertRaises(KeyboardInterrupt):
+                    _each_row([row(index) for index in range(5)])
+                self.assertEqual(started, [0])
+
+    def test_a_report_that_gave_up_on_the_pipes_is_not_judged_by_a_late_mark(self) -> None:
+        # sol r15 5: every attempt looked at the mark after the child had run out, though each report had come before, and
+        # three such looks were called a report that waited. The report itself orders them: its drain gave up on the pipes,
+        # so it did not wait for what held them. Swept: the drain gives up or not x the attempts whose look shows the mark x
+        # the first attempt whose row starts its child.
+        def unended(gives_up: bool) -> str:   # what the real clean-up writes
+            def drain(timeout):
+                if gives_up:
+                    raise subprocess.TimeoutExpired("pwsh", timeout)
+                return "", ""
+
+            proc = SimpleNamespace(pid=4242, returncode=0, wait=lambda timeout: 0, communicate=drain)
+            with mock.patch(f"{__name__}.os", SimpleNamespace(name="posix")):
+                return _end_row_tree(proc, None)
+
+        marked = [frozenset(chosen) for count in (0, 1, 2, 3) for chosen in itertools.combinations((1, 2, 3), count)]
+        wrong = []
+        for gives_up, marks, starts in itertools.product((True, False), marked, (1, 2, 3, None)):
+            report, attempts = unended(gives_up), []
+
+            def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
+                if script == "1":
+                    return subprocess.CompletedProcess([], 0, "1\n", "")
+                attempts.append(timeout)
+                if starts is not None and len(attempts) >= starts:
+                    record = Path(_record_of(script))
+                    record.write_text("1", encoding="utf-8")
+                    if len(attempts) in marks:
+                        record.with_suffix(".ran-out").write_text("", encoding="utf-8")
+                raise _RowTimeout("pwsh", timeout, _ROW_CLEANUP_S, report)
+
+            result = unittest.TestResult()
+            with mock.patch(f"{__name__}._pwsh", stand_in):
+                type(self)("test_a_timed_out_row_is_not_held_open_by_a_child_it_started").run(result)
+            unmarked = starts is not None and any(attempt not in marks for attempt in range(starts, 4))
+            if result.wasSuccessful() != (starts is not None and (gives_up or unmarked)):
+                wrong.append((gives_up, sorted(marks), starts, result.wasSuccessful()))
+        self.assertEqual(wrong[:3], [])
+
+    def test_a_process_name_that_is_not_utf_8_does_not_stop_the_identity_check(self) -> None:
+        # sol r15 hardening: /proc/<pid>/stat carries a process's name in whatever bytes it was given.
+        class Stat:
+            def __init__(self, *_parts):
+                pass
+
+            def read_text(self, encoding="utf-8", errors="strict"):
+                return (b"7 (\xff\xfe) S " + b"0 " * 18 + b"2 0").decode(encoding, errors)
+
+        with mock.patch(f"{__name__}.Path", Stat), mock.patch(f"{__name__}.os", SimpleNamespace(name="posix")):
+            self.assertTrue(_gone_within(7, 30, "1"))
+
+    def test_a_verdict_with_a_constant_json_does_not_have_is_refused(self) -> None:
+        # sol r15 hardening: json.loads reads NaN and Infinity, which are no JSON, in any field.
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant), self.assertRaises(AssertionError):
+                _json_once(f'{{"invalid": false, "failures": [], "extra": {constant}}}')
+
+    def test_a_session_variable_is_refused_unless_it_is_a_plain_value(self) -> None:
+        # sol r15 4: $PWD.Drive.Free reads the disk through a property, so a verdict could differ for one and the same
+        # line. Swept over every variable a session starts with: a mutant gate reads a member of each.
+        plain = {"true", "false", "null", "args", "input", "ErrorActionPreference", "IsCoreCLR", "IsLinux", "IsMacOS",
+                 "IsWindows", "PSCommandPath", "PSScriptRoot"}
+        proc = _pwsh("@([powershell]::Create().AddScript('(Get-Variable).Name').Invoke()) -join [char]10")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        names = [name for name in proc.stdout.split() if re.fullmatch(r"[A-Za-z_]\w*", name)]
+        self.assertTrue({"PWD", "MyInvocation", "PSStyle", "true"} <= set(names), names)
+        source = GATE.read_text(encoding="utf-8")
+        verdict = "\n    $failures = @()\n    $paceRule = 'native'; $conformPlaybackFps"
+        self.assertEqual(source.count(verdict), 1)
+        reads = {name: f"$null = ${name}.Length" for name in names}
+        reads["a scope-qualified name"] = "$null = $global:PWD.Drive.Used"
+        reads["the reviewer's row"] = "if ($PWD.Drive.Free -lt 32212254720) { return }"
+        gates = [self.tmp_gate(source.replace(verdict, f"\n    {read}{verdict}")) for read in reads.values()]
+        for name, report in zip(reads, self._shared_state_reports(gates), strict=True):
+            with self.subTest(name):
+                self.assertEqual(not report["refused"], name in plain, report["refused"])
 
     def test_a_row_that_failed_is_not_taken_for_a_healthy_one(self) -> None:
         # adversary A7 on 8cfb81d7: the control beside the held row, and the two late-output rows, were judged on what
@@ -3149,17 +3367,21 @@ class RuntimeBackstopBehaviourTests(_RowCase):
 
         # adversary A2 on 38934d5d: `starts` is the first attempt whose row reaches its blocker before its limit.
         # sol r11 2: `unended` is what the clean-up saw fail; a row whose tree it could not end has not been cut.
-        for settles, ran_out, starts, unended in itertools.product(
-                (5, 45.001, 51, 60, 299), (False, True), (1, 2, 3, None), ("", "PermissionError('access denied')")):
+        # sol r15 hardening: `early` is what an attempt cut before its row reached the blocker could not confirm; it says
+        # nothing of the attempt that is judged.
+        denied = "PermissionError('access denied')"
+        for settles, ran_out, starts, unended, early in itertools.product(
+                (5, 45.001, 51, 60, 299), (False, True), (1, 2, 3, None), ("", denied), ("", denied)):
             attempts = []
 
             def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
                 attempts.append(timeout)
                 now[0] += settles
-                if starts is not None and len(attempts) >= starts:
-                    Path(f"{gates[-1]}.began").write_text("", encoding="utf-8")
-                    if ran_out:
-                        Path(f"{gates[-1]}.ran-out").write_text("", encoding="utf-8")
+                if starts is None or len(attempts) < starts:
+                    raise _RowTimeout("pwsh", timeout, _ROW_CLEANUP_S, early)
+                Path(f"{gates[-1]}.began").write_text("", encoding="utf-8")
+                if ran_out:
+                    Path(f"{gates[-1]}.ran-out").write_text("", encoding="utf-8")
                 raise _RowTimeout("pwsh", timeout, _ROW_CLEANUP_S, unended)
 
             now[0] = 0.0
@@ -3168,7 +3390,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                     mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
                 type(self)("test_a_row_that_blocks_past_its_limit_is_cut").run(result)
             if result.wasSuccessful() != (starts is not None and not ran_out and not unended):
-                wrong.append((settles, ran_out, starts, unended, result.wasSuccessful()))
+                wrong.append((settles, ran_out, starts, unended, early, result.wasSuccessful()))
         self.assertEqual(wrong[:3], [])
 
     def test_a_child_that_ran_out_its_own_time_fails_the_tree_fixture(self) -> None:
@@ -3299,7 +3521,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                     def __init__(self, *_parts):
                         pass
 
-                    def read_text(self):
+                    def read_text(self, **_how):
                         now[0] += takes
                         return "7 (pwsh) S " + "0 " * 18 + "2 0"
 
@@ -3366,7 +3588,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                 def __init__(self, *_parts):
                     pass
 
-                def read_text(self):
+                def read_text(self, **_how):
                     if look(takes, ends) and how == "no such process":
                         raise FileNotFoundError
                     return "7 (pwsh) Z 1" if seen else "7 (pwsh) S 1"
@@ -3452,7 +3674,15 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                       "os.startfile('x')", "from os import system", "import os as host", "host = os\nhost.system('x')",
                       # adversary A5 on 5943cd59: one of the two reached through another module's own name for it.
                       "from subprocess import os as host\nstart = host.popen", "from shutil import os as host",
-                      "subprocess.os.popen('x')", "shutil.os.system('x')", "tempfile._os.system('x')"):
+                      "subprocess.os.popen('x')", "shutil.os.system('x')", "tempfile._os.system('x')",
+                      # sol r15 hardening: the other modules that start a process.
+                      "import asyncio", "from asyncio import create_subprocess_exec", "import asyncio.subprocess",
+                      "import multiprocessing as other", "from multiprocessing import Process", "import pty",
+                      "from concurrent.futures import ProcessPoolExecutor",
+                      "concurrent.futures.ProcessPoolExecutor()", "sys.modules['asyncio'].create_subprocess_exec('x')",
+                      "class Start(subprocess.Popen):\n    pass",
+                      "class Start(subprocess.Popen):\n    def __init__(self):\n        super().__init__(['x'])",
+                      "class Start(subprocess.Popen):\n    def __init__(self):\n        subprocess.Popen.__init__(self, ['x'])"):
             with self.subTest(added):
                 self.assertTrue(_launches_outside_run(f"{source}\n{added}\n"), "not seen")
         # sol r13 3: the one launch of _run is excused, never a second one beside it, in it or in a second _run.
@@ -3464,7 +3694,8 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             with self.subTest(name):
                 self.assertTrue(_launches_outside_run(mutated), "not seen")
         for harmless in ("with mock.patch.object(subprocess, 'Popen', None):\n    pass", "def f(x: subprocess.Popen): pass",
-                         "seen = os.environ.get(subprocess.__name__)"):
+                         "seen = os.environ.get(subprocess.__name__)",
+                         "class Borrow(subprocess.Popen):\n    def __init__(self):\n        pass"):
             with self.subTest(harmless):
                 self.assertEqual(_launches_outside_run(f"{source}\n{harmless}\n"), [])
 
