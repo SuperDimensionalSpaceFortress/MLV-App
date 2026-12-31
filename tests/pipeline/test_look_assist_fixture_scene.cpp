@@ -440,6 +440,108 @@ TEST(LookAssistFixtureScene, PayloadReturningLateCannotStartDecodeOrPoisonFrame)
     ASSERT_EQ(0, getMlvRawFrameUint16Uncached(video.get(), 0, pixels.data()));
 }
 
+// LOOK-ASSIST-THUMBNAIL-SHUTDOWN-BOUNDED-WAIT-1: closing the app waits for the read that a Look Assist
+// thread is in, so a read with a budget must ask it between pieces of at most 1 MiB.
+namespace
+{
+
+const size_t kOneMiB = size_t(1) << 20;
+
+// 251 does not divide 1 MiB: a piece that lands in the wrong place cannot match.
+QByteArray readPattern(size_t bytes)
+{
+    QByteArray out(int(bytes), 0);
+    for (size_t i = 0; i < bytes; ++i) out[int(i)] = char(i % 251);
+    return out;
+}
+
+using ReadFile = std::unique_ptr<FILE, int (*)(FILE *)>;
+
+ReadFile openPatternFile(const QTemporaryDir &dir, const char *name, const QByteArray &bytes)
+{
+    QFile file(dir.filePath(QString::fromLatin1(name)));
+    const bool written = file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+    file.close();
+    return ReadFile(written ? fopen(QFile::encodeName(file.fileName()).constData(), "rb") : nullptr, fclose);
+}
+
+} // namespace
+
+TEST(LookAssistFixtureScene, LargeBudgetedReadStopsAfterOnePiece)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const ReadFile file = openPatternFile(tmp, "large.bin", readPattern(3 * kOneMiB));
+    ASSERT_TRUE(bool(file));
+    std::vector<char> buffer(3 * kOneMiB);
+    {
+        ReceiptApplier::AnalysisIoScope stop([&] { return ftell(file.get()) > 0; });
+        const size_t items = mlvAnalysisRead(buffer.data(), 3 * kOneMiB, 1, file.get());
+        std::fprintf(stderr, "[PIECEWISE-READ] items=%llu position=%ld\n",
+                     static_cast<unsigned long long>(items), ftell(file.get()));
+        ASSERT_EQ(size_t(0), items);
+    }
+    const long position = ftell(file.get());
+    ASSERT_TRUE(position > 0);
+    ASSERT_TRUE(position <= long(kOneMiB));
+
+    // Three pieces: one ask before the first, one between two, none after the last.
+    ASSERT_EQ(0, fseek(file.get(), 0, SEEK_SET));
+    int asks = 0;
+    ReceiptApplier::AnalysisIoScope count([&] { ++asks; return false; });
+    ASSERT_EQ(size_t(1), mlvAnalysisRead(buffer.data(), 3 * kOneMiB, 1, file.get()));
+    ASSERT_EQ(3, asks);
+}
+
+// A guard, not a proof: it passes on the code before the pieces too. It holds the piecewise read to what fread does.
+TEST(LookAssistFixtureScene, PiecewiseReadGivesWhatFreadGives)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const QByteArray pattern = readPattern(3 * kOneMiB);
+    const ReadFile file = openPatternFile(tmp, "whole.bin", pattern);
+    ASSERT_TRUE(bool(file));
+    int asks = 0;
+    const auto counting = [&] { ++asks; return false; };
+    const size_t shapes[][2] = { { 3 * kOneMiB, 1 }, { 1, 3 * kOneMiB } };
+    for (const auto &shape : shapes)
+        for (const bool budgeted : { true, false })
+        {
+            std::vector<char> plain(3 * kOneMiB), pieces(3 * kOneMiB);
+            rewind(file.get());
+            ASSERT_EQ(shape[1], fread(plain.data(), shape[0], shape[1], file.get()));
+            rewind(file.get());
+            {
+                ReceiptApplier::AnalysisIoScope budget(budgeted ? std::function<bool()>(counting) : std::function<bool()>());
+                ASSERT_EQ(shape[1], mlvAnalysisRead(pieces.data(), shape[0], shape[1], file.get()));
+            }
+            ASSERT_TRUE(pieces == plain);
+            ASSERT_EQ(0, memcmp(pieces.data(), pattern.constData(), pieces.size()));
+        }
+
+    // At most 1 MiB: one read, one ask.
+    {
+        std::vector<char> buffer(kOneMiB);
+        rewind(file.get());
+        asks = 0;
+        ReceiptApplier::AnalysisIoScope budget(counting);
+        ASSERT_EQ(kOneMiB, mlvAnalysisRead(buffer.data(), 1, kOneMiB, file.get()));
+        ASSERT_EQ(1, asks);
+    }
+
+    // The file ends inside the second piece and inside an item: complete items only, and feof.
+    const size_t present = kOneMiB + kOneMiB / 2 + 100, item = 1000, items = 3146;
+    ASSERT_TRUE(present % item != 0);
+    const ReadFile shortFile = openPatternFile(tmp, "short.bin", pattern.left(int(present)));
+    ASSERT_TRUE(bool(shortFile));
+    std::vector<char> buffer(item * items);
+    ReceiptApplier::AnalysisIoScope budget(counting);
+    ASSERT_EQ(present / item, mlvAnalysisRead(buffer.data(), item, items, shortFile.get()));
+    ASSERT_TRUE(feof(shortFile.get()) != 0);
+    ASSERT_TRUE(ferror(shortFile.get()) == 0);
+    ASSERT_EQ(0, memcmp(buffer.data(), pattern.constData(), present / item * item));
+}
+
 TEST(LookAssistFixtureScene, CreatingAMapPreservesTheCurveOnPrivateReopen)
 {
     QTemporaryDir tmp;
