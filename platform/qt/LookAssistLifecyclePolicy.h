@@ -954,15 +954,16 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
  *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and the open refused
  *  the grade for it, the receipt must not name the new picture over the old keys: the next open and batch would take them as measured.
  *  A grade that landed keeps its keys, because it was made with the picture on screen or the user kept it. Another file name is the
- *  user's own choice. A digest that could not be read decides nothing, and blanks or capital letters in it are no other picture. */
+ *  user's own choice. The digests are compared as bytes, because blanks or capital letters in the text are no other picture. One that is
+ *  missing, could not be read or is cut off has another size and decides nothing. */
 template<class Receipt>
 inline bool curveOfAnotherDarkFrame( Receipt &r, const QString &savedName, const QString &savedDigest )
 {
-    const QString before = savedDigest.trimmed();
-    const QString now = r.darkFrameDigest().trimmed();
+    const QByteArray before = QByteArray::fromHex( savedDigest.toLatin1() );
+    const QByteArray now = QByteArray::fromHex( r.darkFrameDigest().toLatin1() );
     return r.darkFrameEnabled() == 1 && !r.lookAssistGradeLanded()
-        && !before.isEmpty() && !now.isEmpty()
-        && r.darkFrameFileName() == savedName && before.compare( now, Qt::CaseInsensitive ) != 0;
+        && r.darkFrameFileName() == savedName
+        && before.size() == now.size() && before != now;
 }
 
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
