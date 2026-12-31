@@ -447,11 +447,18 @@ namespace
 
 const size_t kOneMiB = size_t(1) << 20;
 
-// 251 does not divide 1 MiB: a piece that lands in the wrong place cannot match.
+// xorshift32: no short period, so bytes that land in the wrong place do not match.
 QByteArray readPattern(size_t bytes)
 {
     QByteArray out(int(bytes), 0);
-    for (size_t i = 0; i < bytes; ++i) out[int(i)] = char(i % 251);
+    uint32_t x = 2463534242u;
+    for (size_t i = 0; i < bytes; ++i)
+    {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        out[int(i)] = char(x >> 24);
+    }
     return out;
 }
 
@@ -484,13 +491,38 @@ TEST(LookAssistFixtureScene, LargeBudgetedReadStopsAfterOnePiece)
     const long position = ftell(file.get());
     ASSERT_TRUE(position > 0);
     ASSERT_TRUE(position <= long(kOneMiB));
+}
 
-    // Three pieces: one ask before the first, one between two, none after the last.
-    ASSERT_EQ(0, fseek(file.get(), 0, SEEK_SET));
-    int asks = 0;
-    ReceiptApplier::AnalysisIoScope count([&] { ++asks; return false; });
+// The stop comes right after an ask that said no. The next ask sees it: one piece is waited for, not the rest.
+TEST(LookAssistFixtureScene, LargeBudgetedReadWithAStopJustAfterAnAskWaitsForOnePiece)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const ReadFile file = openPatternFile(tmp, "late.bin", readPattern(3 * kOneMiB));
+    ASSERT_TRUE(bool(file));
+    std::vector<char> buffer(3 * kOneMiB);
+    bool published = false;
+    ReceiptApplier::AnalysisIoScope stop([&] { const bool seen = published; published = true; return seen; });
+    ASSERT_EQ(size_t(0), mlvAnalysisRead(buffer.data(), 3 * kOneMiB, 1, file.get()));
+    ASSERT_TRUE(ftell(file.get()) <= long(kOneMiB));
+}
+
+TEST(LookAssistFixtureScene, LargeBudgetedReadAsksBetweenPiecesOfAtMostOneMiB)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const ReadFile file = openPatternFile(tmp, "asks.bin", readPattern(3 * kOneMiB));
+    ASSERT_TRUE(bool(file));
+    std::vector<char> buffer(3 * kOneMiB);
+    std::vector<long> asked;
+    ReceiptApplier::AnalysisIoScope count([&] { asked.push_back(ftell(file.get())); return false; });
     ASSERT_EQ(size_t(1), mlvAnalysisRead(buffer.data(), 3 * kOneMiB, 1, file.get()));
-    ASSERT_EQ(3, asks);
+    // One ask before the first piece, one between two pieces, none after the last.
+    ASSERT_EQ(size_t(3), asked.size());
+    asked.push_back(ftell(file.get()));
+    ASSERT_EQ(0L, asked.front());
+    ASSERT_EQ(long(3 * kOneMiB), asked.back());
+    for (size_t i = 1; i < asked.size(); ++i) ASSERT_TRUE(asked[i] - asked[i - 1] <= long(kOneMiB));
 }
 
 // A guard, not a proof: it passes on the code before the pieces too. It holds the piecewise read to what fread does.

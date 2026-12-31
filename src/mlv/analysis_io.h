@@ -9,8 +9,9 @@ extern "C" {
 
 /* Private Look Assist work is cancellable between synchronous I/O calls, and
  * inside one large mlvAnalysisRead: a thread with a budget reads in pieces of
- * at most 1 MiB and asks the budget between two pieces. One piece that is
- * under way is still waited for.
+ * at most 1 MiB and asks the budget between two pieces. After a stop at most
+ * one piece is still waited for: the one under way, or the one whose ask came
+ * just before the stop.
  * The callback is borrowed only by the calling thread, never by playback:
  * a thread without a budget reads with one fread. */
 typedef struct {
