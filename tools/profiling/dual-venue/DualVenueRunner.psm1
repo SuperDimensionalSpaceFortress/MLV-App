@@ -1870,6 +1870,48 @@ function Get-DvUnpacedEvidence {
     [ordered]@{ requested = $requested; active = $active; dropFrame = $dropFrame; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
+function Get-DvFrameHandoffsEvidence {
+    <#
+    .SYNOPSIS
+    PLAYBACK-FRAME-HANDOFF-LAND-1 r40: does the run log of a leg that was asked for the frame hand-off record (Invoke-VenueLeg -FrameHandoffs) hold it? Read from the
+    app's own `playback_smoke.handoffs` header and `playback_smoke.handoff_batch` rows of the MEASURED session. FAIL CLOSED: `blocks` is true when the leg asked and the
+    header is absent or unreadable, says no row or fewer than the app saw (its record is full, and playback_handoffs.py refuses such a log), or its rows are not all
+    there. A build from before the record ignores the variable and writes neither. What the rows say is playback_handoffs.py's to judge, not this function's.
+    A leg that was not asked never blocks. Pure and shared: the runner gates on it, and Test-DvReceiptValid re-derives a receipt's frameHandoffs block from it.
+    #>
+    param([Parameter(Mandatory)][bool]$Requested, [AllowNull()][AllowEmptyString()][string]$LogText)
+    $rows = $null
+    $verdict = 'NOT_REQUESTED'
+    $reason = $null
+    if ($Requested) {
+        $verdict = 'NOT_RECORDED'
+        $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'handoffs'
+        $rows = ConvertTo-DvInt64 $read.fields['rows']
+        $seen = ConvertTo-DvInt64 $read.fields['seen']
+        if ($read.unreadable) { $reason = "the measured session's playback_smoke.handoffs record is unreadable ($($read.count) records)" }
+        elseif (-not $read.found) { $reason = 'the run log has no playback_smoke.handoffs line for the measured session, so this build wrote no frame hand-off record' }
+        elseif ($null -eq $rows -or $rows -lt 1) { $reason = "playback_smoke.handoffs says rows=$($read.fields['rows']), so the record holds no frame" }
+        elseif ($seen -ne $rows) { $reason = "playback_smoke.handoffs says seen=$($read.fields['seen']) rows=$rows, so the record does not hold every frame" }
+        else {
+            # the batches in the app's order: each starts at the count of the rows before it, and each row is some text between the semicolons
+            $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + [regex]::Escape([string]$read.fields['session']) +
+                                    ' first=(?<first>0|[1-9][0-9]{0,9}) data=(?<data>[^\s;]+(?:;[^\s;]+)*)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            [int64]$held = 0
+            $inOrder = $true
+            foreach ($body in (Get-DvLogRecordBodies -LogText $LogText)) {
+                if ($body.IndexOf('playback_smoke.handoff_batch', [StringComparison]::Ordinal) -lt 0) { continue }
+                $m = $rowLine.Match($body)
+                if (-not $m.Success) { continue }
+                if ([int64]$m.Groups['first'].Value -ne $held) { $inOrder = $false }
+                $held += $m.Groups['data'].Value.Split(';').Count
+            }
+            if ($inOrder -and $held -eq $rows) { $verdict = 'RECORDED' }
+            else { $reason = "playback_smoke.handoffs says rows=$rows, and the playback_smoke.handoff_batch lines hold $held$(if (-not $inOrder) { ', not one after the other' }), so rows are missing" }
+        }
+    }
+    [ordered]@{ requested = $Requested; rows = $rows; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_RECORDED') }
+}
+
 function Get-DvLookLabelEvidence {
     <#
     .SYNOPSIS
@@ -8271,6 +8313,16 @@ function Test-DvReceiptValid {
             # CUDA-HEADROOM-1: an unpaced leg the app did not run unpaced is the pace wall, not throughput (Get-DvUnpacedEvidence).
             $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $ev.logText
             if ($unpacedVerdict.blocks) { $invalid.Add("UNPACED_NOT_HONOURED: $($unpacedVerdict.reason); a paced run is no throughput measurement") }
+            # PLAYBACK-FRAME-HANDOFF-LAND-1 r40: a receipt that says its leg was asked for the frame hand-off record must be backed by the hashed run log. The switch is the
+            # runner's own (no spec and no summary names it), so only the claim is re-derived; a receipt without the block claims nothing.
+            $storedFrameHandoffs = Get-DvProp $Receipt 'frameHandoffs'
+            if ($null -ne $storedFrameHandoffs) {
+                $frameHandoffsVerdict = Get-DvFrameHandoffsEvidence -Requested $true -LogText $ev.logText
+                if ($frameHandoffsVerdict.blocks) { $invalid.Add("FRAME_HANDOFFS_NOT_RECORDED: $($frameHandoffsVerdict.reason); a leg without the evidence it was asked for does not pass") }
+                foreach ($f in @('requested', 'rows', 'verdict')) {
+                    if (-not (Test-DvJsonEquivalent (Get-DvProp $storedFrameHandoffs $f) $frameHandoffsVerdict[$f])) { $invalid.Add("FRAME_HANDOFFS_NOT_FROM_EVIDENCE: frameHandoffs.$f is not what the hashed run log derives") }
+                }
+            }
             # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r1: a receipt that CLAIMS the look ran (lookAssistOn true) must be backed by the hashed evidence -- the app's own run log says
             # look_assist_enabled=1, the hashed summary.json says the look was forced and the flavor the app reported is the one requested, and lookAssistFlavor is that flavor.
             # Only the claim is re-derived (a receipt that predates the field, or says false, claims nothing); the leg TYPE binding above is untouched.
@@ -10642,7 +10694,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvLegSpecTextRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvFrameHandoffsEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

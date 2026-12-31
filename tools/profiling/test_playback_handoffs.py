@@ -1776,9 +1776,11 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
         self.assertEqual((clean["issue_counts"], clean["presentation_window"]["presented_fps_after_first_present"]), ({}, 16.129))
         text = replay(*play)
         prefix = text.split("playback_smoke.", 1)[0]
-        before = "".join(f"{prefix}{line}\r\n" for line in bad(10, 11)) + text      # the app names a frame once, maybe before Play
-        for name, log_text, frames, index in (("both", replay(*play, during=bad(10, 11)), 2, 0), ("one", replay(*play, during=bad(11)), 1, 1),
-                                              ("before Play", before, 2, 0)):
+        # The app names a frame once, maybe before Play. With its trace on it also says when it closed the clip before this one.
+        opened = f"{prefix}{self.FREE}\r\n"
+        before = opened + "".join(f"{prefix}{line}\r\n" for line in bad(10, 11)) + text
+        for name, log_text, frames, index in (("both", opened + replay(*play, during=bad(10, 11)), 2, 0),
+                                              ("one", opened + replay(*play, during=bad(11)), 1, 1), ("before Play", before, 2, 0)):
             with self.subTest(name=name):
                 result = inspect(log_text, **options)
                 self.assertEqual((result["issue_counts"], result["first_issue_index"]), ({"known_unreadable": frames}, {"known_unreadable": index}))
@@ -1804,14 +1806,134 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
         for ring in (False, True):
             text = painted([(100, 14), (150, 15)], ring)
             clean = inspect(text, **self.SWAPS)
-            line = text.split("playback_smoke.", 1)[0] + "interaction_trace event=playback.bad_frame frame=1 reason=block_lost substitute=-1\r\n"
-            result = inspect(line + text, **self.SWAPS)
+            prefix = text.split("playback_smoke.", 1)[0]
+            line = prefix + "interaction_trace event=playback.bad_frame frame=1 reason=block_lost substitute=-1\r\n"
+            result = inspect(f"{prefix}{self.FREE}\r\n{line}{text}", **self.SWAPS)
             with self.subTest(ring=ring):
                 self.assertEqual(result["issue_counts"], {"known_unreadable": 1})
                 trace = result["window_swap_trace"]
                 self.assertEqual([trace["new_frame_fps_including_stop"], trace["between_frames_fps"], trace["playback_window"]["frames_per_second"]],
                                  [None] * 3)
                 self.assertEqual(trace["max_between_frames_ms"], clean["window_swap_trace"]["max_between_frames_ms"])
+
+    RATES = ("new_frame_fps_including_stop", "between_frames_fps")
+
+    def told(self, ring, before=(), during=(), after=(), row=0):
+        """The report of sol's Play (13.514 submitted fps, 18.182 between the swaps) with these messages before it, in it and after it."""
+        text = painted([(100, 14), (155, 15)], ring)
+        prefix = text.split("playback_smoke.", 1)[0]
+        lines = {name: "".join(f"{prefix}{line}\r\n" for line in part) for name, part in dict(before=before, during=during, after=after).items()}
+        mark = f"{prefix}playback_smoke.summary "
+        self.assertEqual(text.count(mark), 1)
+        return inspect(lines["before"] + text.replace(mark, lines["during"] + mark) + lines["after"], **self.SWAPS)
+
+    def rates(self, result):
+        trace = result["window_swap_trace"]
+        return [result["presentation_window"]["presented_fps_after_first_present"], *(trace[name] for name in self.RATES),
+                trace["playback_window"]["frames_per_second"]]
+
+    BAD = "interaction_trace event=playback.bad_frame frame={} reason=block_lost substitute=1"
+    FREE = "interaction_trace event=clip_lifecycle.free reason=open_clip generation=7"
+    SAMPLE = "interaction_trace event=look_assist.dynamic.sample_complete keyframes=2 open_generation={} inputs_sha256=0"
+    PLAY = "interaction_trace event=play.triggered.end checked=1 open_generation={} play_raw=1"
+
+    def test_a_report_of_another_clip_is_no_finding_of_this_play(self):
+        # Blocker 1 of sol's review of 60cff145: clip B is on frame 0, then clip A plays, and its frame 0 was read well.
+        for ring in (False, True):
+            clean = self.told(ring)
+            self.assertEqual((clean["issue_counts"], self.rates(clean)[0], self.rates(clean)[2]), ({}, 13.514, 18.182))
+            with self.subTest(ring=ring, report="before Play, and the log names no clip"):
+                result = self.told(ring, before=[self.BAD.format(0)])
+                self.assertEqual((result["issue_counts"], self.rates(result)), ({}, self.rates(clean)))
+                self.assertEqual(result.pop("unplaced_unreadable_frames"), [0])
+                self.assertEqual(result, clean)
+            for name, before, during in (("its clip was closed before Play", [self.FREE, self.BAD.format(0), self.FREE], []),
+                                         ("a clip was opened after it", [self.SAMPLE.format(4), self.BAD.format(0)], [self.PLAY.format(5)])):
+                with self.subTest(ring=ring, report=name):
+                    result = self.told(ring, before, during)
+                    result.pop("unplaced_unreadable_frames", None)
+                    self.assertEqual(result, clean)
+
+    def test_a_report_during_play_that_names_no_clip_leaves_the_rates_open_and_says_why(self):
+        # The other input of the same blocker. Whose frame it was is unknown, so it is no known unreadable frame of this Play.
+        for ring in (False, True):
+            clean = self.told(ring)
+            for name, before, during in (("nothing names a clip", [], [self.BAD.format(0)]),
+                                         ("the clip changed during Play", [self.FREE], [self.FREE, self.BAD.format(0)]),
+                                         ("it changed after the report", [self.FREE], [self.BAD.format(0), self.FREE]),
+                                         ("the next named clip is another one", [], [self.PLAY.format(5), self.BAD.format(0), self.SAMPLE.format(6)])):
+                with self.subTest(ring=ring, report=name):
+                    result = self.told(ring, before, during)
+                    self.assertEqual((result["issue_counts"], result["first_issue_index"], result["render_failed_frames"]), ({}, {}, None))
+                    self.assertEqual(self.rates(result), [None] * 4)
+                    self.assertEqual(result["unknown_render_status"],
+                                     "the app called frame 0 unreadable, and that report cannot be placed: the log does not say of which clip")
+                    for name in ("max_swap_gap_ms", "max_between_frames_ms", "swap_fps"):
+                        self.assertEqual(result["window_swap_trace"][name], clean["window_swap_trace"][name])
+
+    def test_a_report_of_this_clip_still_counts(self):
+        bad = self.BAD.format(0)
+        for ring in (False, True):
+            for name, before, during in (("before Play, by the trace", [self.FREE, self.FREE, bad], []), ("during Play, by the trace", [self.FREE], [bad]),
+                                         ("the first clip of the app", [bad], [self.PLAY.format(1)]),
+                                         ("the clip that was named before it", [self.SAMPLE.format(5), bad], [self.PLAY.format(5)]),
+                                         ("a sample during Play names it", [self.SAMPLE.format(5), bad], [self.SAMPLE.format(5)]),
+                                         ("during Play, between two names", [], [self.PLAY.format(5), bad, self.SAMPLE.format(5)])):
+                with self.subTest(ring=ring, report=name):
+                    result = self.told(ring, before, during)
+                    self.assertEqual((result["issue_counts"], result["first_issue_index"]), ({"known_unreadable": 1}, {"known_unreadable": 0}))
+                    self.assertEqual(self.rates(result), [None] * 4)
+                    self.assertEqual(result["unknown_render_status"], "the app called frame 0 unreadable, and its row says that its render did not fail")
+
+    def test_a_report_is_bound_as_an_app_that_knows_its_clip_would_bind_it(self):
+        """Random runs of an app that opens clips, names some of them and reports frame 0. The oracle goes through every way to open clips
+        that fits the lines. A report is of this Play's clip when it is so in all of them. With the trace on, the app writes each change,
+        so there is one way only."""
+        import random
+        rng = random.Random(1185)
+        seen = set()
+        for _ in range(600):
+            trace, clip, play = rng.random() < .4, 1, rng.randint(0, 5)
+            lines, items = ([], []), []                             # items: (kind, the clip that was open)
+            if trace:
+                lines[0].append(self.FREE)
+            for step in range(8):
+                if step == play:
+                    items.append(("play", clip))
+                    if rng.random() < .5:
+                        lines[1].append(self.PLAY.format(clip))
+                        items[-1] = ("named play", clip)
+                act = rng.choice(("open", "name", "bad", "bad", "none"))
+                part = lines[step >= play]
+                if act == "open" and (step < play or rng.random() < .4):
+                    clip += 1
+                    part += [self.FREE] * trace
+                elif act in ("name", "bad"):
+                    part.append((self.SAMPLE if act == "name" else self.BAD.replace("{}", "0")).format(clip))
+                    items.append((act, clip))
+            items.append(("close", clip))
+            truth = [open_clip for _, open_clip in items]
+            named = [i for i, (kind, _) in enumerate(items) if kind.startswith("name")]
+            top = max([1, *(truth[i] for i in named)]) + 1
+            worlds = [truth] if trace else [world for world in itertools.combinations_with_replacement(range(1, top + 1), len(items))
+                                            if all(world[i] == truth[i] for i in named)]
+            at = next(i for i, (kind, _) in enumerate(items) if kind.endswith("play"))
+            changed = all(world[-1] != world[at] for world in worlds)
+            known = withheld = False
+            for i, (kind, _) in enumerate(items):
+                if kind == "bad":
+                    own = all(world[i] == world[at] for world in worlds)
+                    known = known or own and not changed
+                    withheld = withheld or (own and changed if i < at else changed or not own)
+            result = self.told(rng.random() < .5, *lines)
+            with self.subTest(trace=trace, lines=lines):
+                self.assertEqual(result["issue_counts"], {"known_unreadable": 1} if known else {})
+                self.assertEqual(result["render_failed_frames"], None if known or withheld else [])
+                self.assertEqual("of which clip" in result.get("unknown_render_status", ""), withheld and not known)
+            seen.add((trace, known, withheld))
+        # Both kinds in one run need a clip that the log ties to some reports only, which the trace never does.
+        self.assertEqual(seen, {(trace, known, withheld) for trace in (False, True) for known in (False, True) for withheld in (False, True)}
+                         - {(True, True, True)})
 
     def test_every_row_says_it_in_one_digit(self):
         good = dated(log(2), [97_000, 138_000], 140, 140)

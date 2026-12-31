@@ -55,6 +55,12 @@ unknown_render_status gives the reason. The app does not count a frame that it a
 such a frame black when no other can stand in, and names it in a line playback.bad_frame. Such a row is the issue known_unreadable: the
 row and that line disagree, so render_failed_frames and these rates are null then too. Lines before Play count as well, as the app names
 a frame once. A frame that it calls unreadable only after the close says nothing of a row.
+That line does not say which clip it is about. The lines around it can: clip_lifecycle.free, which the app writes at each change of the
+clip when its trace is on, and open_generation in look_assist.dynamic.sample_complete and play.triggered.end, the number of the clip that is
+open. Only a report that they tie to this Play's clip is the issue known_unreadable. A report during Play that they leave open is no issue,
+but render_failed_frames and these rates are null, and unknown_render_status says that it cannot be placed. A report before Play that they
+leave open does not count against this Play. unplaced_unreadable_frames names the frames of the rows that such a report could mean: look
+there before a rate is quoted, as the app can name a frame of this clip before Play.
 timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
 the first wait at that count. Travel that repays that wait after the first count is in it. The app leaves it out of its own figure
 of this name and adds it to first_present_catchup_frames; slip_summary says how much it was.
@@ -103,7 +109,7 @@ a swap that the app makes itself it reads the clock right after that return, bef
 is never early. It is late by as long as the thread was stopped in between, which is normally nothing that can be seen in the
 log, and the log cannot show it when it happens. So a single gap can be too long or too short by such a stop, and every figure
 that stands on that time moves with it: one outlier gap alone is no proof of a late frame. For a swap that Qt makes on its own
-(all of them with MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0) the app has only a later signal, and other work can run in between, so
+(with MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0 all but those of a window capture) the app has only a later signal, and other work can run in between, so
 that time is late by an unknown amount (at_return=0). Figures of the swaps come from times with at_return=1 only. The first swap
 is unknown when its own time is not such a one, every figure of the gaps and rates of new frames when the time of any new frame is
 not, and those of all swaps when the time of any swap is not. They are then null, and unknown_swap_times gives the reason. The figures up to Play stop are also null when a new frame is dated in the
@@ -206,15 +212,62 @@ NAMED = re.compile(r"(?:interaction_trace event=)?([A-Za-z0-9_.]+)(?= )")
 QUOTED = re.compile(r'"[^"]*"')
 SWITCH = "play.toggled.begin"
 UNREADABLE = re.compile(r"interaction_trace event=playback\.bad_frame frame=([0-9]+)(?= )")
-STARTING = ("play.toggled.end", "play.triggered.begin", "play.triggered.end")     # written in the call that starts Play
+# The lines that name the clip that is open when they are written, by the number the app gave it.
+NAMES_CLIP = ("look_assist.dynamic.sample_complete", "play.triggered.end")
+OPENED = re.compile(r" open_generation=([0-9]+)(?= |$)")
+STARTING = ("play.toggled.end","play.triggered.begin", "play.triggered.end")     # written in the call that starts Play
 ADVANCE = re.compile(r"drop_tick:(-?[0-9]+)/whole_frame:(-?[0-9]+)/loop_wrap:(-?[0-9]+)/other:(-?[0-9]+)")
 
 
 class Places:
     """What the lines besides the audited records say of the slider: seen holds (field and line, place) at any moment of Play, started and
-    closed hold (line, place) at its two ends. unreadable holds the frames that the app called unreadable up to the close."""
+    closed hold (line, place) at its two ends. before and during hold what the lines up to the close say of clips, in their order: that one
+    was closed ("closed", None), which one is open ("open", its number) and that the app called a frame unreadable ("unreadable", frame)."""
     def __init__(self):
-        self.seen, self.started, self.closed, self.unreadable = [], [], [], set()
+        self.seen, self.started, self.closed, self.before, self.during = [], [], [], [], []
+
+    def note(self, line, name, text, start, previous):
+        """Take what a line says of clips. The app numbers the clips that it opened, from 1 on, and never goes back."""
+        unreadable, opened = UNREADABLE.match(line, start), OPENED.findall(text) if name in NAMES_CLIP else []
+        what = (("unreadable", int(unreadable[1])) if unreadable else ("closed", None) if name == "clip_lifecycle.free" else
+                ("open", int(opened[0])) if len(opened) == 1 else None)
+        if what is None or previous not in (None, "start", "gpu_window.swap"):
+            return
+        if name in STARTING and previous and not self.during:
+            self.before.append(what)            # written in the call that starts Play, so it names the clip at the start itself
+        (self.during if previous else self.before).append(what)
+
+    def unreadable(self):
+        """The frames that the app called unreadable up to the close, as three sets. The first holds those of this Play's clip. The second
+        holds those that may be of it, and were named during Play, or belong to a Play in which the clip changed. The third holds those
+        named before Play that nothing ties to this clip. A frame of a clip that was closed before Play is in none.
+
+        The app writes each change of the clip when its trace is on. Else only the numbers in other lines tell: they never fall, so a
+        report and the start of Play are of one clip when the lowest number of the earlier one is the highest of the later one."""
+        own, unplaced, unknown, early = set(), set(), set(), []
+        traced = any(what == "closed" for what, _ in self.before + self.during)
+        numbers = [number for what, number in self.during if what == "open"]
+        changed = any(what == "closed" for what, _ in self.during) or len(set(numbers)) > 1
+        lowest = 1
+        for what, value in self.before:
+            if what == "closed":
+                early = []
+            elif what == "open":
+                lowest = value
+            else:
+                early.append((value, lowest))
+        for frame, least in early:
+            if traced or numbers and least == numbers[0]:
+                (unplaced if changed else own).add(frame)
+            else:
+                unknown.add(frame)
+        highest = None
+        for what, value in reversed(self.during):
+            if what == "open":
+                highest = value
+            elif what == "unreadable":
+                (own if not changed and (traced or highest == lowest) else unplaced).add(value)
+        return own, unplaced, unknown
 
     def read(self, line, previous):
         """Take the places a line names. previous is the audited record before it, and None before the start of Play."""
@@ -222,10 +275,8 @@ class Places:
         named = NAMED.match(line, head.end()) if head else None
         if not named:
             return
-        unreadable = UNREADABLE.match(line, head.end())
-        if unreadable and previous in (None, "start", "gpu_window.swap"):
-            self.unreadable.add(int(unreadable[1]))
         name, text = named[1], QUOTED.sub('""', line[named.end():])
+        self.note(line, name, " " + text, head.end(), previous)
         if previous is None:
             counts = name == SWITCH
         elif name == SOUND:
@@ -891,9 +942,11 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     # Window captures close the session while Play goes on, so such a record has no stop before its close.
     require(clock is None or summary["reason"] != "visual-capture" or clock[1] == clock[2],
             "a session that closed for window captures has no Play stop")
+    unreadable, unplaced, unknown_clip = places.unreadable()
+    maybe_shown = []
     counts = collections.Counter()
     presenters = collections.Counter()
-    issues = collections.Counter()
+    issues =collections.Counter()
     first = {}
     last_serial = 0
     previous = None
@@ -953,8 +1006,10 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                 "presenter": selected not in EXPECTED[presenter] or (route == 4) != (selected != 0),
                 "render_failed": failed is not None and failed[-1],
                 # The app draws such a frame only when no other can stand in, and does not count that as a failed render.
-                "known_unreadable": source in places.unreadable and not (failed and failed[-1]),
+                "known_unreadable": source in unreadable and not (failed and failed[-1]),
             }
+            if not (failed and failed[-1]):
+                maybe_shown.append(source)
             if observed and pipeline == "cpu":
                 checks["cpu_observation"] = observation == "ambiguous" or (
                     observation in ("bilinear", "amaze") and observation != expected_cpu)
@@ -976,6 +1031,11 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     if failed and issues["known_unreadable"]:
         # Two records of one frame disagree, so what was delivered is unknown.
         unknown_status = f"the app called frame {sources[first['known_unreadable']]} unreadable, and its row says that its render did not fail"
+        failed = None
+    elif failed is not None and unplaced.intersection(maybe_shown):
+        # Of this clip or of another one: no finding against the frame, and no rate that counts it as delivered.
+        unknown_status = (f"the app called frame {next(source for source in maybe_shown if source in unplaced)} unreadable, and that report "
+                          "cannot be placed: the log does not say of which clip")
         failed = None
     require(not timed or clock[0] <= handed[0] + 1 and handed[-1] <= clock[2] + 1
             and all(a <= b for a, b in zip(handed, handed[1:])), "impossible hand-over times")
@@ -1039,6 +1099,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     if unknown_status:
         extra["unknown_render_status"] = unknown_status
+    if unknown_clip.intersection(maybe_shown):
+        extra["unplaced_unreadable_frames"] = sorted(unknown_clip.intersection(maybe_shown))
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.
     cpu_run = (next(iter(cpu)) if len(cpu) == 1 else "mixed") if observed and pipeline == "cpu" else None
     return dict(cpu_run=cpu_run, cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),

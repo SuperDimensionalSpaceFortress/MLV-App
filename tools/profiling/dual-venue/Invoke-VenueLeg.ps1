@@ -57,7 +57,7 @@ param(
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][Parameter(ParameterSetName = 'Set')][ValidateSet('bachelor', 'ultra-magnus')][string]$Venue,
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][string]$LegSpec,
     # PLAYBACK-FRAME-HANDOFF-LAND-1: record every frame hand-off of THIS leg's Play (generator -FrameHandoffs). One leg at a time, never a set. An export leg plays nothing, so it has no
-    # effect there. Absent: the generated job is the text it always was.
+    # effect there. Absent: the generated job is the text it always was. A leg whose run log does not hold the record it asked for is INVALID (FRAME_HANDOFFS_NOT_RECORDED).
     [Parameter(ParameterSetName = 'Leg')][switch]$FrameHandoffs,
     # The leg set to run, by name: tools\profiling\dual-venue\legsets\<name>.json (e.g. display-matrix).
     [Parameter(ParameterSetName = 'Set', Mandatory = $true)][ValidatePattern('^[a-z0-9][a-z0-9-]{1,62}$')][string]$LegSet,
@@ -1236,6 +1236,16 @@ $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $runLogText
 if ($outcome -in @('PASS', 'FAIL') -and $unpacedVerdict.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but UNPACED_NOT_HONOURED: $($unpacedVerdict.reason). A paced run is no throughput measurement"
     $outcome = 'INVALID'
+}
+# PLAYBACK-FRAME-HANDOFF-LAND-1 r40, FAIL CLOSED: a leg run with -FrameHandoffs counts only when the measured session's own record is in the run log. A build from before the
+# record ignores its variable and writes nothing: a typed INVALID with the missing part named, never a PASS or FAIL. Without the switch nothing is read and nothing is added.
+if ($FrameHandoffs) {
+    $frameHandoffsVerdict = Get-DvFrameHandoffsEvidence -Requested $true -LogText $runLogText
+    $receipt['frameHandoffs'] = [ordered]@{ requested = $true; rows = $frameHandoffsVerdict.rows; verdict = $frameHandoffsVerdict.verdict }
+    if ($outcome -in @('PASS', 'FAIL') -and $frameHandoffsVerdict.blocks) {
+        $detail = "INVALID: the job result was $outcome ($detail) but FRAME_HANDOFFS_NOT_RECORDED: $($frameHandoffsVerdict.reason). A leg without the evidence it was asked for does not pass"
+        $outcome = 'INVALID'
+    }
 }
 # VENUE-LEG-PLAYBACK-MAX-THREADS-ARG-1, FAIL CLOSED: a leg that asks for a worker-thread cap of n counts only when the measured session's own worker count and the
 # job's proof fields all say n; a mismatch or an unreadable count is a typed INVALID, never a PASS or FAIL. A leg that does not ask for it is INVALID only under an inherited thread-count variable.

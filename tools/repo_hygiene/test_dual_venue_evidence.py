@@ -1783,6 +1783,15 @@ def blanket_record(**overrides) -> dict:
                  "source": "ledger 2026-10-11T03:41:42Z", "scope": "any clip id, any venue"}, **overrides)
 
 
+def handoff_lines(rows: int, session: int = 3, seen: int | None = None) -> list[str]:
+    """The app's frame hand-off record of one Play, as playback_smoke writes it after the summary: the header, then eight rows a line."""
+    cols = "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter"
+    data = [f"{14 + i},{i},{i},{i},1808,2268,0,0,1,0,1,0" for i in range(rows)]
+    return [f"playback_smoke.handoffs session={session} seen={rows if seen is None else seen} rows={rows} cols={cols} start_qpc_ms=86.000 stop_qpc_ms=427.000 "
+            "closed_qpc_ms=427.000 closed_cut_in=1 cut_in_moved=0",
+            *(f"playback_smoke.handoff_batch session={session} first={i} data={';'.join(data[i:i + 8])}" for i in range(0, rows, 8))]
+
+
 class RunnerHarness:
     """Shared setup: a temp share, venue table, stub um-run/generator, a fake consent file, and a runner invocation
     that can use a MUTATED COPY of the runner directory (for the mutation tests)."""
@@ -2020,6 +2029,37 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
         off, on = calls
         self.assertFalse(any("FrameHandoffs" in a for a in off), off)
         self.assertEqual(sorted(on), sorted([*off, "FrameHandoffs=True"]))
+
+    def test_a_leg_asked_for_the_frame_record_passes_only_with_it(self) -> None:
+        """PLAYBACK-FRAME-HANDOFF-LAND-1 r40, blocker 2 of sol's review of 60cff145: a build from before the record ignores its variable, writes neither the
+        header nor a row, and its leg passed. A leg without the switch keeps its verdict and its receipt."""
+        spec = self.write_spec()
+        for backend in ("cpu", "cuda"):
+            receipts = {}
+            for name, lines, extra in (("ordinary", [], []), ("ordinary with the record", handoff_lines(9), []), ("old build", [], ["-FrameHandoffs"]),
+                                       ("no rows", handoff_lines(0), ["-FrameHandoffs"]), ("recorded", handoff_lines(9), ["-FrameHandoffs"])):
+                with self.subTest(backend=backend, leg=name):
+                    self.write_artifacts(extra_log_lines=lines)
+                    proc, receipt, _ = self.run_leg("bachelor", spec, extra=["-Backend", backend, *extra])
+                    self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+                    receipts[name] = receipt
+                    if name in ("old build", "no rows"):
+                        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                        self.assertIn("FRAME_HANDOFFS_NOT_RECORDED: ", receipt["outcomeDetail"])
+                        self.assertIn({"old build": "no playback_smoke.handoffs line", "no rows": "rows=0"}[name], receipt["outcomeDetail"])
+                        self.assertEqual(receipt["frameHandoffs"]["verdict"], "NOT_RECORDED")
+                        self.assertIn("DVE_OUTCOME=INVALID", proc.stdout)
+                    else:
+                        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+                        self.assertEqual(receipt.get("frameHandoffs"), {"requested": True, "rows": 9, "verdict": "RECORDED"} if extra else None)
+                        self.assertEqual("frameHandoffs" in receipt, bool(extra))
+            self.assertEqual(len({r["outcomeDetail"] for name, r in receipts.items() if r["outcome"] == "PASS"}), 1, "the record changes no word of a leg that passes")
+
+    def test_mutation_without_the_gate_an_old_build_passes(self) -> None:
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", "$frameHandoffsVerdict.blocks) {", "$false) {")])
+        self.write_artifacts()
+        _, receipt, _ = self.run_leg("bachelor", self.write_spec(), extra=["-Backend", "cpu", "-FrameHandoffs"], dv=dv)
+        self.assertEqual(receipt["outcome"], "PASS", "with the gate removed the leg passes; so the gate is what stops it")
 
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")
@@ -18014,6 +18054,57 @@ class WorkerThreadsReceiptBlockIsReDerivedTests(EvidenceFactory, unittest.TestCa
         for variable in ("playback_max_threads", "force_threads", "omp_num_threads", "raw_uint16_prefetch_decoders", "disable_raw_uint16_prefetch"):
             repo, receipt = self.uncapped_under("unset", variable)
             self.assertAdvisory(receipt, repo)
+
+
+@requires_windows_pwsh
+class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r40: what counts as the record that -FrameHandoffs asks for, and the receipt's own frameHandoffs block re-derived from it."""
+
+    LOG = ["playback_smoke.measured_session id=3", "playback_smoke.summary session=3 reason=play-stop presented_frames=17"]
+    BLOCK = {"requested": True, "rows": 17, "verdict": "RECORDED"}
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    def test_only_a_whole_record_of_the_measured_play_counts(self) -> None:
+        good = handoff_lines(17)
+        framed = [f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] {line} (C:/a b/MainWindow.cpp:41313)" for line in good]
+        cases = {"whole": (good, True), "framed, with a source location": (framed, True), "one row": (handoff_lines(1), True), "an earlier Play too": (handoff_lines(3, session=1) + good, True),
+                 "nothing": ([], False), "no rows": (handoff_lines(0), False), "header only": (good[:1], False), "rows only": (good[1:], False),
+                 "another Play": (handoff_lines(17, session=1), False), "a batch missing": ([good[0], good[1], good[3]], False), "the last batch missing": (good[:-1], False),
+                 "a batch twice": ([*good[:2], *good[1:]], False), "two headers": ([good[0], *good], False), "a capped record": (handoff_lines(17, seen=18), False),
+                 "text inside another line": ([f"run_metadata cmd {line}" for line in good], False), "a cut row list": ([*good[:-1], good[-1].split(" data=")[0]], False),
+                 "an empty row": ([*good[:2], good[2].replace(";", ";;", 1), good[3]], False), "rows is no number": ([good[0].replace("rows=17", "rows=x"), *good[1:]], False)}
+        logs = ["\n".join([*self.LOG, *lines]) + "\n" for lines, _ in cases.values()]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "logs.json"
+            path.write_text(json.dumps(logs), encoding="utf-8")
+            proc, out = run_pwsh_json("$logs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($logs | ForEach-Object { Get-DvFrameHandoffsEvidence -Requested $true -LogText ([string]$_) }; "
+                                      "Get-DvFrameHandoffsEvidence -Requested $true -LogText $null; Get-DvFrameHandoffsEvidence -Requested $false -LogText '') "
+                                      "| ConvertTo-Json -Compress -AsArray", DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        *got, no_log, unasked = out
+        self.assertEqual({name: (v["verdict"], v["blocks"], v["reason"] is None) for name, v in zip(cases, got)},
+                         {name: ("RECORDED", False, True) if ok else ("NOT_RECORDED", True, False) for name, (_, ok) in cases.items()})
+        self.assertEqual((no_log["verdict"], no_log["blocks"]), ("NOT_RECORDED", True))
+        self.assertEqual((unasked["verdict"], unasked["blocks"], unasked["requested"]), ("NOT_REQUESTED", False, False))
+
+    def test_the_validator_re_derives_the_block_of_the_receipt(self) -> None:
+        repo = self.prod_repo()
+        whole, old = self.evidence("fh-whole", extra_log_lines=handoff_lines(17)), self.evidence("fh-old")
+        def receipt(ev, block):
+            made = self.receipt_for(repo, ev)
+            return made if block is None else dict(made, frameHandoffs=block)
+        cases = [("ordinary leg", old, None, "ADVISORY", None), ("recorded", whole, self.BLOCK, "ADVISORY", None),
+                 ("an old build that claims it", old, self.BLOCK, "INVALID", "FRAME_HANDOFFS_NOT_RECORDED"),
+                 ("another number of rows", whole, dict(self.BLOCK, rows=18), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("another verdict", whole, dict(self.BLOCK, verdict="NOT_RECORDED"), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a request that is no boolean", whole, dict(self.BLOCK, requested="true"), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a block that asks for nothing", old, dict(self.BLOCK, requested=False), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE")]
+        for (name, _, _, kind, needle), got in zip(cases, self.status_batch(repo, [(receipt(ev, block), None) for _, ev, block, _, _ in cases])):
+            with self.subTest(case=name):
+                self.expect(got, kind, name, needle)
 
 
 class ReconReleaseDeferredLegSpecTests(unittest.TestCase):

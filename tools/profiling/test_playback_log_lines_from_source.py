@@ -186,11 +186,33 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         template = joined(re.search(r"inline QString badFrameLogFields\([^{]*\{\s*return " + LITERAL, source("BadFramePlaybackPolicy.h"))[1])
         line = PREFIX + "interaction_trace event=playback.bad_frame " + fill(template, dict(frame=4, reason="decode_failed", substitute=-1))
         lines = run()
-        for at in (0, 1, 2):
-            with self.subTest(at=at):
-                result = audit([*lines[:at], line, *lines[at:]], **self.CPU)
-                self.assertEqual((result["issue_counts"], result["first_issue_index"]), ({"known_unreadable": 1}, {"known_unreadable": 4}))
-                self.assertEqual(unexplained(result), [])
+        # The line names no clip. What the app writes about its clips around it does: that it closed one, with the trace on, or which one is open.
+        freed = event("clip_lifecycle.free", reason="open_clip", generation=3)
+        sample = event("look_assist.dynamic.sample_complete", open_generation=2)
+        play = PREFIX + "interaction_trace event=play.triggered.end checked=1" + fill(REPLAY, dict(open_generation=2))
+        for name, first, after in (("trace", [freed], []), ("names", [sample], [play, sample])):
+            for at in (0, 1, 2):
+                with self.subTest(clip=name, at=at):
+                    told = [*lines[:at], line, *lines[at:]]
+                    summary = next(i for i, text in enumerate(told) if "playback_smoke.summary " in text)
+                    result = audit([*first, *told[:summary], *after, *told[summary:]], **self.CPU)
+                    self.assertEqual((result["issue_counts"], result["first_issue_index"]), ({"known_unreadable": 1}, {"known_unreadable": 4}))
+                    self.assertEqual(unexplained(result), [])
+        # A Play after another clip, by the same lines, and a line that nothing ties to a clip.
+        clean = audit(lines, **self.CPU)
+        for name, before, after in (("trace", [freed, line, freed], []), ("names", [event("look_assist.dynamic.sample_complete", open_generation=1), line], [play]),
+                                    ("nothing", [line], [])):
+            with self.subTest(other=name):
+                result = audit([*before, lines[0], *after, *lines[1:]], **self.CPU)
+                self.assertEqual(result.pop("unplaced_unreadable_frames", [4]), [4])
+                self.assertEqual(result, clean)
+        result = audit([lines[0], line, *lines[1:]], **self.CPU)
+        self.assertEqual((result["issue_counts"], result["render_failed_frames"], unexplained(result)), ({}, None, []))
+        # The app writes the first of these at every change of the clip, and counts a clip where it has opened one.
+        freeing = MAIN[MAIN.index("::freeActiveMlvObjectAfterLifecycleBarrier("):]
+        self.assertIn('QStringLiteral("clip_lifecycle.free")', freeing[:freeing.index("\n}\n")])
+        self.assertEqual(len(events("clip_lifecycle.free")), 1)
+        self.assertEqual(len(re.findall(r"(?:\+\+\s*m_clipOpenGeneration|m_clipOpenGeneration\s*(?:\+\+|\+?=[^=]))", MAIN)), 1)
         written = MAIN[MAIN.index('logInteractionEvent( QStringLiteral( "playback.bad_frame" ),'):]
         self.assertTrue(written[:written.index(";")].endswith("mlvResolveDisplayFrame( m_pMlvObject, frame ) ) )"))
         ready = MAIN[MAIN.index("void MainWindow::drawFrameReady()"):]
