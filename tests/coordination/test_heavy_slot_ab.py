@@ -2591,10 +2591,12 @@ def test_no_attempts_file_is_written_after_a_failed_revert_or_by_a_refusal(tmp_p
         attempts_file = w.root / "attempts.jsonl"
         if ending == "refusal":
             w.switch.write_text(json.dumps({"state": "REVERTED", "count": 1}), encoding="ascii")
-        proc = w.start(0.012, 0.1, ["-SwitchRetrySeconds", "1", "-SwitchAttemptsFile", str(attempts_file)])
+        # an hour-long window: it ends on the stop file, written once the switch is held, so a stalled test thread cannot miss the revert (A16)
+        proc = w.start(1, 0.1, ["-SwitchRetrySeconds", "1", "-SwitchAttemptsFile", str(attempts_file)])
         if ending == "revert-fails":
             assert _wait(lambda: (w.switch_doc() or {}).get("state") == "B", 60), w.text()
             holder = open(w.switch, "rb")
+            (w.window / "ab-stop").write_text("stop", encoding="ascii")
         assert proc.wait(timeout=90) == {"revert-fails": 4, "refusal": 2}[ending], w.text()
         assert not attempts_file.exists(), attempts_file.read_text(encoding="utf-8")
     finally:
