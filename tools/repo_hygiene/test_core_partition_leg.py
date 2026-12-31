@@ -3293,7 +3293,7 @@ ConvertTo-Json -Compress -Depth 3 -InputObject @($rows)
 # is what MainModule gives a real process before its loader has run; throw is an access-denied read); exe 'other', readable at another path;
 # recycleAt, the enumeration from which the pid belongs to a process whose start is stamped 3 s after that read, well past any gap the helper's own
 # clock sampling can record on a loaded host. The measured pid and the stop file arrive at enumeration 8.
-# Every enumeration stamps the wall clock, so a test can place the record's first sight among the helper's polls.
+# Every enumeration stamps the double's clock, so a test can place the record's first sight among the helper's polls.
 # r2 additions. Two doubles may share an id: the pid passes from one to the other, and which one is listed is decided by from/to alone. stepMs: every wall
 # clock read the helper makes is that much earlier from enumeration 1 on (a backward step, which its own clock sampling then sees); startBeforeFirstPollMs:
 # the start is that long before enumeration 1 on the unstepped clock, so the process really did start before the first listing that stamps a later time.
@@ -3461,14 +3461,25 @@ _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
 $hb = $hb.Replace($cat, '$cpFakeCat')
-# Every wall clock read of the helper's goes through the double. A helper whose reads this no longer finds fails the skew assertion, so the step cannot go missing unnoticed.
-$hb = $hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)'
+# Every clock read of the helper's goes through the double. A helper whose reads this no longer finds is refused here, so the step cannot go missing unnoticed.
+# CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1: the helper runs on a counted clock, as in B1_DRIVER: it stands at launch +30 s and only the helper's
+# own waits move it (its poll sleep, helperStallMs). Every made-up start is placed on that clock, so the time the host takes between the enumeration that lists a
+# process and the helper's reads of it (0.95 s and 2.03 s on hosted Windows, over the 0.8 s the app's 1 s age leaves) is in no stamp and no verdict. A wait the
+# counted clock does not count is refused by B1_DRIVER's pin of the helper text.
+$hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
+if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
 $prelude = @'
 $cpFakeCat = [pscustomobject]@{}; $cpFakeCat | Add-Member -MemberType ScriptMethod -Name ReadCategory -Value { if ($global:cpSpec.catThrow) { throw [InvalidOperationException]::new('Category does not exist.') }; @{} }
 $global:cpPoll = 0
 $global:cpSpec = $env:CP_SPEC | ConvertFrom-Json
 $global:cpLaunch = [DateTime]::new([int64]$env:CP_LAUNCH_TICKS, [DateTimeKind]::Utc)
-function Get-CpNow { $n = [DateTime]::UtcNow; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
+$global:cpMs = [long]0
+function Get-CpUnstepped { $global:cpLaunch.AddMilliseconds(30000 + $global:cpMs) }
+function New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
+    $w | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]($global:cpMs - $this.from) }
+    $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
+    $w }
+function Get-CpNow { $n = Get-CpUnstepped; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
 function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and $global:cpPoll -eq 1 -and -not $global:cpHeld) { $global:cpHeld = $true; [Threading.Thread]::Sleep([int]$global:cpSpec.hostStall.ms) } }
 function Test-CpFails($Up, $From) { ($Up -eq -1) -or ($null -ne $Up -and $global:cpPoll -le $Up) -or ($null -ne $From -and $global:cpPoll -ge $From) }
 $global:cpDoubles = @(foreach ($s in @($global:cpSpec.procs)) {
@@ -3489,7 +3500,7 @@ $global:cpDoubles = @(foreach ($s in @($global:cpSpec.procs)) {
     $d | Add-Member -MemberType ScriptProperty -Name StartTime -Value {
         $s = $this.cpS; Wait-CpHost 'start'
         if ((Test-CpFails $s.startFail $s.startFailFrom) -or $global:cpPoll -eq $s.startFailAt -or ($this.cpFresh -and (Test-CpFails $null $s.idStartFailFrom))) { throw [ComponentModel.Win32Exception]::new(5) }
-        if ($null -ne $s.recycleAt -and $global:cpPoll -ge $s.recycleAt) { if ($null -eq $global:cpNew) { $global:cpNew = [DateTime]::UtcNow.AddSeconds(3) }; return $global:cpNew }
+        if ($null -ne $s.recycleAt -and $global:cpPoll -ge $s.recycleAt) { if ($null -eq $global:cpNew) { $global:cpNew = (Get-CpUnstepped).AddSeconds(3) }; return $global:cpNew }
         if ($null -ne $s.startBeforeFirstPollMs) { return $global:cpT1.AddMilliseconds(-$s.startBeforeFirstPollMs) }
         # CORE-PARTITION-PREDECESSOR-CLOCK-STEP-1: a process started after the launch (startSec >= 0) is stamped startSec - 2 s from enumeration 1, so the
         # app (startSec 1) started 1 s before the helper's first listing, as a runner-launched app is seen within a poll of its start (it was 29 s before
@@ -3506,15 +3517,15 @@ function Get-CpOccupant([int]$Id) { @($global:cpDoubles | Where-Object { $_.Id -
 function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id)
     if ($PSBoundParameters.ContainsKey('Id')) { $o = Get-CpOccupant $Id; if ($null -eq $o) { return }; $f = $o.psobject.Copy(); $f | Add-Member -NotePropertyName cpFresh -NotePropertyValue 1; return $f }
     $global:cpPoll++
-    if ($global:cpPoll -eq 1) { $global:cpT1 = [DateTime]::UtcNow }
-    [IO.File]::AppendAllText($env:CP_POLLS, "$([DateTime]::UtcNow.Ticks)`n")
+    if ($global:cpPoll -eq 1) { $global:cpT1 = Get-CpUnstepped }
+    [IO.File]::AppendAllText($env:CP_POLLS, "$((Get-CpUnstepped).Ticks)`n")
     # the helper's own monotonic stamp of this enumeration ($cw is the helper's stopwatch; this function runs in its scope)
     [IO.File]::AppendAllText("$($env:CP_POLLS)ms", "$($cw.ElapsedMilliseconds)`n")
     if ($global:cpPoll -eq $(if ($global:cpSpec.stopAt) { [int]$global:cpSpec.stopAt } else { 8 })) { [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
     Wait-CpHost 'enum'
-    if ($global:cpPoll -eq 1 -and $global:cpSpec.helperStallMs) { [Threading.Thread]::Sleep([int]$global:cpSpec.helperStallMs) }
+    if ($global:cpPoll -eq 1 -and $global:cpSpec.helperStallMs) { $global:cpMs += [int]$global:cpSpec.helperStallMs }
     $global:cpDoubles | Where-Object { $global:cpPoll -ge $_.cpS.from -and $global:cpPoll -le $_.cpS.to } }
-function Start-Sleep { param([int]$Milliseconds) [Threading.Thread]::Sleep([math]::Max(20, [int]$global:cpSpec.sleepMs)) }
+function Start-Sleep { param([int]$Milliseconds) $z = [math]::Max(20, [int]$global:cpSpec.sleepMs); [Threading.Thread]::Sleep($z); $global:cpMs += $z }
 '@
 $src = $prelude + "`n" + ((@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n") + "`n" + $hb
 $out = [ordered]@{}
@@ -3525,7 +3536,7 @@ for ($b = 0; $b -lt $names.Count; $b += 4) {
         $dir = Join-Path $env:CP_DIR $mode
         [void](New-Item -ItemType Directory -Path $dir)
         $hp = Join-Path $dir 'helper.ps1'; [IO.File]::WriteAllText($hp, $src)
-        $launch = [DateTime]::UtcNow.AddSeconds(-30).Ticks
+        $launch = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).Ticks
         [IO.File]::WriteAllText((Join-Path $dir 'launch'), [string]$launch)
         $threads = $(if ($null -ne $spec.threads) { [int]$spec.threads } else { 0 })
         $psi = [Diagnostics.ProcessStartInfo]::new("$env:ProgramFiles\PowerShell\7\pwsh.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$hp`"")
@@ -3542,18 +3553,16 @@ for ($b = 0; $b -lt $names.Count; $b += 4) {
         @{ mode = $mode; dir = $dir; launch = $launch; threads = $threads; h = [Diagnostics.Process]::Start($psi) } })
     foreach ($run in $runs) {
         if (-not $run.h.WaitForExit(120000)) { $run.h.Kill(); throw "the $($run.mode) helper did not end" }
-        $end = [DateTime]::UtcNow.Ticks
         # a helper that published no record is reported as such, so one scenario cannot take the others down with it
         $rec = $(try { [IO.File]::ReadAllText((Join-Path $run.dir 'helper.json')) | ConvertFrom-Json } catch { $null })
         if ($null -eq $rec) { $out[$run.mode] = [ordered]@{ exit = $run.h.ExitCode; record = $false }; continue }
         if ($scenarios.($run.mode).catThrow) { $out[$run.mode] = [ordered]@{ exit = $run.h.ExitCode; record = $true; errors = @($rec.errors) }; continue }
         # CORE-PARTITION-PREDECESSOR-CLOCK-STEP-1: the runner's window is the one a runner reports: launched 0.2 s before the app's start (the first 5000
-        # recorded; the launch +1 s when none is) and its exit stamped when the job wrote the stop, the stop enumeration's stamp (the helper's end was later,
-        # by its teardown and this loop's wait for the batch's earlier helpers)
+        # recorded; the launch +1 s when none is) and its exit stamped when the job wrote the stop, the stop enumeration's stamp (none: no end, which the
+        # verdict refuses as measured-window-unknown)
         $fa = @(@($rec.instances) | Where-Object { $null -ne $_ -and $_.pid -eq 5000 })
         $start = $(if ($fa.Count -gt 0) { [int64]$fa[0].startUtcTicks } else { ([DateTime]::new($run.launch, [DateTimeKind]::Utc)).AddSeconds(1).Ticks }) - 2000000
-        $stopPoll = @([IO.File]::ReadAllLines((Join-Path $run.dir 'polls')))[$(if ($scenarios.($run.mode).stopAt) { [int]$scenarios.($run.mode).stopAt } else { 8 }) - 1]
-        if ($stopPoll) { $end = [int64]$stopPoll }
+        $end = [int64]@([IO.File]::ReadAllLines((Join-Path $run.dir 'polls')))[$(if ($scenarios.($run.mode).stopAt) { [int]$scenarios.($run.mode).stopAt } else { 8 }) - 1]
         $v = Test-CorePartitionMeasuredApp $rec 5000 $start $end 0
         $s = Get-CorePartitionScalars $rec ([ordered]@{ reasons = [ordered]@{} }) 4095 ([int64]$rec.helperAffinityObserved) $run.threads @{ value = 1; why = $null } $null $false -MeasuredPid 5000 -MeasuredStartTicks $start -MeasuredEndTicks $end
         $named = @(@($rec.instances) + @($rec.others) | Where-Object { $null -ne $_ -and $null -eq $_.unidentified })
@@ -3908,7 +3917,8 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
     # CORE-PARTITION-SAME-PATH-HANDOVER-RACE-1. Merge_group run 42007264913 and #755 run 41985844336, and Bachelor receipts 695cf45e and b3937729: the
     # measured process itself was recorded unidentified, because one failed read at first sight settled it for the whole run.
     _late_read_result: dict | None = None
-    # A scheduler stall over 1000 ms between the app's last two polls refuses on coverage-endpoint-gap. That rule is not under test here; identity is.
+    # A scheduler stall over 1000 ms between the app's last two polls refuses on coverage-endpoint-gap. That rule is not under test here; identity is. (On the
+    # late-read driver's counted clock no host stall is in that gap, so there it can only be the helper's own; the real-suspended row runs on the host's clocks.)
     ACCEPTED = ("", "coverage-endpoint-gap")
 
     def late_read(self, mode: str) -> dict:
