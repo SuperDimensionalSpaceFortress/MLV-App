@@ -1,0 +1,385 @@
+{
+ "card": "KEY-PUBLISH-GLUED-FENCE-1",
+ "cases": [
+  {
+   "id": "acc-basic",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": "APPROVE",
+   "why": "prose then a ```json block whose closer is glued to the json line, nothing after"
+  },
+  {
+   "id": "acc-crlf-tail",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\r\n\r\n```json\r\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}``` \t\r\n\r\n",
+   "verdict": "APPROVE",
+   "why": "the same with CRLF line ends and a space/tab/CRLF tail"
+  },
+  {
+   "id": "acc-longer-run",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n````json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}`````",
+   "verdict": "APPROVE",
+   "why": "glued run longer than the opener"
+  },
+  {
+   "id": "acc-indent3",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n   ```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": "APPROVE",
+   "why": "opener indented by 3 spaces"
+  },
+  {
+   "id": "acc-info-trailing-blank",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n```json \t\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": "APPROVE",
+   "why": "opener info 'json' then space and tab"
+  },
+  {
+   "id": "acc-own-line-then-glued",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"CHANGES_REQUESTED\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[{\"severity\":\"blocker\"}]}\n```\n\nRevised.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": "APPROVE",
+   "why": "an own-line CHANGES_REQUESTED block, then a FINAL glued APPROVE block: the final one decides"
+  },
+  {
+   "id": "acc-multiline-body",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n```json\n{\n  \"verdict\": \"CHANGES_REQUESTED\",\n  \"findings\": []\n}```\n",
+   "verdict": "CHANGES_REQUESTED",
+   "why": "multi-line json body, glued closer, then one LF"
+  },
+  {
+   "id": "acc-closed-tilde-then-glued",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n~~~text\nnotes\n~~~\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": "APPROVE",
+   "why": "a closed ~~~text block, then the glued ```json block at the top level"
+  },
+  {
+   "id": "acc-no-verdict",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose line one.\n\n```json\n{\"reviewer\":\"luna\"}```",
+   "verdict": null,
+   "why": "accepted object without a verdict field: both readers report no verdict"
+  },
+  {
+   "id": "ref-luna-outer-4backtick-text",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "````text\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```\n",
+   "verdict": null,
+   "why": "luna r1 B1: ```json quoted inside an unclosed ````text fence"
+  },
+  {
+   "id": "ref-opus-outer-tilde-unclosed",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "Prose.\n\n```json\n{\"verdict\":\"CHANGES_REQUESTED\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[{\"severity\":\"blocker\"}]}\n```\n\nFor the record, the shape the old reader dropped was:\n~~~\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "opus r1 B1: own-line CR block, then an unclosed ~~~ fence holding a glued APPROVE"
+  },
+  {
+   "id": "ref-fable-tilde-glued-after-approve",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}\n```\n\nRevised.\n\n~~~json\n{\"verdict\":\"CHANGES_REQUESTED\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[{\"severity\":\"blocker\"}]}~~~",
+   "verdict": null,
+   "why": "fable r1 B1: own-line APPROVE A, then a final ~~~json block C CHANGES_REQUESTED glued at the end"
+  },
+  {
+   "id": "ref-outer-backtick-text-3",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "```text\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "```json quoted inside an unclosed ```text fence of the same length"
+  },
+  {
+   "id": "ref-tilde-json",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "Prose line one.\n\n~~~json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}~~~",
+   "verdict": null,
+   "why": "a ~~~json opener with a glued ~~~ closer"
+  },
+  {
+   "id": "ref-bare-opener",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "a bare ``` opener (no info string)"
+  },
+  {
+   "id": "ref-upper-JSON",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```JSON\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "opener info 'JSON' in upper case"
+  },
+  {
+   "id": "ref-zwsp-info",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```js\u200bon\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "opener info 'js' U+200B 'on' (an ordinal compare, never a culture compare)"
+  },
+  {
+   "id": "ref-indent4",
+   "reason": "fence-indent",
+   "state": "refuse",
+   "text": "Prose line one.\n\n    ```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "opener indented by 4 spaces"
+  },
+  {
+   "id": "ref-tab-indent",
+   "reason": "fence-indent",
+   "state": "refuse",
+   "text": "Prose line one.\n\n\t```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "opener indented by a tab"
+  },
+  {
+   "id": "ref-nbsp-indent",
+   "reason": "fence-indent",
+   "state": "refuse",
+   "text": "Prose line one.\n\n\u00a0```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "opener indented by U+00A0"
+  },
+  {
+   "id": "ref-short-run",
+   "reason": "glued-run",
+   "state": "refuse",
+   "text": "Prose line one.\n\n````json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "glued run shorter than the opener"
+  },
+  {
+   "id": "ref-kind-mismatch",
+   "reason": "glued-run",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}~~~",
+   "verdict": null,
+   "why": "backtick opener, glued tilde run"
+  },
+  {
+   "id": "ref-two-glued",
+   "reason": "body-unparsable",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"CHANGES_REQUESTED\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[{\"severity\":\"blocker\"}]}```\n\nMore prose.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "two glued blocks: the second opener is content of the first fence"
+  },
+  {
+   "id": "ref-extra-brace",
+   "reason": "body-unparsable",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}}```",
+   "verdict": null,
+   "why": "a valid object then an extra '}'"
+  },
+  {
+   "id": "ref-trailing-comma",
+   "reason": "body-unparsable",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[],}```",
+   "verdict": null,
+   "why": "trailing comma"
+  },
+  {
+   "id": "ref-nan",
+   "reason": "body-unparsable",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"score\":NaN}```",
+   "verdict": null,
+   "why": "NaN is not strict json"
+  },
+  {
+   "id": "ref-top-level-json-like",
+   "reason": "top-level-json-like",
+   "state": "refuse",
+   "text": "{\"draft\": [\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "an unfinished top-level json value before the opener"
+  },
+  {
+   "id": "ref-bare-cr",
+   "reason": "bare-cr",
+   "state": "refuse",
+   "text": "Prose.\r\r```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "a bare CR line end"
+  },
+  {
+   "id": "ref-closer-tail-nbsp",
+   "reason": "closer-tail",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"CHANGES_REQUESTED\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[{\"severity\":\"blocker\"}]}\n```\u00a0\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "an own-line closer followed by U+00A0 (one reader would close, the other would not)"
+  },
+  {
+   "id": "ref-no-open-fence",
+   "reason": "no-open-final-fence",
+   "state": "refuse",
+   "text": "Verdict follows. {\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "a glued run with no fence open"
+  },
+  {
+   "id": "ref-no-open-fence-after-block",
+   "reason": "no-open-final-fence",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}\n```\n\nFinal: {\"verdict\":\"CHANGES_REQUESTED\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[{\"severity\":\"blocker\"}]}```",
+   "verdict": null,
+   "why": "an own-line APPROVE block, then prose ending in a glued run with no fence open: refused, the earlier block never stands in"
+  },
+  {
+   "id": "ref-body-not-object",
+   "reason": "body-not-object",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n[1]}```",
+   "verdict": null,
+   "why": "body is an array"
+  },
+  {
+   "id": "ref-too-nested",
+   "reason": "body-too-nested",
+   "state": "refuse",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}```",
+   "verdict": null,
+   "why": "more than 512 '{' plus '[' in the body"
+  },
+  {
+   "id": "nog-own-line",
+   "reason": null,
+   "state": "not_glued",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}\n```\n",
+   "verdict": null,
+   "why": "own-line closer: not glued, read as before"
+  },
+  {
+   "id": "nog-trailing-prose",
+   "reason": null,
+   "state": "not_glued",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```\nThanks for reading.\n",
+   "verdict": null,
+   "why": "glued run then prose: not glued"
+  },
+  {
+   "id": "nog-nbsp-after-run",
+   "reason": null,
+   "state": "not_glued",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```\u00a0",
+   "verdict": null,
+   "why": "glued run then U+00A0: not glued"
+  },
+  {
+   "id": "nog-words-after-run",
+   "reason": null,
+   "state": "not_glued",
+   "text": "Prose line one.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}``` done",
+   "verdict": null,
+   "why": "glued run then words on the same line: not glued"
+  },
+  {
+   "id": "nog-mid-message",
+   "reason": null,
+   "state": "not_glued",
+   "text": "```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```\n\nNotes:\n\n```text\nx\n```\n",
+   "verdict": null,
+   "why": "glued run mid-message, another block after it: not glued"
+  },
+  {
+   "id": "ref-kind-close-is-content",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "Prose line one.\n\n~~~text\nnote\n```\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "G3: inside an open ~~~text fence a ``` line is CONTENT (another character), so the ```json after it is quoted, not a top-level opener"
+  },
+  {
+   "id": "ref-short-close-is-content",
+   "reason": "final-fence-not-backtick-json",
+   "state": "refuse",
+   "text": "Prose line one.\n\n````text\nnote\n```\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"findings\":[]}```",
+   "verdict": null,
+   "why": "G3: inside an open ````text fence a ``` line is CONTENT (shorter than the opener), so the ```json after it is quoted, not a top-level opener"
+  },
+  {
+   "id": "acc-digit-run-4300",
+   "reason": null,
+   "state": "accept",
+   "text": "Prose.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"n\":7777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777}```",
+   "verdict": "APPROVE",
+   "why": "G7 boundary: a body whose longest ASCII digit run is 4300 (an integer member) is parsed and read"
+  },
+  {
+   "id": "ref-body-digit-run",
+   "reason": "body-digit-run",
+   "state": "refuse",
+   "text": "Prose.\n\n```json\n{\"verdict\":\"APPROVE\",\"reviewer\":\"luna\",\"subject_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"pr\":999,\"n\":77777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777}```",
+   "verdict": null,
+   "why": "G7 body-digit-run: a run of 4301+ ASCII digits anywhere in the body is refused before any number parse (Python int() refuses it, System.Text.Json takes it)"
+  }
+ ],
+ "readers": [
+  "hub-tools/publish_review_leg.py glued_fence_scan",
+  "tools/coordination/lane-provider-refusal.ps1 Get-LaneGluedFenceScan"
+ ],
+ "round": "r5",
+ "rules": {
+  "G0": "not_glued unless the text ends, after space/tab/CR/LF, with '}' + 3+ backticks or 3+ tildes; a not_glued text is read exactly as before r1 by both readers",
+  "G1": "refuse bare-cr when a CR is not followed by LF; lines = split on LF, one trailing CR dropped per line",
+  "G2": "fence-ish line = after its prefix of non-printable-ASCII characters (outside 0x21-0x7E) it starts with 3+ backticks or 3+ tildes; that prefix must be 0-3 U+0020, else refuse fence-indent",
+  "G3": "fence state from the first line: outside a fence a fence-ish line opens one (any kind, length >= 3, any info string); inside, a fence-ish line of the same character and length >= the opener closes it when only space/tab follow the run, is content when a printable ASCII character follows, else refuse closer-tail",
+  "G4": "outside a fence, a line whose first printable ASCII character is '{', '[' or '\"' is refuse top-level-json-like",
+  "G5": "at the end a fence is open (else refuse no-open-final-fence) and it is a backtick fence whose info string is exactly 'json' (ordinal, space/tab may follow), else refuse final-fence-not-backtick-json",
+  "G6": "the last line of that fence that is not space/tab only ends, before space/tab, with '}' + a run of the opener character of length >= the opener, else refuse glued-run",
+  "G7": "body = fence lines after the opener, last cut before the run, joined by LF; starts (after JSON whitespace) with '{' else body-not-object; at most 512 '{' plus '[' else body-too-nested; r5: a run of 4301+ ASCII digits anywhere in the body else body-digit-run (checked before the parse; Python json refuses an integer of more than 4300 digits, System.Text.Json accepts it); one strict json object (no NaN/Infinity) else body-unparsable; then accept",
+  "R0": "r5, the READ that precedes G0-G7 in both readers: the key file's BYTES, exactly one leading EF BB BF dropped, the rest decoded as UTF-8 with U+FFFD replacement, NO newline translation, no other BOM (UTF-16/UTF-32) honoured; publish_review_leg.py read_key_answer, lane-provider-refusal.ps1 Read-LaneAnswerFileText (called by the Invoke-Lane.ps1 K4-ANSWER block); every case text here is that decoded text",
+  "final": "a refuse is final in both readers (publish: no verdict; receipt: codex-no-verdict); an earlier block never stands in for a text that ends glued"
+ },
+ "shape": {
+  "closer": {
+   "kind": "same as opener",
+   "length": ">= opener",
+   "tail": "space/tab only; printable ASCII after the run = content; any other tail = refuse"
+  },
+  "glued_closer": {
+   "after": "only space/tab/CR/LF to the end of the text",
+   "kind": "same as the verdict opener (backtick)",
+   "length": ">= opener"
+  },
+  "opener": {
+   "indent": "0-3 U+0020 only",
+   "info_string": "any",
+   "kinds": [
+    "backtick",
+    "tilde"
+   ],
+   "min_length": 3
+  },
+  "verdict_opener": {
+   "indent": "0-3 U+0020 only",
+   "info_string": "json (ordinal; trailing space/tab allowed)",
+   "kind": "backtick",
+   "outer_fence_open": "never (it must be the fence still open at the end, opened at the top level)"
+  }
+ }
+}

@@ -312,8 +312,14 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         for( int channel = 0; channel < gradationLines.size(); channel++ )
         {
             splitPoints( gradationLines.at( channel ), &xs, &ys );
-            if( !splineTakesLine( xs, ys ) ) invalid << QStringLiteral("gradation-curve-invalid:%1").arg( channel );
+            if( !ReceiptSettings::validGradationChannel( receipt->gradationCurve().section( QLatin1Char('?'), channel, channel ) )
+             || !splineTakesLine( xs, ys ) ) invalid << QStringLiteral("gradation-curve-invalid:%1").arg( channel );
         }
+        // Parsing stops after four channels. Reject trailing data just as the
+        // widget does, without losing a more specific invalid-channel reason.
+        QString curve = receipt->gradationCurve();
+        if( invalid.isEmpty() && !ReceiptSettings::normalizeGradation( curve ) )
+            invalid << QStringLiteral("gradation-curve-invalid:structure");
         if( invalid.isEmpty() ) applyGradationCurve( processing, receipt->gradationCurve() );
         else result.unsupported << invalid;
     }
@@ -397,8 +403,7 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     if( receipt->allowCreativeAdjustments() ) processingAllowCreativeAdjustments( processing );
     else processingDontAllowCreativeAdjustments( processing );
     /* The EXR checkbox is inverted in the GUI handler: checked = EXR mode OFF. */
-    if( !receipt->exrMode() ) processingEnableExr( processing );
-    else processingDisableExr( processing );
+    ReceiptApplier::applyReceiptExrMode( receipt->exrMode(), processing );
     if( receipt->agx() ) processingEnableAgX( processing );
     else processingDisableAgX( processing );
 

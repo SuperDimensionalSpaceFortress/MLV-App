@@ -22,6 +22,9 @@ SOURCES += \
     $$REPO_ROOT/tests/common/repo_paths.cpp \
     $$REPO_ROOT/platform/qt/ReceiptSettings.cpp \
     $$REPO_ROOT/platform/qt/DownloadManager.cpp \
+    $$REPO_ROOT/platform/qt/Updater/Updater.cpp \
+    $$REPO_ROOT/tests/console/test_updater_async.cpp \
+    $$REPO_ROOT/tests/console/test_modal_prompt_hold.cpp \
     $$REPO_ROOT/tests/console/test_transcode_runner.cpp \
     $$REPO_ROOT/src/mlv/frame_caching.c \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
@@ -70,6 +73,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_quality_auto_mode.cpp \
     $$REPO_ROOT/tests/console/test_receipt_loader.cpp \
     $$REPO_ROOT/tests/console/test_receipt_applier.cpp \
+    $$REPO_ROOT/tests/console/test_thumbnail_look_assist_worker.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_scene.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_flavors.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic.cpp \
@@ -96,6 +100,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_pre_dualiso_telemetry_reset_wiring.cpp \
     $$REPO_ROOT/tests/console/test_llrawproc_residual_telemetry_wiring.cpp \
     $$REPO_ROOT/tests/console/test_export_render_pipe_timing_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_avir_scale_pool_reuse.cpp \
     $$REPO_ROOT/tests/console/test_dualiso_gpu_split_telemetry_wiring.cpp \
     $$REPO_ROOT/tests/console/test_debayered16_recon_provenance_wiring.cpp \
     $$REPO_ROOT/tests/console/test_debayered16_honour_scale_wiring.cpp \
@@ -191,6 +196,10 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
+    $$REPO_ROOT/platform/qt/Updater/Updater.h \
+    $$REPO_ROOT/platform/qt/Updater/StartupUpdateCheck.h \
+    $$REPO_ROOT/platform/qt/ModalPromptHold.h \
+    $$REPO_ROOT/platform/qt/PromptGates.h \
     $$REPO_ROOT/platform/qt/TranscodeJobRunner.h \
     $$REPO_ROOT/platform/qt/GpuExportProof.h \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \

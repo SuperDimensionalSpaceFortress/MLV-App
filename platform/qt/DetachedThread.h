@@ -1,6 +1,6 @@
 /*!
  * \file DetachedThread.h
- * \brief PLAYBACK-BACKEND-SETTING-UI-1 r14: detach a bounded-wait worker without ever destroying a joinable std::thread.
+ * \brief Starts a bounded-wait worker as a detached thread, and waits for its answer on the steady clock.
  */
 
 #ifndef DETACHEDTHREAD_H
@@ -8,28 +8,36 @@
 
 #include <atomic>
 #include <chrono>
-#include <system_error>
+#include <memory>
 #include <thread>
+#include <utility>
 
-/* r14 (adversary pass 25 A1 on 471437e3): `std::thread(...).detach()` on a temporary called std::terminate when detach threw:
- * the temporary was still joinable when the unwind destroyed it, before the caller's catch ran. The worker's handle is now on
- * the heap. A detach that throws leaves the worker running and its handle kept for the life of the process (never destroyed
- * while joinable), so the worker still publishes into the caller's shared state as a detached one would, and the caller's own
- * deadline still bounds its wait. beforeDetach is a test seam that runs between the start and the detach: a std::system_error
- * it throws stands for a detach that failed. Returns true when the worker was detached (and its handle deleted). */
-inline bool detachOrKeep( std::thread * worker, void ( *beforeDetach )( void ) = nullptr )
+#include <pthread.h>
+
+/* THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: the thread is created detached and never detached afterwards, as add_mlv_cache_thread
+ * does. When a thread is detached after its function has ended, winpthreads recycles its thread record while the thread is still
+ * leaving, and the next thread then shares that record (a hang or a crash at the start of the app). std::thread has no way to
+ * create a thread detached. False: no thread was started, and body never runs. */
+template <typename Body>
+void * detachedThreadEntry( void * opaque ) noexcept
 {
-    try
-    {
-        if( beforeDetach ) beforeDetach();
-        worker->detach();
-    }
-    catch( const std::system_error & )
-    {
-        return false;   // still joinable: kept, never destroyed
-    }
-    delete worker;
-    return true;
+    const std::unique_ptr<Body> body( static_cast<Body *>( opaque ) );
+    ( *body )();
+    return nullptr;
+}
+
+template <typename Body>
+bool startDetached( Body body )
+{
+    std::unique_ptr<Body> owned( new Body( std::move( body ) ) );
+    pthread_attr_t attr;
+    if( pthread_attr_init( &attr ) != 0 ) return false;
+    pthread_t thread;
+    const bool started = pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED ) == 0
+        && pthread_create( &thread, &attr, detachedThreadEntry<Body>, owned.get() ) == 0;
+    (void)pthread_attr_destroy( &attr );
+    if( started ) (void)owned.release();   // the thread owns it now
+    return started;
 }
 
 /* r16 (adversary pass 28 A1 on 62bcf2f0, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the probe and card-read waits used
