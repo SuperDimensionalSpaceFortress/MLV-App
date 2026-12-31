@@ -120,6 +120,20 @@ LATE_LOOK_HOOK = (
 )
 NOT_LOOKED_AFTER_THE_WORKER = "not a product result: the worker was still running 60 s after the wait's sample (a slow host), or the test's hook never ran"
 
+# A row about a caller that was descheduled after its read stopwatch started sets that stopwatch ahead instead of sleeping, so the time its reads have does not come out of a sleep.
+# The point is a variable breakpoint on the write of $budgetSec in Get-VenueLegHostLoad, after the stopwatch starts and before it is sampled (the module has no seam that sets a
+# stopwatch). It acts once, when $global:aheadSec is set: it adds that many seconds to the stopwatch itself (its private _elapsed, in stopwatch ticks), so every later look at it,
+# the read's own included, sees the same time. $global:aheadRead is what the stopwatch showed then; 'not-run' = the point was never reached.
+STOPWATCH_AHEAD_HOOK = (
+    "$global:aheadSec = 0; $global:aheadRead = 'not-run'; "
+    "& (Get-Module VenueChain) { param($m) $null = Set-PSBreakpoint -Script $m -Variable budgetSec -Mode Write -Action { "
+    "if ($global:aheadSec -gt 0 -and $null -ne $readClock) { "
+    "$f = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance'); "
+    "$f.SetValue($readClock, [long]($f.GetValue($readClock) + $global:aheadSec * [Diagnostics.Stopwatch]::Frequency)); "
+    "$global:aheadSec = 0; $global:aheadRead = $readClock.Elapsed.TotalSeconds } } } "
+    f"'{MODULE}'; "
+)
+
 
 def ps_json(value: object) -> str:
     """A PowerShell expression that yields the JSON value as objects (ConvertFrom-Json), or $null."""
@@ -736,10 +750,10 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 f"'{blob}' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('C=' + $c); "
                 "& $vc { $script:VenueTestPreWaitDelayMs = 0 }; "
                 "$sw2 = [Diagnostics.Stopwatch]::StartNew(); "
-                f"$b = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec 5 -Clock $sw -EndSec 30 }} $sw2 '{live}' $script; "
+                f"$b = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec {READ_BUDGET_SEC} -Clock $sw -EndSec 600 }} $sw2 '{live}' $script; "
                 "Write-Output ('B=' + $b.answered); "
                 f"Write-Output ('M2=' + (Test-Path -LiteralPath '{live}'))")
-            p = run_ps(body)
+            p = run_ps(body, timeout=child_limit(reads=1))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "False", p.stdout)
@@ -764,10 +778,10 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 f"Write-Output ('M1=' + (Test-Path -LiteralPath '{gone}')); "
                 "& $vc { $script:VenueTestPreBeginDelayMs = 0 }; "
                 "$sw2 = [Diagnostics.Stopwatch]::StartNew(); "
-                f"$b = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec 5 -Clock $sw -EndSec 30 }} $sw2 '{live}' $script; "
+                f"$b = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec {READ_BUDGET_SEC} -Clock $sw -EndSec 600 }} $sw2 '{live}' $script; "
                 "Write-Output ('B=' + $b.answered); "
                 f"Write-Output ('M2=' + (Test-Path -LiteralPath '{live}'))")
-            p = run_ps(body)
+            p = run_ps(body, timeout=child_limit(reads=1))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "False", p.stdout)
@@ -876,8 +890,9 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
     def test_r4n2_p2_a4_the_absolute_deadline_reaches_the_file_read_even_when_the_wall_clock_is_stepped_after_the_sample(self) -> None:
         # adversary-ac722a96.json A4, its input: Get-VenueLegHostLoad -CallDeadlineUtc <now+2 s> with a 20 s -ReadTimeoutSec; the wall clock steps forward (a VM resume, an NTP step) after
         # the reader sampled its 2 s budget. RED on ac722a96: the read got only the relative budget (the worker's end was recomputed from the stepped clock), so the read ran after the deadline.
-        # Now the read is handed the absolute end itself: with the wall clock stepped 10 s (the test seam VenueTestUtcStepSec) no read starts and the standing is unknown. Read-VenueFileBytesBounded
+        # Now the read is handed the absolute end itself: with the wall clock stepped past it (the test seam VenueTestUtcStepSec) no read starts and the standing is unknown. Read-VenueFileBytesBounded
         # -EndUtc is the same rule on its own: an end already passed, or passed on the stepped clock, throws before a worker is made; an end far off still reads.
+        # The calls that must read have FAR_BUDGET, FAR_END and READ_BUDGET_SEC, not 5 s: their workers may start late on a slow runner. The step (7200 s) is past every end here.
         import hashlib
         with tempfile.TemporaryDirectory() as d:
             quiet = json.dumps({"hostLoad": QUIET})
@@ -888,13 +903,14 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             blob.write_bytes(b"abc")
             p = run_ps(
                 "$vc = Get-Module VenueChain; "
-                f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(5)); Write-Output ('A=' + $a.state + '/' + $a.provisional); "
-                "& $vc { $script:VenueTestUtcStepSec = 10 }; "
-                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(5)); Write-Output ('B=' + $b.state + '/' + $b.provisional); "
+                f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET} {FAR_END}; Write-Output ('A=' + $a.state + '/' + $a.provisional); "
+                "& $vc { $script:VenueTestUtcStepSec = 7200 }; "
+                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET} {FAR_END}; Write-Output ('B=' + $b.state + '/' + $b.provisional); "
                 f"$c = try {{ & $vc {{ param($f) $sw = [Diagnostics.Stopwatch]::StartNew(); Read-VenueFileBytesBounded -Path $f -TimeoutSec 5 -Clock $sw -EndSec 5 -EndUtc ([DateTime]::UtcNow.AddSeconds(5)) }} '{blob}'; 'READ' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('C=' + $c); "
                 "& $vc { $script:VenueTestUtcStepSec = 0 }; "
                 f"$e = try {{ & $vc {{ param($f) $sw = [Diagnostics.Stopwatch]::StartNew(); Read-VenueFileBytesBounded -Path $f -TimeoutSec 5 -Clock $sw -EndSec 5 -EndUtc ([DateTime]::UtcNow.AddSeconds(-1)) }} '{blob}'; 'READ' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('E=' + $e); "
-                f"$f2 = try {{ & $vc {{ param($f) $sw = [Diagnostics.Stopwatch]::StartNew(); Read-VenueFileBytesBounded -Path $f -TimeoutSec 5 -Clock $sw -EndSec 5 -EndUtc ([DateTime]::UtcNow.AddSeconds(60)) }} '{blob}'; 'READ' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('F=' + $f2)")
+                f"$f2 = try {{ & $vc {{ param($f) $sw = [Diagnostics.Stopwatch]::StartNew(); Read-VenueFileBytesBounded -Path $f -TimeoutSec {READ_BUDGET_SEC} -Clock $sw -EndSec {READ_BUDGET_SEC} -EndUtc ([DateTime]::UtcNow.AddSeconds(3600)) }} '{blob}'; 'READ' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('F=' + $f2)",
+                timeout=child_limit(reads=3))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", "no step: the read inside the deadline reads: " + p.stdout)
@@ -1273,10 +1289,12 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
         self.assertLess(init, text.index("function Get-DvLastWrittenReceiptSha256"), "the variable is initialised at module scope, before the getter that reads it")
 
     def test_r7_adv_a1_a_caller_descheduled_before_the_deadline_sample_keeps_its_remaining_budget(self) -> None:
-        # adversary-aab90f89.json A1 (introduced), its input: -ReadTimeoutSec 20, -CallDeadlineUtc 12 s away, the caller descheduled 7 s right after the read stopwatch started (the seam
-        # VenueTestPreDeadlineSampleDelayMs), a valid receipt and a quiet result.json both immediately readable. RED on aab90f89: the seconds LEFT (5) were taken as the endpoint on a stopwatch
-        # already at 7, so the first read was refused with 5 s still before the deadline (unknown, provisional). The endpoint is the stopwatch reading at the sample plus the seconds left (12): quiet.
-        # The control: a deadline already inside the descheduling (6 s away, 7 s asleep) still reads unknown, never quiet.
+        # adversary-aab90f89.json A1 (introduced), its input: the caller descheduled right after the read stopwatch started, then R seconds left to -CallDeadlineUtc, a valid receipt and a quiet
+        # result.json both readable. RED on aab90f89: the seconds LEFT were taken as the endpoint on a stopwatch that had already run S seconds, so the read was refused while time was left.
+        # THE RELATION: that fault refuses the read only while R is not larger than S, so a larger deadline alone would blind this row. R is also all the time the two reads have, and with a
+        # real 7 s sleep and R = 5 s a slow runner's worker did not answer in it. So the stopwatch is SET ahead (STOPWATCH_AHEAD_HOOK) by S = D = READ_BUDGET_SEC, D the real deadline's
+        # distance: R <= D <= S however slow the runner, and the right endpoint (S + R, under -ReadTimeoutSec) leaves the reads R, about READ_BUDGET_SEC.
+        # The control keeps a real sleep: a deadline 7.5 s away and 7 s asleep leaves under 1 s, which reads unknown, never quiet.
         import hashlib
         with tempfile.TemporaryDirectory() as d:
             quiet = json.dumps({"hostLoad": QUIET})
@@ -1284,13 +1302,18 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
             rid = "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1"
             path = self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET})
             p = run_ps(
+                STOPWATCH_AHEAD_HOOK +
+                f"$global:aheadSec = {READ_BUDGET_SEC}; "
+                f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec {5 * READ_BUDGET_SEC} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({READ_BUDGET_SEC})); "
+                "Write-Output ('A=' + $a.state + '/' + $a.provisional); Write-Output ('AWHY=' + $a.reason); Write-Output ('AHEAD=' + $global:aheadRead); "
                 "$vc = Get-Module VenueChain; & $vc { $script:VenueTestPreDeadlineSampleDelayMs = 7000 }; "
-                f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(12)); Write-Output ('A=' + $a.state + '/' + $a.provisional); Write-Output ('AWHY=' + $a.reason); "
                 f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(7.5)); Write-Output ('B=' + $b.state + '/' + $b.provisional); "
-                "& $vc { $script:VenueTestPreDeadlineSampleDelayMs = 0 }")
+                "& $vc { $script:VenueTestPreDeadlineSampleDelayMs = 0 }", timeout=child_limit(reads=2))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-        self.assertEqual(got["A"], "quiet/False", "5 s are left before the deadline and the quiet standing is readable: " + p.stdout)
+        self.assertNotEqual(got["AHEAD"], "not-run", "the stopwatch was never set ahead, so this row would not see its fault: " + p.stdout)
+        self.assertGreaterEqual(float(got["AHEAD"]), READ_BUDGET_SEC, "the stopwatch has run at least as long as the deadline is away: " + p.stdout)
+        self.assertEqual(got["A"], "quiet/False", "time is left before the deadline and the quiet standing is readable: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "a deadline that fell inside the descheduling is never a quiet read: " + p.stdout)
 
     def test_r7_a3_one_shared_guard_judges_a_standing_against_the_callers_absolute_end(self) -> None:
@@ -1590,10 +1613,10 @@ class ChildLimitTests(unittest.TestCase):
             recorded.append((body, timeout))
             return subprocess.CompletedProcess([], 1, "", "recorded, not run")
 
-        moved = [(cls, name) for cls in (PlannedLegTypeExemptionTests, HostLoadWaitHonoursUtcDeadlineTests)
+        moved = [(cls, name) for cls in (PlannedLegTypeExemptionTests, HostLoadWaitHonoursUtcDeadlineTests, R7ReceiptDigestGetterAndBaselineObservationGuardTests)
                  for name in unittest.TestLoader().getTestCaseNames(cls)
-                 if re.search(r"\b(CLOCK_HOOKS|LATE_LOOK_HOOK)\b", inspect.getsource(getattr(cls, name)))]
-        self.assertEqual(len(moved), 7, moved)
+                 if re.search(r"\b(CLOCK_HOOKS|LATE_LOOK_HOOK|STOPWATCH_AHEAD_HOOK)\b", inspect.getsource(getattr(cls, name)))]
+        self.assertEqual(len(moved), 8, moved)
         children = 0
         for cls, name in moved:
             with self.subTest(test=name):
@@ -1610,7 +1633,7 @@ class ChildLimitTests(unittest.TestCase):
                     allowed = held * 60 + (reads + max(jobs - 1, 0)) * 120
                     self.assertGreater(allowed, 0, "no read was counted")
                     self.assertGreater(limit, allowed, f"{held} held workers and {reads + max(jobs - 1, 0)} other reads under a {limit} s child limit")
-        self.assertEqual(children, 16, "a child the recorder did not see is a child nobody checked")
+        self.assertEqual(children, 17, "a child the recorder did not see is a child nobody checked")
 
 
 if __name__ == "__main__":
