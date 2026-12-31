@@ -98,6 +98,7 @@ template<class Draw>
 inline IconDraw activeIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, bool keepsEdit, Draw draw )
 {
     const bool pays = owed.visit.sameVisit( shown );
+    if( pays ) owed.waits = false;   // no timer repeats this draw
     const IconDraw result = draw( pays || keepsEdit );
     if( pays && result == IconDraw::Installed ) owed = OwedIcon();
     return result;

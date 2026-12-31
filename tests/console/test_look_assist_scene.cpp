@@ -15487,6 +15487,9 @@ TEST(LookAssistScene, AnOwedIconIsLeftToANewGradeAndOwedStillIfThatFails)
         {
             window.draw();
             ASSERT_EQ( std::string( end == Lands ? "new grade" : "old" ), window.icon );
+            window.runTimer();                   // the timer that waited for the clip does not repeat the draw of the landing
+            ASSERT_EQ( 1, window.drawsOf( 1 ) );
+            window.step();                       // the next action on the clip
         }
         window.runTimer();
         ASSERT_EQ( std::string( end == Refused ? "graded" : end == Lands || end == LandsWithoutAnIcon ? "new grade" : "baseline" ), window.icon );
