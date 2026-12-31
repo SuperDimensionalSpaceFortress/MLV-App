@@ -28619,6 +28619,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     waitGen, isDynamicAutoCalibrationWaitActive() ? m_dynamicAutoCalibrationWaitGeneration : 0, waited(), waitBoundMs ); } );
         return;
     }
+    // The curve that is owed needs nothing of the RAW state on screen, so its start does not wait for a render that has the lock. That state
+    // is not known then: there is no launch grade, and no credit.
+    std::optional<DynamicLookAssistSampler::TryRead> launchRead( std::in_place, m_pMlvObject, solverEdit );
     const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
     if( launchGrade.isEmpty() && !solverEdit ) { noteDynamicLookSampleRefused(); return; }
     const bool rawMatches = job.receipt.rawFixesEnabled() == ui->checkBoxRawFixEnable->isChecked()
@@ -28642,6 +28645,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
         job.rawStateMatches = rawMatches && !job.liveDarkFrame.isEmpty();
     }
+    launchRead.reset();
     job.cutIn0 = cutIn0;
     job.cutOut0 = cutOut0;
     job.anchorKeyframe = launchAnchor;
@@ -28761,7 +28765,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto sampledSourceStamp = job.expectedSourceStamp;
     const bool sampledRequireSourceIdentity = job.requireSourceIdentity;
     m_completedLookSample = {};
-    const auto launchDarkFrame = job.liveDarkFrame;
+    // One that was not known names no picture, so the record of the landing has none to compare with.
+    const auto launchDarkFrame = job.liveDarkFrame == DynamicLookAssistSampler::RawRead::unknownDarkFrame() ? QByteArray() : job.liveDarkFrame;
+    // A curve from the solver's inputs is refused when the clip was written after the worker's own last question: the files are asked again
+    // when it lands.
+    if( curveInputs ) job.stampAtDelivery = [this]() {
+        return m_pMlvObject ? DynamicLookAssistSampler::openStamp( m_pMlvObject ) : QByteArray(); };
     // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the sampler works in a child process, so that its decoding is not in the process
     // that presents (DynamicLookAssistProcess.h). A clip the child cannot take, and any failure, is sampled here instead.
     DynamicLookAssistSampler::IsolatedSampler childSampler;
@@ -28926,6 +28935,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             {
                 prewarmDynamicGpuConfigCacheForActiveCurve();
             }
+            // The binding in this record asks for the external dark frame. It does not wait for a render either.
+            std::optional<DynamicLookAssistSampler::TryRead> landingRead( std::in_place, m_pMlvObject, solverEditing );
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
                 QStringLiteral("keyframes=%1 dynamic=%2 curve_source=%3 measured_keyframes=%4 measured_dynamic=%5 trim_exp=%6 trim_temp=%7 trim_tint=%8 keys=%9 measured_keys=%10"
@@ -28950,6 +28961,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( ui->horizontalSliderRawBlack->value() )
                     .arg( ui->horizontalSliderRawWhite->value() )
                     .arg( toolButtonChromaSmoothCurrentIndex() ) + trimStops );
+            landingRead.reset();
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
@@ -35912,6 +35924,7 @@ void MainWindow::exportHandler( void )
         m_exportAbortPressed = false;
         m_exportRenderFailed = false;
         m_pScripting->resetNextScriptInputTiff(); //a failed or aborted batch ran no script, which is what clears it otherwise
+        m_exportCurvesLost.clear();
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
         // timer drives it; the export holds a clip until its final reopen.
@@ -35974,24 +35987,18 @@ void MainWindow::exportHandler( void )
         //Set sliders to receipt
         m_lastLookAssistSafetyFallback = false;
         // The job was queued while the curve of its grade was still to come. It is sampled now, under the edits of the user, so that
-        // setSliders() finds the keys. Without them the job has the grade of the sliders: a new solve would undo the edits.
-        std::shared_ptr<const lookassist::LookAssistCurveInputs> lostCurve;
+        // setSliders() finds the keys. Without them the job stays frozen at the grade of the sliders, and the end of the batch says so: a new
+        // solve would undo the edits, and a curve around the edited sliders would be another one than the solver's with these edits.
         if( ReceiptSettings *job = m_exportQueue.first(); job->isExportSnapshot() && job->pendingLookCurve().inputs
          && !export_receipt::isLookAssistDisabledByEnv() )
         {
             const bool sampled = DynamicLookAssistSampler::finishPendingCurve( *job, m_pMlvObject, job->fileName() );
             logInteractionEvent( QStringLiteral("look_assist.dynamic.export_curve"),
                                  QStringLiteral("ok=%1 keys=%2").arg( bool01( sampled ) ).arg( job->lookAssistKeyframes() ) );
-            if( !sampled ) lostCurve = job->pendingLookCurve().inputs;
+            // Another file has taken the name of the clip, or the sampler cannot open it.
+            if( !sampled ) m_exportCurvesLost << job->fileName();
         }
         setSliders( m_exportQueue.first(), false );
-        // Another file can have taken the name of the clip, or the sampler cannot open it. The sliders have the grade of the job now, with
-        // the edits of the user, so the lines below may measure a curve around it, on the clip that is open. They solve nothing again.
-        if( lostCurve )
-        {
-            m_lastLookAssistWbBounds = lostCurve->wbBounds;
-            m_exportQueue.first()->setExportSnapshot( false );
-        }
         // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting,
         // unless MLVAPP_NO_LOOK_ASSIST=1, the snapshot was already frozen (e.g. settled safety fallback),
         // or safety fallback just reverted.
@@ -36149,21 +36156,26 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
+        // A job that did not get the curve it was owed is named in the message that ends the batch, which then comes in any case.
+        const QString lostCurves = m_exportCurvesLost.isEmpty() ? QString() : QStringLiteral( "\n\n" )
+            + tr( "The dynamic Look Assist curve of these clips could not be measured, so they are graded by their sliders alone:\n%1" )
+                  .arg( m_exportCurvesLost.join( QLatin1Char( '\n' ) ) );
+        const bool notify = ui->actionNotificationExportFinished->isChecked() || !lostCurves.isEmpty();
         if( m_exportRenderFailed && !m_exportAbortPressed )
         {
             //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a file of this batch is incomplete (already reported): no post-export script
-            if( ui->actionNotificationExportFinished->isChecked() )
-                QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) );
+            if( notify )
+                QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) + lostCurves );
         }
         else if( !m_exportAbortPressed )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
-            if( ui->actionNotificationExportFinished->isChecked() )
-                QMessageBox::information( this, tr( "Export" ), tr( "Export is ready." ) );
+            if( notify )
+                QMessageBox::information( this, tr( "Export" ), tr( "Export is ready." ) + lostCurves );
         }
-        else if( ui->actionNotificationExportFinished->isChecked() )
-            QMessageBox::information( this, tr( "Export" ), tr( "Export aborted." ) );
+        else if( notify )
+            QMessageBox::information( this, tr( "Export" ), tr( "Export aborted." ) + lostCurves );
 
         //Caching is in which state? Set it!
         if( ui->actionCaching->isChecked() ) on_actionCaching_triggered();

@@ -1370,7 +1370,17 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "receipt->setPendingLookCurve( { offeredInputs, {} } );",
         "const auto curveInputs = curveOwed ? receipt->pendingLookCurve().inputs : offeredInputs;",
         "const bool solverEdit = curveOwed && !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );",
+        // The start does not wait for a render (blocker 2 of the review of 8d2f749a): every read of the RAW state on screen is within one
+        // that only tries the lock.
+        "std::optional<DynamicLookAssistSampler::TryRead> launchRead( std::in_place, m_pMlvObject, solverEdit ); "
+        "const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );",
+        "job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );",
+        "launchRead.reset();",
         "if( solverEdit ) DynamicLookAssistSampler::useSolversDarkFrame( job ); else job.requireDarkFrame =",
+        // The files are asked again when the curve lands (blocker 3 of that review).
+        "if( curveInputs ) job.stampAtDelivery = [this]() { "
+        "return m_pMlvObject ? DynamicLookAssistSampler::openStamp( m_pMlvObject ) : QByteArray(); };",
+        "m_dynamicLookAssistSampler.start( std::move( job ),",
         // The landing: the edits of the receipt, one by one, and the sum of the sliders on every other route.
         "const lookassist::PendingLookCurve owed = solverCurve && ACTIVE_RECEIPT->pendingLookCurve().inputs == curveInputs "
         "? ACTIVE_RECEIPT->pendingLookCurve() : lookassist::PendingLookCurve();",
@@ -1382,7 +1392,11 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "{ const DynamicLookAssistSampler::RawRead::Use use( now ); "
         "sameScreen = !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade(); }",
         "const bool measured = result.allSamplesMeasured && ( !solverCurve || ( sameScreen &&",
-        "launchGrade, landedCurve.keyframes.size(), owed.inputs ? launchExp : ui->horizontalSliderExposure->value(),"}));
+        "launchGrade, landedCurve.keyframes.size(), owed.inputs ? launchExp : ui->horizontalSliderExposure->value(),",
+        // The record of the landing does not wait either.
+        "std::optional<DynamicLookAssistSampler::TryRead> landingRead( std::in_place, m_pMlvObject, solverEditing );",
+        ".arg( dynamicReplayBinding( &launchCalibration ) )",
+        "landingRead.reset();"}));
     // Each step of a slider.
     ASSERT_TRUE(inOrder(body("void MainWindow::applyDynamicLookAssistManualOffset(", "void MainWindow::resumeOwedLookCurve("), {
         "if( ACTIVE_RECEIPT->pendingLookCurve().inputs && receiptOwnedByLoadedClip( \"look-assist-dynamic-offset\" ) ) "
@@ -1416,13 +1430,20 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
     ASSERT_TRUE(inOrder(body("void MainWindow::exportHandler( void )", "//Fill label in StatusDialog"), {
         "job->isExportSnapshot() && job->pendingLookCurve().inputs",
         "DynamicLookAssistSampler::finishPendingCurve( *job, m_pMlvObject, job->fileName() );",
-        "if( !sampled ) lostCurve = job->pendingLookCurve().inputs;",
+        "if( !sampled ) m_exportCurvesLost << job->fileName();",
         "setSliders( m_exportQueue.first(), false );",
-        // Without that curve the export measures one on its open clip, around the grade that the sliders have now, before the first
-        // frame (adversary A1 on ea16a3e6).
-        "if( lostCurve ) { m_lastLookAssistWbBounds = lostCurve->wbBounds; m_exportQueue.first()->setExportSnapshot( false ); }",
+        // Without that curve the job stays frozen at the grade of the sliders, so the export measures none around the edited ones
+        // (blocker 1 of the review of 8d2f749a), and the message at the end of the batch names the clip.
         "&& !m_exportQueue.first()->isExportSnapshot()",
         "ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,"}));
+    const QString exportBody = body("void MainWindow::exportHandler( void )", "void MainWindow::on_actionPlay_triggered(");
+    ASSERT_FALSE(exportBody.isEmpty() || exportBody.contains(QStringLiteral("setExportSnapshot(")));
+    ASSERT_TRUE(inOrder(exportBody, {
+        "m_exportCurvesLost.clear();",
+        "const bool notify = ui->actionNotificationExportFinished->isChecked() || !lostCurves.isEmpty();",
+        "if( notify ) QMessageBox::warning( this, tr( \"Export\" ), tr( \"Not every file was exported completely.\" ) + lostCurves );",
+        "if( notify ) QMessageBox::information( this, tr( \"Export\" ), tr( \"Export is ready.\" ) + lostCurves );",
+        "if( notify ) QMessageBox::information( this, tr( \"Export\" ), tr( \"Export aborted.\" ) + lostCurves );"}));
     // Every file that the user writes gets the keys of a pending curve (adversary A1 on b718561c). They are measured on a copy, and before
     // the old file is opened: that empties it, and the measurement can take a while.
     ASSERT_TRUE(inOrder(body("void MainWindow::saveSession(QString fileName)", "void MainWindow::resetReceiptWithDefault("), {

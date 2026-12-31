@@ -151,6 +151,7 @@ public:
         bool take( mlvObject_t *clip )
         {
             m_clip = nullptr;
+            m_known = false;
             if( !clip || !clip->llrawproc || pthread_mutex_trylock( &clip->llrawproc_mutex ) != 0 ) return false;
             const ReceiptApplier::RawUnlock unlock{ &clip->llrawproc_mutex };
             const auto *raw = clip->llrawproc;
@@ -158,13 +159,16 @@ public:
             m_darkFrame = lockedDarkFrameId( clip );
             m_darkFrameDigest = ReceiptApplier::lockedDarkFrameDigest( clip );
             m_clip = clip;
+            m_known = true;
             return true;
         }
         // take(), for a request that goes on without it: while another thread has the lock, or when there is no time left to read, the
-        // dark frame of the clip is "not known". While this read is in use, darkFrameId() does not wait for the lock either.
+        // dark frame of the clip is "not known". While this read is in use, darkFrameId() does not wait for the lock either, and
+        // captureCalibration() has no answer.
         const RawRead &takeOrUnknown( mlvObject_t *clip, bool mayRead )
         {
             if( mayRead && take( clip ) ) return *this;
+            m_known = false;
             m_clip = clip;
             m_darkFrame = unknownDarkFrame();
             m_darkFrameDigest = QByteArray();
@@ -208,6 +212,7 @@ public:
         friend class DynamicLookAssistSampler;
         static const RawRead *&current() { static thread_local const RawRead *read = nullptr; return read; }
         const mlvObject_t *m_clip = nullptr;
+        bool m_known = false;
         llrawproc_runtime_state_t m_state{};
         QByteArray m_darkFrame;
         QByteArray m_darkFrameDigest;
@@ -218,7 +223,10 @@ public:
     class TryRead
     {
     public:
-        TryRead( mlvObject_t *, bool ) {}
+        TryRead( mlvObject_t *clip, bool use )
+        {
+            if( use && !RawRead::inUse( clip ) ) m_use.emplace( m_read.takeOrUnknown( clip, true ) );
+        }
         TryRead( const TryRead & ) = delete;
         TryRead &operator=( const TryRead & ) = delete;
     private:
@@ -311,9 +319,10 @@ public:
                                     llrawproc_runtime_state_t &out )
     {
         out = {};
+        const RawRead *read = RawRead::inUse( clip );
+        if( read && !read->m_known ) return false;
         if( !receipt.rawFixesEnabled() || receipt.dualIso() < 1 ) return true;
         llrawproc_runtime_state_t live{};
-        const RawRead *read = RawRead::inUse( clip );
         if( read ) live = read->state();
         if( receipt.dualIso() != 1 )
         {
@@ -750,9 +759,14 @@ public:
         if( job.requireSourceIdentity ) job.openClip = std::make_shared<const ClipCopy>( *open );
         job.expectedSourceStamp = stamp;
         job.expired = std::move( expired );
+        if( job.expired && job.expired() ) return false;
         Result sampled;
-        start( std::move( job ), nullptr, [&sampled]( const Result &result ) { sampled = result; } );
+        const CompletionCallback keep = [&sampled]( const Result &result ) { sampled = result; };
+        job.generation = start( job, nullptr, keep );
         while( !waitForIdle( 1000 ) ) {}
+        // No thread for the worker. The caller waits for the curve anyway, so its own thread does the same work, from the same inputs.
+        const PendingTask here{ std::move( job ), nullptr, {}, nullptr, keep, nullptr, nullptr, std::chrono::steady_clock::now() };
+        if( sampled.fallback == QLatin1String( "no_thread" ) ) executeTask( here );
         return landPendingCurve( receipt, open, stamp, sampled );
     }
 
@@ -787,6 +801,11 @@ public:
         const ReceiptApplier::AnalysisIoScope io( expired );   // for the reads of the open
         mlvObject_t *open = steps.open ? steps.open( clipPath ) : openPrivateClipForSampling( clipPath );
         if( !open ) return false;
+        if( expired() )   // the open has taken the time that was left
+        {
+            freeMlvObject( open );
+            return false;
+        }
         processingObject_t *proc = initProcessingObject();
         if( !proc )
         {
@@ -1286,6 +1305,15 @@ private:
         else reportExpiry();
     }
 
+    // Job::stampAtDelivery, asked now. A result of files that are others by now fails as one whose source did not match. The curve stays
+    // in it for the record only.
+    static Result ofTheOpenClip( Result result, const std::function<QByteArray()> &stampNow, const QByteArray &expected )
+    {
+        if( !stampNow || !result.success || stampNow() == expected ) return result;
+        result.success = result.sourceIdentityMatched = result.allSamplesMeasured = false;
+        return result;
+    }
+
     void deliver( const PendingTask &task, Result result )
     {
         if( !task.onComplete ) return;
@@ -1308,7 +1336,7 @@ private:
                 curInFlight, 0, std::memory_order_acq_rel );
             CompletionCallback cb = task.onComplete;
             deliveryLock.unlock();
-            cb( result );
+            cb( ofTheOpenClip( std::move( result ), task.job.stampAtDelivery, task.job.expectedSourceStamp ) );
             return;
         }
         if( task.receiverAlive && !task.receiverAlive->load( std::memory_order_acquire ) )
@@ -1335,7 +1363,8 @@ private:
         CompletionCallback cb = task.onComplete;
         QMetaObject::invokeMethod(
             task.rawReceiver,
-            [guard, genPtr, inFlightGenPtr, stoppedPtr, alivePtr, expectedGen, cb = std::move( cb ), res = std::move( result )]()
+            [guard, genPtr, inFlightGenPtr, stoppedPtr, alivePtr, expectedGen, cb = std::move( cb ), res = std::move( result ),
+             stampNow = task.job.stampAtDelivery, expectedStamp = task.job.expectedSourceStamp]()
             {
                 uint64_t curInFlight = expectedGen;
                 inFlightGenPtr->compare_exchange_strong(
@@ -1344,7 +1373,7 @@ private:
                 if( alivePtr && !alivePtr->load( std::memory_order_acquire ) ) return;
                 if( stoppedPtr->load( std::memory_order_acquire ) ) return;
                 if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
-                cb( res );
+                cb( ofTheOpenClip( res, stampNow, expectedStamp ) );
             },
             Qt::QueuedConnection );
     }

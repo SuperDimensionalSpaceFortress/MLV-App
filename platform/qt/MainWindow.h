@@ -1103,6 +1103,7 @@ private:
     bool m_hdrExport;
     bool m_exportAbortPressed;
     bool m_exportRenderFailed = false; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame of this batch could not be rendered
+    QStringList m_exportCurvesLost; // the clips of this batch whose pending Look Assist curve could not be measured
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;
