@@ -201,23 +201,6 @@ def _launches_outside_run(source: str) -> list[int]:
     return found
 
 
-def _reaped(proc) -> bool:
-    """POSIX: the row's process has been waited for, so its number may be another's. returncode cannot say alone: a wait
-    reaps before it stores the status, and an interrupt can land between. The kernel can: it still holds a child that has
-    not been waited for, and a look with WNOWAIT does not wait for it."""
-    if proc.returncode is not None:
-        return True
-    if not getattr(proc, "_child_created", False):   # a stand-in has no process to ask about
-        return False
-    try:
-        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    except ChildProcessError:
-        return True
-    except AttributeError:   # a host without it has only returncode to go by
-        return False
-    return False
-
-
 def _end_row_tree(proc: subprocess.Popen, job) -> str:
     """End a row's process and all it started, every step under the one clean-up limit. What was seen to fail, or ''."""
     limit, begun = _clean_up_limit(job), time.monotonic()
@@ -231,8 +214,8 @@ def _end_row_tree(proc: subprocess.Popen, job) -> str:
         _shorten(job, "kill_and_wait", left)
     try:
         # A group is signalled by its number, which is the row's only until the row is reaped: after that it may be an
-        # unrelated group's. The time-out already says a child may still run.
-        if os.name == "nt" or not _reaped(proc):
+        # unrelated group's, and no look at it can hold it. The time-out already says a child may still run.
+        if os.name == "nt" or proc.returncode is None:
             doctrine_outbox._kill_route_tree(proc, job)
     except Exception as error:
         problems.append(repr(error))
@@ -257,8 +240,10 @@ class _Interrupted(BaseException):
 def _interrupts_held():
     """Holds a Ctrl+C for the whole of a row, so it cannot land between making a process or a job and keeping it, before a
     handler has started to hold it, or part way through a clean-up. It gets through only while the row waits for its output
-    (_await_output), where everything is kept and a handler is behind it; else it is delivered on the way out. Yields the
-    interrupts still held. Python delivers signals to the main thread only."""
+    (_await_output), where everything is kept and a handler is behind it; else it is delivered on the way out. Not while
+    the leader is waited for: a wait reaps before it stores the status. There only Python's own handler cuts, at once;
+    another may return, late, so it runs where _await_output delivers it, before the time left is read, or on the way
+    out. Yields the interrupts still held. Python delivers signals to the main thread only."""
     held = []
     if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGINT) is None:
         yield held
@@ -266,10 +251,13 @@ def _interrupts_held():
     before = signal.getsignal(signal.SIGINT)
 
     def hold(number, frame) -> None:
-        waiting = frame
+        waiting, reaping = frame, False
         while waiting is not None and waiting.f_code is not _await_output.__code__:
+            reaping = reaping or (waiting.f_code.co_name in ("wait", "_wait")
+                                  and waiting.f_code.co_filename == subprocess.__file__)
             waiting = waiting.f_back
-        if waiting is not None and callable(before):
+        if (waiting is not None and not reaping and callable(before)
+                and (before is signal.default_int_handler or waiting.f_locals.get("delivering"))):
             try:
                 before(number, frame)
             except KeyboardInterrupt as interrupt:
@@ -291,7 +279,9 @@ def _await_output(proc: subprocess.Popen, left, held: list) -> tuple:
     the wait is what left() gives once its handler is back."""
     if held:
         held.clear()
+        delivering = True   # read by the hold handler from this frame
         signal.raise_signal(signal.SIGINT)
+        delivering = False
     return proc.communicate(timeout=left())
 
 
@@ -372,6 +362,8 @@ class _RowCase(unittest.TestCase):
     """Every test class of this file. An exception that a row leaves active in the thread stays there: each later test of
     the same process then runs inside it, and every traceback it makes gets a chained part (19 failures in another file of
     the same CI shard). So the row that leaves one is failed, by its name."""
+
+    _entered_with = None   # debug() does not go through run()
 
     def run(self, result=None):
         self._entered_with = sys.exc_info()[1]   # what a caller inside an `except` is handling is not the test's
@@ -1222,6 +1214,28 @@ def _row_values(rows: list[tuple], names: list[str] | None = None) -> list:
     return [_row_value(row) for row in rows]
 
 
+@contextlib.contextmanager
+def _marked_by_ctrl_c(stopped: threading.Event):
+    """Sets `stopped` inside the Ctrl+C handler itself, before anything unwinds, when that handler raises."""
+    before = signal.getsignal(signal.SIGINT)
+    if threading.current_thread() is not threading.main_thread() or not callable(before):
+        yield
+        return
+
+    def mark(number, frame) -> None:
+        try:
+            before(number, frame)
+        except BaseException:
+            stopped.set()
+            raise
+
+    signal.signal(signal.SIGINT, mark)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
 def _each_row(calls: list) -> list[tuple]:
     # Accepted limit: an interrupt reaches only this thread, and nothing here stops a row that another thread runs. So an
     # interrupted batch can leave a row's child running until the row's own limit, where its thread cleans it up. Once
@@ -1229,7 +1243,7 @@ def _each_row(calls: list) -> list[tuple]:
     # the mark it reads is set before anything is cancelled.
     # Not pool.map: on its way out it cancels futures before this thread can set the mark.
     stopped = threading.Event()
-    with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
+    with _marked_by_ctrl_c(stopped), ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
         try:
             rows = [pool.submit(lambda call=call: None if stopped.is_set() else _settled(call)) for call in calls]
             return [row.result() for row in rows]
@@ -2548,7 +2562,9 @@ class RuntimeBackstopBehaviourTests(_RowCase):
     def test_an_interrupted_wait_stops_the_group_before_the_row_is_reaped(self) -> None:
         # sol r15 2: communicate() reaps an ended leader as a KeyboardInterrupt leaves it, and a reaped row's group is
         # never signalled, so a child that held the pipes ran on. The communicate() here is CPython's own.
-        for where in ("while the output is read", "before the wait"):
+        # adversary A3 on 89638a11: one that lands as the leader is waited for, its status not yet stored, is held: no
+        # look afterwards can tell that the number is still the row's, so its group is left alone.
+        for where in ("while the output is read", "before the wait", "as the leader is waited for"):
             stopped = []
 
             class Popen(subprocess.Popen):
@@ -2564,6 +2580,9 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                     return "", ""
 
                 def _wait(self, timeout):
+                    if where == "as the leader is waited for" and not self.cut:
+                        self.cut = True
+                        signal.raise_signal(signal.SIGINT)   # reaped, and the status not yet stored
                     self.returncode = 0   # the leader has ended; a child of its own still holds the pipes
                     return 0
 
@@ -2580,14 +2599,16 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                                           lambda proc, _job: stopped.append(proc.returncode)):
                     with self.assertRaises(KeyboardInterrupt) as caught:
                         _run(["x"], timeout=5)
-                    self.assertEqual((stopped, type(caught.exception)), ([None], KeyboardInterrupt))
+                    expected = [] if where == "as the leader is waited for" else [None]
+                    self.assertEqual((stopped, type(caught.exception)), (expected, KeyboardInterrupt))
             finally:
                 signal.signal(signal.SIGINT, before)
 
     def test_a_batch_interrupted_anywhere_starts_no_queued_row(self) -> None:
         # sol r15 3: a worker that finished its row before the queue was cancelled took the next one. Swept over where the
         # interrupt lands; the running row is always let go just before anything is cancelled.
-        for interrupted_at in ("submit 1", "submit 3", "submit 5", "the first result", "the first result, then a cancel"):
+        for interrupted_at in ("submit 1", "submit 3", "submit 5", "the first result", "the first result, then a cancel",
+                               "a Ctrl+C in the first result"):
             started, submitted, began, release = [], [], threading.Event(), threading.Event()
 
             class Pool(ThreadPoolExecutor):
@@ -2608,6 +2629,15 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                             wait_all(submitted, timeout=30)
                             return False
                         submitted[0].cancel = cancel
+                    if interrupted_at == "a Ctrl+C in the first result" and len(submitted) == 1:
+                        def cut(timeout=None):
+                            # adversary A1 on 89638a11: the running row ends while the interrupt unwinds the wait.
+                            try:
+                                signal.raise_signal(signal.SIGINT)
+                            finally:
+                                release.set()
+                                wait_all(submitted, timeout=30)
+                        submitted[0].result = cut
                     return submitted[-1]
 
                 def shutdown(self, wait=True, *, cancel_futures=False):
@@ -2619,11 +2649,15 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             def row(index: int):
                 return lambda: started.append(index) or began.set() or release.wait(30)
 
-            with self.subTest(interrupted_at), mock.patch(f"{__name__}.ThreadPoolExecutor", Pool), \
-                    mock.patch(f"{__name__}._ROW_WORKERS", 1):
-                with self.assertRaises(KeyboardInterrupt):
-                    _each_row([row(index) for index in range(5)])
-                self.assertEqual(started, [0])
+            before = signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with self.subTest(interrupted_at), mock.patch(f"{__name__}.ThreadPoolExecutor", Pool), \
+                        mock.patch(f"{__name__}._ROW_WORKERS", 1):
+                    with self.assertRaises(KeyboardInterrupt):
+                        _each_row([row(index) for index in range(5)])
+                    self.assertEqual(started, [0])
+            finally:
+                signal.signal(signal.SIGINT, before)
 
     def test_a_report_that_gave_up_on_the_pipes_is_not_judged_by_a_late_mark(self) -> None:
         # sol r15 5: every attempt looked at the mark after the child had run out, though each report had come before, and
@@ -2735,25 +2769,37 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             with self.subTest(limit=limit, returns=returns):
                 self.assertEqual((waits[0], error is None), (max(0, limit - returns), returns <= limit))
 
-    def test_a_group_is_signalled_only_while_the_kernel_still_holds_the_leader(self) -> None:
-        # adversary A4 on 0ffa99c0: a wait reaps before it stores the status, so an interrupt between the two left
-        # returncode unset on a number that may already be another's. Swept: status stored x the kernel still holds it.
-        for stored, held in itertools.product((None, 0), (True, False)):
-            stopped, looked = [], []
+    def test_a_handler_that_returns_cannot_stretch_the_wait(self) -> None:
+        # adversary A2 on 89638a11: a Ctrl+C after the time left was read, and before communicate() made its deadline of
+        # it, ran a handler that returned late, and the wait ended that much past the row's limit.
+        for limit, returns in itertools.product((1, 5, 120), (0.5, 6, 130)):
+            now, deadlines, handled = [0.0], [], []
 
-            def waitid(_kind, pid, options):
-                looked.append(options)
-                if not held:
-                    raise ChildProcessError(10, "No child processes")
+            class Popen:
+                pid, returncode = 0, None
 
-            host = SimpleNamespace(name="posix", waitid=waitid, P_PID=1, WEXITED=4, WNOHANG=1, WNOWAIT=0x01000000)
-            proc = SimpleNamespace(pid=4242, returncode=stored, _child_created=True, wait=lambda timeout: 0,
-                                   communicate=lambda timeout: ("", ""))
-            with self.subTest(stored=stored, held=held), mock.patch(f"{__name__}.os", host), \
-                    mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda row, _job: stopped.append(row.pid)):
-                self.assertEqual(_end_row_tree(proc, None), "")
-                self.assertEqual(stopped, [4242] if stored is None and held else [])
-                self.assertTrue(all(options & host.WNOWAIT for options in looked), looked)   # a look, never a reap
+                def __init__(self, args, **_options):
+                    self.args = args
+
+                def communicate(self, input=None, timeout=None):
+                    signal.raise_signal(signal.SIGINT)
+                    deadlines.append(now[0] + timeout)
+                    return "", ""
+
+            def handler(_number, _frame):
+                handled.append(True)
+                now[0] += returns
+
+            before = signal.signal(signal.SIGINT, handler)
+            try:
+                with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", lambda _p: None), \
+                        mock.patch(f"{__name__}._end_row_tree", lambda _proc, _job: ""), \
+                        mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
+                    _settled(lambda: _pwsh("x", timeout=limit))
+            finally:
+                signal.signal(signal.SIGINT, before)
+            with self.subTest(limit=limit, returns=returns):
+                self.assertEqual((deadlines, handled), ([limit], [True]))
 
     def test_a_row_is_not_charged_for_the_exception_its_caller_is_handling(self) -> None:
         # adversary A6 on 0ffa99c0: run inside an `except`, a passing row was failed for the caller's exception.
