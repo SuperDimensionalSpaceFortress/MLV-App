@@ -41,7 +41,6 @@ extern "C" {
 #include <QProcess>
 #include <QStringList>
 #include <QTemporaryDir>
-#include <QUuid>
 
 #include <chrono>
 #include <csignal>
@@ -4319,73 +4318,66 @@ TEST(BatchRunnerCli, RenderFailureUnderForcedHqNamesTheRender)
     ASSERT_FALSE(r.log.contains(QStringLiteral("RENDER_DUAL_ISO_NOT_APPLIED")));
 }
 
-/* The stage capture reads its variables once per process, so a test that needs one runs itself again as a child with them set. A test
- * with its child variable set is that child only if its folder holds nothing but this file, with the text of the variable, and that
- * names the process that started it. */
+/* The stage capture reads its variables once per process, so a test that needs one runs itself again as a child. The child variable
+ * holds the task of the child and, after a slash, the process that started it. It names no folder: the child captures into one that it
+ * makes itself (captureInto) and prints what the parent has to know. So nobody's files are in reach, whoever sets these variables. */
 const char kCaptureDirVar[] = "MLVAPP_PIPELINE_CAPTURE_DIR";
-const char kCaptureProof[] = "capture-child-of.txt";
+const char kFailureCaptureTest[] = "BatchRunnerCli.RenderFailureIsNotCaptured";
+const char kFailureCaptureVar[] = "MLVAPP_TEST_RENDER_FAILURE_CAPTURE_CHILD";
+const char kExportCaptureTest[] = "BatchRunnerCli.ADngExportIsCapturedUnderItsOwnFrameIndex";
+const char kExportCaptureVar[] = "MLVAPP_TEST_DNG_EXPORT_CAPTURE_CHILD";
 
-/* The test as a child that captures the listed frames into folder, which is made here. task: what the child is to do, one word. */
-void runCaptureChild(const char *test, const char *childVar, const QString &task, const QString &folder, const QString &frames)
+/* What the child printed; it has to pass. */
+QString runCaptureChild(const char *test, const char *childVar, const char *task)
 {
-    ASSERT_TRUE(QDir().mkdir(folder));
-    const QByteArray token = QStringLiteral("%1/%2/%3").arg(task, QString::number(QCoreApplication::applicationPid()),
-                                                            QUuid::createUuid().toString(QUuid::WithoutBraces)).toLatin1();
-    QFile proof(QDir(folder).filePath(QString::fromLatin1(kCaptureProof)));
-    ASSERT_TRUE(proof.open(QIODevice::WriteOnly) && proof.write(token) == token.size());
-    proof.close();
     QProcessEnvironment env = childEnvironment();
-    env.insert(QString::fromLatin1(kCaptureDirVar), folder);
-    env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL"), QStringLiteral("run"));
-    env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_FRAMES"), frames);
-    env.insert(QString::fromLatin1(childVar), QString::fromLatin1(token));
+    env.insert(QString::fromLatin1(childVar),
+               QStringLiteral("%1/%2").arg(QString::fromLatin1(task), QString::number(QCoreApplication::applicationPid())));
     QProcess child;
     child.setProcessEnvironment(env);
     child.setProcessChannelMode(QProcess::MergedChannels);
     child.start(QCoreApplication::applicationFilePath(), QStringList(QStringLiteral("--gtest_filter=") + QString::fromLatin1(test)));
     ASSERT_TRUE(child.waitForFinished(120000));
-    std::printf("%s", child.readAll().constData());
+    const QByteArray output = child.readAll();
+    std::printf("%s", output.constData());
     ASSERT_EQ(0, child.exitCode());
+    return QString::fromLatin1(output);
 }
 
-/* The task of this process, empty when it is no child. A child variable without the proof fails the test before it writes anything. */
+/* The task of this process, empty when it is no child. A child variable that another process left behind fails the test here, before
+ * it writes anything. */
 QString captureChildTask(const char *childVar)
 {
-    const QString token = qEnvironmentVariable(childVar);
-    if( token.isEmpty() ) return QString();
-    const QString folder = qEnvironmentVariable(kCaptureDirVar);
-    const QString proof = QString::fromLatin1(kCaptureProof);
-    const QStringList words = token.split(QLatin1Char('/'));
-    const bool startedByTheTest = !folder.isEmpty() && words.size() == 3 && words.at(1) == QString::number(parentProcessId()) &&
-        QDir(folder).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot) == QStringList(proof) &&
-        readText(QDir(folder).filePath(proof)) == token;
-    if( !startedByTheTest )
-        std::printf("[CAPTURE-CHILD] refused: %s is set, but the test did not start this process for %s=%s\n", childVar, kCaptureDirVar,
-                    folder.toLocal8Bit().constData());
+    const QString marker = qEnvironmentVariable(childVar);
+    if( marker.isEmpty() ) return QString();
+    const bool startedByTheTest = marker.section(QLatin1Char('/'), 1, 1) == QString::number(parentProcessId());
+    if( !startedByTheTest ) std::printf("[CAPTURE-CHILD] refused: %s does not name the process that started this one\n", childVar);
     ASSERT_TRUE(startedByTheTest);
-    /* the parent hands none of these on; the product reads them at its first frame, so this is early enough */
-    for( const char *name : { "MLVAPP_EXPORT_STAGE_PROFILER", "MLVAPP_EXPORT_STAGE_PROFILE_FILE", "MLVAPP_STAGE_TIMING", "MLVAPP_STAGE_TIMING_FILE" } )
-        qunsetenv(name);
-    return words.first();
+    return marker.section(QLatin1Char('/'), 0, 0);
 }
 
-const char kFailureCaptureTest[] = "BatchRunnerCli.RenderFailureIsNotCaptured";
-const char kFailureCaptureVar[] = "MLVAPP_TEST_RENDER_FAILURE_CAPTURE_CHILD";
-const char kExportCaptureTest[] = "BatchRunnerCli.ADngExportIsCapturedUnderItsOwnFrameIndex";
-const char kExportCaptureVar[] = "MLVAPP_TEST_DNG_EXPORT_CAPTURE_CHILD";
+/* For a capture child, before its first frame, which is when the product reads all of these. */
+void captureInto(const QTemporaryDir &shots, const char *frames)
+{
+    ASSERT_TRUE(shots.isValid());
+    for( const char *name : { "MLVAPP_EXPORT_STAGE_PROFILER", "MLVAPP_EXPORT_STAGE_PROFILE_FILE", "MLVAPP_STAGE_TIMING", "MLVAPP_STAGE_TIMING_FILE" } )
+        qunsetenv(name);
+    qputenv(kCaptureDirVar, QFile::encodeName(shots.path()));
+    qputenv("MLVAPP_PIPELINE_CAPTURE_LABEL", "run");
+    qputenv("MLVAPP_PIPELINE_CAPTURE_FRAMES", frames);
+}
 
 /* adversary b09d8b4f A2: a failed render writes no processed-stage capture. */
 TEST(BatchRunnerCli, RenderFailureIsNotCaptured)
 {
     if( captureChildTask(kFailureCaptureVar).isEmpty() )
     {
-        QTemporaryDir own;
-        ASSERT_TRUE(own.isValid());
-        runCaptureChild(kFailureCaptureTest, kFailureCaptureVar, QStringLiteral("render"),
-                        QDir(own.path()).filePath(QStringLiteral("shots")), QStringLiteral("1"));
+        runCaptureChild(kFailureCaptureTest, kFailureCaptureVar, "render");
         return;
     }
-    const QDir shots(qEnvironmentVariable(kCaptureDirVar));
+    QTemporaryDir own;
+    captureInto(own, "1");
+    const QDir shots(own.path());
     const auto processedShots = [&]() {
         return static_cast<int>(shots.entryList(QStringList() << QStringLiteral("run_S4_*") << QStringLiteral("run_S5_*"),
                                                 QDir::Files).size());
@@ -4417,42 +4409,25 @@ TEST(BatchRunnerCli, ADngExportIsCapturedUnderItsOwnFrameIndex)
     const QString task = captureChildTask(kExportCaptureVar);
     if( task.isEmpty() )
     {
-        QTemporaryDir own;
-        ASSERT_TRUE(own.isValid());
-        const QDir rendered(QDir(own.path()).filePath(QStringLiteral("rendered")));
-        const QDir exported(QDir(own.path()).filePath(QStringLiteral("exported")));
-        runCaptureChild(kExportCaptureTest, kExportCaptureVar, QStringLiteral("render"), rendered.path(), QStringLiteral("all"));
-        runCaptureChild(kExportCaptureTest, kExportCaptureVar, QStringLiteral("export"), exported.path(), QStringLiteral("all"));
-
-        /* S0 is left out: a prefetch thread can write it. */
-        const auto correctionShots = [](const QDir &shots) {
-            return shots.entryList(QStringList() << QStringLiteral("run_S1_pre_dualiso_f*") << QStringLiteral("run_S2_post_dualiso_f*"),
-                                   QDir::Files, QDir::Name);
-        };
-        const auto shotOf = [](const QDir &shots, const char *stage, int frame, const char *suffix) {
-            QFile f(shots.filePath(QStringLiteral("run_%1_f%2.%3").arg(QString::fromLatin1(stage), QString::number(frame),
-                                                                       QString::fromLatin1(suffix))));
-            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
-        };
-        std::printf("[DNG-CAPTURE] rendered files: %s\n", correctionShots(rendered).join(QLatin1Char(' ')).toLatin1().constData());
-        std::printf("[DNG-CAPTURE] exported files: %s\n", correctionShots(exported).join(QLatin1Char(' ')).toLatin1().constData());
-        ASSERT_FALSE(correctionShots(exported).isEmpty()); /* the capture was on */
+        const QString shotLine = QStringLiteral("[DNG-SHOT] ");
+        const QStringList rendered = linesStartingWith(runCaptureChild(kExportCaptureTest, kExportCaptureVar, "render"), shotLine);
+        const QStringList exported = linesStartingWith(runCaptureChild(kExportCaptureTest, kExportCaptureVar, "export"), shotLine);
+        ASSERT_FALSE(exported.isEmpty()); /* the capture was on */
+        ASSERT_EQ(4, static_cast<int>(rendered.size()));
+        int line = 0;
         for( const char *stage : { "S1_pre_dualiso", "S2_post_dualiso" } )
         {
             for( int frame = 1; frame <= 2; ++frame )
-            {
-                const QByteArray expected = shotOf(rendered, stage, frame, "bin");
-                ASSERT_FALSE(expected.isEmpty());
-                ASSERT_TRUE(shotOf(exported, stage, frame, "bin") == expected);
-                const QJsonObject sidecar = QJsonDocument::fromJson(shotOf(exported, stage, frame, "json")).object();
-                ASSERT_EQ(frame, sidecar.value(QStringLiteral("frame_index")).toInt(-1));
-            }
-            ASSERT_TRUE(shotOf(rendered, stage, 1, "bin") != shotOf(rendered, stage, 2, "bin"));
+                ASSERT_TRUE(rendered.at(line++).startsWith(shotLine + QStringLiteral("run_%1_f%2 frame_index=%2 bytes=3840 ")
+                                                                          .arg(QString::fromLatin1(stage), QString::number(frame))));
+            ASSERT_TRUE(rendered.at(line - 1).section(QLatin1Char('='), -1) != rendered.at(line - 2).section(QLatin1Char('='), -1));
         }
-        ASSERT_EQ(8, static_cast<int>(correctionShots(exported).size())); /* two stages, two frames, .bin and .json; nothing for f0 */
+        ASSERT_TRUE(exported == rendered); /* the same names, so none for f0, with the same index and the same bytes */
         return;
     }
 
+    QTemporaryDir own;
+    captureInto(own, "all");
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     MlvPipelineFixture fixture;
@@ -4461,23 +4436,36 @@ TEST(BatchRunnerCli, ADngExportIsCapturedUnderItsOwnFrameIndex)
     {
         renderBy(fixture, RenderEntry::Frame16, 1);
         renderBy(fixture, RenderEntry::Frame16, 2);
-        return;
     }
-    ASSERT_TRUE(task == QStringLiteral("export"));
-    mlv_pipeline_capture_set_current_frame(0); /* as when a sequence export starts: it renders frame 0 first */
-    int32_t par[4] = { 1, 1, 1, 1 };
-    dngObject_t *dng = initDngObject(fixture.video(), UNCOMPRESSED_RAW, 25.0, par);
-    ASSERT_TRUE(dng != nullptr);
-    QByteArray dngPath = QFile::encodeName(QDir(dir.path()).filePath(QStringLiteral("frame1.dng")));
-    const int saved = saveDngFrame(fixture.video(), dng, 1, dngPath.data(), nullptr);
-    dngFramePayload_t *payload = buildDngFramePayload(fixture.video(), dng, 2, nullptr);
-    const bool built = payload != nullptr;
-    freeDngFramePayload(payload);
-    freeDngObject(dng);
-
-    std::printf("[DNG-CAPTURE] saved=%d built=%d\n", saved, built ? 1 : 0);
-    ASSERT_EQ(0, saved);
-    ASSERT_TRUE(built);
+    else
+    {
+        mlv_pipeline_capture_set_current_frame(0); /* as when a sequence export starts: it renders frame 0 first */
+        int32_t par[4] = { 1, 1, 1, 1 };
+        dngObject_t *dng = initDngObject(fixture.video(), UNCOMPRESSED_RAW, 25.0, par);
+        ASSERT_TRUE(dng != nullptr);
+        QByteArray dngPath = QFile::encodeName(QDir(dir.path()).filePath(QStringLiteral("frame1.dng")));
+        const int saved = saveDngFrame(fixture.video(), dng, 1, dngPath.data(), nullptr);
+        dngFramePayload_t *payload = buildDngFramePayload(fixture.video(), dng, 2, nullptr);
+        const bool built = payload != nullptr;
+        freeDngFramePayload(payload);
+        freeDngObject(dng);
+        ASSERT_EQ(0, saved);
+        ASSERT_TRUE(built);
+    }
+    /* S0 is left out: a prefetch thread can write it. */
+    const QDir shots(own.path());
+    for( const QString &name : shots.entryList(QStringList() << QStringLiteral("run_S1_pre_dualiso_f*.bin")
+                                                             << QStringLiteral("run_S2_post_dualiso_f*.bin"), QDir::Files, QDir::Name) )
+    {
+        const QString shot = QFileInfo(name).completeBaseName();
+        QFile bin(shots.filePath(name));
+        QFile json(shots.filePath(shot + QStringLiteral(".json")));
+        ASSERT_TRUE(bin.open(QIODevice::ReadOnly) && json.open(QIODevice::ReadOnly));
+        const QByteArray bytes = bin.readAll();
+        std::printf("[DNG-SHOT] %s frame_index=%d bytes=%d sha1=%s\n", shot.toLatin1().constData(),
+                    QJsonDocument::fromJson(json.readAll()).object().value(QStringLiteral("frame_index")).toInt(-1),
+                    static_cast<int>(bytes.size()), sha1Of(bytes.constData(), bytes.size()).c_str());
+    }
 }
 
 /* One test in a run of its own, with the environment of a caller. added: a file that somebody else puts there as soon as the run says
@@ -4509,6 +4497,7 @@ CallerRun runForACaller(const char *test, const QProcessEnvironment &env, const 
     child.setProcessEnvironment(env);
     child.setProcessChannelMode(QProcess::MergedChannels);
     child.start(QCoreApplication::applicationFilePath(), QStringList(QStringLiteral("--gtest_filter=") + QString::fromLatin1(test)));
+    ASSERT_TRUE(child.waitForStarted()); /* a run that never started has the exit code 0 */
     while( child.waitForReadyRead(300000) ) /* each read waits for output or for the end of the run */
     {
         output += child.readAll();
@@ -4518,35 +4507,38 @@ CallerRun runForACaller(const char *test, const QProcessEnvironment &env, const 
     }
     ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(30000));
     output += child.readAll();
+    ASSERT_TRUE(output.contains(QByteArray("[PASS] ") + test) || output.contains(QByteArray("[FAIL] ") + test)); /* the test ran */
     run.exitCode = child.exitStatus() == QProcess::NormalExit ? child.exitCode() : -1;
     run.refused = output.contains("[CAPTURE-CHILD] refused");
     return run;
 }
 
 /* What a caller sets to pass for the parent of a capture child. */
-void passForTheParent(QProcessEnvironment *env, const char *childVar, const QString &token, const QString &folder)
+void passForTheParent(QProcessEnvironment *env, const char *childVar, const QString &marker, const QString &folder)
 {
-    env->insert(QString::fromLatin1(childVar), token);
+    env->insert(QString::fromLatin1(childVar), marker);
     env->insert(QString::fromLatin1(kCaptureDirVar), folder);
     env->insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL"), QStringLiteral("run"));
     env->insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_FRAMES"), QStringLiteral("all"));
 }
 
+/* The marker as the real parent of the run writes it, with a third word as head 1d1cb75e wanted it. */
+QString perfectMarker() { return QStringLiteral("export/%1/11111111-1111-4111-8111-111111111111").arg(QCoreApplication::applicationPid()); }
+
 struct SelfStartingTest { const char *name; const char *childVar; };
 const SelfStartingTest kCaptureTests[] = { { kExportCaptureTest, kExportCaptureVar }, { kFailureCaptureTest, kFailureCaptureVar } };
 
-/* adversary 2ba951da A1: a caller who sets the variables of a capture child for a folder of its own is not the parent. The test refuses,
- * and the folder is as it was: a file of the caller that looks like a capture stays, whether it was there before or a second writer
- * adds it during the run, and so does a proof that names another process. */
+/* adversary 2ba951da A1 and 1d1cb75e A1: a caller sets the variables of a capture child for a folder of its own. That folder stays as it
+ * was. The first two markers name no process and are refused. The last one is perfect, with its text in the file that proved the parent
+ * at 1d1cb75e: the test runs, but not in the caller's folder. */
 TEST(BatchRunnerCli, ACaptureTestLeavesTheFolderOfACallerAlone)
 {
     const QString shot = QStringLiteral("run_S1_pre_dualiso_f99.json");
     const QByteArray bytes = "{\"owner\":\"caller\"}";
-    const QByteArray staleProof = "export/1/00000000-0000-0000-0000-000000000000";
-    struct Row { const char *what; QString before; bool secondWriter; };
-    const QList<Row> rows = { { "a file from the start", shot, false },
-                              { "a file added during the run", QString(), true },
-                              { "the proof of another process", QString::fromLatin1(kCaptureProof), false } };
+    struct Row { const char *what; bool perfect; QString before; bool secondWriter; };
+    const QList<Row> rows = { { "a file from the start", false, shot, false },
+                              { "a file added during the run", false, QString(), true },
+                              { "a perfect marker", true, QStringLiteral("capture-child-of.txt"), false } };
     int wrong = 0;
     for( const SelfStartingTest &test : kCaptureTests )
     {
@@ -4555,16 +4547,16 @@ TEST(BatchRunnerCli, ACaptureTestLeavesTheFolderOfACallerAlone)
             QTemporaryDir caller;
             ASSERT_TRUE(caller.isValid());
             const QDir folder(caller.path());
-            const bool proof = !row.before.isEmpty() && row.before != shot;
-            const QByteArray content = proof ? staleProof : bytes;
+            const QByteArray content = row.perfect ? perfectMarker().toLatin1() : bytes;
             if( !row.before.isEmpty() ) ASSERT_TRUE(writeForeignFile(folder.filePath(row.before), content));
             QProcessEnvironment env = childEnvironment();
-            passForTheParent(&env, test.childVar, proof ? QString::fromLatin1(staleProof) : caller.path(), caller.path());
+            passForTheParent(&env, test.childVar, row.perfect ? perfectMarker() : caller.path(), caller.path());
             const CallerRun run = runForACaller(test.name, env, row.secondWriter ? folder.filePath(shot) : QString(), bytes);
             const QString file = row.secondWriter ? (run.captured ? shot : QString()) : row.before; /* the caller's one file, if any */
             const QStringList files = folder.entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
             const bool kept = file.isEmpty() || foreignFile(folder.filePath(file)) == content;
-            const bool right = kept && files == (file.isEmpty() ? QStringList() : QStringList(file)) && run.refused && run.exitCode != 0;
+            const bool right = kept && files == (file.isEmpty() ? QStringList() : QStringList(file)) && run.refused != row.perfect &&
+                               (run.exitCode == 0) == row.perfect;
             std::printf("[CAPTURE-CALLER] %s, %s: exit=%d refused=%d captured=%d kept=%d files=%d right=%d\n", test.name, row.what,
                         run.exitCode, run.refused ? 1 : 0, run.captured ? 1 : 0, kept ? 1 : 0, static_cast<int>(files.size()), right ? 1 : 0);
             if( !right ) ++wrong;
@@ -4574,15 +4566,18 @@ TEST(BatchRunnerCli, ACaptureTestLeavesTheFolderOfACallerAlone)
 }
 
 /* adversary 2ba951da A2 and A3: the export profile and the timing log that a caller's variables name keep their bytes, when the caller
- * passes for the parent of a capture child and in a plain run of a test that starts itself again. */
+ * passes for the parent of a capture child, refused or not, and in a plain run of a test that starts itself again. */
 TEST(BatchRunnerCli, ATestThatStartsItselfAgainLeavesTheProfileAndTimingFilesOfACallerAlone)
 {
     const QByteArray profile = "{\"keep\":true}";
     const QByteArray timing = "original-run\n";
-    const QList<SelfStartingTest> rows = { kCaptureTests[0], kCaptureTests[1], { kExportCaptureTest, nullptr }, { kFailureCaptureTest, nullptr },
-                                           { "BatchRunnerCli.AnInheritedStandInVariableDoesNotReplaceATestRun", nullptr } };
+    const char *const inherited = "BatchRunnerCli.AnInheritedStandInVariableDoesNotReplaceATestRun";
+    struct Row { const char *test; const char *childVar; bool perfect; };
+    const QList<Row> rows = { { kExportCaptureTest, kExportCaptureVar, false }, { kFailureCaptureTest, kFailureCaptureVar, false },
+                              { kExportCaptureTest, kExportCaptureVar, true }, { kFailureCaptureTest, kFailureCaptureVar, true },
+                              { kExportCaptureTest, nullptr, false }, { kFailureCaptureTest, nullptr, false }, { inherited, nullptr, false } };
     int wrong = 0;
-    for( const SelfStartingTest &row : rows )
+    for( const Row &row : rows )
     {
         QTemporaryDir caller;
         QTemporaryDir folder;
@@ -4595,14 +4590,15 @@ TEST(BatchRunnerCli, ATestThatStartsItselfAgainLeavesTheProfileAndTimingFilesOfA
         env.insert(QStringLiteral("MLVAPP_EXPORT_STAGE_PROFILE_FILE"), profilePath);
         env.insert(QStringLiteral("MLVAPP_STAGE_TIMING"), QStringLiteral("1"));
         env.insert(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"), timingPath);
-        if( row.childVar ) passForTheParent(&env, row.childVar, folder.path(), folder.path());
-        const CallerRun run = runForACaller(row.name, env);
+        if( row.childVar ) passForTheParent(&env, row.childVar, row.perfect ? perfectMarker() : folder.path(), folder.path());
+        const CallerRun run = runForACaller(row.test, env);
         const bool profileKept = foreignFile(profilePath) == profile;
         const bool timingKept = foreignFile(timingPath) == timing;
-        const bool right = profileKept && timingKept && (row.childVar ? run.refused && run.exitCode != 0 : run.exitCode == 0);
-        std::printf("[CAPTURE-CALLER] %s, %s: exit=%d refused=%d profile_kept=%d timing_kept=%d right=%d\n", row.name,
-                    row.childVar ? "passes for the parent" : "plain run", run.exitCode, run.refused ? 1 : 0, profileKept ? 1 : 0,
-                    timingKept ? 1 : 0, right ? 1 : 0);
+        const bool refusal = row.childVar && !row.perfect;
+        const bool right = profileKept && timingKept && run.refused == refusal && (run.exitCode != 0) == refusal;
+        std::printf("[CAPTURE-CALLER] %s, %s: exit=%d refused=%d profile_kept=%d timing_kept=%d right=%d\n", row.test,
+                    !row.childVar ? "plain run" : row.perfect ? "a perfect marker" : "passes for the parent", run.exitCode,
+                    run.refused ? 1 : 0, profileKept ? 1 : 0, timingKept ? 1 : 0, right ? 1 : 0);
         if( !right ) ++wrong;
     }
     ASSERT_EQ(0, wrong);
