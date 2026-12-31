@@ -136,12 +136,20 @@ STOPWATCH_AHEAD_HOOK = (
 
 # A row about where the reader puts the end of its reads needs neither the host's wall clock nor a worker. The wall clock is frozen (the module's own seam VenueTestUtcNowScript) at the
 # real time of the install, so the seconds left are exactly what the row sets and no fixed date ages. Read-VenueFileBytesBounded is stood in for: it reads the file itself and adds
-# 'end/stopwatch' to $global:readEnds, the -EndSec it was handed and what the read stopwatch showed then.
+# 'end/sample/atLeft' to $global:readEnds: the -EndSec it was handed, the reader's own stopwatch sample ($sampleSec) and what the stopwatch showed when the reader wrote the seconds
+# left ($toDeadline). At that write the stopwatch is also moved AFTER_SAMPLE_SEC ahead, so an end built on any later reading, or a sample taken after the wall clock, shows. The end is
+# then exactly min(read budget, sample + seconds left), with sample <= atLeft.
+AFTER_SAMPLE_SEC = 2
 FROZEN_READ_HOOK = (
-    "$global:t0 = [DateTime]::UtcNow; $global:readEnds = @(); "
-    "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $global:t0 }; "
+    "$global:t0 = [DateTime]::UtcNow; $global:readEnds = @(); $global:atLeft = $null; "
+    "& (Get-Module VenueChain) { param($m) $script:VenueTestUtcNowScript = { $global:t0 }; "
+    "$null = Set-PSBreakpoint -Script $m -Variable toDeadline -Mode Write -Action { if ($null -ne $readClock) { "
+    "$global:atLeft = $readClock.Elapsed.TotalSeconds; "
+    "$f = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance'); "
+    f"$f.SetValue($readClock, [long]($f.GetValue($readClock) + {AFTER_SAMPLE_SEC} * [Diagnostics.Stopwatch]::Frequency)) }} }}; "
     "function script:Read-VenueFileBytesBounded { param($Path, $TimeoutSec, [switch]$MissingIsNull, $Clock, $EndSec, $EndUtc) "
-    "$global:readEnds += [string]$EndSec + '/' + [string]$Clock.Elapsed.TotalSeconds; ,([IO.File]::ReadAllBytes($Path)) } }; "
+    "$global:readEnds += [string]$EndSec + '/' + [string]$sampleSec + '/' + [string]$global:atLeft; ,([IO.File]::ReadAllBytes($Path)) } } "
+    f"'{MODULE}'; "
 )
 
 
@@ -763,7 +771,7 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 f"$b = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec {READ_BUDGET_SEC} -Clock $sw -EndSec 600 }} $sw2 '{live}' $script; "
                 "Write-Output ('B=' + $b.answered); "
                 f"Write-Output ('M2=' + (Test-Path -LiteralPath '{live}'))")
-            p = run_ps(body, timeout=child_limit(reads=1))
+            p = run_ps(body, timeout=child_limit(reads=2))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "False", p.stdout)
@@ -780,9 +788,10 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             gone, live = Path(d) / "marker-expired.txt", Path(d) / "marker-live.txt"
             body = (
                 "$vc = Get-Module VenueChain; $script = 'param($p) [IO.File]::WriteAllText($p, ''x'')'; "
-                "& $vc { $script:VenueTestPreBeginDelayMs = 700 }; "
+                # the end is 3 s away and the pause 3.5 s, so a slow host still reaches the first check in time and it is the second one that refuses
+                "& $vc { $script:VenueTestPreBeginDelayMs = 3500 }; "
                 "$sw = [Diagnostics.Stopwatch]::StartNew(); "
-                f"$a = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec 5 -Clock $sw -EndSec 0.3 }} $sw '{gone}' $script; "
+                f"$a = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec 5 -Clock $sw -EndSec 3 }} $sw '{gone}' $script; "
                 "Start-Sleep -Milliseconds 1500; "
                 "Write-Output ('A=' + $a.answered); Write-Output ('AERR=' + $a.error); "
                 f"Write-Output ('M1=' + (Test-Path -LiteralPath '{gone}')); "
@@ -791,11 +800,11 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 f"$b = & $vc {{ param($sw, $m, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $m -TimeoutSec {READ_BUDGET_SEC} -Clock $sw -EndSec 600 }} $sw2 '{live}' $script; "
                 "Write-Output ('B=' + $b.answered); "
                 f"Write-Output ('M2=' + (Test-Path -LiteralPath '{live}'))")
-            p = run_ps(body, timeout=child_limit(reads=1))
+            p = run_ps(body, timeout=child_limit(reads=2))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "False", p.stdout)
-        self.assertIn("no time is left", got["AERR"], p.stdout)
+        self.assertIn("during the worker's setup", got["AERR"], "the second check refused, not the first: " + p.stdout)
         self.assertEqual(got["M1"], "False", "the worker was started after the caller's end: " + p.stdout)
         self.assertEqual((got["B"], got["M2"]), ("True", "True"), "a read inside its budget still runs: " + p.stdout)
 
@@ -918,10 +927,15 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET} {FAR_END}; Write-Output ('B=' + $b.state + '/' + $b.provisional); "
                 f"$c = try {{ & $vc {{ param($f) $sw = [Diagnostics.Stopwatch]::StartNew(); Read-VenueFileBytesBounded -Path $f -TimeoutSec 5 -Clock $sw -EndSec 5 -EndUtc ([DateTime]::UtcNow.AddSeconds(5)) }} '{blob}'; 'READ' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('C=' + $c); "
                 "& $vc { $script:VenueTestUtcStepSec = 0 }; "
-                # G: the step comes AFTER the reader's entry sample (at its write of $endArgs), so only the end it forwards to the read can refuse before the read starts
+                # G, H: the step comes AFTER the reader's entry sample, so only the absolute end it forwards to a read can refuse that read before it starts. G steps before the receipt read (at the
+                # write of $endArgs), H after it and before the result.json read (at the write of $rcBytes); each refusal names its file and the absolute end.
                 "& $vc { param($m) $null = Set-PSBreakpoint -Script $m -Variable endArgs -Mode Write -Action { & (Get-Module VenueChain) { $script:VenueTestUtcStepSec = 7200 } } } "
                 f"'{MODULE}'; "
                 f"$g = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET} {FAR_END}; Write-Output ('G=' + $g.state + '/' + $g.provisional); Write-Output ('GWHY=' + $g.reason); "
+                "Get-PSBreakpoint | Remove-PSBreakpoint; & $vc { $script:VenueTestUtcStepSec = 0 }; "
+                "& $vc { param($m) $null = Set-PSBreakpoint -Script $m -Variable rcBytes -Mode Write -Action { & (Get-Module VenueChain) { $script:VenueTestUtcStepSec = 7200 } } } "
+                f"'{MODULE}'; "
+                f"$h = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET} {FAR_END}; Write-Output ('H=' + $h.state + '/' + $h.provisional); Write-Output ('HWHY=' + $h.reason); "
                 "Get-PSBreakpoint | Remove-PSBreakpoint; & $vc { $script:VenueTestUtcStepSec = 0 }; "
                 f"$e = try {{ & $vc {{ param($f) $sw = [Diagnostics.Stopwatch]::StartNew(); Read-VenueFileBytesBounded -Path $f -TimeoutSec 5 -Clock $sw -EndSec 5 -EndUtc ([DateTime]::UtcNow.AddSeconds(-1)) }} '{blob}'; 'READ' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('E=' + $e); "
                 f"$f2 = try {{ & $vc {{ param($f) $sw = [Diagnostics.Stopwatch]::StartNew(); Read-VenueFileBytesBounded -Path $f -TimeoutSec {READ_BUDGET_SEC} -Clock $sw -EndSec {READ_BUDGET_SEC} -EndUtc ([DateTime]::UtcNow.AddSeconds(3600)) }} '{blob}'; 'READ' }} catch {{ 'THROWN ' + $_.Exception.Message }}; Write-Output ('F=' + $f2)",
@@ -930,8 +944,10 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", "no step: the read inside the deadline reads: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "the clock stepped past the absolute deadline: nothing is read: " + p.stdout)
-        self.assertEqual(got["G"], "unknown/True", "the clock stepped past the deadline after the reader's sample: " + p.stdout)
-        self.assertIn("nothing was started", got["GWHY"], "the reader hands the absolute end to the read, so no read starts: " + p.stdout)
+        for row, leaf in (("G", f"{rid}.json"), ("H", "result.json")):
+            self.assertEqual(got[row], "unknown/True", "the clock stepped past the deadline after the reader's sample: " + p.stdout)
+            self.assertIn(f"the read of '{leaf}' did not finish: the caller's absolute end had already passed", got[row + "WHY"],
+                          "the reader hands the absolute end to this read, so it starts nothing: " + p.stdout)
         self.assertTrue(got["C"].startswith("THROWN") and "absolute end" in got["C"], p.stdout)
         self.assertTrue(got["E"].startswith("THROWN") and "absolute end" in got["E"], p.stdout)
         self.assertTrue(got["F"].endswith("READ"), p.stdout)
@@ -1311,7 +1327,7 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
         # THE RELATION: that fault refuses the read only while R is not larger than S. Neither may come from the host: a live wall clock stepped back by a second between building the deadline
         # and sampling it made R larger than S and the fault passed (sol r1 on 4aad2096). So S is SET by moving the stopwatch (STOPWATCH_AHEAD_HOOK: READ_BUDGET_SEC plus the real time up to
         # the move) and R by freezing the wall clock (FROZEN_READ_HOOK: READ_BUDGET_SEC exactly). No worker is started either: the reads are stood in for, and the end each was handed is
-        # checked, at least S + R and at most the stopwatch at the read plus R.
+        # checked exactly: the reader's own sample plus R, the sample taken before the wall clock is read.
         # The control keeps the real clock, a real sleep and the real reader: a deadline 7.5 s away and 7 s asleep leaves under 1 s, which reads unknown, never quiet.
         import hashlib
         with tempfile.TemporaryDirectory() as d:
@@ -1337,15 +1353,17 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
         self.assertEqual(got["A"], "quiet/False", "time is left before the deadline and the quiet standing is readable: " + p.stdout)
         reads = [[float(v) for v in r.split("/")] for r in got["ENDS"].split(";") if r]
         self.assertEqual(len(reads), 2, "the receipt read and the result.json read: " + p.stdout)
-        for end, at_read in reads:
-            self.assertGreaterEqual(end, ahead + READ_BUDGET_SEC - 1e-6, "a read ends no earlier than the stopwatch at the sample plus the seconds left: " + p.stdout)
-            self.assertLessEqual(end, at_read + READ_BUDGET_SEC + 1e-6, "a read ends no later than the deadline: " + p.stdout)
+        for end, sample, at_left in reads:
+            self.assertGreaterEqual(sample, ahead, "the sample follows the move: " + p.stdout)
+            self.assertLessEqual(sample, at_left, "the stopwatch is sampled before the wall clock is read: " + p.stdout)
+            self.assertAlmostEqual(end, sample + READ_BUDGET_SEC, places=6, msg="a read ends at the sample plus the seconds left: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "a deadline that fell inside the descheduling is never a quiet read: " + p.stdout)
 
     def test_r7_sweep_the_reads_end_at_the_stopwatch_at_the_sample_plus_the_seconds_left_capped_by_the_read_budget(self) -> None:
         # Every timing input of Get-VenueLegHostLoad's read endpoint, on both sides of each bound: S, the read stopwatch at the sample (moved, never slept); R, the seconds left to
-        # -CallDeadlineUtc (frozen wall clock); T, -ReadTimeoutSec. No worker, no sleep. R under 1 s starts nothing. Otherwise both reads end at min(T, sample + R), and a stopwatch past T
-        # reads unknown. The standing is asserted only where the real time the classification takes cannot decide it (R of 30 s or more, and S past T or 10 s short of it).
+        # -CallDeadlineUtc (frozen wall clock); T, -ReadTimeoutSec. No worker, no sleep. R under 1 s starts nothing. Otherwise both reads end at exactly min(T, sample + R) (an exact
+        # oracle on the reader's own sample), and a stopwatch past T reads unknown. A quiet standing is asserted only where 100 s or more of real time would have to pass to change it
+        # (R of READ_BUDGET_SEC and S that far short of T).
         import hashlib
         budgets, lefts = (20, 600), (0.999, 1.0, 30, 120)
         aheads = (0.000001, 19.975, 20, 20.025, 29.975, 30, 30.025, 60, 119.975, 120, 120.025, 240, 610)
@@ -1375,12 +1393,13 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
                     self.assertEqual((state, reads), ("unknown", []), "under 1 s to the deadline nothing is started")
                     continue
                 self.assertEqual(len(reads), 2, "both reads")
-                for end, at_read in reads:
-                    self.assertGreaterEqual(end, min(budget, ahead + left) - 1e-6, "the end is not earlier than the deadline allows")
-                    self.assertLessEqual(end, min(budget, at_read + left) + 1e-6, "the end is past neither the deadline nor the read budget")
+                for end, sample, at_left in reads:
+                    self.assertGreaterEqual(sample, ahead, "the sample follows the move")
+                    self.assertLessEqual(sample, at_left, "the stopwatch is sampled before the wall clock is read")
+                    self.assertAlmostEqual(end, min(budget, sample + left), places=6, msg="the earlier of the read budget and the sample plus the seconds left")
                 if set_to >= budget:
                     self.assertEqual(state, "unknown", "the stopwatch is past the read budget")
-                elif left >= 30 and budget - set_to >= 10:
+                elif left >= READ_BUDGET_SEC and budget - set_to >= READ_BUDGET_SEC:
                     self.assertEqual(state, "quiet", "time is left on both ends")
 
     def test_r7_a3_one_shared_guard_judges_a_standing_against_the_callers_absolute_end(self) -> None:
