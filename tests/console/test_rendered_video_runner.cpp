@@ -1,5 +1,6 @@
 #include "../common/minitest.h"
 
+#include <cstdio>
 #include <string>
 #include "../../src/batch/BatchRenderedVideoPlan.h"
 /* GUI-free: BatchRunner.h includes only QString + the batch type/plan headers, so the static stretch
@@ -428,7 +429,8 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyMatchesAnExactOracle )
     };
     int flagged = 0;
     int quiet = 0;
-    for( int i = 0; i < 200000; ++i )
+    const int generated = 200000;
+    for( int i = 0; i < generated; ++i )
     {
         const int sx = next( i % 2 ? 510 : 8 );
         const int sy = i % 3 == 0 ? sx * 5 / 4 + next( 3 ) - 2 : next( i % 2 ? 510 : 8 );
@@ -441,6 +443,7 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyMatchesAnExactOracle )
         ASSERT_EQ( expected, CdngSequenceExport::isSuspiciousRawcAspect( w, h, sx, sy ) );
         ++( expected ? flagged : quiet );
     }
+    std::printf( "[RAWC-ASPECT] oracle: generated=%d compared=%d flagged=%d quiet=%d\n", generated, flagged + quiet, flagged, quiet );
     ASSERT_TRUE( flagged > 20000 );
     ASSERT_TRUE( quiet > 20000 );
 }
@@ -457,15 +460,16 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyLineSaysWhatItIsAbout )
                CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("a%2\r\n[BATCH] b%1"), 1808, 2268, 3, 5 ).toStdString() );
 }
 
-/* Every character a name can hold: what comes out has no control character and no line separator but the line feed at the end. */
+/* Every character a name can hold: what comes out has no control character and no line separator but the line feed at the end. The
+ * backslash is written like them, because it starts the escape. */
 TEST( RenderedVideoRunner, RawcAspectAnomalyLineIsOneLineForEveryCharacter )
 {
     const QString plain = CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("ab"), 1808, 2268, 3, 5 );
     for( int c = 0; c <= 0xffff; ++c )
     {
-        const bool breaks = c < 0x20 || ( c >= 0x7f && c <= 0x9f ) || c == 0x2028 || c == 0x2029;
-        const QString shown = breaks ? QStringLiteral("\\u") + QString::number( c, 16 ).rightJustified( 4, QLatin1Char('0') )
-                                     : QString( QChar( static_cast<ushort>( c ) ) );
+        const bool escaped = c < 0x20 || ( c >= 0x7f && c <= 0x9f ) || c == 0x2028 || c == 0x2029 || c == '\\';
+        const QString shown = escaped ? QStringLiteral("\\u") + QString::number( c, 16 ).rightJustified( 4, QLatin1Char('0') )
+                                      : QString( QChar( static_cast<ushort>( c ) ) );
         const QString line = CdngSequenceExport::rawcAspectAnomalyLine(
             QStringLiteral("a") + QChar( static_cast<ushort>( c ) ) + QStringLiteral("b"), 1808, 2268, 3, 5 );
         QString expected = plain;
@@ -473,5 +477,54 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyLineIsOneLineForEveryCharacter )
         ASSERT_TRUE( line == expected );
         ASSERT_EQ( 1, static_cast<int>( line.count( QLatin1Char('\n') ) ) );
         ASSERT_TRUE( line.endsWith( QLatin1Char('\n') ) );
+    }
+}
+
+/* sol r4 blocker 2: a name with a line feed and a name that spells the escape with a real backslash gave the same line. Every name
+ * must be readable back from its line, so no two names can share one. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyLineTellsTwoNamesApart )
+{
+    const auto lineOf = []( const QString &name ) {
+        return CdngSequenceExport::rawcAspectAnomalyLine( name, 1808, 2268, 3, 5 );
+    };
+    const QString head = QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY ");
+    const QString tail = lineOf( QString() ).mid( head.size() );
+    ASSERT_TRUE( tail.startsWith( QStringLiteral(" raw=") ) );
+
+    const QString lineFeed = QStringLiteral("take\nnext");
+    const QString spelled = QStringLiteral("take\\u000anext");
+    ASSERT_FALSE( lineOf( lineFeed ) == lineOf( spelled ) );
+    ASSERT_EQ( ( head + QStringLiteral("take\\u000anext") + tail ).toStdString(), lineOf( lineFeed ).toStdString() );
+    ASSERT_EQ( ( head + QStringLiteral("take\\u005cu000anext") + tail ).toStdString(), lineOf( spelled ).toStdString() );
+    const QString ordinary = QStringLiteral("M16-1327 take%2 \"u000a\"");
+    ASSERT_EQ( ( head + ordinary + tail ).toStdString(), lineOf( ordinary ).toStdString() );
+
+    /* The reader's side: a backslash is always the start of \uXXXX. Null for anything else. */
+    const auto readBack = []( const QString &shown ) {
+        QString name;
+        for( int i = 0; i < shown.size(); ++i )
+        {
+            if( shown.at( i ) != QLatin1Char('\\') ) { name += shown.at( i ); continue; }
+            bool ok = false;
+            const ushort code = shown.mid( i + 2, 4 ).toUShort( &ok, 16 );
+            if( !ok || i + 6 > shown.size() || shown.at( i + 1 ) != QLatin1Char('u') ) return QString();
+            name += QChar( code );
+            i += 5;
+        }
+        return name;
+    };
+    const QString alphabet = QStringLiteral("\\\\\\uu005acd%1\n\r") + QChar( 0x85 ) + QChar( 0x2028 ) + QChar( 0x2029 );
+    uint32_t state = 20261231u;
+    const auto next = [&state]( int bound ) {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<int>( ( state >> 8 ) % static_cast<uint32_t>( bound ) );
+    };
+    for( int i = 0; i < 20000; ++i )
+    {
+        QString name;
+        for( int n = next( 12 ) + 1; n > 0; --n ) name += alphabet.at( next( static_cast<int>( alphabet.size() ) ) );
+        const QString line = lineOf( name );
+        ASSERT_TRUE( line.startsWith( head ) && line.endsWith( tail ) );
+        ASSERT_TRUE( readBack( line.mid( head.size(), line.size() - head.size() - tail.size() ) ) == name );
     }
 }
