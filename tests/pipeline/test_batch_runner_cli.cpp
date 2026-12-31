@@ -5082,9 +5082,105 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
     }
     /* Not skipped but cut short. 6000 K / 0: the solve sets it only after its first pictures, and it lays Film's curve. Tungsten on
      * the dark clip: the solve is given up, which makes the look Classic, clears a saved dynamic curve and limits a chroma smoothing
-     * outside 0 to 3. The receipt is static, so neither case samples a dynamic curve. */
+     * outside 0 to 3. The receipt is static, so neither case samples a dynamic curve; the next row does. */
     assertADeadlineGivesBackTheEntry({ 2, 0 }, PlainPicture::Pattern, 0, "");
     assertADeadlineGivesBackTheEntry({ 3, 0 }, PlainPicture::NeutralPatch, 4, "0:380:7200:10;30:370:6900:8");
+}
+
+/* Dynamic Look Assist without saved keys: the solve samples a curve from the cut's three frames and stores its keys. The time runs
+ * out at every question from the first one after the grade was written to the last, and at the first question after the keys were
+ * stored. Each time the entry comes back, without keys: the next solve would take sampled keys that stayed behind for saved ones.
+ * At 4300 K this clip's solve keeps the camera's balance and has nothing to verify, so it does not depend on the blur of its very
+ * small picture (see assertADeadlineGivesBackTheEntry). */
+TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainForLookAssist(fixture, dir, { 9, 4300 });
+    ReceiptSettings &receipt = fixture.receipt();
+    processingObject_t *processing = fixture.processing();
+    receipt.setLookAssistDynamic(true);
+    ASSERT_TRUE(receipt.lookAssistKeyframes().isEmpty());
+    processingSetWhiteBalance(processing, 5600, -3.0);
+    const ReceiptSettings entryReceipt = receipt;
+    const double kelvin = processing->kelvin;
+    const double tint = processing->wb_tint;
+    const QString entry = balanceAndLook(fixture);
+    const QString sampled = QStringLiteral("LOOK_ASSIST dynamic_curve source=sampled ");
+
+    const int whenTheKeysAreStored = 0;
+    std::atomic<int> asked{ 0 }, askedAtTheGrade{ 0 };
+    std::atomic<bool> ranOut{ false }, keysWereStored{ false };
+    bool applied = false;
+    ReceiptApplier::AnalysisResult result;
+    const auto solve = [&](int deadline) {
+        resetMlvCache(fixture.video());
+        resetMlvCachedFrame(fixture.video());
+        asked = 0;
+        askedAtTheGrade = 0;
+        ranOut = false;
+        keysWereStored = false;
+        return solveLog(fixture, dir, &applied, &result, [&]() {
+            const int question = ++asked;
+            const bool stored = !receipt.lookAssistKeyframes().isEmpty();
+            if( askedAtTheGrade == 0 && receipt.exposure() != entryReceipt.exposure() ) askedAtTheGrade = question;
+            if( !ranOut && (deadline == whenTheKeysAreStored ? stored : question >= deadline) )
+            {
+                keysWereStored = stored;
+                ranOut = true;
+            }
+            return ranOut.load();
+        });
+    };
+    const auto solveFromTheEntry = [&](int deadline) {
+        receipt = entryReceipt;
+        /* a solve that is cut short leaves its corrected raw levels live */
+        ReceiptApplier::applyRawLevelsToRuntime(&receipt, fixture.video(), processing, true);
+        processing->wb_tint = tint; /* the setter keeps the stored tint when it gets the same one */
+        processingSetWhiteBalance(processing, kelvin, tint);
+        return solve(deadline);
+    };
+
+    /* twice: what the clip sets up only once is not counted */
+    solveFromTheEntry(INT_MAX);
+    const QString whole = solveFromTheEntry(INT_MAX);
+    const int first = askedAtTheGrade, last = asked;
+    std::printf("[AS-SHOT] sampled keys: applied=%d measured=%d..%d questions=%d from=%d keys=%s | %s\n", applied ? 1 : 0,
+                result.measuredFirst, result.measuredLast, last, first, receipt.lookAssistKeyframes().toUtf8().constData(),
+                appliedLine(whole).toUtf8().constData());
+    ASSERT_TRUE(applied);
+    ASSERT_TRUE(whole.contains(sampled));
+    ASSERT_FALSE(receipt.lookAssistKeyframes().isEmpty());
+    ASSERT_EQ(0, result.measuredFirst);
+    ASSERT_EQ(kPlainFrames - 1, result.measuredLast);
+    ASSERT_TRUE(first > 0 && last - first > 3);
+
+    std::vector<int> deadlines;
+    for( int next = first; next <= last; ++next ) deadlines.push_back(next);
+    deadlines.push_back(whenTheKeysAreStored); /* the last point */
+    int points = 0, finished = 0, kept = 0, afterTheKeys = 0;
+    QString firstLeft;
+    for( const int deadline : deadlines )
+    {
+        const QString log = solveFromTheEntry(deadline);
+        if( ranOut ) ++points;
+        if( applied ) ++finished;
+        if( keysWereStored && log.contains(sampled) ) ++afterTheKeys;
+        const QString left = balanceAndLook(fixture);
+        if( left != entry && ++kept == 1 ) firstLeft = left;
+    }
+    std::printf("[AS-SHOT] sampled keys: points=%d of %d after_the_keys=%d finished=%d kept=%d\n[AS-SHOT]   entry %s\n[AS-SHOT]   first %s\n",
+                points, static_cast<int>(deadlines.size()), afterTheKeys, finished, kept, entry.toUtf8().constData(),
+                firstLeft.toUtf8().constData());
+    ASSERT_EQ(static_cast<int>(deadlines.size()), points);
+    ASSERT_TRUE(ranOut && keysWereStored); /* of the last point */
+    ASSERT_EQ(0, finished);
+    ASSERT_EQ(0, kept);
+    ASSERT_TRUE(receipt.lookAssistKeyframes() == entryReceipt.lookAssistKeyframes());
+
+    ASSERT_TRUE(solve(INT_MAX).contains(sampled));
+    ASSERT_TRUE(applied);
 }
 
 /* What is not the new case is still analysed at the balance the processing object holds when the call starts. */
