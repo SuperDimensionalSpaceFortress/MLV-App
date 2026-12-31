@@ -2196,6 +2196,13 @@ class RuntimeBackstopBehaviourTests(_RowCase):
         # sol r13 5: one interrupt between the collected output and the close left the job open, and with it any child
         # that had let go of the pipes. Swept: the row passes or times out x the interrupt on each line that runs once
         # the job exists, in the launcher and in its clean-up.
+        # Each row runs inside a generator, which has an exception state of its own that ends with it. An interrupt that a
+        # trace raises as a `with` block is being left on an exception lands before CPython has pushed that exception, and
+        # its clean-up of the push then leaves the row's time-out as the exception being handled, for good. A real Ctrl+C
+        # is held for the whole row and cannot land there.
+        def apart(call):
+            yield call()
+
         for times_out in (False, True):
             for at in itertools.count(1):
                 closed, made, lines, fired = [], [], [], []
@@ -2242,7 +2249,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                         mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda _proc, _job: None):
                     try:
                         sys.settrace(interrupt)
-                        _settled(lambda: _run(["x"], timeout=5))
+                        next(apart(lambda: _settled(lambda: _run(["x"], timeout=5))))
                     except KeyboardInterrupt:
                         pass
                     finally:
