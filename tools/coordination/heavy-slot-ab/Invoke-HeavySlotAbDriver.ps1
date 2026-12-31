@@ -333,12 +333,13 @@ function Write-SwitchAttempts {
     # diagnostic I/O can move a stamp, a poll or a verdict. One line per attempt: block, the reading the block was chosen on, the due reading
     # of this attempt, start, end, result. Each reading has two forms of ONE value (null when no block was chosen): *Ticks is exact, in ticks
     # since the window start; *Utc is the reading cut to the millisecond, as windowStartUtc is. So *Utc - windowStartUtc is always less than
-    # 1 ms away from *Ticks. A failed write is swallowed. The file is made new: one that is there by now belongs to someone else.
+    # 1 ms away from *Ticks. A failed write is swallowed. The file is made new: one that is there by now belongs to someone else. Such a file
+    # may still be where the reader looks, so every line names its writer (driverPid, as the switch and the receipt do; sol r17).
     if ($null -eq $script:switchAttempts -or $script:switchAttempts.Count -eq 0) { return }
     try {
         $lines = foreach ($a in $script:switchAttempts) {
             [ordered]@{
-                block = $a.block; state = $a.state
+                driverPid = $PID; block = $a.block; state = $a.state
                 choseUtc = $(if ($null -ne $a.chose) { Get-IsoUtc $a.chose } else { $null })
                 choseTicks = $(if ($null -ne $a.chose) { ($a.chose - $script:windowStart).Ticks } else { $null })
                 dueUtc = $(if ($null -ne $a.due) { Get-IsoUtc $a.due } else { $null })
@@ -352,6 +353,8 @@ function Write-SwitchAttempts {
 }
 
 function Get-FullPathSafe([string]$p) { try { return (Resolve-HeavySlotAbRealPath $p) } catch { return $p } }
+function Get-PathDriveType([string]$Root) { return [IO.DriveInfo]::new($Root).DriveType }    # the local mapping table: no share is asked
+function Test-NetworkPath([string]$Path) { return $Path.StartsWith('\\') -or (Get-PathDriveType ([IO.Path]::GetPathRoot($Path))) -eq [IO.DriveType]::Network }
 function Test-PathInside([string]$Child, [string]$Parent) {
     # $true when $Child is $Parent or lies under it (case-insensitive, junctions / symlinks / short names resolved to the real path first,
     # so an alias into a read-only input cannot slip past the containment check; adversary r3 A1).
@@ -520,11 +523,11 @@ if (-not $createdNew) { Write-Refused 'driver-running' }
 # (adversary r2 A7): a SwitchPath pointed into the HeavySlot dir would overwrite heavy-slot itself.
 $readOnlyInputs = @($HeavySlotDir, $FastSuitesPath, $CoreTempFeed, $MemoryProbeFile, $EventProbeFile, $DiskProbeFile) | Where-Object { $_ }
 # the attempts file is on this machine: a share that stalls would hold the driver's exit. Judged on the name before anything resolves it,
-# so a share is not even asked (adversary r17 A2)
+# so a share is not even asked (adversary r17 A2). A mapped drive is judged by its root alone, before the resolve reads it (sol r17).
 if ($SwitchAttemptsFile) {
     $af = [IO.Path]::GetFullPath($SwitchAttemptsFile)
-    if (-not $af.StartsWith('\\')) { $af = Get-FullPathSafe $af }
-    if ($af.StartsWith('\\') -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($af)).DriveType -eq [IO.DriveType]::Network) { Write-Refused "attempts-file-not-local ($SwitchAttemptsFile)" }
+    if (-not (Test-NetworkPath $af)) { $af = Get-FullPathSafe $af }
+    if (Test-NetworkPath $af) { Write-Refused "attempts-file-not-local ($SwitchAttemptsFile)" }
 }
 # the two source files this run executes are read-only inputs too: the attempts file is appended to (not in the list above, which the
 # simulated window tests evaluate outside a script file, where $PSScriptRoot is empty)

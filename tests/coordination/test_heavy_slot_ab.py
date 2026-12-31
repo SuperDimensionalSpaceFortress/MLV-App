@@ -1244,7 +1244,7 @@ def test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(
         assert finding in ("rows", "ended"), told    # not: a feed that stands still, or a second poll without a second row
         (w.window / "ab-stop").write_text("stop", encoding="ascii")
         assert proc.wait(timeout=120) == 3 and w.receipt()["reason"] == "stop-file", w.text()
-        _assert_slow_host(w.blocks(), w.samples(), _switch_attempts(attempts_file))
+        _assert_slow_host(w.blocks(), w.samples(), _switch_attempts(attempts_file, w.receipt()["driverPid"]))
     finally:
         code = _stop_and_close(w, proc)
         # nobody asked this child to end, so any exit code found here is a fault and not a slow host: this failure replaces the skip
@@ -1412,7 +1412,8 @@ class _SlowDriver:
         return code
 
     def wait(self, timeout=None):
-        lines = "".join(json.dumps(_attempt(block, at)) + "\n" for block, at in ((0, 0.010), (1, 5.500)))
+        mine = self.receipt()["driverPid"]
+        lines = "".join(json.dumps({**_attempt(block, at), "driverPid": mine}) + "\n" for block, at in ((0, 0.010), (1, 5.500)))
         (self.root / "attempts.jsonl").write_bytes(lines.encode("ascii"))    # LF line ends, as the driver writes
         return self.poll() or 3
 
@@ -1461,7 +1462,7 @@ class _SlowDriver:
         return (self.clock.ms if self.feed_stops_ms is None else min(self.clock.ms, self.feed_stops_ms)) / 1000
 
     def receipt(self):
-        return {"reason": "stop-file"}
+        return {"reason": "stop-file", "driverPid": 4242}
 
 
 def _live_row(tmp_path, monkeypatch, stop_at=None, **driver):
@@ -2423,9 +2424,13 @@ def test_r4_B1_a_frozen_future_row_cannot_hide_a_stalled_feed(tmp_path, me):
 # ---------------------------------------------------------------------------------------------------------------------------
 # round r5 (head 5c232129): adversary pass 4 (A1-A7 introduced majors), each fed its own input. Every test fails on 5c232129.
 # ---------------------------------------------------------------------------------------------------------------------------
-def _switch_attempts(path: Path) -> list:
-    """Every switch rewrite attempt of a finished driver, in order (its -SwitchAttemptsFile). Read strictly: each line is one attempt."""
-    return _attempt_lines(path.read_bytes().decode("ascii"))
+def _switch_attempts(path: Path, driver_pid: int) -> list:
+    """Every switch rewrite attempt of a finished driver, in order (its -SwitchAttemptsFile). Read strictly: each line is one attempt, and
+    `driver_pid` (from the run's own receipt) wrote it: a file made by another run after the preflight is not this run's evidence."""
+    attempts = _attempt_lines(path.read_bytes().decode("ascii"))
+    others = [a.get("driverPid") for a in attempts if type(a.get("driverPid")) is not int or a["driverPid"] != driver_pid]
+    assert not others, f"the attempts file is of another run than driver {driver_pid}: its lines name {others}"
+    return attempts
 
 
 def _one_of_each(pairs):
@@ -2986,8 +2991,9 @@ def test_an_attempts_writer_that_blocks_changes_no_stamp_no_poll_and_no_verdict(
         assert calls[0]["samples"] == len(w.samples()) == 2, ("a poll ran after the write", calls, w.samples())
         assert all(_in_order(_parse_iso(r["switchWrittenUtc"]), _parse_iso(calls[0]["utc"])) for r in w.blocks()), (w.blocks(), calls)
         # a reader can refuse one write and the retry lands it, so only the landed attempts are counted: block 0 with A, then the revert
-        landed = [(a["block"], a["state"]) for a in _switch_attempts(attempts_file) if a["result"] == "landed"]
-        assert landed == [(0, "A"), (0, "REVERTED")], _switch_attempts(attempts_file)
+        attempts = _switch_attempts(attempts_file, w.receipt()["driverPid"])
+        landed = [(a["block"], a["state"]) for a in attempts if a["result"] == "landed"]
+        assert landed == [(0, "A"), (0, "REVERTED")], attempts
     finally:
         w.close()
 
@@ -3098,24 +3104,120 @@ Export-ModuleMember -Function Write-HeavySlotAbFile
 """
 
 
-def test_the_attempts_file_is_written_after_the_window_is_let_go(tmp_path, me):
+# The window of the ownership tests is ended by a stop file that is there from the start, never by its own end: the first poll makes the first
+# switch attempt and then ends it, however long the host pauses (sol r17: a 3.6 s window could end before any attempt).
+OWNERSHIP = {"hours": 1.0, "block_minutes": 0.5}
+
+
+def _standin_driver(w, writer: str, pause_ms: int = 0) -> list:
+    """A copy of the driver beside a module copy that ends in `writer`, run to a stop file. `pause_ms` holds the host right after the window
+    clock starts. Returns the arguments (the attempts file is w.root / attempts.jsonl)."""
+    standin = w.root / "standin"
+    standin.mkdir()
+    anchor = "$blockLen = [TimeSpan]::FromMinutes($BlockMinutes)"
+    text = DRIVER.read_text(encoding="ascii")
+    assert text.count(anchor) == 1
+    if pause_ms:
+        text = text.replace(anchor, f"Start-Sleep -Milliseconds {pause_ms}; {anchor}")
+    (standin / DRIVER.name).write_text(text, encoding="ascii")
+    (standin / MODULE.name).write_text(MODULE.read_text(encoding="ascii") + writer, encoding="ascii")
+    w.window.mkdir()
+    (w.window / "ab-stop").write_text("stop", encoding="ascii")
+    args = w.args(OWNERSHIP["hours"], OWNERSHIP["block_minutes"], ["-SwitchAttemptsFile", str(w.root / "attempts.jsonl")])
+    return [str(standin / DRIVER.name) if a == str(DRIVER) else a for a in args]
+
+
+@pytest.mark.parametrize("pause_ms", [0, 7_200])    # sol r17: 7.2 s is twice the 3.6 s window this test once had
+def test_the_attempts_file_is_written_after_the_window_is_let_go(tmp_path, me, pause_ms):
     # adversary r17 A2: the append came before the mutex and the two locks were released, so a stalled write kept a finished window taken.
     w = World(tmp_path, "letgo", me)
     try:
-        standin = w.root / "standin"
-        standin.mkdir()
-        shutil.copyfile(DRIVER, standin / DRIVER.name)
-        probe = _OWNERSHIP_PROBE_WRITER.replace("@MUTEX@", w.mutex)
-        (standin / MODULE.name).write_text(MODULE.read_text(encoding="ascii") + probe, encoding="ascii")
-        attempts_file = w.root / "attempts.jsonl"
-        args = w.args(0.001, 0.01, ["-SwitchAttemptsFile", str(attempts_file)])
-        args = [str(standin / DRIVER.name) if a == str(DRIVER) else a for a in args]
+        args = _standin_driver(w, _OWNERSHIP_PROBE_WRITER.replace("@MUTEX@", w.mutex), pause_ms)
         out = subprocess.run(args, capture_output=True, text=True, timeout=120)
-        assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
+        assert out.returncode == 3 and w.receipt()["reason"] == "stop-file", (out.returncode, out.stdout, out.stderr)
         assert json.loads((w.root / "holds.json").read_text(encoding="utf-8")) == {"switchLock": False, "windowLock": False, "mutex": False}
-        assert _switch_attempts(attempts_file), "the attempts were not written"
+        assert _switch_attempts(w.root / "attempts.jsonl", w.receipt()["driverPid"]), "the attempts were not written"
     finally:
         w.close()
+
+
+def test_the_ownership_window_has_its_attempt_wherever_the_host_pauses(tmp_path):
+    # The same window on the simulated clock (the stop file is stopRows=1), one pause of 0 to 25 s every 100 ms at its start, and longer
+    # pauses a little into it: there is always a landed attempt to write, so the live test above has a file to read.
+    params = {"Hours": OWNERSHIP["hours"], "BlockMinutes": OWNERSHIP["block_minutes"], "PollSeconds": POLL, "SwitchAttemptsFile": "unused"}
+    pauses = [(0, length) for length in range(0, 25_001, 100)] + [(at, length) for at in (1, 300, 600) for length in (3_700, 600_000)]
+    runs = _simulate(tmp_path, [{"params": params, "stopRows": 1, "pauseAt": at, "pauseFor": length} for at, length in pauses])
+    for pause, run in zip(pauses, runs):
+        assert run["problem"] == "" and run["reason"] == "stop-file", (pause, run)
+        assert any(a["result"] == "landed" for a in _attempt_lines(run["attempts"])), (pause, run)
+
+
+# A stand-in for the module's writer: another run makes the attempts file after this run's preflight and before its write.
+_FOREIGN_WRITER = r"""
+$script:realWriter = ${function:Write-HeavySlotAbFile}
+function Write-HeavySlotAbFile {
+    param([string]$Path, [string]$Text, [switch]$Append, [switch]$New)
+    if ($Path -like '*attempts.jsonl') {
+        # the other run's record: compatible in every field but the writer
+        [IO.File]::WriteAllText($Path, ($Text -replace '"driverPid":\d+', ('"driverPid":{0}' -f ($PID + 4))))
+    }
+    $more = @{}; if ($New) { $more['New'] = $true }
+    & $script:realWriter -Path $Path -Text $Text -Append:$Append @more
+}
+Export-ModuleMember -Function Write-HeavySlotAbFile
+"""
+
+
+def test_an_attempts_file_another_run_made_after_the_preflight_is_not_this_runs_evidence(tmp_path, me):
+    # sol r17: CreateNew kept this run from adding to the other run's file, and the reader then took that file as this run's record.
+    w = World(tmp_path, "foreign", me)
+    try:
+        out = subprocess.run(_standin_driver(w, _FOREIGN_WRITER), capture_output=True, text=True, timeout=120)
+        assert out.returncode == 3 and w.receipt()["reason"] == "stop-file", (out.returncode, out.stdout, out.stderr)
+        with pytest.raises(AssertionError, match="of another run"):
+            _switch_attempts(w.root / "attempts.jsonl", w.receipt()["driverPid"])
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("pid", [None, 41, "42", 42.0, True])
+def test_an_attempts_line_that_another_writer_or_none_signed_is_refused(tmp_path, pid):
+    path = tmp_path / "attempts.jsonl"
+    mine = json.dumps({**_attempt(0, 0.010), "driverPid": 42}) + "\n"
+    path.write_bytes(mine.encode("ascii"))
+    assert len(_switch_attempts(path, 42)) == 1
+    other = _attempt(1, 0.610) if pid is None else {**_attempt(1, 0.610), "driverPid": pid}
+    path.write_bytes((mine + json.dumps(other) + "\n").encode("ascii"))    # one line of the two is enough
+    with pytest.raises(AssertionError, match="of another run"):
+        _switch_attempts(path, 42)
+
+
+def test_a_mapped_drive_is_refused_before_anything_under_it_is_read(tmp_path):
+    # sol r17: the name of a mapped drive was resolved (which reads the share) before its root said it is one. The driver's own preflight
+    # statement runs, with the drive type and the resolve as seams: (given, what the resolve answers, refused, resolves).
+    cases = [(r"Z:\attempts.jsonl", r"Z:\attempts.jsonl", True, 0), (r"\\host\share\attempts.jsonl", "unused", True, 0),
+             (r"C:\ab\attempts.jsonl", r"Z:\attempts.jsonl", True, 1), (r"C:\ab\attempts.jsonl", r"\\host\share\a.jsonl", True, 1),
+             (r"C:\ab\attempts.jsonl", r"C:\ab\attempts.jsonl", False, 1)]
+    out = _driver_cut(tmp_path, "\n".join([
+        "$check = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$SwitchAttemptsFile' -and $n.Extent.Text.Contains('attempts-file-not-local') }, $true)",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Test-NetworkPath')))",
+        "function Get-PathDriveType([string]$Root) { if ($Root -like 'Z:*') { return [IO.DriveType]::Network }; return [IO.DriveType]::Fixed }",
+        "function Get-FullPathSafe([string]$p) { $script:resolved++; return $script:answer }",
+        "function Write-Refused([string]$Reason) { throw $Reason }",
+        *[f"$SwitchAttemptsFile = '{given}'; $script:answer = '{answer}'; $script:resolved = 0\n"
+          "try { . ([scriptblock]::Create($check.Extent.Text)); $r = 'accepted' } catch { $r = $_.Exception.Message }\n"
+          "Write-Output ('{0}|{1}' -f $r, $script:resolved)" for given, answer, _, _ in cases],
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    wanted = [f"{f'attempts-file-not-local ({given})' if refused else 'accepted'}|{resolves}" for given, _, refused, resolves in cases]
+    assert out.stdout.strip().splitlines() == wanted, out.stdout + out.stderr
+    # the seam stands for the drive's type only: the real one answers for this machine's own drive
+    real = _driver_cut(tmp_path, "\n".join([
+        ". ([scriptblock]::Create((Get-DriverFunction 'Get-PathDriveType')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Test-NetworkPath')))",
+        f"Write-Output (Test-NetworkPath '{tmp_path}')",
+    ]))
+    assert real.stdout.strip() == "False", real.stdout + real.stderr
 
 
 @pytest.mark.parametrize("target, reason", [
@@ -3171,7 +3273,7 @@ def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_ret
         holder.close()
         holder = None
         assert proc.wait(timeout=120) == 0, w.text()
-        attempts = _switch_attempts(attempts_file)
+        attempts = _switch_attempts(attempts_file, w.receipt()["driverPid"])
         refusals = _refusals(attempts)
         during = [t for t in refusals if _in_order(opened, t) and _in_order(t, closed)]
         assert len(during) >= 3, ("no retry loop was really running during the hold", opened, closed, refusals)
@@ -3474,7 +3576,7 @@ def test_r5_A8_a_retry_that_outlasts_block_edges_lands_the_block_due_now_not_an_
         assert proc.wait(timeout=60) == 0, w.text()
         rows = w.blocks()
         assert len(rows) >= 2, rows
-        attempts = _switch_attempts(attempts_file)
+        attempts = _switch_attempts(attempts_file, w.receipt()["driverPid"])
         refusals = _refusals(attempts)
         assert any(t >= far for t in refusals), ("no attempt was refused three blocks on", far, refusals)
         # the landing attempt began after `refused` (a clock stepped back within CLOCK_STEP aside), so it owes at least the block due then
