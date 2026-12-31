@@ -1,0 +1,386 @@
+"""The bundled post-export scripts work only on the files of the export that started them.
+
+EXPORT-SCRIPT-TIFF-MARKER-LIFETIME-1 and EXPORT-SCRIPT-DELETES-OLDER-TIFF-FOLDERS-1.
+
+The scripts are for macOS. These rows run COPIES of them on Linux in one temporary folder per row: every fixed path is moved
+into that folder, and ffmpeg, Hugin, Terminal and the other macOS programs are stubs. So a row proves which folder a script
+enters and which files it moves, replaces or deletes. It proves nothing about macOS, bash 3.2 or the real programs.
+"""
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "platform" / "qt" / "bash_scripts"
+BASH = "/bin/bash"
+TIMEOUT_SECONDS = 120
+
+# macOS find has -s (sorted output), GNU find has not.
+FIND = """#!/bin/bash
+if [ "$1" != -s ]; then exec /usr/bin/find "$@"; fi
+shift
+case " $* " in
+*" -print0 "*) /usr/bin/find "$@" | sort -z ;;
+*) /usr/bin/find "$@" | sort ;;
+esac
+"""
+
+# Fails without its input or without an output, else writes the output. An output pattern becomes five frames.
+FFMPEG = """#!/bin/bash
+printf '%s\\n' "$PWD" >> "@T@/ffmpeg_ran"
+before= ; last=
+for argument in "$@"; do
+  if [ "$last" = -i ]; then
+    case "$argument" in
+    *%06d*) ls ${argument/\\%06d/*} >/dev/null 2>&1 || exit 1 ;;
+    *) [ -f "$argument" ] || exit 1 ;;
+    esac
+  fi
+  before="$last" ; last="$argument"
+done
+if [ $# -lt 2 ] || [ "$before" = -i ]; then exit 1; fi
+case "$last" in
+*%06d.tif) for n in 1 2 3 4 5; do echo "frame $n of a movie" > "${last/\\%06d/00000$n}"; done ;;
+*) echo "made by ffmpeg" > "$last" ;;
+esac
+"""
+
+ALIGN = """#!/bin/bash
+prefix= ; count=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -a) prefix="$2" ; shift ;;
+  -*) ;;
+  *) [ -f "$1" ] || exit 1
+     echo "aligned" > "$prefix$(printf %04d $count).tif" ; count=$((count + 1)) ;;
+  esac
+  shift
+done
+[ $count -gt 0 ]
+"""
+
+ENFUSE = """#!/bin/bash
+output= ; count=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -o) output="$2" ; shift ;;
+  -*) ;;
+  *) [ -f "$1" ] || exit 1
+     count=$((count + 1)) ;;
+  esac
+  shift
+done
+[ $count -gt 0 ] && echo "enfused" > "$output"
+"""
+
+SILENT_STUBS = ("sleep", "open", "osascript", "afplay", "killall", "tput", "clear", "brew", "exiftool")
+
+
+def shell_path(path):
+    return str(path)
+
+
+def base_environment():
+    return {"LC_ALL": "C", "TERM": "dumb"}
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+
+
+def tree(*paths):
+    """Every file with its bytes and every folder below the paths."""
+    found = {}
+    for path in paths:
+        for item in [path, *path.rglob("*")]:
+            found[item.as_posix()] = item.read_bytes() if item.is_file() else None
+    return found
+
+
+class ScriptCase(unittest.TestCase):
+    script = ""
+    workers = ""
+
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="export-script-")))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.app = self.root / "app"
+        self.tmp = self.root / "tmp"
+        self.handoff = self.tmp / "mlvapp_path"
+        self.handoff.mkdir(parents=True)
+        (self.root / "home").mkdir()
+        self.set_output(self.root / "out")
+
+        top = shell_path(self.root)
+        moved = {"/tmp/": f"{top}/tmp/", "/Applications/": f"{top}/Applications/", "/usr/local/bin/": f"{top}/usr-local-bin/"}
+        for source in SCRIPTS.glob("*.command"):
+            text = source.read_bytes().decode("utf-8").replace("\r\n", "\n")
+            text = re.sub("|".join(map(re.escape, moved)), lambda match: moved[match.group()], text)
+            rest = text.replace(top, "@")
+            for old in moved:
+                self.assertEqual(rest.count(old), rest.count("@" + old), f"{source.name} still uses {old}")
+            write(self.app / source.name, text)
+        hugin = self.root / "Applications" / "Hugin"
+        self.program(self.root / "stubs" / "find", FIND)
+        self.program(self.app / "ffmpeg", FFMPEG)
+        self.program(hugin / "Hugin.app" / "Contents" / "MacOS" / "align_image_stack", ALIGN)
+        self.program(hugin / "tools_mac" / "enfuse", ENFUSE)
+        for name in SILENT_STUBS:
+            self.program(self.root / "stubs" / name, "#!/bin/bash\nexit 0\n")
+        self.program(self.root / "stubs" / "bc", "#!/bin/bash\necho 98\n")
+
+    def program(self, path, text):
+        write(path, text.replace("@T@", shell_path(self.root)))
+        path.chmod(0o755)
+
+    def set_output(self, folder):
+        self.out = folder
+        self.out.mkdir(parents=True, exist_ok=True)
+
+    # ---- what the user has on disk
+    def frames(self, name, ending="tif", folder=None):
+        """A sequence export of five frames."""
+        target = (folder or self.out) / name
+        for number in range(5):
+            write(target / f"{name}_{number:06d}.{ending}", f"{target.as_posix()} frame {number}")
+        write(target / "fps", "24")
+        return target
+
+    def finished_movie(self, name):
+        """A movie that HDR_MOV has worked on: the folder of the clip holds the movie and the numbered finished frames."""
+        write(self.out / name / f"{name}.MOV", "older movie")
+        for number in range(1, 6):
+            write(self.out / name / f"{number:06d}.tiff", f"finished frame {number}")
+        return self.out / name
+
+    # ---- what the app does when an export ends (Scripting::executePostExportScript)
+    def export_ends(self, kind, clips, tiff_folders=()):
+        """Writes the shared files as the app does and returns the variables that only the started script gets."""
+        write(self.handoff / "app_path.txt", shell_path(self.app))
+        write(self.handoff / "output_folder.txt", shell_path(self.out))
+        write(self.handoff / "file_names.txt", "".join(f"/footage/{clip}.MLV\n" for clip in clips))
+        marker = self.handoff / "tif_creation"
+        if kind == "sequence":
+            write(marker, "")
+        elif marker.exists():
+            marker.unlink()
+        return {"MLVAPP_EXPORT_KIND": kind, "MLVAPP_TIFF_FOLDERS": "\n".join(map(shell_path, tiff_folders))}
+
+    def bash(self, arguments, variables, folder):
+        environment = {
+            **base_environment(),
+            "PATH": f"{shell_path(self.root / 'stubs')}:/usr/bin:/bin",
+            "HOME": shell_path(self.root / "home"),
+            **variables,
+        }
+        process = subprocess.Popen(
+            [BASH, *arguments], cwd=folder, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.kill()
+            raise RuntimeError(f"timeout, which is no result of the row: {arguments}")
+        return process.returncode, output.decode("utf-8", "replace")
+
+    def run_script(self, variables):
+        return self.bash([self.script], variables, self.app)
+
+    def run_workers(self, variables=None):
+        """Runs the generated scripts as Terminal does: later, and without the variables that the app set."""
+        (self.tmp / "HDRMOV_LOGS").mkdir(exist_ok=True)
+        output = ""
+        for worker in sorted(self.tmp.glob(self.workers)):
+            code, message = self.bash(["-n", shell_path(worker)], {}, self.root / "home")
+            self.assertEqual((0, ""), (code, message), worker.name)
+            output += self.bash([shell_path(worker)], variables or {}, self.root / "home")[1]
+        return output
+
+    def run_all(self, variables):
+        return self.run_script(variables)[1] + self.run_workers()
+
+    def assert_unchanged(self, before, *paths):
+        after = tree(*paths)
+        changed = sorted(name for name in before.keys() | after.keys() if before.get(name, 0) != after.get(name, 0))
+        self.assertEqual([], [name.replace(self.root.as_posix(), "") for name in changed], "added, changed or missing")
+
+    def assert_holds(self, path, text):
+        self.assertEqual(text, path.read_text(encoding="utf-8") if path.is_file() else "no such file", path.name)
+
+    def folders_of_ffmpeg(self):
+        record = self.root / "ffmpeg_ran"
+        return set(record.read_text(encoding="utf-8").splitlines()) if record.exists() else set()
+
+
+class BranchRows:
+    """The rows of the two scripts that have a TIFF branch and a movie branch."""
+
+    log = ""
+    prefix = ""
+
+    def assert_worked_on(self, folder):
+        self.assertEqual([], sorted(path.name for path in folder.glob("*.tif")))
+        self.assert_holds(folder.parent / f"{self.prefix}{folder.name}.mov", "made by ffmpeg\n")
+
+    def test_a_tiff_export_leaves_everything_else_alone(self):
+        others = [self.frames(f"OLD{number}") for number in range(1, 5)]
+        write(self.out / "loose.tif", "loose")
+        write(self.out / "DONE" / "DONE_000001.tiff", "finished")
+        others += [self.out / "loose.tif", self.out / "DONE"]
+        new = self.frames("NEW")
+        before = tree(*others)
+        self.run_all(self.export_ends("sequence", ["NEW"], [new]))
+        self.assert_unchanged(before, *others)
+        self.assertEqual(set(), self.folders_of_ffmpeg() & {shell_path(path) for path in [self.out, *others]})
+        self.assert_worked_on(new)
+
+    def test_a_png_export_leaves_every_tiff_frame_alone(self):
+        kept = [self.frames("OLD1"), self.frames("OLD2"), self.frames("NEW", "png")]
+        before = tree(*kept)
+        self.run_all(self.export_ends("sequence", ["NEW"]))
+        self.assert_unchanged(before, *kept)
+
+    def test_a_movie_whose_folder_holds_older_tiff_frames_stays_where_it_is(self):
+        older = self.frames("CLIP1")
+        write(self.out / "CLIP1.MOV", "movie")
+        before = tree(older, self.out / "CLIP1.MOV")
+        self.run_all(self.export_ends("plain", ["CLIP1"]))
+        self.assert_unchanged(before, older, self.out / "CLIP1.MOV")
+
+    def test_a_folder_name_with_a_dot_is_refused_and_logged(self):
+        new = self.frames("A.B")
+        before = tree(new)
+        self.run_all(self.export_ends("sequence", ["A.B"], [new]))
+        self.assert_unchanged(before, new)
+        self.assertIn("A.B", (self.out / self.log).read_text(encoding="utf-8", errors="replace"))
+
+    def test_a_worker_does_not_follow_the_output_folder_of_a_later_export(self):
+        new = self.frames("NEW")
+        self.run_script(self.export_ends("sequence", ["NEW"], [new]))
+        self.set_output(self.root / "another")
+        foreign = self.frames("NEW")
+        before = tree(foreign)
+        self.export_ends("plain", ["NEW"])
+        self.run_workers()
+        self.assert_unchanged(before, foreign)
+        self.assert_worked_on(new)
+
+    # A1 of PR 1254. The first script starts to run only after the second export has ended.
+    def sequence_then_plain(self, ending):
+        kept = [self.finished_movie("CLIP1")]
+        for name in ("CLIP1", "CLIP3"):
+            write(self.out / f"{name}.MOV", f"movie of {name}")
+            kept.append(self.out / f"{name}.MOV")
+        new = self.frames("CLIP2", ending)
+        first = self.export_ends("sequence", ["CLIP2"], [new] if ending == "tif" else [])
+        self.export_ends("plain", ["CLIP3"])
+        if ending != "tif":
+            kept.append(new)
+        before = tree(*kept)
+        self.run_all(first)
+        self.assert_unchanged(before, *kept)
+        return new
+
+    def test_a_tiff_export_stays_one_when_a_plain_export_follows_before_its_script_runs(self):
+        self.assert_worked_on(self.sequence_then_plain("tif"))
+
+    def test_a_png_export_stays_a_sequence_when_a_plain_export_follows_before_its_script_runs(self):
+        self.sequence_then_plain("png")
+
+    def test_a_movie_export_works_on_its_movie(self):
+        folder = self.finished_movie("CLIP1")
+        (folder / "CLIP1.MOV").unlink()
+        write(self.out / "CLIP1.MOV", "movie")
+        self.run_all(self.export_ends("plain", ["CLIP1"]))
+        self.assert_holds(folder / "CLIP1.MOV", "movie")
+        self.assertNotEqual(b"finished frame 1", (folder / "000001.tiff").read_bytes())
+        self.assert_worked_on(folder)
+
+    def test_a_parent_path_with_a_space_and_a_quote_works(self):
+        self.set_output(self.root / "my client's out")
+        new = self.frames("NEW")
+        self.run_all(self.export_ends("sequence", ["NEW"], [new]))
+        self.assert_worked_on(new)
+
+
+class RefusalRow:
+    """Without a known kind of export a script cannot know which files are its own."""
+
+    def test_without_a_known_kind_nothing_changes(self):
+        self.frames("NEW")
+        self.finished_movie("CLIP1")
+        write(self.out / "CLIP1.MOV", "movie")
+        write(self.out / self.log, "older log")
+        known = self.export_ends("sequence", ["NEW", "CLIP1"], [self.out / "NEW"])
+        for name in ("HDRMOVaa", "HDR_script.command", "TIFCLEAN", "TIF_CLEAN.command", "enfuse_average.command"):
+            write(self.tmp / name, "of another run")
+        before = tree(self.root)
+        for value in (None, "", "movie", "Sequence", "sequence "):
+            with self.subTest(value=value):
+                variables = {**known, "MLVAPP_EXPORT_KIND": value}
+                if value is None:
+                    del variables["MLVAPP_EXPORT_KIND"]
+                code, output = self.run_script(variables)
+                self.assert_unchanged(before, self.root)
+                self.assertEqual((1, 1), (code, output.count("\n")), output)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "runs the macOS scripts with GNU tools and stubs, on Linux only")
+class HdrMovRows(BranchRows, RefusalRow, ScriptCase):
+    script = "HDR_MOV.command"
+    workers = "HDR_script*.command"
+    log = "HDRMOV_LOG.txt"
+    prefix = "HDR_"
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "runs the macOS scripts with GNU tools and stubs, on Linux only")
+class TifCleanRows(BranchRows, RefusalRow, ScriptCase):
+    script = "TIF_CLEAN.command"
+    workers = "TIF_CLEAN.command"
+    log = "TIFCLEAN_LOG.txt"
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "runs the macOS scripts with GNU tools and stubs, on Linux only")
+class EnfuseAverageRows(RefusalRow, ScriptCase):
+    script = "enfuse_average.command"
+    workers = "enfuse_average.command"
+    log = "none.txt"
+
+    def setUp(self):
+        super().setUp()
+        write(self.root / "usr-local-bin" / "brew", "")
+
+    def test_a_tiff_export_is_averaged_when_a_plain_export_follows_before_its_script_runs(self):
+        older = self.frames("CLIP3")
+        write(self.out / "CLIP3.tiff", "older average")
+        new = self.frames("NEW")
+        first = self.export_ends("sequence", ["NEW"], [new])
+        self.export_ends("plain", ["CLIP3"])
+        kept = [older, self.out / "CLIP3.tiff", self.handoff]
+        before = tree(*kept)
+        self.run_all(first)
+        self.assert_unchanged(before, *kept)
+        self.assert_holds(self.out / "NEW.tiff", "enfused\n")
+
+    def test_other_exports_change_no_file(self):
+        older = self.frames("CLIP1")
+        write(self.out / "CLIP1.tiff", "older average")
+        kept = [older, self.out / "CLIP1.tiff"]
+        before = tree(*kept)
+        for kind in ("plain", "sequence"):
+            with self.subTest(kind=kind):
+                self.run_all(self.export_ends(kind, ["CLIP1"]))
+                self.assert_unchanged(before, *kept)
+
+
+if __name__ == "__main__":
+    unittest.main()

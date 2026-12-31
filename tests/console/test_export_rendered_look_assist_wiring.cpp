@@ -991,6 +991,28 @@ TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
     ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("->setNextScriptInputTiff(")));
 }
 
+// EXPORT-SCRIPT-DELETES-OLDER-TIFF-FOLDERS-1: only a TIFF sequence names its folder to the script. PNG and JPEG 2000 set the
+// marker too, but their folders hold no frame that a bundled script may work on or delete.
+TEST(ExportScriptWiring, OnlyATiffSequenceNamesItsFolder)
+{
+    ASSERT_EQ(1, countOccurrences(exportPipeBody(), QStringLiteral(
+        "m_pScripting->setNextScriptInputTiff(getMlvFramerate(m_pMlvObject),folderName);"
+        "m_pScripting->addNextScriptTiffFolder(folderName);}else{output.append(QString(\".tif\"));")));
+    const QString source = stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("addNextScriptTiffFolder(")));
+}
+
+// The console rows cannot see the variables of a started script: on Windows there is no /bin/bash.
+TEST(ExportScriptWiring, TheScriptStartsWithTheVariablesOfItsOwnExport)
+{
+    const QString body = collapseSpaces(stripComments(functionBody(
+        readRepoFile(QStringLiteral("platform/qt/Scripting.cpp")),
+        QStringLiteral("void Scripting::executePostExportScript()"), QStringLiteral("bool Scripting::installScript("))));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "process.setProcessEnvironment(nextScriptEnvironment());process.startDetached();m_isTiff=false;")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("startDetached(")));
+}
+
 // r9, the join with PR 1167: the engine keeps two statuses, and each of the three failures under the 16-bit render sets both.
 // The missing buffer and the scaled render have no row that runs them (RENDER-FAILURE-SCALED-ROUTE-ROW-1), so this reads the source.
 TEST(ExportRenderFailureWiring, EveryEngineFailureSetsBothStatuses)
