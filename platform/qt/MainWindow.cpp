@@ -28766,7 +28766,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const bool sampledRequireSourceIdentity = job.requireSourceIdentity;
     m_completedLookSample = {};
     // One that was not known names no picture, so the record of the landing has none to compare with.
-    const auto launchDarkFrame = job.liveDarkFrame == DynamicLookAssistSampler::RawRead::unknownDarkFrame() ? QByteArray() : job.liveDarkFrame;
+    if( job.liveDarkFrame == DynamicLookAssistSampler::RawRead::unknownDarkFrame() ) job.liveDarkFrame.clear();
+    const auto launchDarkFrame = job.liveDarkFrame;
     // A curve from the solver's inputs is refused when the clip was written after the worker's own last question: the files are asked again
     // when it lands.
     if( curveInputs ) job.stampAtDelivery = [this]() {
@@ -28917,6 +28918,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 && ( !solverCurve || ( sameScreen
                      && DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) ) );
             if( !measured ) m_failedAutomatedLookGeneration = result.generation;
+            // The binding in the record below asks for the external dark frame. It does not wait for a render either.
+            std::optional<DynamicLookAssistSampler::TryRead> landingRead( std::in_place, m_pMlvObject, solverEditing );
             const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )
                 ? deliveredKeys
                 : QString();
@@ -28935,8 +28938,6 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             {
                 prewarmDynamicGpuConfigCacheForActiveCurve();
             }
-            // The binding in this record asks for the external dark frame. It does not wait for a render either.
-            std::optional<DynamicLookAssistSampler::TryRead> landingRead( std::in_place, m_pMlvObject, solverEditing );
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
                 QStringLiteral("keyframes=%1 dynamic=%2 curve_source=%3 measured_keyframes=%4 measured_dynamic=%5 trim_exp=%6 trim_temp=%7 trim_tint=%8 keys=%9 measured_keys=%10"
@@ -36160,21 +36161,21 @@ void MainWindow::exportHandler( void )
         const QString lostCurves = m_exportCurvesLost.isEmpty() ? QString() : QStringLiteral( "\n\n" )
             + tr( "The dynamic Look Assist curve of these clips could not be measured, so they are graded by their sliders alone:\n%1" )
                   .arg( m_exportCurvesLost.join( QLatin1Char( '\n' ) ) );
-        const bool notify = ui->actionNotificationExportFinished->isChecked() || !lostCurves.isEmpty();
+        const bool showResult = ui->actionNotificationExportFinished->isChecked() || !lostCurves.isEmpty();
         if( m_exportRenderFailed && !m_exportAbortPressed )
         {
             //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a file of this batch is incomplete (already reported): no post-export script
-            if( notify )
+            if( showResult )
                 QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) + lostCurves );
         }
         else if( !m_exportAbortPressed )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
-            if( notify )
+            if( showResult )
                 QMessageBox::information( this, tr( "Export" ), tr( "Export is ready." ) + lostCurves );
         }
-        else if( notify )
+        else if( showResult )
             QMessageBox::information( this, tr( "Export" ), tr( "Export aborted." ) + lostCurves );
 
         //Caching is in which state? Set it!

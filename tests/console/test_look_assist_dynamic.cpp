@@ -1392,9 +1392,9 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "{ const DynamicLookAssistSampler::RawRead::Use use( now ); "
         "sameScreen = !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade(); }",
         "const bool measured = result.allSamplesMeasured && ( !solverCurve || ( sameScreen &&",
-        "launchGrade, landedCurve.keyframes.size(), owed.inputs ? launchExp : ui->horizontalSliderExposure->value(),",
         // The record of the landing does not wait either.
         "std::optional<DynamicLookAssistSampler::TryRead> landingRead( std::in_place, m_pMlvObject, solverEditing );",
+        "launchGrade, landedCurve.keyframes.size(), owed.inputs ? launchExp : ui->horizontalSliderExposure->value(),",
         ".arg( dynamicReplayBinding( &launchCalibration ) )",
         "landingRead.reset();"}));
     // Each step of a slider.
@@ -1440,10 +1440,10 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
     ASSERT_FALSE(exportBody.isEmpty() || exportBody.contains(QStringLiteral("setExportSnapshot(")));
     ASSERT_TRUE(inOrder(exportBody, {
         "m_exportCurvesLost.clear();",
-        "const bool notify = ui->actionNotificationExportFinished->isChecked() || !lostCurves.isEmpty();",
-        "if( notify ) QMessageBox::warning( this, tr( \"Export\" ), tr( \"Not every file was exported completely.\" ) + lostCurves );",
-        "if( notify ) QMessageBox::information( this, tr( \"Export\" ), tr( \"Export is ready.\" ) + lostCurves );",
-        "if( notify ) QMessageBox::information( this, tr( \"Export\" ), tr( \"Export aborted.\" ) + lostCurves );"}));
+        "const bool showResult = ui->actionNotificationExportFinished->isChecked() || !lostCurves.isEmpty();",
+        "if( showResult ) QMessageBox::warning( this, tr( \"Export\" ), tr( \"Not every file was exported completely.\" ) + lostCurves );",
+        "if( showResult ) QMessageBox::information( this, tr( \"Export\" ), tr( \"Export is ready.\" ) + lostCurves );",
+        "if( showResult ) QMessageBox::information( this, tr( \"Export\" ), tr( \"Export aborted.\" ) + lostCurves );"}));
     // Every file that the user writes gets the keys of a pending curve (adversary A1 on b718561c). They are measured on a copy, and before
     // the old file is opened: that empties it, and the measurement can take a while.
     ASSERT_TRUE(inOrder(body("void MainWindow::saveSession(QString fileName)", "void MainWindow::resetReceiptWithDefault("), {
