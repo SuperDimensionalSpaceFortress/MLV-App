@@ -183,9 +183,11 @@ TEST(PixelMapOutsidePicture, APixelLeftOfThePictureChangesNothing)
 TEST(PixelMapOutsidePicture, OutsidePixelsBetweenInsidePixelsChangeNothing)
 {
     const std::vector<pixel_xy> inside = { mapPixel(10, 10), mapPixel(20, 14) };
-    std::vector<pixel_xy> mixed = inside;
-    mixed.push_back(mapPixel(kW + 7, 2));
-    mixed.push_back(mapPixel(-5, 2));
+    const pixel_xy right = mapPixel(kW + 7, 2);
+    const pixel_xy left = mapPixel(-5, 2);
+    const std::vector<pixel_xy> behind = { inside[0], inside[1], right, left };
+    // An outside pixel must not end the list: the last inside pixel comes after both.
+    const std::vector<pixel_xy> between = { inside[0], right, left, inside[1] };
 
     const Luts luts;
     std::string failures;
@@ -198,13 +200,15 @@ TEST(PixelMapOutsidePicture, OutsidePixelsBetweenInsidePixelsChangeNothing)
         start.peakAt(start.indexOf(-5, 2));     // the pixel 27, 1
         Picture expected = start;
         correct(c, inside, expected, kPanX, kPanY, luts);
-        Picture actual = start;
-        correct(c, mixed, actual, kPanX, kPanY, luts);
-
         ASSERT_EQ(kFlat, expected.at(10, 10)); // the two inside pixels were corrected
         ASSERT_EQ(kFlat, expected.at(20, 14));
-        const std::string cells = changedCells(expected, actual);
-        if (!cells.empty()) failures += "\n  " + c.text() + cells;
+        for (const auto * mixed : { &behind, &between })
+        {
+            Picture actual = start;
+            correct(c, *mixed, actual, kPanX, kPanY, luts);
+            const std::string cells = changedCells(expected, actual);
+            if (!cells.empty()) failures += "\n  " + c.text() + (mixed == &behind ? " behind" : " between") + cells;
+        }
     }
     ASSERT_EQ(std::string(), failures);
 }
