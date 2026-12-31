@@ -1920,6 +1920,7 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #include "TranscodeDialog.h"
 #include "BadPixelFileHandler.h"
 #include "FocusPixelMapManager.h"
+#include "ProgramFolder.h"
 #include "StatusFpmDialog.h"
 #include "CrashForensics.h"
 #include "RenameDialog.h"
@@ -2842,7 +2843,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui(new Ui::MainWindow)
 {
     //Change working directory for C part
-    chdir( QCoreApplication::applicationDirPath().toLatin1().data() );
+    enterProgramFolder( QCoreApplication::applicationDirPath() );
 
     //Enable color management for macOS
     auto format = QSurfaceFormat::defaultFormat();

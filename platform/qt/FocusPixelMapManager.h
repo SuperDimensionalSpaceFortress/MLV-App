@@ -22,7 +22,10 @@ class FocusPixelMapManager : public QObject
 {
     Q_OBJECT
 public:
-    explicit FocusPixelMapManager( QObject *parent = nullptr );
+    // externalManager and appDirOverride are for tests: a fake network (not owned), and a folder that stands for the
+    // program folder. Empty means QCoreApplication::applicationDirPath().
+    explicit FocusPixelMapManager( QObject *parent = nullptr, QNetworkAccessManager *externalManager = nullptr,
+                                   const QString &appDirOverride = QString() );
     ~FocusPixelMapManager();
 
     bool isDownloaded( mlvObject_t *pMlvObject );
@@ -32,6 +35,7 @@ public:
     int updateAllMaps( bool justCheck );
 
 private:
+    const QString m_programFolder;
     DownloadManager *manager;
     // Instance-level (non-static) mutual-exclusion flag: acquired via
     // SyncDownloadWaiter::ScopedOperationGuard at the top of each of the

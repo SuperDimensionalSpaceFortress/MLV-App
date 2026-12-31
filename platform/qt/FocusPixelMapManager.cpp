@@ -7,6 +7,7 @@
 
 #include "FocusPixelMapManager.h"
 #include <QByteArray>
+#include <QDir>
 #include <QPointer>
 
 namespace {
@@ -46,9 +47,11 @@ bool waitForDownload(DownloadManager *manager, const QUrl &url, int timeoutMs)
 }
 
 //Constructor
-FocusPixelMapManager::FocusPixelMapManager(QObject *parent) : QObject(parent)
+FocusPixelMapManager::FocusPixelMapManager(QObject *parent, QNetworkAccessManager *externalManager, const QString &appDirOverride)
+    : QObject(parent)
+    , m_programFolder( appDirOverride.isEmpty() ? QCoreApplication::applicationDirPath() : appDirOverride )
 {
-    manager = new DownloadManager();
+    manager = new DownloadManager( externalManager );
     m_operationInProgress = false;
     m_downloadTimeoutMs = 30000;
 }
@@ -62,8 +65,7 @@ FocusPixelMapManager::~FocusPixelMapManager()
 bool FocusPixelMapManager::isDownloaded(mlvObject_t *pMlvObject)
 {
     QString searchName = getMapName( pMlvObject );
-    QString fileName = QString( "%1/%2" ).arg( QCoreApplication::applicationDirPath() ).arg( searchName );
-    return QFileInfo( fileName ).exists();
+    return QFileInfo( QDir( m_programFolder ).filePath( searchName ) ).exists();
 }
 
 //Check for fpm in repos online
@@ -164,7 +166,7 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
         QByteArray shaJson = entry.toObject().value( "sha" ).toString().toUtf8();
         QByteArray shaFile;
 
-        QFile f( QString( "%1/%2" ).arg( QCoreApplication::applicationDirPath() ).arg( fileName ) );
+        QFile f( QString( "%1/%2" ).arg( m_programFolder, fileName ) );
         if( f.open(QFile::ReadOnly ) )
         {
             QCryptographicHash hash(QCryptographicHash::Sha1);
@@ -212,7 +214,7 @@ QJsonArray FocusPixelMapManager::getMapList()
         return a;
     }
 
-    QString fileName = QString( "%1/pixel_maps" ).arg( QCoreApplication::applicationDirPath() );
+    QString fileName = QString( "%1/pixel_maps" ).arg( m_programFolder );
     QFile file( fileName );
     if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
     {
