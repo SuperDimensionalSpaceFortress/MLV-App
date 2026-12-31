@@ -136,21 +136,40 @@ STOPWATCH_AHEAD_HOOK = (
 
 # A row about where the reader puts the end of its reads needs neither the host's wall clock nor a worker. The wall clock is frozen (the module's own seam VenueTestUtcNowScript) at the
 # real time of the install, so the seconds left are exactly what the row sets and no fixed date ages. Read-VenueFileBytesBounded is stood in for: it reads the file itself and adds
-# 'end/sample/atLeft' to $global:readEnds: the -EndSec it was handed, the reader's own stopwatch sample ($sampleSec) and what the stopwatch showed when the reader wrote the seconds
-# left ($toDeadline). At that write the stopwatch is also moved AFTER_SAMPLE_SEC ahead, so an end built on any later reading, or a sample taken after the wall clock, shows. The end is
-# then exactly min(read budget, sample + seconds left), with sample <= atLeft.
+# 'end/sample/atWall/sameClock/timeout/left' to $global:readEnds: the -EndSec it was handed, the reader's own stopwatch sample ($sampleSec), what the stopwatch showed at the FIRST
+# wall-clock read, whether -Clock is the reader's stopwatch, -TimeoutSec and the seconds from t0 to -EndUtc. At that first wall-clock read the stopwatch is also moved
+# AFTER_SAMPLE_SEC ahead, so a sample taken after any wall-clock read, or an end built on a later reading, shows. A row resets $global:atWall before each call.
+# The end is then exactly min(read budget, sample + seconds left), with sample <= atWall, and both reads are on the one stopwatch with that end.
 AFTER_SAMPLE_SEC = 2
 FROZEN_READ_HOOK = (
-    "$global:t0 = [DateTime]::UtcNow; $global:readEnds = @(); $global:atLeft = $null; "
-    "& (Get-Module VenueChain) { param($m) $script:VenueTestUtcNowScript = { $global:t0 }; "
-    "$null = Set-PSBreakpoint -Script $m -Variable toDeadline -Mode Write -Action { if ($null -ne $readClock) { "
-    "$global:atLeft = $readClock.Elapsed.TotalSeconds; "
+    "$global:t0 = [DateTime]::UtcNow; $global:readEnds = @(); $global:atWall = $null; "
+    "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { if ($null -eq $global:atWall -and $null -ne $readClock) { "
+    "$global:atWall = $readClock.Elapsed.TotalSeconds; "
     "$f = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance'); "
-    f"$f.SetValue($readClock, [long]($f.GetValue($readClock) + {AFTER_SAMPLE_SEC} * [Diagnostics.Stopwatch]::Frequency)) }} }}; "
+    f"$f.SetValue($readClock, [long]($f.GetValue($readClock) + {AFTER_SAMPLE_SEC} * [Diagnostics.Stopwatch]::Frequency)) }}; $global:t0 }}; "
     "function script:Read-VenueFileBytesBounded { param($Path, $TimeoutSec, [switch]$MissingIsNull, $Clock, $EndSec, $EndUtc) "
-    "$global:readEnds += [string]$EndSec + '/' + [string]$sampleSec + '/' + [string]$global:atLeft; ,([IO.File]::ReadAllBytes($Path)) } } "
-    f"'{MODULE}'; "
+    "$global:readEnds += @([string]$EndSec, [string]$sampleSec, [string]$global:atWall, [string][object]::ReferenceEquals($Clock, $readClock), [string]$TimeoutSec, "
+    "[string]($EndUtc - $global:t0).TotalSeconds) -join '/'; ,([IO.File]::ReadAllBytes($Path)) } }; "
 )
+
+
+def read_end_faults(entries: str, budget: float, left: float) -> list:
+    """The reads a FROZEN_READ_HOOK row recorded, checked exactly; each string is one broken rule (an empty list: both reads are right)."""
+    reads = [r.split("/") for r in entries.split(";") if r]
+    faults = [] if len(reads) == 2 else [f"{len(reads)} reads, not the receipt and result.json"]
+    for end, sample, at_wall, same, timeout, end_left in reads:
+        if same != "True":
+            faults.append("a read is not on the reader's stopwatch")
+        if not float(sample) <= float(at_wall):
+            faults.append(f"the wall clock was read (stopwatch {at_wall}) before the sample ({sample})")
+        expected = min(budget, float(sample) + left)
+        if abs(float(end) - expected) > 1e-6:
+            faults.append(f"a read ends at {end}, not at min({budget}, sample {sample} + {left})")
+        if abs(float(timeout) - float(end)) > 1e-6:
+            faults.append(f"a read's own bound {timeout} is not its end {end}")
+        if abs(float(end_left) - left) > 1e-6:
+            faults.append(f"a read was handed an absolute end {end_left} s from t0, not {left}")
+    return faults
 
 
 def ps_json(value: object) -> str:
@@ -1351,12 +1370,9 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
         ahead = float(got["AHEAD"])
         self.assertGreaterEqual(ahead, READ_BUDGET_SEC, "the stopwatch has run at least as long as the deadline is away: " + p.stdout)
         self.assertEqual(got["A"], "quiet/False", "time is left before the deadline and the quiet standing is readable: " + p.stdout)
-        reads = [[float(v) for v in r.split("/")] for r in got["ENDS"].split(";") if r]
-        self.assertEqual(len(reads), 2, "the receipt read and the result.json read: " + p.stdout)
-        for end, sample, at_left in reads:
-            self.assertGreaterEqual(sample, ahead, "the sample follows the move: " + p.stdout)
-            self.assertLessEqual(sample, at_left, "the stopwatch is sampled before the wall clock is read: " + p.stdout)
-            self.assertAlmostEqual(end, sample + READ_BUDGET_SEC, places=6, msg="a read ends at the sample plus the seconds left: " + p.stdout)
+        self.assertEqual(read_end_faults(got["ENDS"], 5 * READ_BUDGET_SEC, READ_BUDGET_SEC), [], p.stdout)
+        for entry in got["ENDS"].split(";"):
+            self.assertGreaterEqual(float(entry.split("/")[1]), ahead, "the sample follows the move: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "a deadline that fell inside the descheduling is never a quiet read: " + p.stdout)
 
     def test_r7_sweep_the_reads_end_at_the_stopwatch_at_the_sample_plus_the_seconds_left_capped_by_the_read_budget(self) -> None:
@@ -1375,7 +1391,7 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
             p = run_ps(
                 STOPWATCH_AHEAD_HOOK + FROZEN_READ_HOOK +
                 f"foreach ($t in @({','.join(map(str, budgets))})) {{ foreach ($r in @({','.join(map(str, lefts))})) {{ foreach ($s in @({','.join(f'{a:f}' for a in aheads)})) {{ "
-                "$global:readEnds = @(); $global:aheadRead = 'not-run'; $global:aheadSec = $s; "
+                "$global:readEnds = @(); $global:atWall = $null; $global:aheadRead = 'not-run'; $global:aheadSec = $s; "
                 f"$x = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec $t -CallDeadlineUtc ($global:t0.AddSeconds($r)); "
                 "Write-Output ('P=' + $t + '|' + $r + '|' + $s + '|' + $x.state + '|' + $global:aheadRead + '|' + ($global:readEnds -join ';')) } } }",
                 timeout=child_limit(reads=1))
@@ -1388,15 +1404,12 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
                 self.assertNotEqual(ahead_text, "not-run", p.stdout)
                 ahead = float(ahead_text)
                 self.assertGreaterEqual(ahead, set_to, "the stopwatch was moved")
-                reads = [[float(v) for v in r.split("/")] for r in ends.split(";") if r]
                 if left < 1:
-                    self.assertEqual((state, reads), ("unknown", []), "under 1 s to the deadline nothing is started")
+                    self.assertEqual((state, ends), ("unknown", ""), "under 1 s to the deadline nothing is started")
                     continue
-                self.assertEqual(len(reads), 2, "both reads")
-                for end, sample, at_left in reads:
-                    self.assertGreaterEqual(sample, ahead, "the sample follows the move")
-                    self.assertLessEqual(sample, at_left, "the stopwatch is sampled before the wall clock is read")
-                    self.assertAlmostEqual(end, min(budget, sample + left), places=6, msg="the earlier of the read budget and the sample plus the seconds left")
+                self.assertEqual(read_end_faults(ends, budget, left), [])
+                for entry in ends.split(";"):
+                    self.assertGreaterEqual(float(entry.split("/")[1]), ahead, "the sample follows the move")
                 if set_to >= budget:
                     self.assertEqual(state, "unknown", "the stopwatch is past the read budget")
                 elif left >= READ_BUDGET_SEC and budget - set_to >= READ_BUDGET_SEC:

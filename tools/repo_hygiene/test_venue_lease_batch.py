@@ -1259,6 +1259,8 @@ $frozen = [DateTime]::UtcNow
         param([DateTime]$DeadlineUtc)
         $left = & $script:realUtcLeft -DeadlineUtc $DeadlineUtc
         if ((Get-PSCallStack)[1].FunctionName -ceq 'Test-VenueLegSummaryBoundByReceipt') {
+            # the helper samples its stopwatch before it reads the wall clock: a wall read first would be charged as time still left
+            if ($null -eq (Get-Variable -Scope 1 -Name sampleSec -ValueOnly -ErrorAction Ignore)) { $script:reads += @('wall-clock-read-before-the-sample') }
             Set-Variable -Scope 1 -Name clock -Value $script:watch
             Set-Variable -Scope 1 -Name sampleSec -Value 0.0
             $script:VenueTestUtcStepSec = $script:stepAtEntry
