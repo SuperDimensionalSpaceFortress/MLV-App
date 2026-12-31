@@ -4360,8 +4360,8 @@ TEST(BatchRunnerCli, RenderFailureIsNotCaptured)
 TEST(BatchRunnerCli, ADngExportIsCapturedUnderItsOwnFrameIndex)
 {
     static const char kDirVar[] = "MLVAPP_PIPELINE_CAPTURE_DIR";
-    static const char kChildVar[] = "MLVAPP_TEST_DNG_EXPORT_CAPTURE_CHILD";
-    if( !qEnvironmentVariableIsSet(kChildVar) )
+    static const char kChildVar[] = "MLVAPP_TEST_DNG_EXPORT_CAPTURE_CHILD"; /* holds the folder the parent made, the only one the child may clean */
+    if( qEnvironmentVariable(kChildVar).isEmpty() || qEnvironmentVariable(kChildVar) != qEnvironmentVariable(kDirVar) )
     {
         QTemporaryDir shots;
         ASSERT_TRUE(shots.isValid());
@@ -4369,7 +4369,7 @@ TEST(BatchRunnerCli, ADngExportIsCapturedUnderItsOwnFrameIndex)
         env.insert(QString::fromLatin1(kDirVar), shots.path());
         env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL"), QStringLiteral("run"));
         env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_FRAMES"), QStringLiteral("all"));
-        env.insert(QString::fromLatin1(kChildVar), QStringLiteral("1"));
+        env.insert(QString::fromLatin1(kChildVar), shots.path());
         QProcess child;
         child.setProcessEnvironment(env);
         child.setProcessChannelMode(QProcess::MergedChannels);
