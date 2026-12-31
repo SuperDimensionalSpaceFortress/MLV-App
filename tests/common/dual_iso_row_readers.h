@@ -91,13 +91,19 @@ inline bool resolverInput(mlvObject_t * video, const uint16_t * decoded, Resolve
     return info.cfa_pattern == 0 || info.cfa_pattern == 0x02010100;
 }
 
+inline bool holdsWholeFrame(const ResolverInput & input)
+{
+    return input.info.width > 0 && input.info.height > 0
+        && input.image.size() >= static_cast<size_t>(input.info.width) * static_cast<size_t>(input.info.height);
+}
+
 // Interquartile means of the probe's green samples per y % 4, black subtracted. false = too few samples, as in the probe.
 inline bool interquartileRowMeans(const ResolverInput & input, double mean[4])
 {
     const int width = input.info.width;
     const int first = (input.info.active_area.y1 + 3) & ~3;
     const int end = input.info.height / 4 * 4;
-    if (end - first < 16 || width < 16) return false;
+    if (end - first < 16 || width < 16 || !holdsWholeFrame(input)) return false;
     std::vector<int> samples[4];
     for (int y = first; y < end; ++y)
     {
@@ -118,8 +124,9 @@ inline bool interquartileRowMeans(const ResolverInput & input, double mean[4])
     return true;
 }
 
-// The scores the full detector compares: per y % 4 the 99.8 % level of all green samples minus their 5 % level. On a frame with
-// rows near white the detector takes no 5 % level and stops at the first level over its limit, and so does this.
+// The scores the full detector compares: per y % 4 the 99.8 % level of all green samples minus their 5 % level. As in the
+// detector, the 5 % level is followed only while all four levels are in the lower quarter of its range, and the search stops at the
+// first level over its limit. So a frame with rows near white has spreads that are not these two percentiles.
 inline void detectorSpreads(const ResolverInput & input, int spread[4])
 {
     const int white = 10000;  // the detector's own guess
@@ -168,6 +175,7 @@ inline dualiso_full20bit_timing_t askResolver(const ResolverInput & input, int c
 // Index of the pattern in iso_patterns order, -1 = the detector names none, -2 = it was not asked (not a frame for it).
 inline int detectorPattern(const ResolverInput & input, Scratch & scratch)
 {
+    if (!holdsWholeFrame(input)) return -2;
     const dualiso_full20bit_timing_t timing = askResolver(input, 0, scratch);
     if (timing.pattern_source != DUALISO_FULL20_PATTERN_SOURCE_FRESH_AUTO) return -2;
     return timing.pattern_resolved < 0 ? -timing.pattern_resolved - 1 : -1;
@@ -183,6 +191,7 @@ struct Readings
 inline Readings read(const ResolverInput & input, Scratch & scratch)
 {
     Readings readings;
+    if (!holdsWholeFrame(input)) return readings;
     interquartileRowMeans(input, readings.mean);
     detectorSpreads(input, readings.spread);
     readings.detector = detectorPattern(input, scratch);
@@ -190,7 +199,8 @@ inline Readings read(const ResolverInput & input, Scratch & scratch)
 }
 
 // The readings of a frame that was drawn. taken = false: there is nothing to read, and the readings stay empty.
-// agrees: on this input the probe and the resolver answer as they did while the frame was drawn.
+// agrees: on this input the probe and the resolver answer as they did while the frame was drawn, down to the rows that were taken
+// as bright: a stored pattern of 5 (detect on every frame) does not tell them.
 struct FrameReading
 {
     Readings readings;
@@ -212,19 +222,22 @@ inline FrameReading readFrame(mlvObject_t * video, int decodeStatus, const uint1
     const dualiso_full20bit_timing_t again = askResolver(input, drawn.pattern_initial, scratch);
     frame.agrees = again.phase_probe_succeeded == drawn.phase_probe_succeeded
                 && again.phase_implied_pattern == drawn.phase_implied_pattern
-                && again.pattern_resolved == drawn.pattern_resolved;
+                && again.pattern_resolved == drawn.pattern_resolved
+                && again.pattern_source == drawn.pattern_source
+                && again.pattern_result == drawn.pattern_result;
     return frame;
 }
 
 inline std::string csvHeader() { return "iq0,iq1,iq2,iq3,spread0,spread1,spread2,spread3,detector"; }
 
+// The means have all their digits: the product decides on steps that three decimals do not show.
 inline std::string csvValues(const Readings & r)
 {
     std::string text;
-    char value[400];  // the longest double has 309 digits before the point
+    char value[40];
     for (const double mean : r.mean)
     {
-        std::snprintf(value, sizeof(value), "%.3f,", mean);
+        std::snprintf(value, sizeof(value), "%.17g,", mean);
         text += value;
     }
     for (const int spread : r.spread) text += std::to_string(spread) + ",";

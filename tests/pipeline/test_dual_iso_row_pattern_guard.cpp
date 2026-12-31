@@ -74,6 +74,14 @@ std::vector<uint16_t> flatFrame(int pattern, int bright, int dark, int black = k
     return frame;
 }
 
+// Both levels on every row group, so that the full detector sees a spread: bright rows 400 and dark rows 200 over black.
+std::vector<uint16_t> flatTextured(int pattern)
+{
+    std::vector<uint16_t> frame = flatFrame(pattern, 400, 200);
+    for (int y = 0; y < kSize; ++y) std::fill_n(frame.begin() + static_cast<ptrdiff_t>(y) * kSize, 16, static_cast<uint16_t>(kBlack));
+    return frame;
+}
+
 // Clear stripes that no reader can name: the gap of 40 is under the probe's floor, the ratio is under 2, and the full detector
 // subtracts the one level of each row group from itself.
 std::vector<uint16_t> flat(int pattern) { return flatFrame(pattern, 100, 60); }
@@ -386,6 +394,7 @@ TEST(DualIsoRowPattern, Guard8AFrameMeasuredAfterASeededPatternDecidesTheNextFla
 // the probe. The probe is silent, and the full detector follows the highlights to pattern 2. The cached pattern is right and stays.
 TEST(DualIsoRowPattern, Guard9AFrameWhereOnlyHighlightsSpeakKeepsTheCachedPattern)
 {
+    const ScopedEnv phase{"MLVAPP_DISO_PER_FRAME_PHASE", nullptr};
     readers::ResolverInput input;
     struct raw_info & raw = input.info;
     std::memset(&raw, 0, sizeof(raw));
@@ -668,6 +677,28 @@ TEST(DualIsoRowPattern, ReaderDropsTheFirstRowOfAGbrgFrameAsTheResolverDoes)
     }
 }
 
+// With a stored pattern of 5 the resolver detects the rows anew on every frame and the stored value stays 5. Only the rows it took
+// tell two frames apart.
+TEST(DualIsoRowPattern, ReaderAgreesOnlyWhenTheSameRowsWereTakenAsBright)
+{
+    Clip clip;
+    readers::Scratch scratch;
+    clip.video->llrawproc->diso_pattern = 5;
+    const std::vector<uint16_t> shown = flatTextured(2);
+    (void)clip.runPixels(0, shown);
+    const dualiso_full20bit_timing_t drawn = lastTiming();
+    ASSERT_EQ(5, drawn.pattern_resolved);
+    ASSERT_EQ(3, drawn.pattern_result);  // pattern 2; the field counts from 1
+    const readers::FrameReading same = readers::readFrame(clip.video, 0, shown.data(), drawn, scratch);
+    ASSERT_TRUE(same.taken);
+    ASSERT_TRUE(same.agrees);
+    ASSERT_EQ(2, same.readings.detector);
+    const readers::FrameReading other = readers::readFrame(clip.video, 0, flatTextured(0).data(), drawn, scratch);
+    ASSERT_TRUE(other.taken);
+    ASSERT_EQ(0, other.readings.detector);
+    ASSERT_FALSE(other.agrees);
+}
+
 // Three frames without anything to read. None of them counts as a frame on which the readers agree with the render.
 TEST(DualIsoRowPattern, ReaderTakesNothingFromAFrameThatNoResolverSaw)
 {
@@ -721,9 +752,19 @@ TEST(DualIsoRowPattern, ReaderCsvHasOneValuePerColumn)
     readers::Scratch scratch;
     const std::string values = readers::csvValues(readers::read(inputOf(clip, flat(3)), scratch));
     ASSERT_EQ(std::string("iq0,iq1,iq2,iq3,spread0,spread1,spread2,spread3,detector"), header);
-    ASSERT_EQ(std::string("60.000,100.000,100.000,60.000,0,0,0,0,-1"), values);
+    ASSERT_EQ(std::string("60,100,100,60,0,0,0,0,-1"), values);
     readers::Readings longest;  // no value is cut off
     for (double & mean : longest.mean) mean = -1e300;
     const std::string text = readers::csvValues(longest);
     ASSERT_EQ(static_cast<ptrdiff_t>(8), std::count(text.begin(), text.end(), ','));
+
+    // 6120 samples of 20, one of them 19: under the probe's limit of 16 over 4, and it must not read as 20.
+    readers::Readings under;
+    for (double & mean : under.mean) mean = 122399.0 / 6120.0;
+    ASSERT_EQ(under.mean[0], std::strtod(readers::csvValues(under).c_str(), nullptr));
+    ASSERT_TRUE(std::strtod(readers::csvValues(under).c_str(), nullptr) < 20.0);
+
+    readers::ResolverInput cut = inputOf(clip, flat(3));  // not a whole frame: nothing is read past its end
+    cut.image.resize(1);
+    ASSERT_EQ(std::string("nan,nan,nan,nan,-1,-1,-1,-1,-2"), readers::csvValues(readers::read(cut, scratch)));
 }
