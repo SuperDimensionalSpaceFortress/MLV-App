@@ -3024,6 +3024,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             propertiesAtPublish, lookAssistApplied );
         const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
         const bool forcedClipIsMerged = receipt->dualIsoForced() == DISO_FORCED
+            && !CdngSequenceExport::writesRecordedFrames( cdngCodecProfile, isMcrawLoaded( mlvObject ) )
             && CdngSequenceExport::writesWithRawFixes( receipt->rawFixesEnabled(), lookAssistApplied );
         levelsRecord += batch_resume::forcedMatchRecord( forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF,
             forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern,

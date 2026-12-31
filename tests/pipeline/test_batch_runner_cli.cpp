@@ -2722,6 +2722,14 @@ struct DisoMatch
     int ev = 1;                /* automatic */
     int black = -1;            /* automatic */
     const char *phase = nullptr;   /* MLVAPP_DISO_PER_FRAME_PHASE, unset without a value */
+    int codec = 0;             /* 0 uncompressed, 1 lossless, 2 fast-pass: the recorded frames unchanged */
+};
+
+struct DisoCodecScope
+{
+    const int before = BatchContext::cdngCodecOffset();
+    explicit DisoCodecScope(int codec) { BatchContext::setCdngCodecOffset(codec); }
+    ~DisoCodecScope() { BatchContext::setCdngCodecOffset(before); }
 };
 
 struct DisoPhaseScope
@@ -2811,6 +2819,7 @@ DisoResume resumeWithOtherMatch(const char *name, const DisoMatch &first, const 
     /* one attempt: both frames are written, and Look Assist was applied exactly when the receipt asks for it */
     const auto attempt = [&](const char *receipt, const char *out, const char *log, const DisoMatch &m, bool resume) {
         const DisoPhaseScope phase(m.phase);
+        const DisoCodecScope codec(m.codec);
         ASSERT_EQ(0, runLevelsAttemptWith(clip, in(out), in(receipt), in(log), resume, 3));
         const QString text = readText(in(log));
         ASSERT_EQ(m.lookAssist, text.contains(QStringLiteral("[BATCH] LOOK_ASSIST applied")));
@@ -2880,6 +2889,33 @@ TEST(BatchRunnerCli, DisoMatchOfAPreviewDoesNotNameTheEvAndTheBlackDelta)
     ASSERT_TRUE(r.credited);
     ASSERT_EQ(std::string("match=preview/2"), r.firstMatch);
     ASSERT_EQ(std::string("match=preview/2"), r.secondMatch);
+}
+
+/* The codec "fast-pass" copies the recorded frames, so nothing is merged and another match changes no frame. With the raw fixes on, the record of
+ * 3593a412 named a match here too. The lossless codec merges like the uncompressed one. */
+TEST(BatchRunnerCli, DisoMatchIsNotNamedWhenTheRecordedFramesAreCopied)
+{
+    for( const int mode : { 1, 2 } )
+        for( const bool rawFixes : { true, false } )
+        {
+            const DisoResume r = resumeWithOtherMatch(mode == 1 ? "On, fast-pass" : "Preview, fast-pass",
+                { mode, rawFixes, !rawFixes, 1, -400, 0, nullptr, 2 }, { mode, rawFixes, !rawFixes, 3, -600, 7, nullptr, 2 });
+            ASSERT_TRUE(r.samePicture);
+            ASSERT_TRUE(r.credited);
+            ASSERT_EQ(std::string(), r.firstMatch);
+            ASSERT_EQ(std::string(), r.secondMatch);
+        }
+    const DisoResume lossless = resumeWithOtherMatch("Preview, lossless", { 2, true, false, 1, 1, -1, nullptr, 1 },
+                                                     { 2, true, false, 3, 1, -1, nullptr, 1 });
+    ASSERT_FALSE(lossless.samePicture);
+    ASSERT_FALSE(lossless.credited);
+    ASSERT_EQ(std::string("match=preview/1"), lossless.firstMatch);
+    ASSERT_EQ(std::string("match=preview/3"), lossless.secondMatch);
+    /* a Motion Cam clip is decoded and fixed with every codec */
+    ASSERT_TRUE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG_FAST, false));
+    ASSERT_FALSE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG_FAST, true));
+    ASSERT_FALSE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG, false));
+    ASSERT_FALSE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG_LOSSLESS, false));
 }
 
 /* What 3593a412 did right already. */
