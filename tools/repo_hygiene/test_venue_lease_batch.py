@@ -1230,11 +1230,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             (ev / "summary.json").write_bytes(body.encode("utf-8") if isinstance(body, str) else body)
         return receipt
 
-    def _run_module(self, lines: list[str]) -> dict[str, str]:
+    def _run_module(self, lines: list[str], timeout: int = 300) -> dict[str, str]:
         # (a script file, not -Command: the sweep's 126 lines are past the Windows command-line limit)
         script = self.case / f"module-{uuid.uuid4().hex}.ps1"
         script.write_text("\n".join([f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking"] + lines) + "\n", encoding="utf-8-sig")
-        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300)
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=timeout)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return dict(l.split("=", 1) for l in proc.stdout.splitlines() if "=" in l)
 
@@ -1267,10 +1267,12 @@ $frozen = [DateTime]::UtcNow.AddSeconds(1000)
     function script:Get-VenueUtcLeftSec {
         param([DateTime]$DeadlineUtc)
         $left = & $script:realUtcLeft -DeadlineUtc $DeadlineUtc
+        $script:wallReads++
         if (-not $script:swapped) { $script:reads += @('wall-clock-read-before-the-stopwatch') }
         elseif (-not $script:wallRead) {
             $script:wallRead = $true
             if ($script:shown.Count) { $script:sampleShown = $script:shown[-1] } else { $script:reads += @('wall-clock-read-before-the-sample') }
+            if ($script:shown.Count -gt 1) { $script:reads += @('more-than-one-sample') }
             $script:watch.now = $script:watch0
             $script:VenueTestUtcStepSec = $script:stepAtEntry
         }
@@ -1304,11 +1306,12 @@ function Set-Point {
         $script:watch | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { $script:shown += @($this.now); [TimeSpan]::FromSeconds($this.now) }
         $script:watch0 = [double]$w; $script:read1Sec = $r1; $script:read2Sec = $r2
         $script:stepAtEntry = $se; $script:stepAfterRead1 = $s1; $script:stepAfterRead2 = $s2; $script:VenueTestUtcStepSec = 0
-        $script:swapped = $false; $script:wallRead = $false; $script:sampleShown = $null; $script:shown = @(); $script:reads = @(); $script:ends = @()
+        $script:swapped = $false; $script:wallRead = $false; $script:wallReads = 0; $script:sampleShown = $null; $script:shown = @(); $script:reads = @(); $script:ends = @()
     } $Pre1 $After1 $Sample $Watch0 $Read1Sec $Read2Sec $StepAtEntry $StepAfterRead1 $StepAfterRead2
 }
 function Get-PointReads { & (Get-Module VenueChain) { $script:reads -join '+' } }
 function Get-PointEnds { & (Get-Module VenueChain) { $script:ends -join '+' } }
+function Get-PointWallReads { & (Get-Module VenueChain) { $script:wallReads } }
 """
 
     @staticmethod
@@ -1346,12 +1349,20 @@ function Get-PointEnds { & (Get-Module VenueChain) { $script:ends -join '+' } }
             lines += ["Set-Point " + " ".join(f"-{k} {v}" for k, v in moves.items()),
                       f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {timeout}{end}",
                       self.SAMPLE_OUT.format(name=name, outcome="INVALID"),
-                      f"Write-Output ('{name}.reads=' + (Get-PointReads)); Write-Output ('{name}.ends=' + (Get-PointEnds))"]
+                      f"Write-Output ('{name}.reads=' + (Get-PointReads)); Write-Output ('{name}.ends=' + (Get-PointEnds)); Write-Output ('{name}.walls=' + (Get-PointWallReads))"]
             want[name], want[f"{name}.reads"] = expected
         self.assertEqual(len(want), 2 * len(points), "every point has its own name")
-        got = self._run_module(lines)
-        faults = {name: found for name, _e, timeout, deadline, moves in points
-                  if (found := self._end_faults(got.pop(f"{name}.ends", "no ends were printed"), timeout, deadline, moves.get("Sample", 0.0)))}
+        got = self._run_module(lines, timeout=900)   # (the reads keep real workers; a slow host may take seconds for each)
+        faults = {}
+        for name, (_text, reads), timeout, deadline, moves in points:
+            ends, walls = got.pop(f"{name}.ends", "no ends were printed"), got.pop(f"{name}.walls", "none printed")
+            found = self._end_faults(ends, timeout, deadline, moves.get("Sample", 0.0))
+            if len(ends.split("+") if ends else []) != len(reads.split("+") if reads else []):
+                found.append(f"not one end for each read ({reads or 'no read'}): {ends}")
+            if deadline is None and walls != "0":
+                found.append(f"a call with no deadline read the wall clock ({walls})")
+            if found:
+                faults[name] = found
         self.assertEqual(got, want)
         self.assertEqual(faults, {})
 
@@ -1599,7 +1610,8 @@ function Get-PointEnds { & (Get-Module VenueChain) { $script:ends -join '+' } }
         # adversary-c5233a39.json A4, its input: T=20, R=4, S=0.01, a 2 s pause after the wall-clock read, a 10 s step back, each read 1.25 s. A helper that forms the end from a
         # fresh stopwatch reading grants 6.01 s where 4.01 s is right and counts a sample whose second read must not start. RED on c5233a39: the sweeps put 0 over the helper's
         # sample, so that end looked right. Swept: both ends of the budget, the sample, the pause after the wall-clock read and the length of each read; the wall clock steps back
-        # after the entry read, so only the stopwatch end can refuse. Every expected answer comes from this model; no point lies on a bound (the floor sweep has those).
+        # after the entry read, so only the stopwatch end can refuse. Every expected answer comes from this model; no point of the grid lies on a bound (asserted; the floor sweep
+        # and the points after the grid have those).
         captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
         receipt, rsha = self._bound_leg("end-sweep", captured, "MEASUREMENT_CAPTURED")
         both, late, first_only, none = ("12.5|True", "receipt+um"), ("12.5|False", "receipt+um"), ("12.5|False", "receipt"), ("<null>|False", "")
@@ -1608,9 +1620,10 @@ function Get-PointEnds { & (Get-Module VenueChain) { $script:ends -join '+' } }
             for d in (2.5, 4.0):
                 for s in (0.0, 0.01, 1.4):
                     for pause in (0.0, 0.7, 2.0):
-                        for read1, read2 in ((0.0, 0.0), (0.0, 2.2), (1.25, 1.25)):
+                        for read1, read2 in ((0.0, 0.0), (0.0, 2.2), (1.27, 1.27)):
                             end = min(t, s + d)
                             before1, before2, after2 = s + pause, s + pause + read1, s + pause + read1 + read2
+                            self.assertGreater(min(abs(end - before1 - 1), abs(end - before2 - 1), abs(end - after2)), 0.01, "a point on a bound")
                             want = none if end - before1 < 1 else first_only if end - before2 < 1 else late if after2 > end else both
                             points.append((f"e{len(points)}", want, t, d, {"Sample": s, "Watch0": round(before1, 3), "Read1Sec": round(before2, 3), "Read2Sec": round(after2, 3),
                                                                           "StepAtEntry": -10}))

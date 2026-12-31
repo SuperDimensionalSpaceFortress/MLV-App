@@ -181,6 +181,10 @@ def read_end_faults(entries: str, budget: float, left: float | None) -> list:
     """The reads a FROZEN_READ_HOOK row recorded, checked exactly; each string is one broken rule (an empty list: both reads are right). left None: the call had no deadline."""
     reads = [r.split("/") for r in entries.split(";") if r]
     faults = [] if len(reads) == 2 else [f"{len(reads)} reads, not the receipt and result.json"]
+    # both reads are on ONE sample and ONE end, character by character (adversary-ff7191f9.json A1: each read right by its own sample, the two ends 0.25 s apart, passed)
+    for name in ("end", "sample", "at_wall", "timeout", "end_left"):
+        if len({read[READ_FIELDS.index(name)] for read in reads if len(read) == len(READ_FIELDS)}) > 1:
+            faults.append(f"the two reads were handed a different {name}")
     shown = None   # the least the stopwatch may show at the next read
     for read in reads:
         if len(read) != len(READ_FIELDS):
@@ -1440,12 +1444,12 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
                 f"foreach ($t in @({','.join(map(str, budgets))})) {{ foreach ($r in @({','.join('$null' if r is None else str(r) for r in lefts)})) {{ foreach ($s in @({','.join(f'{a:f}' for a in aheads)})) {{ "
                 "Reset-Reads; $global:aheadRead = 'not-run'; $global:aheadSec = $s; $end = @{}; if ($null -ne $r) { $end['CallDeadlineUtc'] = $global:t0.AddSeconds($r) }; "
                 f"$x = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec $t @end; "
-                "Write-Output ('P=' + $t + '|' + $r + '|' + $s + '|' + $x.state + '|' + $global:aheadRead + '|' + ($global:readEnds -join ';')) } } }",
+                "Write-Output ('P=' + $t + '|' + $r + '|' + $s + '|' + $x.state + '|' + $global:aheadRead + '|' + ($global:readEnds -join ';') + '|' + ($global:wallReads + $global:earlyWallReads)) } } }",
                 timeout=child_limit(reads=1))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         points = [line[2:].split("|") for line in p.stdout.splitlines() if line.startswith("P=")]
         self.assertEqual(len(points), len(budgets) * len(lefts) * len(aheads), p.stdout)
-        for t_text, r_text, s_text, state, ahead_text, ends in points:
+        for t_text, r_text, s_text, state, ahead_text, ends, wall_reads in points:
             budget, left, set_to = float(t_text), float(r_text) if r_text else None, float(s_text)
             with self.subTest(T=budget, R=left, S=set_to):
                 self.assertNotEqual(ahead_text, "not-run", p.stdout)
@@ -1455,6 +1459,8 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
                     self.assertEqual((state, ends), ("unknown", ""), "under 1 s to the deadline nothing is started")
                     continue
                 self.assertEqual(read_end_faults(ends, budget, left), [])
+                if left is None:
+                    self.assertEqual(wall_reads, "0", "a call with no deadline reads no wall clock, up to its return")
                 for entry in ends.split(";"):
                     follows = "now" if left is None else "sample"   # (with no deadline there is no sample)
                     self.assertGreaterEqual(float(entry.split("/")[READ_FIELDS.index(follows)]), ahead, f"{follows} follows the move")
@@ -1474,6 +1480,8 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
         self.assertEqual(faults(good, later), [], "the control: two right reads")
         self.assertNotEqual(read_end_faults("nan/120/120/True/nan/120;nan/120/120/True/nan/120", 600, 120), [])
         self.assertNotEqual(read_end_faults("", 600, 120), [], "no read at all")
+        # adversary-ff7191f9.json A1, its input: the second read has a sample and an end of its own, each right by itself
+        self.assertNotEqual(read_end_faults("240.25/120.25/120.5/True/240.25/120/122.5/True/0;240.5/120.5/120.5/True/240.5/120/122.75/True/0", 600, 120), [])
         for i, name in enumerate(READ_FIELDS):
             for bad in ("nan", "NaN", "inf", "-inf", "", "x"):
                 for which in (0, 1):
