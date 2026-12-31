@@ -36,6 +36,7 @@
 
 #include "dng.h"
 #include "../mlv/analysis_io.h"
+#include "../mlv/pipeline_stage_capture.h"
 #include "dng_tag_codes.h"
 #include "dng_tag_types.h"
 #include "dng_tag_values.h"
@@ -2738,6 +2739,10 @@ static int dng_get_frame(mlvObject_t * mlv_data,
                          int defer_compress_to_payload)
 {
     if(!dng_frame_request_is_valid(mlv_data, dng_data, frame_index)) return 1;
+
+    /* The S1/S2 stage captures inside applyLLRawProcObject label their files with this thread's current frame.
+     * Without this call an exported frame is captured under the index an earlier render left on the thread. */
+    mlv_pipeline_capture_set_current_frame(frame_index);
 
     int ret = 0;
     double profile_stage_start = 0.0;
