@@ -374,23 +374,104 @@ TEST( RenderedVideoRunner, UnsetStretchFallsBackToTheClipAspectBands )
 
 TEST( RenderedVideoRunner, FlagsSuspiciousRawcAspectAnomaly )
 {
-    /* Extreme vertical stretch on a narrow sensor readout (3x5 on 1808x2268 -> 1808x3780). */
-    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect(
-        1808, 2268, 3, 5, STRETCH_H_100, STRETCH_V_167 ) );
+    /* The reported clip: portrait raw data whose header says 3x5, shape 0.478. */
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 1808, 2268, 3, 5 ) );
+    /* The same data with 3x1, square pixels in both directions, a common 3x5 mode, and a portrait crop of one (0.561). */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1808, 2268, 3, 1 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1920, 1080, 1, 1 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1080, 1920, 1, 1 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 2160, 1200, 3, 5 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 640, 684, 3, 5 ) );
+}
 
-    /* Normal 3x1 binned readout (1808x2268 -> 5424x2268) is clean. */
-    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
-        1808, 2268, 3, 1, STRETCH_H_100, STRETCH_V_033 ) );
+/* Each limit with the other two conditions met, so only the limit decides. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyLimits )
+{
+    /* Ratio over 1.25; the shape is 0.48 and 0.476. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 600, 1000, 4, 5 ) );
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 600, 1000, 100, 126 ) );
+    /* Shape under 0.5: 0.5004, 0.5 and 0.4998. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 834, 1000, 3, 5 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1000, 1200, 3, 5 ) );
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 833, 1000, 3, 5 ) );
+    /* Raw width under the raw height; the shape is 0.334, 0.333 and 0.333. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1001, 1000, 1, 3 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1000, 1000, 1, 3 ) );
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 999, 1000, 1, 3 ) );
+}
 
-    /* Normal 1:1 landscape and portrait readouts are clean. */
-    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
-        1920, 1080, 1, 1, STRETCH_H_100, STRETCH_V_100 ) );
-    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
-        1080, 1920, 1, 1, STRETCH_H_100, STRETCH_V_100 ) );
+TEST( RenderedVideoRunner, RawcAspectAnomalyIsQuietWithoutFourPositiveNumbers )
+{
+    const int good[4] = { 1808, 2268, 3, 5 };
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( good[0], good[1], good[2], good[3] ) );
+    for( int i = 0; i < 4; ++i )
+        for( const int bad : { 0, -1, -good[i] } )
+        {
+            int v[4] = { good[0], good[1], good[2], good[3] };
+            v[i] = bad;
+            ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( v[0], v[1], v[2], v[3] ) );
+            ASSERT_TRUE( CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("clip"), v[0], v[1], v[2], v[3] ).isEmpty() );
+        }
+}
 
-    /* Guard against zero/invalid inputs. */
-    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
-        0, 2268, 3, 5, STRETCH_H_100, STRETCH_V_167 ) );
-    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
-        1808, 2268, 0, 5, STRETCH_H_100, STRETCH_V_167 ) );
+/* The same three limits in whole numbers, which cannot round, over sizes and samplings a header can hold (16 bits, and the sum of
+ * two bytes), with extra weight on the pairs around each limit. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyMatchesAnExactOracle )
+{
+    const auto oracle = []( long long w, long long h, long long sx, long long sy ) {
+        return 4 * sy > 5 * sx && w < h && 2 * w * sx < h * sy;
+    };
+    uint32_t state = 20261231u;
+    const auto next = [&state]( int bound ) {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<int>( ( state >> 8 ) % static_cast<uint32_t>( bound ) ) + 1;
+    };
+    int flagged = 0;
+    int quiet = 0;
+    for( int i = 0; i < 200000; ++i )
+    {
+        const int sx = next( i % 2 ? 510 : 8 );
+        const int sy = i % 3 == 0 ? sx * 5 / 4 + next( 3 ) - 2 : next( i % 2 ? 510 : 8 );
+        const int h = next( 65535 );
+        int w = next( 65535 );
+        if( i % 5 == 0 ) w = h + next( 3 ) - 2;
+        if( i % 5 == 1 ) w = static_cast<int>( static_cast<long long>( h ) * sy / ( 2 * sx ) ) + next( 3 ) - 2;
+        if( w <= 0 || sy <= 0 ) continue;
+        const bool expected = oracle( w, h, sx, sy );
+        ASSERT_EQ( expected, CdngSequenceExport::isSuspiciousRawcAspect( w, h, sx, sy ) );
+        ++( expected ? flagged : quiet );
+    }
+    ASSERT_TRUE( flagged > 20000 );
+    ASSERT_TRUE( quiet > 20000 );
+}
+
+TEST( RenderedVideoRunner, RawcAspectAnomalyLineSaysWhatItIsAbout )
+{
+    ASSERT_EQ( std::string("[BATCH] RAWC_ASPECT_ANOMALY plain name raw=1808x2268 sampling=3x5 ratio=1.667 header_shape=0.478"
+                           " (from the clip header; the export size can differ)\n"),
+               CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("plain name"), 1808, 2268, 3, 5 ).toStdString() );
+    ASSERT_TRUE( CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("plain name"), 640, 684, 3, 5 ).isEmpty() );
+
+    ASSERT_EQ( std::string("[BATCH] RAWC_ASPECT_ANOMALY a%2\\u000d\\u000a[BATCH] b%1 raw=1808x2268 sampling=3x5 ratio=1.667"
+                           " header_shape=0.478 (from the clip header; the export size can differ)\n"),
+               CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("a%2\r\n[BATCH] b%1"), 1808, 2268, 3, 5 ).toStdString() );
+}
+
+/* Every character a name can hold: what comes out has no control character and no line separator but the line feed at the end. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyLineIsOneLineForEveryCharacter )
+{
+    const QString plain = CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("ab"), 1808, 2268, 3, 5 );
+    for( int c = 0; c <= 0xffff; ++c )
+    {
+        const bool breaks = c < 0x20 || ( c >= 0x7f && c <= 0x9f ) || c == 0x2028 || c == 0x2029;
+        const QString shown = breaks ? QStringLiteral("\\u") + QString::number( c, 16 ).rightJustified( 4, QLatin1Char('0') )
+                                     : QString( QChar( static_cast<ushort>( c ) ) );
+        const QString line = CdngSequenceExport::rawcAspectAnomalyLine(
+            QStringLiteral("a") + QChar( static_cast<ushort>( c ) ) + QStringLiteral("b"), 1808, 2268, 3, 5 );
+        QString expected = plain;
+        expected.replace( QStringLiteral(" ab "), QStringLiteral(" a") + shown + QStringLiteral("b ") );
+        ASSERT_TRUE( line == expected );
+        ASSERT_EQ( 1, static_cast<int>( line.count( QLatin1Char('\n') ) ) );
+        ASSERT_TRUE( line.endsWith( QLatin1Char('\n') ) );
+    }
 }

@@ -86,6 +86,50 @@ public:
         return cutOut;
     }
 
+    /* RAWC-ASPECT-ANOMALY-WARNING-1: width / height of the picture that a clip's header describes, where one raw pixel
+     * stands for samplingX x samplingY sensor pixels. For numbers over 0. */
+    static double rawcHeaderShape( int rawWidth, int rawHeight, int samplingX, int samplingY )
+    {
+        return ( static_cast<double>( rawWidth ) * samplingX ) / ( static_cast<double>( rawHeight ) * samplingY );
+    }
+
+    /* True when the header makes a raw frame that is already portrait narrower than 1:2 (e.g. 1808x2268 that says 3x5
+     * where a 3x1 readout was meant). It is about the header only: no receipt value and no output size goes in, and
+     * nothing in the export depends on it. A 9:16 frame is 0.5625 and stays quiet; a sound crop under 1:2 does not. */
+    static bool isSuspiciousRawcAspect( int rawWidth, int rawHeight, int samplingX, int samplingY )
+    {
+        if( rawWidth <= 0 || rawHeight <= 0 || samplingX <= 0 || samplingY <= 0 )
+            return false;
+        return static_cast<double>( samplingY ) / samplingX > 1.25
+            && rawWidth < rawHeight
+            && rawcHeaderShape( rawWidth, rawHeight, samplingX, samplingY ) < 0.5;
+    }
+
+    /* The whole log line for such a clip, with its line feed; empty for any other clip. A control character or a line
+     * separator in the name (a POSIX file name can hold a line feed) is written as \uXXXX, so the line stays one line. */
+    static QString rawcAspectAnomalyLine( const QString &clipName, int rawWidth, int rawHeight,
+                                          int samplingX, int samplingY )
+    {
+        if( !isSuspiciousRawcAspect( rawWidth, rawHeight, samplingX, samplingY ) )
+            return QString();
+        QString shownName;
+        for( const QChar ch : clipName )
+        {
+            const QChar::Category category = ch.category();
+            if( category == QChar::Other_Control || category == QChar::Separator_Line
+             || category == QChar::Separator_Paragraph )
+                shownName += QString::asprintf( "\\u%04x", static_cast<unsigned>( ch.unicode() ) );
+            else
+                shownName += ch;
+        }
+        return QStringLiteral( "[BATCH] RAWC_ASPECT_ANOMALY %1 %2\n" ).arg( shownName,
+            QString::asprintf( "raw=%dx%d sampling=%dx%d ratio=%.3f header_shape=%.3f"
+                               " (from the clip header; the export size can differ)",
+                               rawWidth, rawHeight, samplingX, samplingY,
+                               static_cast<double>( samplingY ) / samplingX,
+                               rawcHeaderShape( rawWidth, rawHeight, samplingX, samplingY ) ) );
+    }
+
     /* Horizontal/vertical stretch actually used for an export, given what the receipt
      * carries and what the clip's RAWC block reports.
      *
@@ -100,26 +144,6 @@ public:
      *
      * clipAspectRatio is getMlvAspectRatio() (sampling_y/sampling_x); 0 means the clip
      * carries no RAWC info and is treated as square. */
-    /* Flag unusual RAWC sampling ratios that stretch an already narrow sensor readout
-     * into an extreme portrait output (e.g. sampling_y > sampling_x on a portrait RAWI
-     * block when a horizontal 3x1 readout was expected). Diagnostic-only: never alters
-     * render geometry or rejects a clip. */
-    static bool isSuspiciousRawcAspect( int rawWidth, int rawHeight,
-                                        int samplingX, int samplingY,
-                                        double stretchX, double stretchY )
-    {
-        if( rawWidth <= 0 || rawHeight <= 0 || samplingX <= 0 || samplingY <= 0 )
-            return false;
-        const double rawcRatio = static_cast<double>(samplingY) / static_cast<double>(samplingX);
-        const double rawAr = static_cast<double>(rawWidth) / static_cast<double>(rawHeight);
-        const double effW = static_cast<double>(rawWidth) * (stretchX > 0.0 ? stretchX : 1.0);
-        const double effH = static_cast<double>(rawHeight) * (stretchY > 0.0 ? stretchY : 1.0);
-        if( effH <= 0.0 )
-            return false;
-        const double effAr = effW / effH;
-        return (rawcRatio > 1.25 && rawAr < 1.0 && effAr < 0.65);
-    }
-
     static double effectiveStretchFactorX( double receiptStretchX )
     {
         return receiptStretchX > 0.0 ? receiptStretchX : STRETCH_H_100;
