@@ -1560,12 +1560,13 @@ TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAThrowInACallThatTheApplyGoe
     // The search answers true after a throw, and each of its callers, the two queued landings as well, returns on true.
     const QString search = functionBody( mainWindowSource(), QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) ).simplified();
     const int asked = search.indexOf( QStringLiteral( "const auto failedCallsBefore = m_lookAssistPump.failedCalls(); if( !m_lookAssistPump.call(" ) );
-    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ) );
+    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }" ) );
     ASSERT_TRUE( asked > 0 && threw > asked );
     const int captured = search.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ), threw );
     const int answered = search.indexOf( QStringLiteral( "return true; }" ), threw );
     ASSERT_TRUE( captured > threw && answered > captured );
-    ASSERT_FALSE( search.mid( captured, answered - captured ).contains( QLatin1Char( '}' ) ) );   // the answer of that same branch
+    const QString between = search.mid( threw, answered - threw );
+    ASSERT_EQ( between.count( QLatin1Char( '{' ) ), between.count( QLatin1Char( '}' ) ) );   // the answer of that same branch
     ASSERT_EQ( 3, static_cast<int>( apply.count( QStringLiteral( "tryRetryLookAssistOnBrighterProcessedFrame(" ) ) ) );
     ASSERT_EQ( 2, static_cast<int>( apply.count( QStringLiteral(
         "if( tryRetryLookAssistOnBrighterProcessedFrame( activeReceipt, r.analysisFrame ) ) { return; }" ) ) ) );
@@ -1601,7 +1602,7 @@ TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAPostLookRenderThatThrew)
 TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWithdrawsTheDiagnosticsOfAQueuedLanding)
 {
     const QString search = functionBody( mainWindowSource(), QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) ).simplified();
-    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ) );
+    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }" ) );
     const int withdraw = search.indexOf( QStringLiteral( "m_lastLookAssistDiagnosticsValid = false;" ), threw );
     ASSERT_TRUE( threw > 0 && withdraw > threw );
     // The landing put the grade back but not the RAW levels, which the undo of an apply does. So the whole baseline goes back here.
@@ -1618,7 +1619,7 @@ namespace
 bool aSearchThatThrewHasOneRecord( const QString &source )
 {
     const int begin = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
-    const int threw = source.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ), begin );
+    const int threw = source.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }" ), begin );
     const int ends = source.indexOf( QStringLiteral( "return true; }" ), threw );
     if( begin < 0 || threw < begin || ends < threw ) return false;
     const QString branch = source.mid( threw, ends - threw );
@@ -1626,7 +1627,10 @@ bool aSearchThatThrewHasOneRecord( const QString &source )
     const int undone = branch.indexOf( QStringLiteral( "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();" ) );
     // The record takes memory, so it comes last: without any, the settings and the diagnostics are back all the same, as in the undo.
     const int restored = branch.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ) );
-    if( restored < 0 || undone < restored || branch.indexOf( record ) < undone || branch.count( record ) != 1 ) return false;
+    // Putting them back takes memory too, and so does the record. The queued callers catch nothing, so neither lets an exception out.
+    const int guarded = branch.indexOf( QStringLiteral( "try { putBack(); } catch( ... ) { try { putBack(); } catch( ... ) {} }" ) );
+    if( restored < 0 || guarded < restored || undone < guarded || branch.count( record ) != 1 ) return false;
+    if( branch.indexOf( QStringLiteral( "try { " ) + record + QStringLiteral( " } catch( ... ) {}" ) ) < undone ) return false;
     // The undo asks for a failed call that is not marked, before anything else. It holds the second record, and the third is for a
     // thread that threw, which queues no landing.
     return source.count( record ) == 3 && source.contains( QStringLiteral(
@@ -1642,6 +1646,7 @@ TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWritesOneRecordForEachOfItsTh
     ASSERT_TRUE( aSearchThatThrewHasOneRecord( source ) );
     const int search = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
     for( const char *step : { "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();",
+             "try { putBack(); } catch( ... ) { try { putBack(); } catch( ... ) {} }",
              "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" } )
     {
         QString without = source;

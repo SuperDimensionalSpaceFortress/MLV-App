@@ -472,8 +472,9 @@ extern "C" int __wrap_findMlvWhiteBalanceAtAnalysisLevels( mlvObject_t *video, u
     return __real_findMlvWhiteBalanceAtAnalysisLevels( video, frame, x, y, kelvin, tint, mode );
 }
 
-// Two seams share the one wrapped operator new: the one of this file and MemoryRefusal of curve_engine_faults.h. A request that one of
-// them counts or refuses is no request for the other.
+// Two seams share the one wrapped operator new: the one of this file and MemoryRefusal of curve_engine_faults.h. A row that arms one of
+// them does not move the counters of the other. When both are armed on one thread, which no other row does, this one is asked first,
+// and a request that it refuses does not reach the other.
 TEST(McrawDecoderThrow, TheTwoSeamsOfOperatorNewDoNotCountForEachOther)
 {
     using curve_engine_faults::MemoryRefusal;

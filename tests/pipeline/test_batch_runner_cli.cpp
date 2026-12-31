@@ -2746,25 +2746,32 @@ TEST(BatchRunnerCli, AFailedDngClipIsCountedWhenItsRecordFindsNoMemory)
         escaped += run.threw;
         if( run.threw ) continue;
         ASSERT_EQ(skipErrors ? 1 : 4, run.exitCode);
-        /* stderr had the record before the sink refused it, so no second one is written, with or without the name */
-        ASSERT_EQ(0, run.count(kFailBad) + run.count(kFailWithoutName));
+        /* The sink refused the record, so it gets the fixed line, once. */
+        ASSERT_EQ(0, run.count(kFailBad));
+        ASSERT_EQ(1, run.count(kFailWithoutName));
         ASSERT_EQ(skipErrors ? 1 : 0, run.count(QStringLiteral("[BATCH] DONE good ")));
         ASSERT_EQ(1, run.count(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=%1 failed=1 ").arg(skipErrors ? 1 : 0)));
     }
     ASSERT_EQ(0, escaped);
 }
 
-/* A record that cannot be built: a fixed line stands for it. Its writer lets nothing out either. */
+/* A record that cannot be built: a fixed line stands for it. Its writer lets nothing out either. The progress sink and the log file each
+ * get one record: a sink that refuses it gets the fixed line instead, and the log file has the full one all the same. */
 TEST(BatchRunnerCli, AFailRecordThatCannotBeBuiltIsAFixedLineWithoutTheName)
 {
-    struct Row { bool built; bool refused; };
-    for( const Row row : { Row{true, false}, Row{true, true}, Row{false, false}, Row{false, true} } )
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString fail = QStringLiteral("[BATCH] FAIL ");
+    struct Row { bool built; int refusals; };
+    for( const Row row : { Row{true, 0}, Row{true, 1}, Row{true, 2}, Row{false, 0}, Row{false, 1}, Row{false, 2} } )
     {
+        const QString logPath = QDir(dir.path()).filePath(QStringLiteral("%1-%2.log").arg(int(row.built)).arg(row.refusals));
         s_takenLines.clear();
-        s_refusedLines = row.refused ? QStringList{QStringLiteral("[BATCH] FAIL ")} : QStringList();
+        s_refusedLines.clear();
+        for( int i = 0; i < row.refusals; ++i ) s_refusedLines << fail;
         bool threw = false;
         {
-            BatchCliScope scope{QString()};
+            BatchCliScope scope(logPath);
             BatchLogger::setProgressSink(&refuseOrTake, &refuseOrTake);
             try
             {
@@ -2778,10 +2785,14 @@ TEST(BatchRunnerCli, AFailRecordThatCannotBeBuiltIsAFixedLineWithoutTheName)
         }
         ASSERT_FALSE(threw);
         ASSERT_TRUE(s_refusedLines.isEmpty());
-        ASSERT_EQ(row.refused ? 0 : 1, (int)s_takenLines.size());
-        if( row.refused ) continue;
-        ASSERT_TRUE(s_takenLines.first().startsWith(row.built ? kFailBad : kFailWithoutName));
-        if( row.built ) continue;
+        const QStringList logged = linesStartingWith(readText(logPath), fail);
+        ASSERT_EQ(1, (int)logged.size());
+        ASSERT_TRUE(logged.first().startsWith(row.built ? kFailBad : kFailWithoutName));
+        ASSERT_EQ(row.refusals < 2 ? 1 : 0, (int)s_takenLines.size());
+        if( row.refusals == 2 ) continue;
+        const bool named = row.built && row.refusals == 0;
+        ASSERT_TRUE(s_takenLines.first().startsWith(named ? kFailBad : kFailWithoutName));
+        if( named ) continue;
         /* No counters: an exported=0 would settle the clip's progress at a number that nobody counted. */
         const QList<QJsonObject> events = BatchProgressJson::translateText(s_takenLines.first());
         ASSERT_EQ(1, (int)events.size());
@@ -2821,7 +2832,7 @@ TEST(BatchRunnerCli, AFailedRenderedClipIsCountedWhenItsLinesFindNoMemory)
             ASSERT_EQ(c.refused.contains(error) ? 0 : 1, run.count(error));
             ASSERT_EQ(c.refused.contains(advice) ? 0 : 1, run.count(advice));
             ASSERT_EQ(c.refused.contains(kFailBad) ? 0 : 1, run.count(kFailBad));
-            ASSERT_EQ(0, run.count(kFailWithoutName)); /* stderr has the named record already */
+            ASSERT_EQ(c.refused.contains(kFailBad) ? 1 : 0, run.count(kFailWithoutName)); /* the sink that refused the record gets this */
             ASSERT_EQ(skipErrors ? 1 : 0, run.count(QStringLiteral("[BATCH] FAIL good "))); /* the second clip had its turn */
             ASSERT_EQ(1, run.count(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=0 failed=%1 ").arg(skipErrors ? 2 : 1)));
         }
