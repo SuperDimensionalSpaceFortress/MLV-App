@@ -2511,7 +2511,7 @@ WINDOW_JUDGES = {
     "landed": lambda rows, attempts: _assert_landed_blocks(rows, attempts, 0.6),
     "stamps": lambda rows, attempts: _assert_blocks_fit_their_stamps(rows, 0.6, attempts),
     "applied": lambda rows, attempts: _assert_applied_log(
-        rows, [{"block": r["block"], "utc": r["startUtc"]} for r in rows], 0.6, attempts),
+        rows, [{"block": r["block"], "state": "AB"[r["block"] % 2], "utc": r["startUtc"]} for r in rows], 0.6, attempts),
 }
 
 
@@ -2543,7 +2543,8 @@ def test_a_boolean_or_a_fraction_is_no_block_number_and_no_slot_count(judge, blo
 def test_a_poll_whose_block_is_a_boolean_is_refused():
     rows = [_log_row(0, 0.010), _log_row(1, 0.610), _log_row(2, 1.210)]
     attempts = [_attempt(0, 0.010), _attempt(1, 0.610), _attempt(2, 1.210)]
-    samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=0.100))}, {"block": True, "utc": iso(T0 + timedelta(seconds=0.700))}]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=0.100))},
+               {"block": True, "state": "B", "utc": iso(T0 + timedelta(seconds=0.700))}]
     with pytest.raises(AssertionError, match="block=True is not a whole number"):
         _assert_applied_log(rows, samples, 0.6, attempts)
 
@@ -2690,14 +2691,16 @@ def test_applied_stamp_oracles_reject_a_stale_arm_and_a_refused_attempts_stamp()
 
 def test_applied_stamp_oracle_accepts_one_start_in_the_same_millisecond_as_the_schedule():
     rows = [_log_row(0, 0.01), _log_row(2, 2.4), _log_row(4, 4.81)]
-    samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=2.23))}, {"block": 2, "utc": iso(T0 + timedelta(seconds=4.62))}]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=2.23))},
+               {"block": 2, "state": "A", "utc": iso(T0 + timedelta(seconds=4.62))}]
     _assert_applied_log(rows, samples, 1.2, [_attempt(0, 0.01), _attempt(2, 2.4), _attempt(4, 4.81)])
 
 
 def test_a_clock_step_back_of_a_few_ms_does_not_fail_an_in_order_write():
     # sol r1 B1: the host may step its UTC clock back (time sync) between two stamps of an in-order write. 2 ms of it, at each order check.
     rows = [_log_row(0, 0.010, 0.008), _log_row(1, 2.400, 2.410), _log_row(2, 3.000, 3.010)]    # row 0: written reads before start
-    samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=2.402))}, {"block": 1, "utc": iso(T0 + timedelta(seconds=2.900))}]    # poll after next start
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=2.402))},
+               {"block": 1, "state": "B", "utc": iso(T0 + timedelta(seconds=2.900))}]    # poll after next start
     record = [_attempt(0, 0.009, start_s=0.010), _attempt(1, 2.399, start_s=2.400), _attempt(2, 2.999, start_s=3.000)]
     _assert_applied_log(rows, samples, 1.2, record)
     _assert_landed_after_refusals(_log_row(1, 3.050, 3.055), [_attempt(1, 3.040, 3.052), _attempt(1, 3.050)])    # refusal reads after the landing's start
@@ -2706,7 +2709,8 @@ def test_a_clock_step_back_of_a_few_ms_does_not_fail_an_in_order_write():
 def test_a_log_that_copies_the_schedule_is_red_however_long_a_poll_stalls():
     # sol r1 B2: blocks 0, 2, 4 of 4.2 s, startUtc copied from the schedule; a 3.7 s stall after each poll's stamp keeps every order check true.
     rows = [_log_row(0, 0.0, 0.030), _log_row(2, 8.4, 8.970), _log_row(4, 16.8, 17.920)]
-    samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=5.230))}, {"block": 2, "utc": iso(T0 + timedelta(seconds=14.170))}]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.230))},
+               {"block": 2, "state": "A", "utc": iso(T0 + timedelta(seconds=14.170))}]
     record = [_attempt(0, 0.020, start_s=0.030), _attempt(2, 8.500, start_s=8.960), _attempt(4, 16.900, start_s=17.910)]
     with pytest.raises(AssertionError, match="copies the schedule"):
         _assert_applied_log(rows, samples, 4.2, record)
@@ -2717,7 +2721,8 @@ def test_the_applied_stamp_oracles_judge_by_the_drivers_record_not_by_a_distance
     _assert_blocks_fit_their_stamps([_log_row(2, 16.803)], 4.2, [_attempt(2, 12.599, start_s=16.803)])
     # sol r4 INV-1: genuine starts that fall in the scheduled milliseconds are starts like any other
     rows = [_log_row(0, 0.020, 0.030), _log_row(2, 8.400, 8.410), _log_row(4, 16.800, 16.810)]
-    samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=5.230))}, {"block": 2, "utc": iso(T0 + timedelta(seconds=13.620))}]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.230))},
+               {"block": 2, "state": "A", "utc": iso(T0 + timedelta(seconds=13.620))}]
     _assert_applied_log(rows, samples, 4.2, [_attempt(0, 0.020), _attempt(2, 8.400), _attempt(4, 16.800)])
     # sol r4 INV-2, 0.6 s blocks: a stale block 20 that landed when block 21 was due, 35 ms past the edge
     stale = [_attempt(20, 12.550, 12.575), _attempt(20, 12.635)]
