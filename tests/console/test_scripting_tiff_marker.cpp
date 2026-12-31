@@ -45,15 +45,21 @@ std::string readText(const QString & path)
 }
 
 // On Windows a folder cannot be renamed while a scanner has a file in it open, so try for up to two seconds.
-bool moveFolder(const QString & from, const QString & to)
+template <typename Try, typename Wait>
+bool tryWithWaits(Try tryOnce, Wait wait)
 {
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        if (QDir().rename(from, to)) {
+    for (int waits = 0; waits < 20; ++waits) {
+        if (tryOnce()) {
             return true;
         }
-        QThread::msleep(100);
+        wait(100);
     }
     return false;
+}
+
+bool moveFolder(const QString & from, const QString & to)
+{
+    return tryWithWaits([&]() { return QDir().rename(from, to); }, [](int ms) { QThread::msleep(ms); });
 }
 
 // Sets the user's own /tmp/mlvapp_path aside and installs one script beside this executable. setUp() holds the assertions,
@@ -259,6 +265,30 @@ TEST(ScriptingTiffMarker, ASecondTestRunWithAnotherTemporaryFolderIsLockedOut)
         ASSERT_TRUE(temporaryFolderMoved);
         ASSERT_FALSE(secondRunGotTheLock);
     });
+}
+
+// The clock of this row is a number that each refused try and each wait moves on. A folder that is free by the time of the try
+// after the last wait is moved, at the first try after it became free.
+TEST(ScriptingTiffMarker, ARefusedMoveIsTriedAgainAfterEveryWait)
+{
+    const int refusalTimes[] = {0, 10, 100, 500};
+    for (const int refusalMs : refusalTimes) {
+        const int lastTryAt = 20 * (100 + refusalMs);
+        for (int freeAt = 0; freeAt <= lastTryAt + 200; freeAt += 25) {
+            int now = 0;
+            const bool moved = tryWithWaits(
+                [&]() {
+                    if (now >= freeAt) {
+                        return true;
+                    }
+                    now += refusalMs;
+                    return false;
+                },
+                [&](int ms) { now += ms; });
+            ASSERT_EQ(freeAt <= lastTryAt, moved);
+            ASSERT_TRUE(moved ? now < freeAt + 100 + refusalMs : now == lastTryAt + refusalMs);
+        }
+    }
 }
 
 bool writeText(const QString & path, const char * text)
