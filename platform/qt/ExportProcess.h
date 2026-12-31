@@ -3,9 +3,13 @@
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QProcess>
+#include <QSocketNotifier>
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#ifdef Q_OS_WIN
+#include <QWinEventNotifier>
+#endif
 #include <memory>
 #ifdef MLV_EXPORT_PROCESS_WAIT_SEAM
 #include <functional>
@@ -248,7 +252,7 @@ public:
         for( const auto &process : m_processes )
             if( process->state() != QProcess::NotRunning && !waitEnded( *process, 2000 ) ) process->kill();
         for( const auto &process : m_processes )
-            if( process->state() != QProcess::NotRunning ) waitEnded( *process, 2000 );
+            if( process->state() != QProcess::NotRunning && !waitEnded( *process, 2000 ) ) stopNotices( *process );
         captureDiagnosticsNoThrow();
     }
 
@@ -269,6 +273,25 @@ private:
         return process.state() == QProcess::NotRunning;
     }
 
+    // Qt goes on telling a QProcess that still says Running about its output and its end. The next event loop, such as a message box
+    // of the GUI, would then read that output with the same lack of memory and outside of every guard. All the senders are children
+    // of the QProcess, and waitForFinished() works without them.
+    static void stopNotices( QProcess &process ) noexcept
+    {
+        for( QObject *sender : process.children() )
+        {
+            sender->blockSignals( true );
+            try
+            {
+                if( auto *notifier = qobject_cast<QSocketNotifier *>( sender ) ) notifier->setEnabled( false );
+#ifdef Q_OS_WIN
+                if( auto *notifier = qobject_cast<QWinEventNotifier *>( sender ) ) notifier->setEnabled( false );
+#endif
+            }
+            catch( ... ) {}
+        }
+    }
+
     // ~QProcess waits for a child that still runs, and a throw there is std::terminate: the export process would end without its
     // code. So every stage is ended here first. A QProcess that still says Running after that is leaked on purpose (only after a
     // throw, or when a killed process does not end in time). 30000 ms is the wait of ~QProcess itself.
@@ -279,6 +302,7 @@ private:
         for( auto &process : m_processes )
         {
             if( process->state() == QProcess::NotRunning || waitEnded( *process, 30000 ) ) continue;
+            stopNotices( *process );
             try { process->disconnect(); }
             catch( ... ) {}
             static_cast<void>( process.release() );
@@ -290,6 +314,7 @@ private:
     {
         try { captureDiagnostics(); }
         catch( ... ) {}
+        cutDiagnostics();
     }
 
     void captureDiagnostics()
@@ -302,9 +327,15 @@ private:
 #ifdef MLV_EXPORT_PROCESS_WAIT_SEAM
         if( pipelineCaptureHookForTests() ) pipelineCaptureHookForTests()();
 #endif
+        cutDiagnostics();
+    }
+
+    // In place, so it needs no memory: nothing else shares the bytes of m_diagnosticTail.
+    void cutDiagnostics() noexcept
+    {
         static const int kMaxDiagnosticBytes = 8192;
         if( m_diagnosticTail.size() > kMaxDiagnosticBytes )
-            m_diagnosticTail = m_diagnosticTail.right( kMaxDiagnosticBytes );
+            m_diagnosticTail.remove( 0, m_diagnosticTail.size() - kMaxDiagnosticBytes );
     }
 
     std::vector<std::unique_ptr<QProcess>> m_processes;
