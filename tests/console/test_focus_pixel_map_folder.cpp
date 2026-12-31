@@ -61,6 +61,7 @@ public:
             emit finished();
         });
     }
+    void comesFrom(const QUrl &address) { setUrl(address); }   // as after a redirect
     void abort() override
     {
         if (isFinished()) return;
@@ -90,6 +91,7 @@ class MapNetwork : public QNetworkAccessManager
 {
 public:
     QMap<QString, QByteArray> answers;   // by the last part of the address
+    QMap<QString, QUrl> movedTo;         // the answer to that name comes from another address
     QStringList asked;
 
 protected:
@@ -97,7 +99,9 @@ protected:
     {
         const QString name = QFileInfo(request.url().path()).fileName();
         asked.append(name);
-        return new MapReply(request, answers.contains(name), answers.value(name), this);
+        auto *reply = new MapReply(request, answers.contains(name), answers.value(name), this);
+        if (movedTo.contains(name)) reply->comesFrom(movedTo.value(name));
+        return reply;
     }
 };
 
@@ -537,8 +541,8 @@ TEST(FocusPixelMapFolder, TheWindowAsksForNoMapThatWouldNotBeUsed)
     const QString source = QString::fromUtf8(file.readAll());
     const auto body = source.indexOf(QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
     ASSERT_TRUE(body >= 0);
-    const auto used = source.indexOf(QStringLiteral("fpmManager->mapsAreUsed()"), body);
-    const auto stored = source.indexOf(QStringLiteral("fpmManager->canStoreMaps()"), body);
+    const auto used = source.indexOf(QStringLiteral("if( !installed && !fpmManager->mapsAreUsed() )"), body);
+    const auto stored = source.indexOf(QStringLiteral("if( !installed && !fpmManager->canStoreMaps() )"), body);
     const auto asks = source.indexOf(QStringLiteral("QMessageBox msg;"), body);
     ASSERT_TRUE(used > body && stored > body && asks > used && asks > stored);
 }
@@ -590,4 +594,123 @@ TEST(FocusPixelMapFolder, ARelativeFolderIsTheSameForSavingAndLooking)
     ASSERT_TRUE(manager.downloadMap(video.get()));
     ASSERT_TRUE(manager.isDownloaded(video.get()));
     ASSERT_TRUE(bytesOf(a.filePath(QStringLiteral("slot/")) + QLatin1String(kMapName)) == map);
+}
+
+// The rows from here on come from the adversary pass on fe3d1757.
+
+// The app stays in the start folder here, so a map that the user deletes there later must have no copy to come back from.
+TEST(ProgramFolder, AMapThatCannotComeAlongKeepsTheOthersBackToo)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QStringLiteral("80000285_1808x1190.bpm")), "1 2\n");
+    put(w.filePath(QLatin1String(kMapName)), "3 4\n");
+    ASSERT_TRUE(QDir(p).mkdir(QLatin1String(kMapName)));
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p);
+    ASSERT_FALSE(entry.entered);
+    ASSERT_TRUE(entry.notCopied == QStringList(QLatin1String(kMapName)));
+    ASSERT_TRUE(entry.carried.isEmpty());
+    ASSERT_TRUE(filesIn(p).isEmpty());
+}
+
+// The mark must belong to the bytes that were copied, also when the file changed just before that.
+TEST(ProgramFolder, AMapChangedDuringTheCopyStaysDeletedToo)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kMapName)), "1 2\n");
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry first = enterProgramFolder(p, [](const QString &from, const QString &to) {
+        put(from, "3 4\n");
+        return QFile::copy(from, to);
+    });
+    ASSERT_TRUE(first.entered);
+    ASSERT_TRUE(bytesOf(p + '/' + QLatin1String(kMapName)) == "3 4\n");
+    ASSERT_TRUE(QFile::remove(p + '/' + QLatin1String(kMapName)));
+
+    ASSERT_TRUE(QDir::setCurrent(w.path()));
+    ASSERT_TRUE(enterProgramFolder(p, copyPixelMap, first.carried).entered);
+    ASSERT_TRUE(filesIn(p).isEmpty());
+}
+
+// The decoder can open a map in a folder whose files nobody can list.
+TEST(ProgramFolder, AStartFolderThatCannotBeListedStaysInUse)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kMapName)), "1 2\n");
+    ScopedFolder start(w.path());
+    const QFileDevice::Permissions before = QFile::permissions(w.path());
+    QFile::setPermissions(w.path(), QFileDevice::ExeOwner | QFileDevice::ExeUser);
+    const bool hidden = filesIn(w.path()).isEmpty();
+    const ProgramFolderEntry entry = hidden ? enterProgramFolder(p) : ProgramFolderEntry();
+    QFile::setPermissions(w.path(), before);
+    if (!hidden) SKIP_TEST("this system or this user can list every folder");
+    ASSERT_FALSE(entry.entered);
+    ASSERT_TRUE(workingFolderIs(w.path()));
+    ASSERT_FALSE(entry.notCopied.isEmpty());
+}
+
+// A redirect decides where the bytes come from and not which file they are saved as.
+TEST(FocusPixelMapFolder, ARedirectToAnotherFileIsNotTheMap)
+{
+    QTemporaryDir w, p;
+    ASSERT_TRUE(w.isValid() && p.isValid());
+    put(p.filePath(QStringLiteral("pixel_maps")), "[]");
+    const auto video = clip();
+    for (const char *other : { "pixel_maps", "80000331_1808x1190.fpm" }) {
+        const QByteArray map("30 40\n");
+        MapNetwork net;
+        net.answers.insert(QStringLiteral("pixel_maps"), listWith(QLatin1String(kMapName), map));
+        net.answers.insert(QLatin1String(kMapName), map);
+        net.movedTo.insert(QLatin1String(kMapName), QUrl(QStringLiteral("https://example.invalid/maps/") + QLatin1String(other)));
+        ScopedFolder start(w.path());
+
+        FocusPixelMapManager manager(nullptr, &net, p.path());
+        ASSERT_FALSE(manager.downloadMap(video.get()));
+        ASSERT_TRUE(filesIn(p.path()) == QStringList(QStringLiteral("pixel_maps")));
+        ASSERT_TRUE(bytesOf(p.filePath(QStringLiteral("pixel_maps"))) == "[]");
+
+        // The same file name at another address is the map.
+        net.movedTo.insert(QLatin1String(kMapName), QUrl(QStringLiteral("https://other.invalid/raw/") + QLatin1String(kMapName)));
+        ASSERT_TRUE(manager.downloadMap(video.get()));
+        ASSERT_TRUE(QFile::remove(p.filePath(QLatin1String(kMapName))));
+    }
+}
+
+TEST(FocusPixelMapFolder, AnAddressWithoutAServerIsNotOffered)
+{
+    QTemporaryDir w, p;
+    ASSERT_TRUE(w.isValid() && p.isValid());
+    QJsonObject entry;
+    entry.insert(QStringLiteral("name"), QLatin1String(kMapName));
+    entry.insert(QStringLiteral("sha"), QStringLiteral("0"));
+    entry.insert(QStringLiteral("download_url"), QStringLiteral("/maps/") + QLatin1String(kMapName));
+    MapNetwork net;
+    net.answers.insert(QStringLiteral("pixel_maps"), QJsonDocument(QJsonArray{ entry }).toJson());
+    ScopedFolder start(w.path());
+
+    FocusPixelMapManager manager(nullptr, &net, p.path());
+    const auto video = clip();
+    ASSERT_FALSE(manager.isMapAvailable(video.get()));
+    put(p.filePath(QLatin1String(kMapName)), "10 20\n");
+    ASSERT_EQ(0, manager.updateAllMaps(true));
+}
+
+// A check of the text: while the maps of the start folder are in use, no update of the others is offered.
+TEST(FocusPixelMapFolder, TheWindowOffersNoUpdateOfMapsThatAreNotUsed)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    const auto body = source.indexOf(QStringLiteral("void MainWindow::checkFocusPixelUpdate()\n"));
+    ASSERT_TRUE(body >= 0);
+    ASSERT_TRUE(source.mid(body, 400).contains(
+        QStringLiteral("int updateFpm = manager->mapsAreUsed() ? manager->updateAllMaps( true ) : 0;")));
 }
