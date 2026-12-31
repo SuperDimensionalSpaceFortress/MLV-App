@@ -72,11 +72,19 @@ pair turns the side of the first travel round and leaves the rest of the log as 
 cut-in, so with cut-in on 1 there is no such pair. A slider that had not moved up to the first count has no side, and gives a figure all
 the same.
 The app writes the size of the travel up to the first count, not its side, in first_present_catchup_frames less the part after that
-count. Two other places can hold it: timeline_delta_at_first_present in slip_summary, and the first row of the timing trace, which names
-the slider position of every count. This reader does not choose between them: when one differs from the catch-up there is no figure, and
-the reason names both values. Without that trace the figure rests on the catch-up alone, or on it and slip_summary. A slider that was put
-back during the first wait and moved on again before any frame there was shown is then not noticed, and the figure is too low. The trace
-without the catch-up gives no figure.
+count. Three other places can hold it: timeline_delta_at_first_present in slip_summary, and the first row of the timing trace and the
+first of the frame records of a HEAVY arm, which name the slider position of every count. This reader does not choose between them: when
+one differs from the catch-up there is no figure, and the reason names both values.
+The same holds for every other record that states a place or a way of the slider. When two of them differ about one moment, the reason is
+"the log holds two values for one place or way of the slider", with the records and both values. At the start of Play: source_start_frame
+of the summary and the lines that switch Play on. At a count: the frame record and the timing trace. At the close: the line that
+switches Play off. For the way from the start to the close: timeline_advance_by_path, and for the part after the first count:
+timeline_frames_after_first, both of slip_summary. A line that the app writes during Play at another moment and that names the slider's
+place, or the frame it asks for, counts only when that is before the start position. So does the place in the record of an audio start
+of the legacy way. test_playback_log_lines_from_source.py holds the list of these fields, and the reason for each one that is left out.
+Without the frame records and the trace the figure rests on the catch-up alone, or on it and slip_summary. A slider that was put back
+during the first wait and moved on again before any frame there was shown is then not noticed, and the figure is too low. The trace or
+a frame record without the catch-up gives no figure.
 The render_input of a row is not a place of the slider: a frame that stands in for a damaged one is the issue substituted, and leaves
 this figure as it is. The app's own figure of this name ignores the direction. It is checked against the app's own arithmetic only, and
 never reported.
@@ -168,6 +176,60 @@ FIELD = re.compile(r' ([a-zA-Z0-9_]+)=("[^"\r\n]*"|[^\s"]*)(?= |$)')
 LOCATION = re.compile(r" \([^\r\n]+\.(?:c|cc|cpp|h|hpp|m|mm):[1-9][0-9]*\)")
 # 4096 frames of a HEAVY arm, at about 12 to 16 KB of log for each, with room to spare.
 LIMIT = 128 * 1024 * 1024
+TWICE = "the log holds two values for one place or way of the slider"
+# The lines besides the audited records that name the slider's place, or the one the app asks for: these fields in any line, and more in some.
+PLACE = {"position", "position_before", "position_after", "current_frame", "drop_pos_before"}
+SOUND = "playback_smoke.audio_start"
+PLACE_IN = {"playback.av_sync": {"timeline"}, "draw_frame.request": {"requested_frame"}, "draw_frame.lookahead_reuse": {"requested_frame"},
+            "draw_frame.lookahead_request": {"origin"}, "draw_frame.lookahead_skip_existing": {"origin"},
+            "draw_frame.prune_lookahead": {"target"}, "draw_frame_ready.prune_lookahead": {"target"}, "draw_frame_ready.drop_lookahead": {"target"},
+            "play.request_frame_repaired": {"requested_before", "requested_after"},
+            "play.request_frame_repair_disabled": {"requested_before", "requested_after"}, SOUND: {"sync_frame", "seek_frame"},
+            **{"look_assist." + name: {"frame"} for name in (
+                "setSliders.begin", "setSliders.end", "setSliders.defer_until_frame_ready", "toggle.begin", "toggle.end",
+                "toggle.defer_until_frame_ready", "dynamic.toggle", "apply.raw_levels", "apply.resume_after_play_stop")}}
+STATED = re.compile(" (" + "|".join(sorted(PLACE.union(*PLACE_IN.values()))) + r")=(-?[0-9]+)(?:\.[0-9]+)?(?= |$)")
+NAMED = re.compile(r"(?:interaction_trace event=)?([A-Za-z0-9_.]+)(?= )")
+QUOTED = re.compile(r'"[^"]*"')
+SWITCH = "play.toggled.begin"
+STARTING = ("play.toggled.end", "play.triggered.begin", "play.triggered.end")     # written in the call that starts Play
+ADVANCE = re.compile(r"drop_tick:(-?[0-9]+)/whole_frame:(-?[0-9]+)/loop_wrap:(-?[0-9]+)/other:(-?[0-9]+)")
+
+
+class Places:
+    """What the lines besides the audited records say of the slider: seen holds (field and line, place) at any moment of Play, started and
+    closed hold (line, place) at its two ends."""
+    def __init__(self):
+        self.seen, self.started, self.closed = [], [], []
+
+    def read(self, line, previous):
+        """Take the places a line names. previous is the audited record before it, and None before the start of Play."""
+        head = MESSAGE.match(line)
+        named = NAMED.match(line, head.end()) if head else None
+        if not named:
+            return
+        name, text = named[1], QUOTED.sub('""', line[named.end():])
+        if previous is None:
+            counts = name == SWITCH
+        elif name == SOUND:
+            # Written after the close. Only the legacy way starts the sound where the slider stands; the others name frames that were shown.
+            counts = " mode=legacy " in text
+        else:
+            counts = previous in ("start", "gpu_window.swap")
+        if not counts:
+            return
+        fields = PLACE | PLACE_IN.get(name, set())
+        stated = [(field, int(place)) for field, place in STATED.findall(text) if field in fields]
+        places, on = [(name, place) for _, place in stated], " checked=1 " in text
+        if previous is None:
+            # The last such line belongs to this Play, if it switches Play on.
+            self.started = places if on else []
+            return
+        self.seen += [(f"{field} of {name}", place) for field, place in stated]
+        if on and name in STARTING:
+            self.started += places
+        if name == SWITCH and " checked=0 " in text:
+            self.closed += places
 
 
 def require(ok, reason):
@@ -221,13 +283,15 @@ def record_at(line, marker, may_warn=None):
     return match
 
 
-def records(raw, marker=MARKER, side=None):
-    """Ignore unrelated messages. A record of the audited kinds with a bad or repeated field is refused, never skipped.
-    SIDE records are put in side."""
+def records(raw, marker=MARKER, side=None, places=None):
+    """Ignore unrelated messages, but for the slider's place, which goes into places. A record of the audited kinds with a bad or repeated
+    field is refused, never skipped. SIDE records are put in side."""
     previous, measured = None, False
     for line, followed in physical_lines(raw):
         match = record_at(line, marker)
         if not match:
+            if places is not None:
+                places.read(line, previous)
             continue
         tag = match[match.lastindex]
         require(followed, f"the log ends at {tag}, which may be cut short")
@@ -279,12 +343,13 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def unknown_travel(start, end, delta, first, others, earliest):
+def unknown_travel(start, end, delta, first, others, twice, earliest):
     """Why the log does not give the slider's net travel from the first count to the close, or None. start is its position at Play and end
     the one at the close, both as text, delta its signed travel up to the close, first the size of its travel up to the first count, others
-    what other records say that travel was, by name, and earliest the lowest place the log shows. A slider that was never before the start
-    was past it at the first count, so first then has a direction. That holds only when travel and position tell the same: the app takes its
-    own corrections of the position out of delta and first."""
+    what other records say that travel was, by name, twice the first moment or way with two values, or None, and earliest the lowest place
+    the log shows, with the record that names it. A slider that was never before the start was past it at the first count, so first then has
+    a direction. That holds only when travel and position tell the same: the app takes its own corrections of the position out of delta
+    and first."""
     if start is None:
         return "the log does not say where Play started"
     if end is None:
@@ -296,10 +361,12 @@ def unknown_travel(start, end, delta, first, others, earliest):
     for name, travel in others.items():
         if abs(travel) != first:
             return f"the log holds two values for the slider's way up to the first count: the catch-up says {first}, {name} says {travel}"
+    if twice:
+        return f"{TWICE}: {twice}"
     if delta < 0:
-        return "the slider stood before the start position of Play at the close"
-    if earliest < number(start):
-        return "the slider or a display number was before the start position of Play"
+        return f"the slider stood before the start position of Play at the close: the summary says {end}, Play started on {start}"
+    if earliest[1] < number(start):
+        return f"the slider or a display number was before the start position of Play: {earliest[0]} says {earliest[1]}, Play started on {start}"
     return "the slider stood further on at the first count than at the close" if delta < first else None
 
 
@@ -325,7 +392,34 @@ def beside_stop(told, stop):
     return stop <= told <= stop + 1
 
 
-def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, cut_in_unknown, repaid, others, earliest, swap_beside_stop):
+def two_values(summary, timing, places, heavy, positions, after_first, way):
+    """The first moment, or way between two moments, for which two records name different values, in words, or None. heavy holds the slider's
+    place by count in the frame records, positions that of every count in the timing trace, and after_first and way what the slip summary
+    says of the ways. The app reads both values of a moment in one call, so a difference shows that one is wrong, not which."""
+    start, end = summary.get("start_position"), summary.get("current_position")
+    if start is not None:
+        began = [("source_start_frame", summary["source_start_frame"])] if "source_start_frame" in summary else []
+        for name, place in began + places.started:
+            if str(place) != start:
+                return f"at the start of Play start_position says {start}, {name} says {place}"
+    for count, place in enumerate(positions, 1):
+        if heavy.get(count, place) != place:
+            return f"at count {count} the frame record says {heavy[count]}, the timing trace says {place}"
+    if end is not None:
+        for name, place in places.closed:
+            if str(place) != end:
+                return f"at the close current_position says {end}, {name} says {place}"
+    if None not in (way, start, end) and way != number(end) - number(start):
+        return f"from the start to the close the positions say {number(end) - number(start)}, timeline_advance_by_path says {way}"
+    # This is the app's own arithmetic on sizes, as for its rate of this name.
+    left = max(0, number(summary.get("timeline_delta_abs", "")) - number(timing.get("first_present_catchup_frames", "")))
+    if after_first not in (None, left):
+        return f"after the first count the catch-up leaves {left}, timeline_frames_after_first says {after_first}"
+    return None
+
+
+def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, cut_in_unknown, repaid, others, twice, earliest,
+                        swap_beside_stop):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates start where the first frame was counted and run to the close of the session, after
@@ -333,7 +427,8 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
     holds the hand-over times on the Play clock, and is empty for a log without them. kinds holds the handoff_at_swap of each, and is
     empty for a log that does not say it. failed says of each row whether its render failed, and is None for a log
     that does not say it. cut_in is the first source frame of the cut, from 0, or None for the reason in cut_in_unknown. repaid is the part
-    of the app's catch-up made after the first count, or None when the log does not say. others and earliest are those of unknown_travel().
+    of the app's catch-up made after the first count, or None when the log does not say. others, twice and earliest are those of
+    unknown_travel().
     swap_beside_stop says that the swap record leaves the side of a hand-over open, whatever its row says.
     A figure the log cannot date is None, never a guess, and every rate that is None has a reason in the report."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
@@ -377,7 +472,8 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
         counted = stop - start - first
         position = summary.get("current_position")
         to_first = None if repaid is None else catchup - repaid
-        travel_unknown = (unknown_travel(summary.get("start_position"), position, int(summary["timeline_delta"]), to_first, others, earliest)
+        travel_unknown = (unknown_travel(summary.get("start_position"), position, int(summary["timeline_delta"]), to_first, others,
+                                         twice, earliest)
                           or not_the_stop(number(position), number(summary["last_presented_frame"]), after, counted, cut_in, cut_in_unknown)
                           # to_first is a size. The app moves the slider forward only from before cut-in (advanceDropFrameTick), and a
                           # later move back by as much hides that. No place is before the first frame of the clip.
@@ -656,8 +752,9 @@ def check_play_settings(start, summary, first_source, expected):
 def check_side_records(side, rows, summary):
     """Compare what else the app wrote about this Play with the frame record and the summary, in the fields read here.
     rows holds (serial, display, scale, image width, image height) of every frame. Returns the frames of the catch-up that were made
-    after the first count, and the slider's travel up to that count, each None when the slip summary does not say."""
-    indexes, identities, slips, repaid, to_first = set(), 0, 0, None, None
+    after the first count, the slider's travel up to that count, after it, and from the start to the close, each None when the slip
+    summary does not say, and the slider's place by count, as far as the frame records say it."""
+    indexes, identities, slips, repaid, to_first, after_first, way, heavy = set(), 0, 0, None, None, None, None, {}
     for tag, fields in side:
         if tag == "frame":
             # A HEAVY arm writes one of these for a frame, counted from 1, out of the same values as its row.
@@ -667,6 +764,8 @@ def check_side_records(side, rows, summary):
             serial, display, scale = rows[index - 1][:3]
             require([fields.get(k) for k in ("serial", "display_frame", "scale_request", "scale_active")]
                     == [str(serial), str(display), "1", str(scale)], "frame record contradicts its row")
+            if "position" in fields:
+                heavy[index] = number(fields["position"])
         elif tag == "run_identity":
             identities += 1
             require(identities == 1 and fields.get("native_fps") == summary.get("native_fps")
@@ -679,11 +778,17 @@ def check_side_records(side, rows, summary):
                 repaid = number(fields["startup_catchup_after_first"])
             if "timeline_delta_at_first_present" in fields:
                 to_first = number(fields["timeline_delta_at_first_present"])
+            if "timeline_frames_after_first" in fields:
+                after_first = number(fields["timeline_frames_after_first"])
+            if "timeline_advance_by_path" in fields:
+                parts = ADVANCE.fullmatch(fields["timeline_advance_by_path"])
+                require(parts, "invalid timeline_advance_by_path")
+                way = sum(map(int, parts.groups()))
         else:
             # Both recon summaries, CPU and GPU, count a frame as reduced only at a scale above 1.
             require(fields.get("reduced_recon_frames") == "0",
                     "a reduced reconstruction contradicts full-resolution playback")
-    return repaid, to_first
+    return repaid, to_first, after_first, way, heavy
 
 
 def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
@@ -696,8 +801,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             and engine_mode >= 0, "invalid comparison settings")
     require(presenter in EXPECTED and (pipeline == "cpu") == (presenter == "none"),
             "incompatible presenter and pipeline")
-    side = []
-    stream = records(raw, VERBOSE if require_swap_trace else MARKER, side)
+    side, places = [], Places()
+    stream = records(raw, VERBOSE if require_swap_trace else MARKER, side, places)
 
     def take(tag):
         name, values = next(stream, (None, {}))
@@ -778,6 +883,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     jumps = repeats = backwards = 0
     index = 0
     displays = []
+    requests = []
     serials = []
     sources = []
     shown = []
@@ -808,6 +914,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             counts[PIPELINES[route]] += 1
             presenters[PRESENTERS[selected]] += 1
             displays.append(display)
+            requests.append(request)
             serials.append(serial)
             sources.append(source)
             shown.append((serial, display, scale, w, h))
@@ -889,13 +996,21 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             events, trace, serials, sources, failed, handed, kinds, compact, clock, thousandths(summary["native_fps"]), floor)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
-    repaid, to_first = check_side_records(side, shown, summary)
+    repaid, to_first, after_first, way, heavy = check_side_records(side, shown, summary)
     # The slider's travel up to the first count, wherever the app writes it besides the catch-up.
     others = {} if to_first is None else {"timeline_delta_at_first_present": to_first}
-    if positions and "start_position" in summary:
-        others["the timing trace"] = positions[0] - number(summary["start_position"])
+    if "start_position" in summary:
+        for name, place in (("the timing trace", positions[0] if positions else None), ("the frame record", heavy.get(1))):
+            if place is not None:
+                others[name] = place - number(summary["start_position"])
+    twice = two_values(summary, timing_summary, places, heavy, positions, after_first, way)
+    # Every place that a record names. The lowest one tells whether the slider was ever before the start.
+    named = [*((f"the display number of row {i}", place) for i, place in enumerate(displays, 1)),
+             *((f"the request of row {i}", place) for i, place in enumerate(requests, 1)),
+             *((f"the timing trace at count {i}", place) for i, place in enumerate(positions, 1)),
+             *((f"the frame record of count {i}", place) for i, place in heavy.items()), *places.seen]
     extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, kinds, failed, cut_in, cut_in_unknown,
-                                                       repaid, others, min(displays + positions), swap_beside_stop)
+                                                       repaid, others, twice, min(named, key=lambda item: item[1]), swap_beside_stop)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     if failed is None:

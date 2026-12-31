@@ -11,8 +11,10 @@ It requires the untrimmed curve to match and the grade binding to survive
 Play in this run. Use --require-play-scale for new full-resolution comparisons.
 It includes the measured checks and requires the effective scale at Play.
 Older logs without that field can still describe preparation and the grade.
-The sampling's request and its delivery must name one inputs_sha256. An older log
-names it in the request only; there the order of the events alone joins the two.
+With --require-measured or --require-play-scale the sampling's request and its
+delivery must name one inputs_sha256. The default mode does not compare them.
+An older log names it in the request only; there the order of the events alone
+joins the two.
 In every mode the log must show that the measured Play went on and ended: its
 playback_smoke.summary, of at least two frames. A log cut off before that is
 refused. That record is also where Play ends for the checks below. A stop that
