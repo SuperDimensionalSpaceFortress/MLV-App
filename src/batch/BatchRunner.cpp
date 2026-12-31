@@ -1690,9 +1690,8 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( writeFailed || !encoded )
     {
-        /* A pool that could not start removes the partial as the cancel and the reconstruction exit do (sol r6 2). */
-        if( scalePoolFailed ) failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
-        else QFile::remove( partialPath );
+        /* Every failed encode, a pool that could not start too, removes the partial as the cancel and the reconstruction exit do. */
+        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
         failedExitStep( [&]() {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
                 .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
@@ -1704,7 +1703,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( framesWritten != framesToExport )
     {
-        QFile::remove( partialPath );
+        removeRenderedPartial( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video wrote %1 of %2 frames. clip=%3\n")
             .arg(QString::number(framesWritten), QString::number(framesToExport), baseName));
         return 4;
@@ -1889,7 +1888,7 @@ int BatchRunner::exportRenderedVideoFile(
          * finalPath on this path, so a pre-existing good output at that path also
          * SURVIVES a failed re-run -- which the previous publish-then-verify order
          * destroyed before it knew whether the replacement was sound. */
-        QFile::remove( partialPath );
+        removeRenderedPartial( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=%1 out=%2 failures=[%3]\n")
             .arg(baseName, finalPath, failures.join( QStringLiteral("; ") )));
         return 4;
@@ -1900,7 +1899,7 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
-        QFile::remove( partialPath );
+        removeRenderedPartial( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
             .arg(baseName, partialPath, finalPath));
         return 4;
