@@ -103,7 +103,9 @@ public:
                                          const QStringList &rangeFramePaths,
                                          QString *errorOut);
 
-    /* r19 (Codex K6 delta): fail-closed post-export DNG level check & deterministic export-loop hooks for tests. */
+    /* r19 (Codex K6 delta): fail-closed post-export DNG level check & deterministic export-loop hooks for tests.
+     * BATCH-SCALE-POOL-HOIST-1 r5: the rendered export calls the mutator with -1 right before its frame loop, and with the
+     * frames written so far right before it makes a scaled clip's pool, vars and resizer; a throw there is a failed start. */
     using ExportLoopMlvMutatorForTests = void (*)(mlvObject_t *mlvObject, int framesDone);
     static void setExportLoopMlvMutatorForTests(ExportLoopMlvMutatorForTests fn);
     /* LOOK-ASSIST-WORKER-THROW-GUARDS-1: runs in a DNG export directly before the Look Assist analysis of the clip. */

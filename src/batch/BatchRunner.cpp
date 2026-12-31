@@ -38,6 +38,7 @@
 #include <QLockFile>
 #include <QStandardPaths>
 
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -207,6 +208,15 @@ QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemov
     BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
         .arg(partialPath));
     return QString();
+}
+
+/* BATCH-SCALE-POOL-HOIST-1 r11 (sol r10 1): one step of a failed clip's exit that needs memory, a line above all. When it throws,
+ * the step is lost and the exit goes on to its code. The caller has set the failure state before it. */
+template <typename Step>
+void failedExitStep( const Step &step )
+{
+    try { step(); }
+    catch( ... ) {}
 }
 
 /* The same answer for an exit whose encoder never started (the cancel before the spawn, a spawn that failed): this run
@@ -1473,6 +1483,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
     bool writeFailed = false;
+    bool scalePoolFailed = false;
     bool reconstructionFailed = false;
     uint32_t framesWritten = 0;
     /* EXPORT-RENDER-PIPE-TIMING-1: under MLVAPP_STAGE_TIMING only (the flag read once, here), export_scale and
@@ -1487,6 +1498,14 @@ int BatchRunner::exportRenderedVideoFile(
         ReceiptApplier::resolveBatchDynamicLookAssistCurve(
             lookAssistApplied, receipt, &renderedDynamicCurve );
     ReceiptApplier::DynamicLookAssistFrameState renderedDynamicState;
+
+    /* BATCH-SCALE-POOL-HOIST-1: one AVIR worker pool, vars object and resizer serve every scaled frame of the clip. The
+     * holders live here, so the pool's threads join once, when this function returns; the first frame that is really
+     * scaled fills them (r5), so every exit a frame takes before its scale step is taken with no pool made. */
+    std::unique_ptr<avir_scale_thread_pool> scalingPool;
+    std::unique_ptr<avir::CImageResizerVars> scalingVars;
+    std::unique_ptr<avir::CImageResizer<>> scalingResizer;
+    if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, -1 );
 
     for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )
     {
@@ -1565,20 +1584,40 @@ int BatchRunner::exportRenderedVideoFile(
 
         if( scaled )
         {
-            const double scaleStart = stageTiming.start();
-            /* The resizer's own scope: its worker pool joins in the destructor
-             * (ThreadPool.h), so the note after the closing brace times that join too. */
+            if( !scalingResizer )
             {
-                avir_scale_thread_pool scaling_pool;
-                avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
-                avir::CImageResizerParamsUltra roptions;
-                avir::CImageResizer<> image_resizer( 16, 0, roptions );
-                image_resizer.resizeImage( frameBuffer,
-                                           srcWidth, srcHeight, 0,
-                                           scaledBuffer,
-                                           outWidth, outHeight,
-                                           3, 0, &vars );
+                /* A thread that cannot start or a failed allocation is a failed frame of this clip: the failure state first,
+                 * then the typed line if it can be made (r11), then the loop's failure exit (encoder ended, the bounded removal
+                 * of the partial, exit 4). */
+                try
+                {
+                    if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, static_cast<int>( framesWritten ) );
+                    scalingPool = std::make_unique<avir_scale_thread_pool>();
+                    scalingVars = std::make_unique<avir::CImageResizerVars>();
+                    scalingVars->ThreadPool = scalingPool.get();
+                    avir::CImageResizerParamsUltra roptions;
+                    scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );
+                }
+                catch( ... )
+                {
+                    scalePoolFailed = true;
+                    writeFailed = true;
+                    failedExitStep( [&]() {
+                        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. clip=%1 source=%2x%3 output=%4x%5.\n")
+                            .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
+                                 QString::number(outWidth), QString::number(outHeight)));
+                    } );
+                    break;
+                }
             }
+            const double scaleStart = stageTiming.start();
+            scalingResizer->resizeImage( frameBuffer,
+                                         srcWidth, srcHeight, 0,
+                                         scaledBuffer,
+                                         outWidth, outHeight,
+                                         3, 0, scalingVars.get() );
+            /* export_scale holds the resize call only. The pool's threads start before the first frame's clock and join when
+             * this function returns, so its figures cannot be compared with a build that made a pool per frame. */
             stageTiming.note( MLV_STAGE_EXPORT_SCALE, frameIndex, scaleStart );
         }
 
@@ -1619,7 +1658,7 @@ int BatchRunner::exportRenderedVideoFile(
     const bool cancelled = BatchRenderCancelScope::cancelled();
     bool encoded = false;
     if( cancelled || writeFailed || reconstructionFailed )
-        pipeline.cancel();
+        failedExitStep( [&]() { pipeline.cancel(); } );
     else
     {
         const double drainStart = stageTiming.start();
@@ -1627,8 +1666,9 @@ int BatchRunner::exportRenderedVideoFile(
         stageTiming.note( MLV_STAGE_EXPORT_PIPE_DRAIN, cutOut - 1, drainStart );
     }
 
-    const QString diagnostics = pipeline.diagnostics().trimmed();
-    const QString sourceDigest = evidenceMode && !cancelled ? ReceiptApplier::sourceDigest( mlvObject ) : QString();
+    QString diagnostics;
+    failedExitStep( [&]() { diagnostics = pipeline.diagnostics().trimmed(); } );
+    const QString sourceDigest = evidenceMode && !cancelled && !scalePoolFailed ? ReceiptApplier::sourceDigest( mlvObject ) : QString();
 
     free( frameBuffer );
     free( scaledBuffer );
@@ -1636,10 +1676,12 @@ int BatchRunner::exportRenderedVideoFile(
     freeProcessingObject( processingObject );
 
     auto cancelAfterEncode = [&]() {
-        const QString partialRemoved = removeRenderedPartial( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+        failedExitStep( [&]() {
+            const QString partialRemoved = removeRenderedPartial( partialPath );
+            BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+        } );
         return 4;
     };
     if( cancelled || BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
@@ -1655,11 +1697,15 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( writeFailed || !encoded )
     {
-        QFile::remove( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
-                 diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
+        /* A pool that could not start removes the partial as the cancel and the reconstruction exit do (sol r6 2). */
+        if( scalePoolFailed ) failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
+        else QFile::remove( partialPath );
+        failedExitStep( [&]() {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
+                     diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
+        } );
         return 4;
     }
 
