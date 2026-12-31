@@ -897,7 +897,7 @@ static bool expectedDngRawLevels( mlvObject_t *mlvObject,
     llrpResetBpmStatus( mlvObject );
     llrpComputeStripesOn( mlvObject );
     mlvObject->current_cached_frame_active = 0;
-    if( rawFixesEnabled || lookAssistApplied ) mlvObject->llrawproc->fix_raw = 1;
+    if( CdngSequenceExport::writesWithRawFixes( rawFixesEnabled, lookAssistApplied ) ) mlvObject->llrawproc->fix_raw = 1;
     if( !qEnvironmentVariableIsSet( "MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH" ) )
         llrpSetChromaSmoothMode( mlvObject, 0 );
     getMlvProcessedFrame16( mlvObject, 0, imgBuffer, mlvappEffectiveWorkerThreadCount() );
@@ -3023,8 +3023,9 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             receipt->rawLevelsSource(), receipt->rawFixesEnabled(), llrpGetDualIsoMode( mlvObject ), cdngCodecProfile,
             propertiesAtPublish, lookAssistApplied );
         const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
-        levelsRecord += batch_resume::forcedMatchRecord(
-            receipt->rawFixesEnabled() && receipt->dualIsoForced() == DISO_FORCED && llrpGetDualIsoMode( mlvObject ) != DISO_OFF,
+        const bool forcedClipIsMerged = receipt->dualIsoForced() == DISO_FORCED
+            && CdngSequenceExport::writesWithRawFixes( receipt->rawFixesEnabled(), lookAssistApplied );
+        levelsRecord += batch_resume::forcedMatchRecord( forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF,
             forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern,
             !qgetenv( "MLVAPP_DISO_PER_FRAME_PHASE" ).startsWith( '0' ) );   // as dualiso_phase_verify_enabled() reads it
         if( lookAssistApplied )

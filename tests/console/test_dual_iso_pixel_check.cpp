@@ -1666,16 +1666,55 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
         ASSERT_EQ( 3u, batch_resume::resumeCutInForLevels( 3, 1, held, held ) );
     }
 
-    // On and Preview both merge with the pattern of the receipt. The switch is read as in dualiso.c.
+    // On and Preview both merge with the pattern of the receipt. The switch is read as in dualiso.c. The rows BatchRunnerCli.DisoMatch* run the
+    // exports.
     const QString batch = repoText( "src/batch/BatchRunner.cpp" ).simplified();
     const qsizetype added = batch.indexOf( QStringLiteral(
         "const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt ); "
-        "levelsRecord += batch_resume::forcedMatchRecord( receipt->rawFixesEnabled() && receipt->dualIsoForced() == DISO_FORCED "
-        "&& llrpGetDualIsoMode( mlvObject ) != DISO_OFF, forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern, "
+        "const bool forcedClipIsMerged = receipt->dualIsoForced() == DISO_FORCED "
+        "&& CdngSequenceExport::writesWithRawFixes( receipt->rawFixesEnabled(), lookAssistApplied ); "
+        "levelsRecord += batch_resume::forcedMatchRecord( forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF, "
+        "forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern, "
         "!qgetenv( \"MLVAPP_DISO_PER_FRAME_PHASE\" ).startsWith( '0' ) );" ) );
     ASSERT_TRUE( repoText( "src/mlv/llrawproc/dualiso.c" ).simplified().contains( QStringLiteral(
         "getenv(\"MLVAPP_DISO_PER_FRAME_PHASE\"); g_dualiso_phase_verify_enabled_cache = (v && v[0] == '0') ? 0 : 1;" ) ) );
     ASSERT_TRUE( added >= 0 && added < batch.indexOf( QStringLiteral( "std::string priorRecord;" ) ) );
+}
+
+// The record names what the merge of each mode uses, and nothing else. Preview uses the row pattern alone (diso_get_preview): 1 to 4 as it is,
+// anything else is found in the first frame and then kept, whatever the diagnostic switch says.
+TEST(DualIsoPixelDecision, TheRecordNamesOnlyWhatTheMergeOfItsModeUses)
+{
+    const auto record = []( int mode, int ev, int black, int pattern, bool perFrame )
+        { return batch_resume::forcedMatchRecord( mode, ev, black, pattern, perFrame ); };
+    int wrong = 0;
+    for( const int ev : { -600, -400, 0, 1 } )
+        for( const int black : { -1, 0, 7 } )
+            for( const bool perFrame : { true, false } )
+                for( int pattern = -4; pattern <= 6; ++pattern )
+                {
+                    const std::string preview = pattern == 1 ? " match=preview/1" : pattern == 2 ? " match=preview/2"
+                        : pattern == 3 ? " match=preview/3" : pattern == 4 ? " match=preview/4" : " match=preview/0";
+                    wrong += record( DISO_FAST, ev, black, pattern, perFrame ) != preview;
+                    // Off, and a mode that the decoder does not know: nothing is merged
+                    wrong += !record( DISO_OFF, ev, black, pattern, perFrame ).empty();
+                    wrong += !record( 3, ev, black, pattern, perFrame ).empty() || !record( -1, ev, black, pattern, perFrame ).empty();
+                }
+    ASSERT_EQ( 0, wrong );
+    // On keeps its full text
+    ASSERT_EQ( std::string( " match=-400/0/2" ), record( DISO_20BIT, -400, 0, 2, true ) );
+    ASSERT_EQ( std::string( " match=-600/7/2" ), record( DISO_20BIT, -600, 7, 2, true ) );
+    ASSERT_EQ( std::string( " match=1/-1/0" ), record( DISO_20BIT, 1, -1, 0, true ) );
+    ASSERT_EQ( std::string( " match=1/-1/0/held" ), record( DISO_20BIT, 1, -1, 0, false ) );
+    // the decoder: Preview gets the pattern and no other value of the match, and reads no switch
+    ASSERT_TRUE( repoText( "src/mlv/llrawproc/llrawproc.c" ).simplified().contains( QStringLiteral(
+        "diso_get_preview(raw_image_buff, raw_info.width, raw_info.height, raw_info.black_level, raw_info.white_level, "
+        "&worker->diso_pattern, 0, &worker->diso_preview_scratch);" ) ) );
+    // the writer and the check of a written DNG ask the same function as the record
+    ASSERT_TRUE( repoText( "src/batch/CdngSequenceExport.cpp" ).simplified().contains( QStringLiteral(
+        "if( writesWithRawFixes( rawFixEnabled, applyLookAssistDngDefaults ) ) { mlvObject->llrawproc->fix_raw = 1; }" ) ) );
+    ASSERT_TRUE( repoText( "src/batch/BatchRunner.cpp" ).simplified().contains( QStringLiteral(
+        "if( CdngSequenceExport::writesWithRawFixes( rawFixesEnabled, lookAssistApplied ) ) mlvObject->llrawproc->fix_raw = 1;" ) ) );
 }
 
 /* A found clip, saved at every moment. What its receipt holds is what the user chose, and automatic otherwise. */

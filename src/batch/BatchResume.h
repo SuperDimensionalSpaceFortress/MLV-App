@@ -122,13 +122,15 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
 }
 
 /* AUTO-DISO-PIXEL-RESCUE-1: the match that the frames of a forced clip are merged with (dualisopixels::forcedMatchOf), so frames of another
- * match are not continued. Every forced clip that is merged has a text, in Preview too: that merge uses the row pattern. An earlier build wrote none, and its record cannot tell with which match its frames
- * were merged, so such an export starts again once.
- * rowsFoundPerFrame false: MLVAPP_DISO_PER_FRAME_PHASE=0 keeps the row pattern that the first frame found. That is another match only when the
- * pattern is automatic (0). */
-inline std::string forcedMatchRecord( bool forcedFullMerge, int evSlider, int blackDelta, int pattern, bool rowsFoundPerFrame = true )
+ * match are not continued. mergedMode is the Dual ISO mode of a forced clip that the writer merges, and 0 for every other clip. An earlier build
+ * wrote no match, and its record cannot tell with which one its frames were merged, so an export of a merged forced clip starts again once.
+ * Preview (2) uses only the row pattern (diso_get_preview): 1 to 4 is used as it is, anything else is found in the first frame and then kept,
+ * whatever MLVAPP_DISO_PER_FRAME_PHASE says. On (1) uses all three values, and rowsFoundPerFrame false (MLVAPP_DISO_PER_FRAME_PHASE=0) keeps
+ * the row pattern that the first frame found. That is another match only when the pattern is automatic (0). */
+inline std::string forcedMatchRecord( int mergedMode, int evSlider, int blackDelta, int pattern, bool rowsFoundPerFrame = true )
 {
-    if( !forcedFullMerge ) return "";
+    if( mergedMode == 2 ) return " match=preview/" + std::to_string( pattern >= 1 && pattern <= 4 ? pattern : 0 );
+    if( mergedMode != 1 ) return "";
     std::string record = " match=" + std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
     if( pattern == 0 && !rowsFoundPerFrame ) record += "/held";
     return record;
