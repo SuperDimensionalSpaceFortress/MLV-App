@@ -6,8 +6,36 @@
 #include <QRegularExpression>
 #include <QSemaphore>
 #include <QTimer>
+#include <atomic>
 #include <chrono>
+#include <memory>
 #include <new>
+
+// The queue of the worker takes its memory from here. A thread that has set the flag is refused once.
+namespace
+{
+thread_local bool refuseQueueMemory = false;
+std::atomic<int> queueMemoryRefusals{0};
+}
+template <class T> struct ThumbnailJobTestAllocator
+{
+    using value_type = T;
+    ThumbnailJobTestAllocator() = default;
+    template <class U> ThumbnailJobTestAllocator(const ThumbnailJobTestAllocator<U> &) {}
+    T *allocate(std::size_t count)
+    {
+        if (refuseQueueMemory)
+        {
+            refuseQueueMemory = false;
+            ++queueMemoryRefusals;
+            throw std::bad_alloc();
+        }
+        return std::allocator<T>().allocate(count);
+    }
+    void deallocate(T *memory, std::size_t count) { std::allocator<T>().deallocate(memory, count); }
+    template <class U> bool operator==(const ThumbnailJobTestAllocator<U> &) const { return true; }
+    template <class U> bool operator!=(const ThumbnailJobTestAllocator<U> &) const { return false; }
+};
 
 #define MLV_THUMBNAIL_JOB_TEST
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
@@ -1096,6 +1124,174 @@ TEST(ThumbnailStaleResult, OwedIconGetsOneSecondTryForEachGrade)
         ASSERT_EQ(2 * landings, tries.runs);
         ASSERT_EQ(0, tries.painted);
     }
+}
+
+namespace
+{
+// How one run of a job ends. The pause comes not at all, after the job has looked for it for the last time (so the thread sees it and the
+// job did not), or while the job still looks.
+enum class Ending { Fails, FailsThenPause, StoppedByPause, ThrowsAfterPause };
+
+// The callback of the worker. The thread holds one copy while it serves a job, and that copy goes after the job was judged and queued
+// again or not. So its end is the moment at which a test may end the pause: a fixed point, not a sleep.
+struct EndOfPass
+{
+    IconSession *session;
+    QSemaphore *ended;
+    bool copied = false;
+    EndOfPass(IconSession *to, QSemaphore *signal) : session(to), ended(signal) {}
+    EndOfPass(const EndOfPass &other) : session(other.session), ended(other.ended), copied(true) {}
+    ~EndOfPass() { if (copied) ended->release(); }
+    void operator()(const Pool::Result &result) const { session->deliver(result); }
+};
+
+// These must outlive the worker's threads, so they are a base in front of it.
+struct EndingSignals
+{
+    QSemaphore ended, atGate, open;
+    std::atomic<int> runs{0};
+    std::vector<Ending> endings;
+    bool refuseTheQueue = false;
+};
+
+// One clip whose job ends as the list says, run after run, and gives its picture when the list is used up.
+struct EndingSession : EndingSignals, KeptSession
+{
+    explicit EndingSession(std::vector<Ending> list, bool refuse = false)
+    {
+        endings = std::move(list);
+        refuseTheQueue = refuse;
+        pool.setCallback(&receiver, EndOfPass(&session, &ended));
+        ended.tryAcquire(ended.available());
+        pool.runJob = [this](const Pool::Job &task, const std::function<bool()> &cancel)
+        {
+            if (task.clipPtrKey == 1)
+            {
+                atGate.release();
+                open.tryAcquire(1, 10000);
+                return Pool::Result{};
+            }
+            const int run = runs++;
+            if (run >= int(endings.size())) return iconResult(task);
+            refuseQueueMemory = refuseTheQueue;
+            if (endings[run] == Ending::Fails) return Pool::Result{};
+            pool.setPaused(true);
+            if (endings[run] == Ending::FailsThenPause) return Pool::Result{};
+            cancel();
+            if (endings[run] == Ending::ThrowsAfterPause) throw std::bad_alloc();
+            return Pool::Result{};
+        };
+    }
+    // Waits until the thread is done with each of the first `count` runs, and ends the pause of each.
+    bool finishRuns(int count)
+    {
+        for (int run = 0; run < count; ++run)
+        {
+            if (!ended.tryAcquire(1, 10000)) return false;
+            if (endings[run] != Ending::Fails) pool.setPaused(false);
+        }
+        return true;
+    }
+    // Both threads at once: so both are there, and every job from before has ended together with whatever it queued.
+    bool holdBothThreads()
+    {
+        for (int i = 0; i < 2; ++i) pool.enqueue(job(1));
+        const bool held = atGate.tryAcquire(2, 10000);
+        open.release(2);
+        QCoreApplication::processEvents();
+        return held;
+    }
+};
+
+// The runs that a list of endings allows. A job that is owed to a landed grade has one second try, and a real failure uses it up whatever
+// the pause does. A pause that stopped the job is no failure. A job of an ungraded clip comes back behind a pause only, as before.
+int allowedRuns(const std::vector<Ending> &endings, bool owed)
+{
+    bool secondTryUsed = false;
+    for (int run = 0; run < int(endings.size()); ++run)
+    {
+        if (!owed && endings[run] == Ending::Fails) return run + 1;
+        if (!owed || endings[run] == Ending::StoppedByPause) continue;
+        if (secondTryUsed) return run + 1;
+        secondTryUsed = true;
+    }
+    return int(endings.size()) + 1;
+}
+}
+
+// Every order of one to four endings. The one that was wrong: two failed tries, and Play is pressed right after the second one.
+TEST(ThumbnailStaleResult, PauseGivesAnOwedIconNoFurtherTry)
+{
+    ASSERT_EQ(2, allowedRuns({Ending::Fails, Ending::FailsThenPause}, true));
+    ASSERT_EQ(3, allowedRuns({Ending::Fails, Ending::StoppedByPause}, true));
+    int cases = 0;
+    for (const bool owed : {true, false})
+        for (int length = 1; length <= 4; ++length)
+            for (int number = 0; number < 1 << (2 * length); ++number)
+            {
+                std::vector<Ending> endings;
+                for (int i = 0; i < length; ++i) endings.push_back(static_cast<Ending>((number >> (2 * i)) & 3));
+                const int allowed = allowedRuns(endings, owed);
+                EndingSession tries(endings);
+                if (owed) tries.landWithFailedRender(); else tries.queue();
+                ASSERT_TRUE(tries.finishRuns(qMin(allowed, length)));
+                ASSERT_TRUE(tries.holdBothThreads());
+                ASSERT_EQ(allowed, tries.runs.load());
+                ASSERT_EQ(allowed > length ? 1 : 0, tries.session.painted);
+                ++cases;
+            }
+    ASSERT_EQ(680, cases);
+}
+
+// The queue gets no memory for the job that comes back. The icon stays owed, both threads go on, and the next job for the clip pays it.
+// The source is asked first, because without the catch around the whole pass the jobs below would end this process.
+TEST(ThumbnailStaleResult, JobThatCannotBeQueuedAgainEndsNoThread)
+{
+    const QString loop = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
+        QStringLiteral("void workerLoop(Worker &worker)"), QStringLiteral("static Result runJob("));
+    ASSERT_EQ(1, loop.count(QStringLiteral("while (true) try { std::unique_lock<std::mutex> lock(m_mutex); ")));
+    ASSERT_TRUE(loop.endsWith(QStringLiteral("Qt::QueuedConnection); } } catch (...) { } } #ifndef MLV_THUMBNAIL_JOB_TEST")));
+    // Nothing that needs memory stands before the question whether to stop: without any memory the threads still end.
+    ASSERT_TRUE(loop.contains(QStringLiteral(
+        "if (m_stopped->load(std::memory_order_acquire)) break; Job job = std::move(m_queue.front()); m_queue.pop_front(); ")));
+
+    static_assert(sizeof(Pool::Job) >= 512, "the queue asks for memory with every job");
+    for (const Ending ending : {Ending::Fails, Ending::FailsThenPause, Ending::StoppedByPause, Ending::ThrowsAfterPause})
+    {
+        const int refusals = queueMemoryRefusals.load();
+        EndingSession tries({ending}, true);
+        const quintptr key = reinterpret_cast<quintptr>(&tries.clip());
+        tries.landWithFailedRender();
+        ASSERT_TRUE(tries.finishRuns(1));
+        ASSERT_TRUE(tries.holdBothThreads());
+        ASSERT_EQ(refusals + 1, queueMemoryRefusals.load());
+        ASSERT_EQ(1, tries.runs.load());
+        ASSERT_TRUE(tries.session.graded.owed(key));
+        ASSERT_EQ(int(PlainPreview), tries.clip().icon);
+        tries.queue();
+        ASSERT_TRUE(tries.holdBothThreads());
+        ASSERT_EQ(2, tries.clip().icon);
+        ASSERT_FALSE(tries.session.graded.owed(key));
+    }
+}
+
+// A source row, no live run: the renderer reports success also over the black picture of a frame that it could not read. The raw stage
+// counts its runs, and it runs on this thread behind every frame that was read and behind no other one. So a job for an owed icon has
+// no success when that count did not move. The jobs of ungraded clips are as before.
+TEST(ThumbnailStaleResult, UnreadFramePaysNoOwedIcon)
+{
+    const QString job = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
+        QStringLiteral("static Result runJob("), QStringLiteral("#endif"));
+    ASSERT_TRUE(job.contains(QStringLiteral(
+        "if (!isCancelled() && !readsAFrame([&]() { renderIcon(mlv, proc, cores, result); })) result.success = false; return result; }")));
+    ASSERT_EQ(1, job.count(QStringLiteral("readsAFrame(")));
+    const QString read = codeBetween("src/mlv/video_mlv.c",
+        QStringLiteral("int getMlvRawFrameProcessedUint16(mlvObject_t * video,"), QStringLiteral("/* Unpacks the bits of a frame"));
+    const int unread = read.indexOf(QStringLiteral(
+        "if(getMlvRawFrameUint16(video, frameIndex, outputFrame)) { memset(outputFrame, 0, output_frame_size); "
+        "mlv_stage_timing_note(\"raw_uint16\", frameIndex, unpack_start); return 1; }"));
+    ASSERT_TRUE(unread >= 0);
+    ASSERT_TRUE(unread < read.indexOf(QStringLiteral("applyLLRawProcObject(video, outputFrame, output_frame_size);")));
 }
 
 // This row reads source text, as the rows below: the icon that is owed to a landed grade is asked for without a new grade, whatever kind

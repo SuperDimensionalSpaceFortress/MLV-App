@@ -790,7 +790,11 @@ private:
     std::shared_ptr<std::atomic<bool>> m_pausedAtomic;
     std::mutex m_mutex;
     std::condition_variable m_cv;
+#ifdef MLV_THUMBNAIL_JOB_TEST
+    std::deque<Job, ThumbnailJobTestAllocator<Job>> m_queue;   // the console test can refuse it memory
+#else
     std::deque<Job> m_queue;
+#endif
     QHash<quintptr, Result> m_kept;
     bool m_paused = false;
     QObject *m_rawReceiver = nullptr;
