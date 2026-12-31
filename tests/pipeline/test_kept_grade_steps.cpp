@@ -268,7 +268,7 @@ TEST(KeptGradeSteps, ABusySessionOpenOwesTheGradedIconAndItArrivesAfterwards)
     owed.visit = { 1, &clip.receipt(), true, true };
     const look_assist_lifecycle::LookTarget visit = owed.visit;
     drawOwed = [&]() {
-        kept_grade::owedIcon( owed, visit, mayBeDrawn, [&]() { draw( true ); return kept_grade::iconDrawn( true, !shown.empty(), false, []() {} ); },
+        kept_grade::owedIcon( owed, visit, mayBeDrawn, [&]() { draw( true ); return kept_grade::iconDrawn( true, !shown.empty(), false, []() { return true; }, []() {} ); },
                               []() { return false; }, [&]() { later = drawOwed; } );
     };
     drawOwed();
@@ -303,9 +303,7 @@ TEST(KeptGradeSteps, AFailedDrawOfTheOwedIconIsTriedAgainAndTheGradedIconArrives
         kept_grade::owedIcon( owed, visit, []() { return true; }, [&]() {
             ++draws;
             const std::vector<uint8_t> picture = icon( clip, true, scale );
-            const kept_grade::IconDraw result = kept_grade::iconDrawn( true, !picture.empty(), unreadable(), [&]() { ++counted; } );
-            if( result == kept_grade::IconDraw::Installed ) shown = picture;
-            return result;
+            return kept_grade::iconDrawn( true, !picture.empty(), unreadable(), [&]() { shown = picture; return true; }, [&]() { ++counted; } );
         }, unreadable, [&]() { asked = true; } );
     };
     drawOwed();

@@ -67,12 +67,14 @@ inline void firstIcon( bool takeThumbnail, bool kept, MayBeDrawn mayBeDrawn, Dra
 enum class IconDraw { Installed, Failed, Deferred };
 
 // The end of a draw. For a kept grade only a picture of that grade is shown and counted: when nothing was drawn the buffer holds another
-// picture, and a frame that is known to be unreadable comes back black and as a success.
-template<class Count>
-inline IconDraw iconDrawn( bool kept, int drawn, bool unreadable, Count count )
+// picture, and a frame that is known to be unreadable comes back black and as a success. install puts the picture in the list and says
+// whether it is there.
+template<class Install, class Count>
+inline IconDraw iconDrawn( bool kept, int drawn, bool unreadable, Install install, Count count )
 {
+    if( kept && ( !drawn || unreadable ) ) return IconDraw::Failed;
+    install();
     if( !kept ) return IconDraw::Installed;
-    if( !drawn || unreadable ) return IconDraw::Failed;
     count();
     return IconDraw::Installed;
 }

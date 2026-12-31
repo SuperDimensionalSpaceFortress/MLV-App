@@ -145,6 +145,9 @@ struct ShowFileOpenFailurePlan
     bool detachSliders = false;
     // A prep refusal that left the sliders detached is retried once later (no reopen of the old clip runs now).
     bool retryReopenLater = false;
+    // The old clip is on screen again without an open, so nothing else asks for the icon of its kept grade. It can still be
+    // owed: its draw at the session open failed, or the timer came while the other row was active.
+    bool oweKeptIcon = false;
 };
 
 inline ShowFileOpenFailurePlan showFileOpenFailurePlan( int openResult, int row, int oldActive,

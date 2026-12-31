@@ -26544,6 +26544,7 @@ int MainWindow::showFileInEditor( int row, quint64 nextTicket )
             m_pSelectionModel->setCurrentIndex( m_pProxyModel->mapFromSource( m_pModel->index( oldActive, 0, QModelIndex() ) ), QItemSelectionModel::ClearAndSelect );
         }
         if( plan.reopenOld ) showFileInEditor( oldActive );
+        if( plan.oweKeptIcon ) refreshKeptGradeThumbnail();
         return 1;
     }
     //Now set it was loaded once
@@ -26798,38 +26799,37 @@ kept_grade::IconDraw MainWindow::previewPicture( int row, int frameIndex, bool k
     m_pMlvObject->processing->gradient_enable = gren;
     const kept_grade::IconDraw result = kept_grade::iconDrawn(
         kept != nullptr, drawn, mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( safeFrame ) ) != 0,
+        [&]()
+    {
+        QImage img( m_pRawImage,
+                    width,
+                    height,
+                    width * 3,
+                    QImage::Format_RGB888 );
+
+        double hStretch = getHorizontalStretchFactor( true );
+        double vStretch = getVerticalStretchFactor( true );
+        if( row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) )
+        {
+            SessionThumbnailLookAssistWorker::resolveThumbnailStretchFactors(
+                m_pMlvObject, *GET_RECEIPT( row ), &hStretch, &vStretch );
+        }
+
+        QPixmap pic = QPixmap::fromImage( img.scaled(
+                            qMax( 1, qRound( width * hStretch ) ),
+                            qMax( 1, qRound( height * vStretch ) ),
+                            Qt::IgnoreAspectRatio,
+                            Qt::SmoothTransformation)
+                        );
+        if( kept && pic.isNull() ) return false;   // no memory for it: the icon that is there stays
+
+        pic.setDevicePixelRatio( devicePixelRatio() );
+        m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+        if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
+        if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
+        return true;
+    },
         [this, row]() { m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) ); } );
-    if( result != kept_grade::IconDraw::Installed )
-    {
-        setPreviewMode();
-        return result;
-    }
-
-    QImage img( m_pRawImage,
-                width,
-                height,
-                width * 3,
-                QImage::Format_RGB888 );
-
-    double hStretch = getHorizontalStretchFactor( true );
-    double vStretch = getVerticalStretchFactor( true );
-    if( row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) )
-    {
-        SessionThumbnailLookAssistWorker::resolveThumbnailStretchFactors(
-            m_pMlvObject, *GET_RECEIPT( row ), &hStretch, &vStretch );
-    }
-
-    QPixmap pic = QPixmap::fromImage( img.scaled(
-                        qMax( 1, qRound( width * hStretch ) ),
-                        qMax( 1, qRound( height * vStretch ) ),
-                        Qt::IgnoreAspectRatio,
-                        Qt::SmoothTransformation)
-                    );
-
-    pic.setDevicePixelRatio( devicePixelRatio() );
-    m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
-    if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
-    if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
 
     setPreviewMode();
     return result;
