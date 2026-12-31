@@ -6,6 +6,7 @@
  */
 
 #include "HueVsDiagram.h"
+#include "ReceiptSettings.h"
 #include <QPainter>
 #include <QDebug>
 #include <QMouseEvent>
@@ -174,7 +175,12 @@ void HueVsDiagram::resetLineDefaultPoints()
 //Load configuration string to settings
 void HueVsDiagram::setConfiguration(QString config)
 {
-    if( config.size() <= 0 ) return;
+    // A text without a usable curve becomes the default curve and loads like any other (see Curves::setConfiguration).
+    ReceiptSettings::usableHueCurve( config );
+    // The default is flat. Without points the engine resets the channel and allocates nothing, so an earlier curve goes
+    // even when the load below finds no memory. The diagram types have the numbers of the engine's channels.
+    if( m_pProcessing != NULL && config == ReceiptSettings::defaultHueCurve() )
+        processingSetHueVsCurves( m_pProcessing, 0, NULL, NULL, m_diagramType );
     QVector<QPointF> *line;
     line = &m_whiteLine;
 
