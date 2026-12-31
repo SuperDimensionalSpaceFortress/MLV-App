@@ -1379,6 +1379,124 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::applyDynamicLookaheadPreviewConfig(")));
 }
 
+namespace {
+
+// Names only: nothing is opened here.
+const QString kDarkFrame = QStringLiteral("dark frame");
+const QString kOtherDarkFrame = QStringLiteral("other dark frame");
+const QString kDigestA = QString(64, QLatin1Char('a'));
+const QString kDigestB = QString(64, QLatin1Char('b'));
+const QString kDynamicKeys = QStringLiteral("0:20:5400:0;30:80:6000:4");
+
+// A reopened clip whose grade was refused: the baseline is on the sliders, the saved keys are active, and the receipt names dark frame A.
+ReceiptSettings refusedReceipt()
+{
+    ReceiptSettings receipt;
+    receipt.setRawFixesEnabled(true);
+    receipt.setLookAssistEnabled(true);
+    receipt.setLookAssistDynamic(true);
+    receipt.setLookAssistKeyframes(kDynamicKeys);
+    receipt.setLookAssistGradeLanded(false);
+    receipt.setDarkFrameEnabled(1);
+    receipt.setDarkFrameFileName(kDarkFrame);
+    receipt.setDarkFrameDigest(kDigestA);
+    return receipt;
+}
+
+// The keys that setReceipt() leaves in the active receipt when these controls are on screen, in its order.
+QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int mode = 1, const QString &name = kDarkFrame)
+{
+    const QString savedName = receipt.darkFrameFileName();
+    const QString savedDigest = receipt.darkFrameDigest();
+    receipt.setDarkFrameDigest(loadedDigest);
+    receipt.setDarkFrameFileName(name);
+    receipt.setDarkFrameEnabled(mode);
+    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedName, savedDigest);
+    return export_receipt::serializedDynamicKeyframesForSetReceipt(
+        true, true, active, active ? receipt.lookAssistKeyframes() : QString());
+}
+
+QString windowSource()
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    return QString::fromUtf8(file.readAll()).simplified();
+}
+
+} // namespace
+
+// Another picture under the same name, and no grade on screen: the saved keys were measured with a dark frame that is gone.
+TEST(LookAssistDynamic, SavedKeysOfAnotherDarkFrameGoWhileNoGradeHasLanded)
+{
+    ASSERT_TRUE(keysAfterSave(refusedReceipt(), kDigestB).isEmpty());
+}
+
+TEST(LookAssistDynamic, SavedKeysStayWhenNothingSaysThatTheirDarkFrameIsGone)
+{
+    const std::string kept = kDynamicKeys.toStdString();
+    ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestA).toStdString());
+
+    // A grade that landed was made with the dark frame on screen, or the user keeps it.
+    ReceiptSettings landed = refusedReceipt();
+    landed.setLookAssistGradeLanded(true);
+    ASSERT_EQ(kept, keysAfterSave(landed, kDigestB).toStdString());
+
+    // Another file was chosen on purpose.
+    ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestB, 1, kOtherDarkFrame).toStdString());
+
+    // A receipt from before the digest was saved.
+    ReceiptSettings unnamed = refusedReceipt();
+    unnamed.setDarkFrameDigest(QString());
+    ASSERT_EQ(kept, keysAfterSave(unnamed, kDigestB).toStdString());
+
+    // Nothing known of the dark frame on screen, as with raw fixes off.
+    ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), QString()).toStdString());
+
+    // No external dark frame in use: none, or the one inside the clip.
+    ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestB, 0).toStdString());
+    ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestB, 2).toStdString());
+}
+
+// captureReceiptControls() writes the new name and digest over the old ones, and the keys are written from the active curve.
+TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOne)
+{
+    const QString window = windowSource();
+    const int from = window.indexOf(QStringLiteral("void MainWindow::setReceipt( ReceiptSettings *receipt )"));
+    const int end = window.indexOf(QStringLiteral("void MainWindow::captureReceiptControls( ReceiptSettings *receipt )"), from);
+    ASSERT_TRUE(from > 0 && end > from);
+    const QString body = window.mid(from, end - from);
+    const int detached = body.indexOf(QStringLiteral("if( m_slidersDetachedFromReceipt ) return;"));
+    const int name = body.indexOf(QStringLiteral("const QString savedDarkName = receipt->darkFrameFileName();"));
+    const int digest = body.indexOf(QStringLiteral("const QString savedDarkDigest = receipt->darkFrameDigest();"));
+    const int capture = body.indexOf(QStringLiteral("captureReceiptControls( receipt );"));
+    ASSERT_TRUE(detached > 0 && name > detached && digest > detached);
+    ASSERT_TRUE(capture > name && capture > digest);
+    const int drop = body.indexOf(QStringLiteral(
+        "if( receipt == m_activeDynamicLookReceipt "
+        "&& look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkName, savedDarkDigest ) ) "
+        "{ m_activeDynamicLookCurve.keyframes.clear(); m_activeDynamicLookReceipt = nullptr;"));
+    const int match = body.indexOf(QStringLiteral("const bool activeCurveMatchesReceipt ="));
+    const int keys = body.indexOf(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt("));
+    ASSERT_TRUE(drop > capture && match > drop && keys > match);
+}
+
+/* A click on Dynamic after a refused open samples with the dark frame on screen. When a render had the lock at every save until then, the
+ * receipt still names the one before, and the next save would take the new keys for the old ones. */
+TEST(LookAssistDynamic, ADeliveredCurveBringsItsDarkFrameIntoTheReceipt)
+{
+    const QString window = windowSource();
+    const int keys = window.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );"));
+    const int done = window.indexOf(QStringLiteral("QStringLiteral(\"look_assist.dynamic.sample_complete\")"), keys);
+    ASSERT_TRUE(keys > 0 && done > keys);
+    ASSERT_TRUE(window.mid(keys, done - keys).contains(QStringLiteral(
+        "if( requireDarkFrame && !keptSavedEdit ) "
+        "ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) );")));
+
+    ReceiptSettings delivered = refusedReceipt();
+    delivered.setDarkFrameDigest(kDigestB);
+    ASSERT_EQ(kDynamicKeys.toStdString(), keysAfterSave(delivered, kDigestB).toStdString());
+}
+
 TEST(LookAssistDynamic, WarmGradeSurvivesPatchFallbackAtMidtoneBoundary)
 {
     const LookAssistKeyframe anchor{0, 0, 5600, 3};

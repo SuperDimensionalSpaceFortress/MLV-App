@@ -10,6 +10,8 @@
 #include "../../platform/qt/DynamicLookAssistRequest.h"
 #include "../../platform/qt/DynamicLookAssistSampler.h"
 #include "../../platform/qt/DynamicLookAssistSource.h"
+#include "../../platform/qt/ExportReceiptClone.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../src/batch/ReceiptLoader.h"
 
 #include <QCoreApplication>
@@ -1907,6 +1909,79 @@ TEST(LookAssistSamplerProcess, ADarkFrameReplacedAtTheSamePathIsRefused)
     ASSERT_TRUE(QFile::remove(dark));                        // none under the name any more
     ASSERT_TRUE(refused());
     ASSERT_TRUE(Sampler::darkFrameId(open.clip) == shown);   // the one on screen is still the first
+}
+
+/* The whole way of the saved keys when the dark frame is replaced under its name: the clip is opened again, its grade is refused, the
+ * receipt is saved with the digest of the new picture, and batch reads that file. Batch accepts the new dark frame then, so it must not
+ * find the keys that were measured with the old one. */
+TEST(LookAssistSamplerProcess, ASaveAfterARefusedOpenLeavesNoCurveOfTheOldDarkFrame)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString dark = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("dark"))));
+    QByteArray name = dark.toLatin1();
+    const auto loadDark = [&name](mlvObject_t *clip) {
+        llrpSetFixRawMode(clip, 1);
+        llrpInitDarkFrameExtFileName(clip, name.data());
+        llrpSetDarkFrameMode(clip, 1);
+        return df_init(clip) == 0;
+    };
+    const auto digestOf = [](mlvObject_t *clip) {
+        return QString::fromLatin1(ReceiptApplier::loadedDarkFrameDigest(clip).toHex());
+    };
+
+    ReceiptSettings receipt;
+    receipt.setRawFixesEnabled(true);
+    receipt.setDarkFrameEnabled(1);
+    receipt.setDarkFrameFileName(dark);
+    receipt.setLookAssistEnabled(true);
+    receipt.setLookAssistDynamic(true);
+    receipt.setLookAssistKeyframes(QStringLiteral("0:20:5400:0;2:80:6000:4"));
+    receipt.setLookAssistGradeLanded(false);
+    {
+        const PlayerClip first(tinyClip());
+        ASSERT_TRUE(first.clip != nullptr);
+        ASSERT_TRUE(writeDarkFrame(dark, first.clip, 0));
+        ASSERT_TRUE(loadDark(first.clip));
+        receipt.setDarkFrameDigest(digestOf(first.clip));
+        ASSERT_FALSE(receipt.darkFrameDigest().isEmpty());
+        ASSERT_TRUE(ReceiptApplier::matchesDarkFrame(receipt, first.clip));
+        ASSERT_TRUE(writeDarkFrame(dark, first.clip, 1));   // another picture under the name
+    }
+
+    const PlayerClip again(tinyClip());
+    ASSERT_TRUE(again.clip != nullptr);
+    ASSERT_TRUE(loadDark(again.clip));
+    const QString digestB = digestOf(again.clip);
+    ASSERT_FALSE(digestB.isEmpty() || digestB == receipt.darkFrameDigest());
+    ASSERT_FALSE(ReceiptApplier::matchesDarkFrame(receipt, again.clip));   // the refusal
+
+    // The save, as in MainWindow::setReceipt().
+    const QString savedName = receipt.darkFrameFileName();
+    const QString savedDigest = receipt.darkFrameDigest();
+    receipt.setDarkFrameDigest(digestB);
+    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedName, savedDigest);
+    const QString keys = export_receipt::serializedDynamicKeyframesForSetReceipt(
+        receipt.lookAssistEnabled(), receipt.lookAssistDynamic(), active, active ? receipt.lookAssistKeyframes() : QString());
+
+    const QString saved = dir.filePath(QStringLiteral("saved.marxml"));
+    ASSERT_TRUE(writeFile(saved, QByteArray("<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><darkFrameFileName>")
+                                     + dark.toUtf8() + "</darkFrameFileName><darkFrameDigest>" + receipt.darkFrameDigest().toLatin1()
+                                     + "</darkFrameDigest><darkFrameEnabled>1</darkFrameEnabled><lookAssistEnabled>1</lookAssistEnabled>"
+                                       "<lookAssistDynamic>1</lookAssistDynamic><lookAssistKeyframes>" + keys.toLatin1()
+                                     + "</lookAssistKeyframes></receipt>", QIODevice::Truncate));
+    ReceiptSettings batch;
+    QString error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(saved, &batch, &error));
+    ASSERT_TRUE(batch.rawFixesEnabled() && batch.lookAssistEnabled() && batch.lookAssistDynamic());
+    ASSERT_EQ(1, batch.darkFrameEnabled());
+    ASSERT_EQ(dark.toStdString(), batch.darkFrameFileName().toStdString());
+    ASSERT_EQ(digestB.toStdString(), batch.darkFrameDigest().toStdString());
+    ASSERT_TRUE(ReceiptApplier::matchesDarkFrame(batch, again.clip));
+    LookAssistKeyframeCurve curve;
+    ASSERT_FALSE(ReceiptApplier::resolveBatchDynamicLookAssistCurve(true, &batch, &curve));
+    ASSERT_TRUE(curve.isEmpty());
 }
 
 /* The child gets the time that the job has left, so it ends by itself too. Here nobody else ends it. */
