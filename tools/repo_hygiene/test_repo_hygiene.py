@@ -898,7 +898,7 @@ class PortableToolScriptTests(unittest.TestCase):
         # A file that opens and then cannot be written, like one on a full disk: both files keep what earlier steps wrote and
         # get nothing of this one, whichever of the two fails (review of 2c04ecf7, A2: the settings stayed). The lock begins
         # behind the old content, so it stops the write and not the look at the last byte.
-        for ending in (b"\n", b""):
+        for ending in (b"\n", b"", b"\r"):
             earlier = {"env": b"EARLIER=1" + ending, "path": b"C:\\earlier" + ending}
             for locked in earlier:
                 with self.subTest(opens_and_cannot_be_written=locked, last_line_ends_with=ending):
@@ -914,18 +914,20 @@ class PortableToolScriptTests(unittest.TestCase):
                     self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
                     self.assertEqual({name: (self.root / name).read_bytes() for name in earlier}, earlier)
             # Each record is a line of its own, also behind a last line without an end (sol on 5df14619), and a file that
-            # ends well gets no empty line.
+            # ends well gets no empty line. The runner ends a setting at LF or CR LF, so a CR alone belongs to the old value
+            # and stays in it only when CR LF follows (review of 3998c877, A2).
             with self.subTest("a good run adds to what earlier steps wrote", last_line_ends_with=ending):
                 for name, content in earlier.items():
                     (self.root / name).write_bytes(content)
                 done = self.run_script(archive)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-                for name, whole in (
-                    ("env", rb"\AEARLIER=1\nPYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n\Z"),
-                    ("path", rb"\AC:\\earlier\n[^\r\n]+\\tools\\Scripts\n[^\r\n]+\\tools\n\Z"),
+                for name, added in (
+                    ("env", rb"PYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n"),
+                    ("path", rb"[^\r\n]+\\tools\\Scripts\n[^\r\n]+\\tools\n"),
                 ):
                     with self.subTest(file=name):
-                        self.assertRegex((self.root / name).read_bytes(), whole)
+                        old = re.escape(earlier[name] + (b"" if ending == b"\n" else b"\r\n"))
+                        self.assertRegex((self.root / name).read_bytes(), rb"\A" + old + added + rb"\Z")
 
     def test_a_python_that_also_reads_another_folder_is_refused(self) -> None:
         # The registry of the machine can add folders to sys.path; a .pth file does the same without touching the registry.
