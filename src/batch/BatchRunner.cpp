@@ -1101,7 +1101,8 @@ QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pi
 }
 
 /* Both export routes ask the user once per clip to look at a header that describes a very narrow picture. A log line only:
- * no result, exit code, size or record depends on it. Called as soon as the clip is open, before a receipt can end the run. */
+ * no result, exit code, size or record depends on it. Called as soon as the clip is open, so a receipt that the export then
+ * refuses does not hide it. A clip whose receipt cannot be read is never opened and gets no line. */
 static void warnOnRawcAspectAnomaly( const mlvObject_t *mlvObject, const QString &baseName )
 {
     if( !mlvObject->RAWC.blockType[0] ) return;

@@ -108,18 +108,23 @@ public:
 
     /* The whole log line for such a clip, with its line feed; empty for any other clip. A control character or a line
      * separator in the name (a POSIX file name can hold a line feed) is written as \uXXXX, so the line stays one line;
-     * a backslash is written that way too, so a name that spells the escape reads differently. */
+     * a backslash is written that way too, so a name that spells the escape reads differently, and so is half a
+     * surrogate pair, which the log's UTF-8 cannot hold. */
     static QString rawcAspectAnomalyLine( const QString &clipName, int rawWidth, int rawHeight,
                                           int samplingX, int samplingY )
     {
         if( !isSuspiciousRawcAspect( rawWidth, rawHeight, samplingX, samplingY ) )
             return QString();
         QString shownName;
-        for( const QChar ch : clipName )
+        for( int i = 0; i < clipName.size(); ++i )
         {
+            const QChar ch = clipName.at( i );
             const QChar::Category category = ch.category();
+            const bool halfPair = ch.isHighSurrogate()
+                ? i + 1 == clipName.size() || !clipName.at( i + 1 ).isLowSurrogate()
+                : ch.isLowSurrogate() && ( i == 0 || !clipName.at( i - 1 ).isHighSurrogate() );
             if( category == QChar::Other_Control || category == QChar::Separator_Line
-             || category == QChar::Separator_Paragraph || ch == QLatin1Char( '\\' ) )
+             || category == QChar::Separator_Paragraph || ch == QLatin1Char( '\\' ) || halfPair )
                 shownName += QString::asprintf( "\\u%04x", static_cast<unsigned>( ch.unicode() ) );
             else
                 shownName += ch;
