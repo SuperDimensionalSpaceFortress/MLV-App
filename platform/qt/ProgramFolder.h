@@ -20,7 +20,7 @@ struct ProgramFolderEntry
     bool entered = false;    // the working folder is the program folder now
     QString from;            // the folder the maps below lie in
     QStringList differing;   // maps left alone: the program folder has other bytes under that name
-    QStringList notCopied;   // maps that could not be copied: the working folder stays where they are
+    QStringList notCopied;   // maps that could not be copied: the working folder stays, and no other map is copied after one
     QStringList carried;     // marks of the maps that the program folder has now: give them to the next start
 };
 
@@ -119,9 +119,10 @@ inline ProgramFolderEntry enterProgramFolder(const QString &programFolder, const
         else entry.carried.append(carriedPixelMapMark(from, to, digest));
     }
     for (const QString &name : toCopy) {
+        if (!entry.notCopied.isEmpty()) break;
         const QString from = used.absoluteFilePath(name);
         const QString to = program.absoluteFilePath(name);
-        if (entry.notCopied.isEmpty() && copy(from, to)) entry.carried.append(carriedPixelMapMark(from, to, pixelMapDigest(to)));
+        if (copy(from, to)) entry.carried.append(carriedPixelMapMark(from, to, pixelMapDigest(to)));
         else entry.notCopied.append(name);
     }
     // Files that are in use now must stay in use.
