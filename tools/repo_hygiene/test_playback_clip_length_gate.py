@@ -107,6 +107,8 @@ class _RowTimeout(subprocess.TimeoutExpired):
         self.clean_up_s, self.unended, self.job_refused = clean_up_s, unended, job_refused
 
     def __str__(self) -> str:
+        if not self.clean_up_s:   # no process was started, so there is nothing to clean up
+            return f"{super().__str__()}, before its process was started"
         outside = ("the OS calls that start a process, put it in its job or end it, decoding what it wrote, "
                    "the time this thread is not run")
         if self.clean_up_s != _ROW_CLEANUP_S:
@@ -164,7 +166,10 @@ def _launches_outside_run(source: str) -> list[int]:
             allowed.add(node.args[0])
     found = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in _LAUNCHERS:
+        if (isinstance(node, ast.ImportFrom) and any(name.name in ("subprocess", "os", "_os") for name in node.names)
+                or isinstance(node, ast.Attribute) and node.attr in ("subprocess", "os", "_os")):
+            found.append(node.lineno)   # one of the two under another module's name for it
+        elif isinstance(node, ast.ImportFrom) and node.module in _LAUNCHERS:
             found += [node.lineno for name in node.names if re.fullmatch(_LAUNCHERS[node.module] + r"|\*", name.name)]
         elif isinstance(node, ast.Import):
             found += [node.lineno for name in node.names if name.name in _LAUNCHERS and name.asname]
@@ -210,19 +215,40 @@ def _end_row_tree(proc: subprocess.Popen, job) -> str:
 
 @contextlib.contextmanager
 def _interrupts_held():
-    """A Ctrl+C that arrives inside is delivered on the way out, so it cannot land between making a process or a job and
-    keeping it, or part way through ending one. Python delivers signals to the main thread only."""
-    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGINT) is None:
-        yield
-        return
+    """Holds a Ctrl+C for the whole of a row, so it cannot land between making a process or a job and keeping it, before a
+    handler has started to hold it, or part way through a clean-up. It gets through only while the row waits for its output
+    (_await_output), where everything is kept and a handler is behind it; else it is delivered on the way out. Yields the
+    interrupts still held. Python delivers signals to the main thread only."""
     held = []
-    before = signal.signal(signal.SIGINT, lambda number, _frame: held.append(number))
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGINT) is None:
+        yield held
+        return
+    before = signal.getsignal(signal.SIGINT)
+
+    def hold(number, frame) -> None:
+        waiting = frame
+        while waiting is not None and waiting.f_code is not _await_output.__code__:
+            waiting = waiting.f_back
+        if waiting is not None and callable(before):
+            before(number, frame)
+        else:
+            held.append(number)
+
+    signal.signal(signal.SIGINT, hold)
     try:
-        yield
+        yield held
     finally:
         signal.signal(signal.SIGINT, before)
         if held:
             signal.raise_signal(signal.SIGINT)
+
+
+def _await_output(proc: subprocess.Popen, timeout: float, held: list) -> tuple:
+    """The one part of a row that a Ctrl+C may cut. One that arrived before is delivered here, not after the wait."""
+    if held:
+        held.clear()
+        signal.raise_signal(signal.SIGINT)
+    return proc.communicate(timeout=timeout)
 
 
 def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedProcess:
@@ -233,34 +259,32 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
         options["start_new_session"] = True   # its own process group, so the tree can be signalled as one
     begun = time.monotonic()
     proc = job = None
-    try:
-        try:   # from the start: an interrupt once the process exists, or while it joins its job, still ends it
-            with _interrupts_held():   # each is made and kept in one piece
+    with _interrupts_held() as held:
+        try:
+            try:   # from the start: a failure once the process exists, or while it joins its job, still ends it
+                if time.monotonic() - begun >= timeout:   # held up before the launch: there is no time left to give it
+                    raise _RowTimeout(argv, timeout, 0, "")
                 proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
                 job = _row_job(proc)
-            out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
-            if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
-                raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other: the tree stop
-            if job is not None:
-                with _interrupts_held():
+                out, err = _await_output(proc, max(0, timeout - (time.monotonic() - begun)), held)
+                if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
+                    raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other
+                if job is not None:
                     job.close()
-            return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
-        except subprocess.TimeoutExpired as expired:
-            with _interrupts_held():
-                unended = _end_row_tree(proc, job)
-            raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), unended,
-                              getattr(proc, "job_refused", False)) from expired
-        except BaseException as error:   # any other failure, decoding the output too: by then a POSIX row is reaped
-            if proc is not None:
-                with _interrupts_held():
-                    unended = _end_row_tree(proc, job)
-                error.add_note(_not_confirmed(unended))
-            raise
-    finally:
-        # A failure inside a handler above, or in the clean-up it called: closing the job still ends what is in it.
-        # Closing it twice does nothing.
-        if job is not None:
-            with _interrupts_held():
+                return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+            except subprocess.TimeoutExpired as expired:
+                if proc is None:
+                    raise
+                raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
+                                  getattr(proc, "job_refused", False)) from expired
+            except BaseException as error:   # any other failure, decoding the output too: by then a POSIX row is reaped
+                if proc is not None:
+                    error.add_note(_not_confirmed(_end_row_tree(proc, job)))
+                raise
+        finally:
+            # A failure inside a handler above, or in the clean-up it called: closing the job still ends what is in it.
+            # Closing it twice does nothing.
+            if job is not None:
                 job.close()
 
 
@@ -1128,15 +1152,22 @@ def _row_values(rows: list[tuple], names: list[str] | None = None) -> list:
             raise ValueError(f"{len(names)} names for {len(rows)} rows")
     failed = [(index, error) for index, (_value, error) in enumerate(rows) if error is not None]
     if len(failed) > 1 or (failed and names):
-        raise AssertionError("\n".join(f"{names[index] if names else f'row {index}'}: {error!r}" for index, error in failed))
+        raise AssertionError("\n".join(
+            f"{names[index] if names else f'row {index}'}: " + "; ".join([repr(error), *getattr(error, "__notes__", [])])
+            for index, error in failed))
     return [_row_value(row) for row in rows]
 
 
 def _each_row(calls: list) -> list[tuple]:
     # Accepted limit: an interrupt reaches only this thread, and nothing here stops a row that another thread runs. So an
-    # interrupted batch can leave a row's child running until the row's own limit, where its thread cleans it up.
+    # interrupted batch can leave a row's child running until the row's own limit, where its thread cleans it up. No row
+    # still queued is started.
     with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
-        return list(pool.map(_settled, calls))
+        try:
+            return list(pool.map(_settled, calls))
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def _pwsh_each(scripts: list[str], *, timeout: int = _ROW_LIMIT_S) -> list[tuple]:
@@ -2275,6 +2306,134 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 self.assertEqual(interrupted, bool(sent))   # the Ctrl+C still arrives
                 self.assertEqual(closed, [44])              # once: never left open, never closed twice
 
+    def test_a_ctrl_c_on_any_line_of_a_row_leaves_nothing_of_it_running(self) -> None:
+        # adversary A1 on 5943cd59: a Ctrl+C that landed as a time-out or a failure began to be handled, before its
+        # clean-up had started to hold interrupts, skipped the clean-up. A real SIGINT on every line of the launcher:
+        # the row passes, times out or fails x a job or none x the line.
+        for outcome, has_job in itertools.product(("passes", "times out", "fails"), (True, False)):
+            for at in itertools.count(1):
+                lines, running, open_job = [], [], []
+
+                class Job:
+                    def kill_and_wait(self, timeout):
+                        return 0
+
+                    def close(self):
+                        open_job.clear()
+
+                class Popen:
+                    pid, returncode = 0, None
+
+                    def __init__(self, args, **_options):
+                        self.args, self.answers = args, [outcome]
+                        running.append(True)
+
+                    def communicate(self, input=None, timeout=None):
+                        answer = self.answers.pop() if self.answers else "passes"
+                        if answer == "times out":
+                            raise subprocess.TimeoutExpired(self.args, timeout)
+                        if answer == "fails":
+                            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+                        running.clear()
+                        return "", ""
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                def job(_proc):
+                    if not has_job:
+                        return None
+                    open_job.append(True)
+                    return Job()
+
+                def ctrl_c(frame, event, _arg):
+                    if frame.f_code is not _run.__code__:
+                        return None
+                    if event == "line":
+                        lines.append(frame.f_lineno)
+                        if len(lines) == at:
+                            signal.raise_signal(signal.SIGINT)
+                    return ctrl_c
+
+                before, traced = signal.signal(signal.SIGINT, signal.default_int_handler), sys.gettrace()
+                interrupted = False
+                try:
+                    with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", job), \
+                            mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda _proc, _job: running.clear()):
+                        try:
+                            sys.settrace(ctrl_c)
+                            _settled(lambda: _run(["x"], timeout=5))
+                        except KeyboardInterrupt:
+                            interrupted = True
+                        finally:
+                            sys.settrace(traced)
+                finally:
+                    signal.signal(signal.SIGINT, before)
+                if len(lines) < at:
+                    break
+                with self.subTest(outcome=outcome, has_job=has_job, line=lines[at - 1]):
+                    self.assertEqual((interrupted, running, open_job), (True, [], []))
+            self.assertGreater(at, 5)
+
+    def test_an_interrupted_batch_starts_no_further_row(self) -> None:
+        # adversary A2 on 5943cd59: interrupted while the rows were being queued, the pool was shut down without cancelling
+        # them, and every queued row still started, a wave at a time.
+        started, submitted, release = [], [], threading.Event()
+
+        class Pool(ThreadPoolExecutor):
+            def submit(self, fn, /, *args):
+                submitted.append(super().submit(fn, *args))
+                if len(submitted) == 3:
+                    raise KeyboardInterrupt
+                return submitted[-1]
+
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                super().shutdown(wait=False, cancel_futures=cancel_futures)
+                release.set()   # the row that was running ends only now, so what was still queued shows
+                super().shutdown(wait=wait)
+
+        def row(index: int):
+            return lambda: started.append(index) or release.wait(30)
+
+        with mock.patch(f"{__name__}.ThreadPoolExecutor", Pool), mock.patch(f"{__name__}._ROW_WORKERS", 1):
+            with self.assertRaises(KeyboardInterrupt):
+                _each_row([row(index) for index in range(5)])
+        self.assertEqual(started, [0])
+
+    def test_a_named_row_keeps_what_its_clean_up_could_not_confirm(self) -> None:
+        # adversary A3 on 5943cd59: the named report was made from repr(error), which leaves a failure's notes out.
+        error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        error.add_note(_not_confirmed("fixture still active"))
+        for rows, names in (([(None, error)], ["O7"]), ([(None, error), (None, error)], None)):
+            with self.subTest(names=names), self.assertRaises(AssertionError) as caught:
+                _row_values(rows, names)
+            self.assertEqual(str(caught.exception).count("NOT ended: fixture still active"), len(rows))
+
+    def test_no_process_is_started_once_the_limit_has_passed(self) -> None:
+        # adversary A4 on 5943cd59: a thread held up before the launch started a process whose time was already gone.
+        # Swept on a stand-in clock: the limit x how long the thread is held up before the launch.
+        for limit, held in itertools.product((0.001, 5, 120), (0, 0.0005, 0.001, 0.01, 4.999, 5, 5.001, 120, 130)):
+            started, looks = [], []
+
+            class Popen:
+                pid, returncode = 0, 0
+
+                def __init__(self, args, **_options):
+                    started.append(True)
+                    self.args = args
+
+                def communicate(self, input=None, timeout=None):
+                    return "", ""
+
+            clock = SimpleNamespace(monotonic=lambda: looks.append(1) or (100.0 if len(looks) == 1 else 100.0 + held))
+            with self.subTest(limit=limit, held=held), mock.patch.object(subprocess, "Popen", Popen), \
+                    mock.patch(f"{__name__}._row_job", lambda _proc: None), mock.patch(f"{__name__}.time", clock):
+                _proc, error = _settled(lambda: _pwsh("x", timeout=limit))
+                self.assertEqual((bool(started), error is None), ((100.0 + held) - 100.0 < limit,) * 2, error)
+                if error is not None:
+                    self.assertIsInstance(error, subprocess.TimeoutExpired)
+                    self.assertIn("timed out", str(error))
+
     def test_a_row_that_failed_is_not_taken_for_a_healthy_one(self) -> None:
         # adversary A7 on 8cfb81d7: the control beside the held row, and the two late-output rows, were judged on what
         # they printed and not on how they ended.
@@ -3273,14 +3432,17 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                       "__import__('subprocess').run(['x'])", "importlib.import_module('subprocess').run(['x'])",
                       "sys.modules['subprocess'].run(['x'])", "globals()['subprocess'].run(['x'])",
                       "os.system('x')", "os.popen('x')", "os.spawnv(0, 'x', ['x'])", "os.execv('x', ['x'])",
-                      "os.startfile('x')", "from os import system", "import os as host", "host = os\nhost.system('x')"):
+                      "os.startfile('x')", "from os import system", "import os as host", "host = os\nhost.system('x')",
+                      # adversary A5 on 5943cd59: one of the two reached through another module's own name for it.
+                      "from subprocess import os as host\nstart = host.popen", "from shutil import os as host",
+                      "subprocess.os.popen('x')", "shutil.os.system('x')", "tempfile._os.system('x')"):
             with self.subTest(added):
                 self.assertTrue(_launches_outside_run(f"{source}\n{added}\n"), "not seen")
         # sol r13 3: the one launch of _run is excused, never a second one beside it, in it or in a second _run.
-        anchor = "            job = _row_job(proc)\n"
+        anchor = "                job = _row_job(proc)\n"
         self.assertIn(anchor, source)
         for name, mutated in (
-                ("a second launch inside _run", source.replace(anchor, "            subprocess.Popen(argv)\n" + anchor, 1)),
+                ("a second launch inside _run", source.replace(anchor, "                subprocess.Popen(argv)\n" + anchor, 1)),
                 ("a second _run", source + "\ndef _run(argv):\n    proc = subprocess.Popen(argv)\n")):
             with self.subTest(name):
                 self.assertTrue(_launches_outside_run(mutated), "not seen")
