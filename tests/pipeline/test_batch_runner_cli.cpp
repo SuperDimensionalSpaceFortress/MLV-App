@@ -4633,10 +4633,10 @@ QString appliedLine(const QString &log)
     return lines.isEmpty() ? QString() : lines.last().trimmed();
 }
 
-/* The log of a solve of the clip's first frame as the viewer starts it: the camera's balance in the receipt and in the
- * processing object, the Kelvin limited to 2000..10000. The viewer has captured the camera's Kelvin as its baseline by then,
- * and restoring that before the solve limits it (MainWindow: prepareBaselineBeforeApply). Its own clip object, nothing from
- * BatchRunner. */
+/* The log of a solve of the clip's first frame as the viewer starts it on a normal open: the camera's balance in the receipt and
+ * in the processing object. A Kelvin outside 2000..10000 is limited in the receipt only: the viewer restores its baseline before
+ * the solve (MainWindow: prepareBaselineBeforeApply), but its slider stands at the limit already, so the processing object keeps
+ * the recorded value that setSliders put there. Its own clip object, nothing from BatchRunner. */
 QString viewerSolveLog(const QString &clip, const QString &receiptPath, int cameraTemperature, const QString &logPath)
 {
     int code = 0;
@@ -4662,7 +4662,7 @@ QString viewerSolveLog(const QString &clip, const QString &receiptPath, int came
     ASSERT_EQ(0, tint);
     receipt.setTemperature(qBound(2000, cameraTemperature, 10000));
     receipt.setTint(0);
-    processingSetWhiteBalance(processing, receipt.temperature(), 0.0);
+    processingSetWhiteBalance(processing, cameraTemperature, 0.0);
     BatchLogger::init(logPath);
     const bool applied = ReceiptApplier::applyHeadlessLookAssist(&receipt, video, processing, 0);
     BatchLogger::shutdown();
@@ -4721,7 +4721,7 @@ QString fieldOf(const QString &line, const char *name)
     return at < 0 ? QString() : line.mid(at + key.size()).section(QLatin1Char(' '), 0, 0);
 }
 
-/* A camera Kelvin outside 2000..10000 starts at the limit (see viewerSolveLog). At these balances the clip shows no neutral
+/* With a camera Kelvin outside 2000..10000 the solve starts at the limit (see viewerSolveLog). At these balances the clip shows no neutral
  * patch, so the solve ends on the limit too: that is no shift, and the look is kept. From the recorded value it would be a shift
  * of 800 K or more, which has to be verified; the dark clip cannot be verified, so the solve would be given up. */
 void assertRouteStartsAtTheLimitedKelvin(bool rendered, int recorded, int start, PlainPicture picture)
@@ -4814,7 +4814,9 @@ void assertSolveStart(const SolveStart &c)
                 receipt.lookAssistBaselineTemperature(), receipt.temperature(), fixture.processing()->kelvin,
                 appliedLine(log).toUtf8().constData());
     ASSERT_TRUE(applied);
-    if( c.temperature == -1 && c.savedTemperature == kNoSavedBaseline ) ASSERT_EQ(static_cast<double>(c.start), firstPicture);
+    /* The first picture is rendered at the recorded Kelvin, as in the viewer. 0 or less is damage: the limited one. */
+    const int picture = c.recorded > 0 ? c.recorded : c.start;
+    if( c.temperature == -1 && c.savedTemperature == kNoSavedBaseline ) ASSERT_EQ(static_cast<double>(picture), firstPicture);
     ASSERT_EQ(c.start, result.baseTemperature);
     ASSERT_EQ(c.baseline, receipt.lookAssistBaselineTemperature());
     ASSERT_TRUE(receipt.temperature() >= 2000 && receipt.temperature() <= 10000);
@@ -4989,7 +4991,7 @@ TEST(BatchRunnerCli, ARenderedExportLimitsACameraKelvinBelowTheRange)
     assertRouteStartsAtTheLimitedKelvin(true, 1200, 2000, PlainPicture::DimPatch);
 }
 
-/* The start value itself, and the live Kelvin of the first picture. */
+/* The start value itself, and the live Kelvin of the first picture, which is not limited. */
 TEST(BatchRunnerCli, AFirstSolveStartsAtTheLimitOfTheRange)
 {
     const SolveStart cases[] = { { 12000, -1, kNoSavedBaseline, 10000, 10000 }, { 10001, -1, kNoSavedBaseline, 10000, 10000 },

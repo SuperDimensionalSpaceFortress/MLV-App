@@ -1703,9 +1703,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int entryReceiptRawWhite = receipt->rawWhite();
 
     // Temperature -1 on a first solve: the camera's balance goes into the processing object too, before the first analysis
-    // picture is rendered, because the viewer solves from there. A camera Kelvin outside 2000..10000 is limited first, as a
-    // normal open in the viewer does when it restores the baseline before its solve. A manual Dual ISO clip keeps its
-    // pictures at the opened balance, and 6000 K / 0 is not pushed: that is the opened balance already.
+    // picture is rendered, because the viewer has it there. A camera Kelvin outside 2000..10000 has two values, as on a normal
+    // open in the viewer: the solve starts from the limited one, because restoring the baseline limits the receipt, but the
+    // processing object still holds the recorded one, because the slider stands at its limit already and does not move. A
+    // manual Dual ISO clip keeps its pictures at the opened balance, and 6000 K / 0 is not pushed: that is the opened balance
+    // already.
     const ReceiptSettings entryReceipt = *receipt;
     const int entryReceiptTemperature = receipt->temperature();
     const int entryReceiptTint = receipt->tint();
@@ -1713,10 +1715,14 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const bool cameraBalance = !receipt->lookAssistBaselineValid() && entryReceiptTemperature == -1
                             && !useManualDualIsoAnchor( mlvObject );
     resolveLookAssistBaselineWhiteBalance( receipt, mlvObject );
+    // Read only with cameraBalance. No camera records a Kelvin of 0 or less: a damaged clip's pictures get the limited one.
+    int cameraKelvin = 0, cameraTint = 0;
+    if( cameraBalance ) asShotWhiteBalanceControls( mlvObject, &cameraKelvin, &cameraTint );
+    if( cameraKelvin <= 0 ) cameraKelvin = receipt->temperature();
     const double liveKelvinOnEntry = processingGetWhiteBalanceKelvin( processingObject );
     const double liveTintOnEntry = processingGetWhiteBalanceTint( processingObject );
-    if( cameraBalance && ( receipt->temperature() != 6000 || receipt->tint() != 0 ) )
-        processingSetWhiteBalance( processingObject, receipt->temperature(), receipt->tint() / 10.0 );
+    if( cameraBalance && ( cameraKelvin != 6000 || receipt->tint() != 0 ) )
+        processingSetWhiteBalance( processingObject, cameraKelvin, receipt->tint() / 10.0 );
     // The stored tint is set first, so the setter keeps it to the last bit.
     const auto giveBackEntryBalance = [&]()
     {
