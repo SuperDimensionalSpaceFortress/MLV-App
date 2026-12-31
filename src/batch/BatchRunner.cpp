@@ -1703,7 +1703,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( framesWritten != framesToExport )
     {
-        removeRenderedPartial( partialPath );
+        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video wrote %1 of %2 frames. clip=%3\n")
             .arg(QString::number(framesWritten), QString::number(framesToExport), baseName));
         return 4;
@@ -1888,7 +1888,7 @@ int BatchRunner::exportRenderedVideoFile(
          * finalPath on this path, so a pre-existing good output at that path also
          * SURVIVES a failed re-run -- which the previous publish-then-verify order
          * destroyed before it knew whether the replacement was sound. */
-        removeRenderedPartial( partialPath );
+        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=%1 out=%2 failures=[%3]\n")
             .arg(baseName, finalPath, failures.join( QStringLiteral("; ") )));
         return 4;
@@ -1899,7 +1899,7 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
-        removeRenderedPartial( partialPath );
+        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
             .arg(baseName, partialPath, finalPath));
         return 4;
