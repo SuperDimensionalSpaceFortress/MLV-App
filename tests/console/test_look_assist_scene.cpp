@@ -15499,6 +15499,51 @@ TEST(LookAssistScene, AnOwedIconIsLeftToANewGradeAndOwedStillIfThatFails)
     }
 }
 
+// The user asks for another look while the icon is owed, and the result of that analysis is dropped: nothing lands, and the receipt does
+// not count as analysed. Then no grade is coming any more, so the icon comes. While the request has not been analysed yet, while its
+// analysis runs, and when another request follows the drop, the icon waits.
+TEST(LookAssistScene, AnOwedIconComesAfterANewGradeWasDropped)
+{
+    for( const bool failedBefore : { false, true } )
+        for( const int requests : { 1, 2, 3 } )
+        {
+            ReceiptSettings r = receiptWithBaseline( true, true );
+            r.setLookAssistManualEdit( 1 );
+            OwedIconWindow window;
+            bool busy = !failedBefore, running = false;
+            quint64 asked = 7;                       // the number of the last request
+            window.failing = failedBefore ? 1 : 0;
+            window.icon = "old";
+            window.mayBeDrawn = [&]() {
+                return !busy && !kept_grade::gradeIsComing( r, kept_grade::analysisEnded( window.owed, asked, running ) ); };
+            window.show( { 1, &r, true, true } );
+            const int before = window.drawsOf( 1 );
+            ASSERT_EQ( failedBefore ? 1 : 0, before );
+
+            r.setLookAssistManualEdit( 0 );          // restoreLookAssistBaseline
+            r.setLookAssistGradeLanded( false );
+            window.keepsEdit = false;
+            window.picture = "baseline";
+            busy = false;
+            for( int request = 1; request <= requests; ++request )
+            {
+                ++asked;
+                if( request == 1 ) window.step();    // the click asks for the icon
+                for( int turn = 0; turn < 3; ++turn ) ASSERT_TRUE( window.timer() );
+                window.owed.tried = asked;           // the analysis starts
+                running = true;
+                for( int turn = 0; turn < 3; ++turn ) ASSERT_TRUE( window.timer() );
+                running = false;                     // dropped
+                ASSERT_EQ( before, window.drawsOf( 1 ) );
+                ASSERT_EQ( std::string("old"), window.icon );
+            }
+            window.runTimer();
+            ASSERT_EQ( std::string("baseline"), window.icon );
+            ASSERT_EQ( before + 1, window.drawsOf( 1 ) );
+            ASSERT_EQ( 1, window.counted );
+        }
+}
+
 // The app was started with an automatic playback, which is refused at its limit. The first draw of the icon has just failed. Every time
 // that can be left then, against draws of every length: no thumbnail work follows by itself, so the start keeps the time it had.
 TEST(LookAssistScene, AFailedDrawBeforeTheLimitOfAnAutomaticStartIsFollowedByNoOther)
@@ -15933,7 +15978,9 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     rule( "the icon that is owed to the visit is drawn on an idle core, whatever the modes are, and left to a grade that is coming", icon.contains( QStringLiteral(
         "{ kept_grade::owedIcon( m_owedKeptIcon, automatedLookTarget(), "
         "[this]() { return !ui->actionPlay->isChecked() && !kept_grade::gradeIsComing( *ACTIVE_RECEIPT, "
-        "m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) && m_lookAssistAsyncTarget != ACTIVE_RECEIPT ) && keptIconMayBeDrawn(); }, "
+        "( m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) && m_lookAssistAsyncTarget != ACTIVE_RECEIPT ) "
+        "|| kept_grade::analysisEnded( m_owedKeptIcon, m_lookAssistDeferredGeneration, "
+        "m_lookAssistPump.sessionOpen() || m_lookAssistAsyncTarget == ACTIVE_RECEIPT ) ) && keptIconMayBeDrawn(); }, "
         "[this]() { return refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); }, "
         "[this]() { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( activeIconFrame() ) ) != 0; }, "
         "[this]() { if( m_keptIconAskedAgain ) return; m_keptIconAskedAgain = true; "
@@ -15987,7 +16034,7 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         && src.contains( QStringLiteral("if( !clipOpenAbortedForPrep( reopenResult ) ) { setSliders( ACTIVE_RECEIPT, false ); refreshKeptGradeThumbnail(); }") )
         && src.contains( QStringLiteral("setSliders( GET_RECEIPT(row), true ); refreshKeptGradeThumbnail();") )
         && src.contains( QStringLiteral("SET_ACTIVE_CLIP_IDX( m_lastClipBeforeExport ); if( !reopenResult ) refreshKeptGradeThumbnail();") )
-        && src.count( QStringLiteral("refreshKeptGradeThumbnail();") ) == 4 && src.count( QStringLiteral("drawOwedKeptIcon();") ) == 5 );
+        && src.count( QStringLiteral("refreshKeptGradeThumbnail();") ) == 4 && src.count( QStringLiteral("drawOwedKeptIcon();") ) == 7 );
     const QString reset = body( "void MainWindow::on_actionResetReceipt_triggered()", "void MainWindow::on_actionCopyRecept_triggered()" );
     rule( "Reset Receipt clears the mark", inOrder( reset, {
         "ACTIVE_RECEIPT->setLookAssistManualEdit( 0 );", "setSliders( ACTIVE_RECEIPT, false );" } ) );
@@ -16013,6 +16060,16 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     const QString click = body( "void MainWindow::on_checkBoxLookAssistDynamic_clicked(", "void MainWindow::on_checkBoxLutEnable_clicked(" );
     rule( "a click on Dynamic ends that", click.contains( QStringLiteral(
         "ACTIVE_RECEIPT->setLookAssistDynamic( checked ); m_keptEditedGradeReceipt = nullptr;") ) );
+    const char *const later = "QTimer::singleShot( 0, this, [this]() { if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } );";
+    rule( "a click on Dynamic asks for the owed icon once the click is done, on and off", inOrder( click, {
+        "const auto change = [this, checked]() {", "ACTIVE_RECEIPT->setLookAssistDynamic( checked );", later, "if( checked ) return;" } ) );
+    rule( "a click on Look Assist, or a new flavor, asks for it too, on and off", inOrder(
+        body( "void MainWindow::on_checkBoxLookAssistEnable_clicked(", "void MainWindow::on_checkBoxLookAssistDynamic_clicked(" ), {
+        "ACTIVE_RECEIPT->setLookAssistEnabled( checked );", "++m_lookAssistDeferredGeneration;", later, "if( checked ) {" } ) );
+    rule( "an analysis counts as started once nothing has put it off", inOrder(
+        body( "void MainWindow::applyLookAssistFromFrameReady(", "void MainWindow::applyLookAssistToReceipt(" ), {
+        "recordSuppressedLookAssistResume(", "return; }", "scheduleLookAssistAfterPlay(", "return; }",
+        "m_owedKeptIcon.tried = m_lookAssistDeferredGeneration;", "captureBaselineAdmission();" } ) );
     const QString queue = body( "bool MainWindow::addClipToExportQueue(", "kept_grade::IconDraw MainWindow::previewPicture(" );
     rule( "a kept grade with its own curve is exported with it", queue.contains( QStringLiteral(
         "*rowReceipt, !lookassist::canonicalizeLookAssistKeyframes( rowReceipt->lookAssistKeyframes() ).isEmpty(),") ) );

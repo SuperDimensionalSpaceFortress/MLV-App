@@ -77,7 +77,14 @@ struct OwedIcon
 {
     look_assist_lifecycle::LookTarget visit;
     bool waits = false;   // for a busy clip: only then does a turn of the timer run the step
+    quint64 tried = 0;    // the last request for a new grade whose analysis was started
 };
+
+// Whether the analysis of the request asked has been started and runs no more, also when its result was dropped.
+inline bool analysisEnded( const OwedIcon &, quint64, bool )
+{
+    return false;
+}
 
 // No grade lands for a kept receipt, so nothing else draws its icon with the edit. An installed icon pays the debt, and a frame that is
 // known to be unreadable ends it. While the clip is busy, askAgain has this step run once more later. Nothing repeats a draw that failed:
