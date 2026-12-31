@@ -20339,6 +20339,7 @@ void MainWindow::deleteSession()
 {
     m_sessionThumbnailLookAssistWorker.cancelAll();
     m_preGradedThumbnailClips.clear();
+    m_dualIsoMatchEditedClips.clear();
     m_lookAssistAnalysisCache.clear();
     m_dynamicGpuConfigCache.clear();
     m_dynamicGpuConfigCachePrewarmedDigest = 0;
@@ -22600,6 +22601,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // The widget may be newer than the persisted receipt after an edit.
         if( ui->labelCurves ) grade.setGradationCurve( ui->labelCurves->configuration() );
         grade.setLookAssistFlavor( lookAssistFlavorName( currentLookAssistFlavor() ) );
+        // AUTO-DISO-PIXEL-RESCUE-1: setSliders asked this clip, or left it unasked. The private clip must not be asked here, or it would
+        // be graded in a mode that the viewer does not show.
+        grade.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( grade.dualIsoPixelCheck() ) );
         const bool external = ReceiptApplier::snapshotLiveDarkFrame( grade, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
         QByteArray expectedDarkFrame;
         ReceiptApplier::AnalysisResult decision;
@@ -26055,7 +26059,8 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // (reset values, or an export job's settings); nothing is saved from them until setSliders runs.
     if( m_slidersDetachedFromReceipt ) return;
     captureReceiptControls( receipt );
-    dualisopixels::keepAutomaticCalibration( receipt );
+    dualisopixels::keepAutomaticCalibration(
+        receipt, m_fileLoaded && m_pMlvObject && m_pMlvObject->llrawproc ? m_pMlvObject->llrawproc->diso_black_delta : -1 );
     // The flavor APPLIED, not the one merely selected: after a safety fallback the sliders are the baseline's and the
     // receipt must not name Cinematic over them. Untouched ungraded clips with Look Assist off keep an empty flavor so
     // they continue tracking the user's global Default Look Profile until explicitly changed or graded.
@@ -26836,6 +26841,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     now.setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() );
                     now.setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
                 }
+                // The match of a frame moves the EV, black delta and pattern controls too, so an edit of those is noted when it is made.
+                if( m_dualIsoMatchEditedClips.contains( result.clipPtrKey ) ) return;
                 if( !dualisopixels::thumbnailStillFits( started, made, now ) ) return;
                 m_preGradedThumbnailClips.insert( result.clipPtrKey );
                 if( targetReceipt->lookAssistGradeLanded() ) return;
@@ -26860,6 +26867,9 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.defaultFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( m_defaultLookAssistFlavor );
     job.initialReceipt = *clipReceipt;
     job.rawPolicy = rawLevelsImportPolicy( false );
+    // The receipt of any other clip holds its edits by now. Those of the clip on screen may still be in the controls only.
+    if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT || GET_CLIP( SESSION_ACTIVE_CLIP_ROW ) != clip )
+        m_dualIsoMatchEditedClips.remove( job.clipPtrKey );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }
 
@@ -30154,6 +30164,7 @@ void MainWindow::on_horizontalSliderRawBlack_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderDualIsoEvCorrection_valueChanged(int position)
 {
+    noteDualIsoMatchEditedByUser();
     double ev = position;
 
     if( position != 1 )
@@ -30186,6 +30197,7 @@ void MainWindow::on_horizontalSliderDualIsoEvCorrection_valueChanged(int positio
 
 void MainWindow::on_horizontalSliderDualIsoBlackDelta_valueChanged(int position)
 {
+    noteDualIsoMatchEditedByUser();
     if( position != -1 )
     {
         if( !m_pRenderThread->isIdle() ) return;
@@ -43279,6 +43291,7 @@ void MainWindow::toolButtonDualIsoChanged( void )
 
 void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
 {
+    noteDualIsoMatchEditedByUser();
     // An edit made while a frame is drawing waits for the end of that render: the decoder must not keep another pattern than shown.
     m_pendingDualIsoPattern = m_fileLoaded && m_frameStillDrawing ? index : -1;
     if( !m_fileLoaded || m_frameStillDrawing ) return;
@@ -43313,6 +43326,7 @@ void MainWindow::on_toolButtonDualIsoMatchExposures1_clicked()
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
     drainLookAssistWorkers( "dual_iso_match_exposures_edit" );
+    noteDualIsoMatchEditedByUser();
     m_pMlvObject->llrawproc->diso_auto_correction = -1;
     m_pMlvObject->llrawproc->diso_ev_correction = 1;
     m_pMlvObject->llrawproc->diso_black_delta = -1;
@@ -43329,6 +43343,7 @@ void MainWindow::on_toolButtonDualIsoMatchExposures2_clicked()
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
     drainLookAssistWorkers( "dual_iso_match_exposures_edit" );
+    noteDualIsoMatchEditedByUser();
     m_pMlvObject->llrawproc->diso_auto_correction = -2;
     m_pMlvObject->llrawproc->diso_ev_correction = 1;
     m_pMlvObject->llrawproc->diso_black_delta = -1;
@@ -48479,6 +48494,14 @@ void MainWindow::markDualIsoDecidedByUser()
         return;
     if( !receiptOwnedByLoadedClip( "dual_iso.mark" ) || !ACTIVE_RECEIPT ) return;
     ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( ACTIVE_RECEIPT->dualIsoPixelCheck() ) );
+}
+
+// AUTO-DISO-PIXEL-RESCUE-1: called by the handlers of the EV, black delta, pattern and match controls. A frame that is matched moves those
+// controls with their signals blocked, so it never comes here; setSliders does, and is no edit.
+void MainWindow::noteDualIsoMatchEditedByUser()
+{
+    if( !m_fileLoaded || m_setSliders || !receiptOwnedByLoadedClip( "dual_iso.match" ) ) return;
+    m_dualIsoMatchEditedClips.insert( reinterpret_cast<quintptr>( GET_CLIP( SESSION_ACTIVE_CLIP_ROW ) ) );
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.

@@ -205,11 +205,11 @@ bool thumbnailStillFits(ReceiptSettings &started, ReceiptSettings &made, Receipt
         || sameDualIsoPicture( made, now );
 }
 
-void keepAutomaticCalibration( ReceiptSettings *receipt )
+void keepAutomaticCalibration( ReceiptSettings *receipt, int decoderBlackDelta )
 {
     if( !receipt || receipt->dualIsoPixelCheck() != Found || receipt->dualIsoEvCorrection() != 0 ) return;
     receipt->setDualIsoEvCorrection( 1 );
-    if( receipt->dualIsoBlackDelta() == 0 ) receipt->setDualIsoBlackDelta( -1 );
+    if( receipt->dualIsoBlackDelta() == 0 && decoderBlackDelta == -1 ) receipt->setDualIsoBlackDelta( -1 );
 }
 
 void clearForDefaultReceipt( ReceiptSettings *receipt )

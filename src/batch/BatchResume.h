@@ -121,6 +121,14 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
          + " la=" + ( lookAssistApplied ? "1" : "0" );
 }
 
+/* AUTO-DISO-PIXEL-RESCUE-1: an automatic EV or black delta in the "auto corrected" receipt of a forced clip is matched by histogram now.
+ * Earlier builds wrote those frames with black delta 0, or unmerged, under the same levels. The record says so, and their frames are not
+ * continued. Every other record stays as it was. */
+inline std::string forcedMatchRecord( bool forcedFullMerge, bool autoCorrected, int evSlider, int blackDelta )
+{
+    return forcedFullMerge && autoCorrected && ( evSlider == 1 || blackDelta == -1 ) ? " match=histogram" : "";
+}
+
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
  * digest dngPropertiesAtPublish ("" when absent). The writer re-reads that file for EVERY frame (dng_fill_header), so no
  * digest taken around the export proves which levels each frame got: a change restored before the endpoint digest, or a

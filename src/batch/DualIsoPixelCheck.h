@@ -127,8 +127,9 @@ void keepFindAfterPaste( ReceiptSettings *target );
 bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now );
 
 /* A receipt that was just filled from the controls. The sliders end at 0 and cannot show "automatic" (EV 1, black delta -1), so a found
- * clip that is saved before a merged frame moved them would hold EV 0, which a rendered batch export refuses. No merge works with EV 0. */
-void keepAutomaticCalibration( ReceiptSettings *receipt );
+ * clip that is saved before a merged frame moved them would hold EV 0, which a rendered batch export refuses. No merge works with EV 0.
+ * Black delta 0 is a real value. decoderBlackDelta is llrawproc's diso_black_delta: -1 while nobody chose one, 0 when the user did. */
+void keepAutomaticCalibration( ReceiptSettings *receipt, int decoderBlackDelta );
 
 /* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
  * saved from goes back to a new receipt's, so the next clip is asked for itself. That holds for a template with Dual ISO off

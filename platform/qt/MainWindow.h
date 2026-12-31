@@ -1419,6 +1419,7 @@ private:
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;
+    QSet<quintptr> m_dualIsoMatchEditedClips;   // AUTO-DISO-PIXEL-RESCUE-1: EV, black delta or pattern edited since the thumbnail job was queued
     QByteArray m_lastWindowedGeometry;
     lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
     const void *m_dynamicPendingTrimReceipt = nullptr;
@@ -2949,6 +2950,7 @@ private:
     bool resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );   // true: it read the sampled frames from the file
     void resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt, bool framesRead );   // AUTO-DISO-PIXEL-RESCUE-1
     void markDualIsoDecidedByUser( void );
+    void noteDualIsoMatchEditedByUser( void );
     void markActiveRawLevelsSource( int source );
     ReceiptSettings *rawLevelsActionOwner( void );
     void markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation );
