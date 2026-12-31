@@ -387,6 +387,10 @@ extern "C" {
 extern DUALISO_THREAD_LOCAL dualiso_full20bit_timing_t g_dualiso_full20bit_timing;
 
 int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int32_t black, int32_t white, int * iso_pattern, int diso_check, dualiso_preview_scratch_t * scratch);
+/* DUALISO-PREVIEW-PATTERN-NEVER-RECHECKED-1: checks a cached (-1..-4) row pattern against this frame with the full merge's
+ * resolver, for a caller of diso_get_preview, which takes a cached pattern as it is. Any other pattern, a frame that shows no
+ * clear pattern, and MLVAPP_DISO_PER_FRAME_PHASE=0 leave *iso_pattern alone. Never writes the image. */
+void diso_verify_cached_pattern(struct raw_info raw_info, uint16_t * image_data, int * iso_pattern, dualiso_full20bit_scratch_t * scratch);
 int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark_frame, int iso1, int iso2, int * iso_pattern, int * auto_correction, double * ev_correction, int * black_delta, int interp_method, int use_alias_map, int use_fullres, int chroma_smooth_method, int playback_preview_scale_factor, int threads, dualiso_full20bit_scratch_t * scratch);
 int diso_prepare_gpu_recon_state(struct raw_info raw_info, uint16_t * image_data, int dark_frame, int iso1, int iso2, int * iso_pattern, int * auto_correction, double * ev_correction, int * black_delta, int interp_method, int use_alias_map, int use_fullres, int chroma_smooth_method, int playback_preview_scale_factor, int threads, dualiso_full20bit_scratch_t * scratch, dualiso_gpu_recon_state_t * state);
 /* DUALISO-GPU-AMAZE-RECON-CUDA-1: the EXPORT prepare. Mean23 (and AMaZE with admit_amaze == 0) is

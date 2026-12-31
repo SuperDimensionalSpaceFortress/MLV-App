@@ -7487,6 +7487,42 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
     return 0;
 }
 
+void diso_verify_cached_pattern(struct raw_info raw_info,
+                                uint16_t * image_data,
+                                int * iso_pattern,
+                                dualiso_full20bit_scratch_t * scratch)
+{
+    if (!image_data || !iso_pattern || !scratch || *iso_pattern > -1 || *iso_pattern < -4) return;
+
+    /* The same CFA rule as diso_get_full20bit. */
+    const int rggb = ((raw_info.cfa_pattern == 0)
+                   || (raw_info.cfa_pattern == 0x02010100)) ? 1 : 0;
+    const int gbrg = (raw_info.cfa_pattern == 0x01000201) ? 1 : 0;
+    if (!rggb && !gbrg) return;
+
+    /* The probe and the detector read the green sites of an RGGB frame, so diso_get_full20bit hands them a GBRG frame from
+     * its second row on. A pattern found there is the preview's (whose rows count from the first row) one step on. */
+    int pattern = *iso_pattern;
+    if (gbrg)
+    {
+        if (raw_info.height <= 1) return;
+        image_data += raw_info.width;
+        raw_info.active_area.y1++;
+        raw_info.active_area.y2--;
+        raw_info.height--;
+        pattern = -((-pattern) % 4 + 1);
+    }
+
+    /* The resolver notes its work in the timing record of this thread's last full merge. A preview is not one: keep it. */
+    const dualiso_full20bit_timing_t full20_timing = g_dualiso_full20bit_timing;
+    int is_bright[4];
+    if (dualiso_resolve_iso_pattern(raw_info, image_data, rggb, &pattern, is_bright, scratch))
+    {
+        *iso_pattern = gbrg ? -((-pattern + 2) % 4 + 1) : pattern;
+    }
+    g_dualiso_full20bit_timing = full20_timing;
+}
+
 int diso_prepare_gpu_recon_state(struct raw_info raw_info,
                                  uint16_t * image_data,
                                  int dark_frame,

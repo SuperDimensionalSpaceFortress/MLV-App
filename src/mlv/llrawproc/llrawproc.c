@@ -8100,6 +8100,12 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         else if (dual_iso_mode == 2)
         {
             const double dual_iso_start = mlv_stage_timing_now();
+            /* The row pattern of some clips moves per camera frame: check the cached one against this frame, as the
+             * full merge does (isolated analysis seeds 0 or an explicit pattern in this mode, never a cached one). */
+            diso_verify_cached_pattern(raw_info,
+                                       raw_image_buff,
+                                       &worker->diso_pattern,
+                                       &worker->diso_full20bit_scratch);
             const int dual_iso_preview_ok =
                 diso_get_preview(raw_image_buff,
                                  raw_info.width,
