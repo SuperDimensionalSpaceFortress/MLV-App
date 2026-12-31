@@ -950,6 +950,14 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
     return selectedFlavorName;
 }
 
+/*! Asked by setReceipt() after it has saved the controls. The Dynamic keys were measured with the external dark frame that the receipt
+ *  named by digest until then (savedName, savedDigest). */
+template<class Receipt>
+inline bool curveOfAnotherDarkFrame( Receipt &, const QString &, const QString & )
+{
+    return false;
+}
+
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
  *  - Empty flavor (ungraded clip tracking the global default) is omitted.
  *  - Graded Classic (flavor == "classic" && baselineValid == true) is omitted
