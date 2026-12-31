@@ -4332,6 +4332,7 @@ TEST(BatchRunnerCli, RenderFailureIsNotCaptured)
         return;
     }
     const QDir shots(qEnvironmentVariable(kDirVar));
+    ASSERT_TRUE(shots.isEmpty()); /* the parent's new folder; one with files in it is somebody else's */
     const auto processedShots = [&]() {
         return static_cast<int>(shots.entryList(QStringList() << QStringLiteral("run_S4_*") << QStringLiteral("run_S5_*"),
                                                 QDir::Files).size());
@@ -4370,6 +4371,9 @@ TEST(BatchRunnerCli, ADngExportIsCapturedUnderItsOwnFrameIndex)
         env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL"), QStringLiteral("run"));
         env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_FRAMES"), QStringLiteral("all"));
         env.insert(QString::fromLatin1(kChildVar), shots.path());
+        /* the child exports frames: it must not write over a profile that the caller's variables name */
+        env.remove(QStringLiteral("MLVAPP_EXPORT_STAGE_PROFILER"));
+        env.remove(QStringLiteral("MLVAPP_EXPORT_STAGE_PROFILE_FILE"));
         QProcess child;
         child.setProcessEnvironment(env);
         child.setProcessChannelMode(QProcess::MergedChannels);
@@ -4381,6 +4385,7 @@ TEST(BatchRunnerCli, ADngExportIsCapturedUnderItsOwnFrameIndex)
         return;
     }
     const QDir shots(qEnvironmentVariable(kDirVar));
+    ASSERT_TRUE(shots.isEmpty()); /* the parent's new folder; one with files in it is somebody else's */
     /* S0 is left out: a prefetch thread can write it. */
     const auto correctionShots = [&]() {
         return shots.entryList(QStringList() << QStringLiteral("run_S1_pre_dualiso_f*") << QStringLiteral("run_S2_post_dualiso_f*"),
