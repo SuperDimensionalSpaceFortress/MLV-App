@@ -177,6 +177,15 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
                                                       QFileDialog::ShowDirsOnly
                                                       | QFileDialog::DontResolveSymlinks);
     if( folderName.length() == 0 ) return;
+
+    //Without the list of its files a clip in there could be overwritten. No state is changed yet
+    if( !QDir( folderName ).isReadable() )
+    {
+        QMessageBox::warning( this, tr( "Transcode" ),
+                              tr( "The folder cannot be read, so nothing was started:\n%1" ).arg( QDir::toNativeSeparators( folderName ) ) );
+        return;
+    }
+
     m_lastTargetPath = folderName;
     m_importList.clear();
 
@@ -217,6 +226,7 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
 
         //Output
         const QString outPath = outPaths.at( i );
+        ui->treeWidget->topLevelItem(i)->setText( 2, outPath.mid( folderName.length() + 1 ) );
         args << "-o" << outPath;
 
         //Compress
