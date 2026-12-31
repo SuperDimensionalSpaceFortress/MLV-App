@@ -42,6 +42,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -212,6 +213,19 @@ public:
         QByteArray m_darkFrameDigest;
     };
 
+    // For the thread of the window, which does not wait for a render: a RawRead that is in use as long as this lives. While another thread
+    // has the lock, nothing is known of the RAW state. A read that is in use already stays. use = false: no read, and the caller waits.
+    class TryRead
+    {
+    public:
+        TryRead( mlvObject_t *, bool ) {}
+        TryRead( const TryRead & ) = delete;
+        TryRead &operator=( const TryRead & ) = delete;
+    private:
+        RawRead m_read;
+        std::optional<RawRead::Use> m_use;
+    };
+
     struct Job
     {
         uint64_t generation = 0;
@@ -242,6 +256,9 @@ public:
         // Ends the work as the deadline does, but without an answer: for a caller that waits for the sampler. Asked on every thread that
         // samples. It is not sent to a child.
         std::function<bool()> expired;
+        // Asks for the stamp of the clip that is open, on the thread of the callback and directly before it. Another one than
+        // expectedSourceStamp refuses the result: a write after the sampler's own last question. The player's own fact, not sent to a child.
+        std::function<QByteArray()> stampAtDelivery;
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
         // Each private clip starts as the export's solver leaves its own when it samples, not as the player shows the clip:
@@ -750,16 +767,25 @@ public:
         return true;
     }
 
+    // The steps of finishForFile() that a test can take part in. An empty one is the step itself.
+    struct FileSteps
+    {
+        std::function<mlvObject_t *( const QString & )> open;
+        std::function<QByteArray( const mlvObject_t * )> stamp;
+        ThreadStart startThread;
+    };
+
     // finishPendingCurve() for a copy of a receipt that goes into a file, which holds keys only. The clip is opened privately: neither the
     // one on screen nor the sampler of the window takes part. True: the copy is complete, also when no curve is owed. False: the owed curve
     // cannot be measured, or not before expired() turns true, and the copy has the grade of its sliders only. The caller waits here, so
     // it has to give that limit.
-    static bool finishForFile( ReceiptSettings &copy, const QString &clipPath, const std::function<bool()> &expired )
+    static bool finishForFile( ReceiptSettings &copy, const QString &clipPath, const std::function<bool()> &expired,
+                               const FileSteps &steps = {} )
     {
         if( !copy.pendingLookCurve().inputs || !copy.lookAssistEnabled() || !copy.lookAssistDynamic() ) return true;
         if( expired() ) return false;
         const ReceiptApplier::AnalysisIoScope io( expired );   // for the reads of the open
-        mlvObject_t *open = openPrivateClipForSampling( clipPath );
+        mlvObject_t *open = steps.open ? steps.open( clipPath ) : openPrivateClipForSampling( clipPath );
         if( !open ) return false;
         processingObject_t *proc = initProcessingObject();
         if( !proc )
@@ -769,7 +795,12 @@ public:
         }
         setMlvProcessing( open, proc );
         bool finished = false;
-        try { finished = finishPendingCurve( copy, open, clipPath, expired ); }
+        try
+        {
+            const QByteArray stamp = steps.stamp ? steps.stamp( open ) : openStamp( open );
+            DynamicLookAssistSampler sampler( steps.startThread );
+            finished = sampler.finishPendingCurve( copy, open, clipPath, stamp, expired );
+        }
         catch( const std::exception & ) {}   // no memory: the file is still written
         closeConfiguredClip( open );
         return finished;
