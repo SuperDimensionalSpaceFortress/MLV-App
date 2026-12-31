@@ -252,6 +252,8 @@ TEST(ProgramFolder, AFolderTheOldCallEntersGetsNoCopy)
     QTemporaryDir w, parent;
     ASSERT_TRUE(w.isValid());
     const QString p = subFolder(parent, QStringLiteral("plain"));
+    if (p != QString::fromLatin1(p.toLatin1()) || p.toUtf8() != p.toLatin1())
+        SKIP_TEST("the folder for temporary files has letters outside ASCII, so the old call has no folder to enter");
     put(w.filePath(QLatin1String(kMapName)), "3 4\n");
     int copies = 0;
     ScopedFolder start(w.path());
@@ -421,4 +423,171 @@ TEST(FocusPixelMapFolder, WithoutAFolderToSaveInNothingIsAskedOrOffered)
     FocusPixelMapManager there(nullptr, &net, parent.path());
     ASSERT_TRUE(there.canStoreMaps());
     ASSERT_TRUE(filesIn(parent.path()).isEmpty());
+}
+
+// The rows from here on come from the adversary pass on ff7637f5.
+
+// The old decoder asked for the name in small letters. Where the system does not tell the letters apart, that opened this file.
+TEST(ProgramFolder, AMapNamedInCapitalsComesAlongWhereItWasUsed)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QStringLiteral("80000285_1808X1190.FPM")), "3 4\n");
+    put(w.filePath(QStringLiteral("80000285_1808X1190.BPM")), "1 2\n");
+    const bool wasUsed = QFile::exists(w.filePath(QLatin1String(kMapName)));
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p);
+    ASSERT_TRUE(entry.entered);
+    ASSERT_TRUE(filesIn(p).size() == (wasUsed ? 2 : 0));
+    ASSERT_TRUE(!wasUsed || bytesOf(p + '/' + QLatin1String(kMapName)) == "3 4\n");
+}
+
+// Deleting a bad pixel map in the app removes the copy in the program folder. It must not come back at the next start.
+TEST(ProgramFolder, AMapDeletedAfterItCameAlongStaysDeleted)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    const QString bpm = QStringLiteral("80000285_1808x1190.bpm");
+    put(w.filePath(bpm), "1 2\n");
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry first = enterProgramFolder(p);
+    ASSERT_TRUE(first.entered && QFile::exists(p + '/' + bpm));
+    ASSERT_EQ(1, static_cast<int>(first.carried.size()));
+    ASSERT_TRUE(QFile::remove(p + '/' + bpm));
+
+    ASSERT_TRUE(QDir::setCurrent(w.path()));
+    const ProgramFolderEntry next = enterProgramFolder(p, copyPixelMap, first.carried);
+    ASSERT_TRUE(next.entered);
+    ASSERT_TRUE(filesIn(p).isEmpty());
+    ASSERT_TRUE(bytesOf(w.filePath(bpm)) == "1 2\n");
+
+    // Another map under the old name is news again.
+    put(w.filePath(bpm), "5 6\n");
+    ASSERT_TRUE(QDir::setCurrent(w.path()));
+    ASSERT_TRUE(enterProgramFolder(p, copyPixelMap, first.carried).entered);
+    ASSERT_TRUE(bytesOf(p + '/' + bpm) == "5 6\n");
+}
+
+// Pixels added in the app go to the copy. The file it came from is no conflict then.
+TEST(ProgramFolder, AMapEditedAfterItCameAlongIsNotReported)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    const QString bpm = QStringLiteral("80000285_1808x1190.bpm");
+    put(w.filePath(bpm), "1 2\n");
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry first = enterProgramFolder(p);
+    put(p + '/' + bpm, "1 2\n3 4\n");
+    ASSERT_TRUE(QDir::setCurrent(w.path()));
+    const ProgramFolderEntry next = enterProgramFolder(p, copyPixelMap, first.carried);
+    ASSERT_TRUE(next.entered);
+    ASSERT_TRUE(next.differing.isEmpty() && next.notCopied.isEmpty());
+    ASSERT_TRUE(bytesOf(p + '/' + bpm) == "1 2\n3 4\n");
+}
+
+// A folder under the name of a map is no map: the file that is in use stays in use.
+TEST(ProgramFolder, AFolderUnderTheNameOfAMapTakesNothingAway)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kMapName)), "3 4\n");
+    ASSERT_TRUE(QDir(p).mkdir(QLatin1String(kMapName)));
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p);
+    ASSERT_FALSE(entry.entered);
+    ASSERT_TRUE(workingFolderIs(w.path()));
+    ASSERT_TRUE(entry.notCopied == QStringList(QLatin1String(kMapName)));
+    ASSERT_TRUE(entry.differing.isEmpty());
+
+    MapNetwork net;
+    FocusPixelMapManager manager(nullptr, &net, p);
+    ASSERT_FALSE(manager.isDownloaded(clip().get()));
+}
+
+// While a map that could not be copied keeps the old folder in use, a new map in the program folder would not be used.
+TEST(FocusPixelMapFolder, NewMapsAreUsedOnlyInTheProgramFolder)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QStringLiteral("80000285_1808x1190.bpm")), "1 2\n");
+    MapNetwork net;
+    FocusPixelMapManager manager(nullptr, &net, p);
+    ScopedFolder start(w.path());
+
+    ASSERT_FALSE(enterProgramFolder(p, [](const QString &, const QString &) { return false; }).entered);
+    ASSERT_FALSE(manager.mapsAreUsed());
+    ASSERT_TRUE(enterProgramFolder(p).entered);
+    ASSERT_TRUE(manager.mapsAreUsed());
+}
+
+// A check of the text: the question for a download comes after both reasons not to ask it.
+TEST(FocusPixelMapFolder, TheWindowAsksForNoMapThatWouldNotBeUsed)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    const auto body = source.indexOf(QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
+    ASSERT_TRUE(body >= 0);
+    const auto used = source.indexOf(QStringLiteral("fpmManager->mapsAreUsed()"), body);
+    const auto stored = source.indexOf(QStringLiteral("fpmManager->canStoreMaps()"), body);
+    const auto asks = source.indexOf(QStringLiteral("QMessageBox msg;"), body);
+    ASSERT_TRUE(used > body && stored > body && asks > used && asks > stored);
+}
+
+// An address that would be saved under another name than the map is no address of this map.
+TEST(FocusPixelMapFolder, AnAddressOfAnotherFileIsNotTheMap)
+{
+    QTemporaryDir w, p;
+    ASSERT_TRUE(w.isValid() && p.isValid());
+    const auto video = clip();
+    for (const char *other : { "pixel_maps", "releases", "80000331_1808x1190.fpm" }) {
+        QJsonObject entry;
+        entry.insert(QStringLiteral("name"), QLatin1String(kMapName));
+        entry.insert(QStringLiteral("sha"), QStringLiteral("0"));
+        entry.insert(QStringLiteral("download_url"), QStringLiteral("https://example.invalid/maps/") + QLatin1String(other));
+        put(p.filePath(QStringLiteral("pixel_maps")), "[]");
+        MapNetwork net;
+        net.answers.insert(QStringLiteral("pixel_maps"), QJsonDocument(QJsonArray{ entry }).toJson());
+        net.answers.insert(QLatin1String(other), net.answers.value(QStringLiteral("pixel_maps")));
+        ScopedFolder start(w.path());
+
+        FocusPixelMapManager manager(nullptr, &net, p.path());
+        ASSERT_FALSE(manager.isMapAvailable(video.get()));
+        ASSERT_FALSE(manager.downloadMap(video.get()));
+        ASSERT_FALSE(manager.downloadAllMaps(video.get()));
+        put(p.filePath(QLatin1String(kMapName)), "10 20\n");
+        ASSERT_EQ(0, manager.updateAllMaps(true));
+        ASSERT_EQ(0, manager.updateAllMaps(false));
+        ASSERT_TRUE(filesIn(p.path()) == QStringList({ QLatin1String(kMapName), QStringLiteral("pixel_maps") }));
+        ASSERT_TRUE(bytesOf(p.filePath(QStringLiteral("pixel_maps"))) == "[]");
+        ASSERT_TRUE(QFile::remove(p.filePath(QLatin1String(kMapName))));
+    }
+}
+
+TEST(FocusPixelMapFolder, ARelativeFolderIsTheSameForSavingAndLooking)
+{
+    QTemporaryDir a, b;
+    subFolder(a, QStringLiteral("slot"));
+    subFolder(b, QStringLiteral("slot"));
+    const QByteArray map("10 20\n");
+    MapNetwork net;
+    net.answers.insert(QStringLiteral("pixel_maps"), listWith(QLatin1String(kMapName), map));
+    net.answers.insert(QLatin1String(kMapName), map);
+    ScopedFolder start(a.path());
+
+    FocusPixelMapManager manager(nullptr, &net, QStringLiteral("slot"));
+    ASSERT_TRUE(QDir::setCurrent(b.path()));
+    const auto video = clip();
+    ASSERT_TRUE(manager.downloadMap(video.get()));
+    ASSERT_TRUE(manager.isDownloaded(video.get()));
+    ASSERT_TRUE(bytesOf(a.filePath(QStringLiteral("slot/")) + QLatin1String(kMapName)) == map);
 }

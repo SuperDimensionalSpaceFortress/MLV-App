@@ -72,6 +72,11 @@ bool FocusPixelMapManager::canStoreMaps() const
     return probe.open();
 }
 
+bool FocusPixelMapManager::mapsAreUsed() const
+{
+    return true;
+}
+
 bool FocusPixelMapManager::isDownloaded(mlvObject_t *pMlvObject)
 {
     QString searchName = getMapName( pMlvObject );

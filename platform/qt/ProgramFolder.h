@@ -19,6 +19,7 @@ struct ProgramFolderEntry
     QString from;            // the folder the maps below lie in
     QStringList differing;   // maps left alone: the program folder has other bytes under that name
     QStringList notCopied;   // maps that could not be copied: the working folder stays where they are
+    QStringList carried;     // marks of the maps that the program folder has now: give them to the next start
 };
 
 // Copies one file and returns whether that worked. It must not replace a file.
@@ -46,8 +47,10 @@ inline bool sameBytes(const QString &one, const QString &other)
 // for every letter outside ASCII. The app then stayed in the folder it was started from, and used the .fpm and .bpm files
 // of that folder. The call is still made because it leads to exactly the folder that older versions used from here: when
 // that is not the program folder, its maps are copied to the program folder first. No file is replaced or removed.
-inline ProgramFolderEntry enterProgramFolder(const QString &programFolder,
-    const ProgramFolderCopy &copy = [](const QString &from, const QString &to) { return QFile::copy(from, to); })
+inline bool copyPixelMap(const QString &from, const QString &to) { return QFile::copy(from, to); }
+
+inline ProgramFolderEntry enterProgramFolder(const QString &programFolder, const ProgramFolderCopy &copy = copyPixelMap,
+                                             const QStringList & = QStringList())
 {
     ProgramFolderEntry entry;
     const int oldCall = ::chdir(programFolder.toLatin1().constData());

@@ -35,6 +35,8 @@ public:
     int updateAllMaps( bool justCheck );
     // Whether a file can be made in the program folder. Without that no download can succeed.
     bool canStoreMaps() const;
+    // Whether the decoder opens its maps in the program folder, so that a new one there is used.
+    bool mapsAreUsed() const;
 
 private:
     const QString m_programFolder;
