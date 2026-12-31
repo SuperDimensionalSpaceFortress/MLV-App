@@ -33,10 +33,13 @@ public:
     bool downloadMap( mlvObject_t *pMlvObject );
     bool downloadAllMaps( mlvObject_t *pMlvObject );
     int updateAllMaps( bool justCheck );
+    // Whether a file can be made in the program folder. Without that no download can succeed.
+    bool canStoreMaps() const;
 
 private:
     const QString m_programFolder;
-    DownloadManager *manager;
+    DownloadManager *manager;       // the maps: files in m_programFolder
+    DownloadManager *listManager;   // the list of maps: in memory only
     // Instance-level (non-static) mutual-exclusion flag: acquired via
     // SyncDownloadWaiter::ScopedOperationGuard at the top of each of the
     // four public entry points below, before any work is done. If one of

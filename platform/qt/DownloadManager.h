@@ -80,6 +80,7 @@ class DownloadManager : public QObject
     quint64 m_lastResult = 0;
     void sendResultOnNextTurn();
     const bool m_keepInMemory;
+    QString m_folder;
     QByteArray m_body;
     QDate m_bodyDay;
     std::function<QDate()> m_today = []() { return QDate::currentDate(); };
@@ -101,9 +102,13 @@ public:
     // the last successful request received. Such a request fails after 30 s
     // without a byte or a redirect, also when its answer comes before the
     // timer does, over 8 MiB, and with any final HTTP status but 2xx.
-    // Otherwise the download is the file saveFileName(url) in CWD, with none of
-    // these limits, and body() stays empty.
+    // Otherwise the download is the file saveFileName(url) in the folder of
+    // setFolder(), or in CWD without one, with none of these limits, and body()
+    // stays empty.
     explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr, bool keepInMemory = false);
+    // The folder that downloaded files are saved in, kept as an absolute path. Empty (the default) means CWD at the
+    // time of saving.
+    void setFolder(const QString &folder);
     // Runs a callback once on the event loop after that many milliseconds.
     using Later = std::function<void(int ms, std::function<void()> wake)>;
     // For tests: the clock (in milliseconds) and the timer of the 30 s limit.

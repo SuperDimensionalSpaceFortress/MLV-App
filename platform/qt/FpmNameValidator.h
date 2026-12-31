@@ -14,8 +14,9 @@ inline bool isValidFpmName(const QString &name)
 }
 
 // The two fixed, hardcoded basenames of the app's own metadata lists:
-// FocusPixelMapManager's map catalog, and the release list, which the
-// Updater now keeps in memory only. Exact-match only: this is not a
+// FocusPixelMapManager's map catalog, and the Updater's release list. Both
+// are now kept in memory only, so neither name is written any more.
+// Exact-match only: this is not a
 // prefix/extension allowance, so lookalikes such as "releases.exe" or
 // "pixel_maps/evil" (whose basename per QFileInfo is "evil") are rejected,
 // and any trailing traversal/ADS/newline/NUL content breaks the equality

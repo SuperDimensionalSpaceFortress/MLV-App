@@ -402,3 +402,23 @@ TEST(FocusPixelMapFolder, AnUpdatedMapIsNotOfferedAgain)
     ASSERT_TRUE(bytesOf(p.filePath(QLatin1String(kMapName))) == map);
     ASSERT_FALSE(QFile::exists(w.filePath(QLatin1String(kMapName))));
 }
+
+// Not red before the repair either: there is no canStoreMaps() there.
+TEST(FocusPixelMapFolder, WithoutAFolderToSaveInNothingIsAskedOrOffered)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid() && parent.isValid());
+    MapNetwork net;
+    net.answers.insert(QStringLiteral("pixel_maps"), listWith(QLatin1String(kMapName)));
+    ScopedFolder start(w.path());
+
+    FocusPixelMapManager missing(nullptr, &net, parent.filePath(QStringLiteral("not there")));
+    ASSERT_FALSE(missing.canStoreMaps());
+    ASSERT_EQ(0, missing.updateAllMaps(true));
+    ASSERT_EQ(0, missing.updateAllMaps(false));
+    ASSERT_TRUE(net.asked.isEmpty());
+
+    FocusPixelMapManager there(nullptr, &net, parent.path());
+    ASSERT_TRUE(there.canStoreMaps());
+    ASSERT_TRUE(filesIn(parent.path()).isEmpty());
+}

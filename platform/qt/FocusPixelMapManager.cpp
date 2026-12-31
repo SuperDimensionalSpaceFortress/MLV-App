@@ -9,6 +9,7 @@
 #include <QByteArray>
 #include <QDir>
 #include <QPointer>
+#include <QTemporaryFile>
 
 namespace {
 // Shared helper: waits for DownloadManager's downloadsFinished(bool) signal,
@@ -52,6 +53,8 @@ FocusPixelMapManager::FocusPixelMapManager(QObject *parent, QNetworkAccessManage
     , m_programFolder( appDirOverride.isEmpty() ? QCoreApplication::applicationDirPath() : appDirOverride )
 {
     manager = new DownloadManager( externalManager );
+    manager->setFolder( m_programFolder );
+    listManager = new DownloadManager( externalManager, nullptr, true );
     m_operationInProgress = false;
     m_downloadTimeoutMs = 30000;
 }
@@ -59,7 +62,14 @@ FocusPixelMapManager::FocusPixelMapManager(QObject *parent, QNetworkAccessManage
 //Destructor
 FocusPixelMapManager::~FocusPixelMapManager()
 {
+    delete listManager;
     delete manager;
+}
+
+bool FocusPixelMapManager::canStoreMaps() const
+{
+    QTemporaryFile probe( QDir( m_programFolder ).filePath( "fpm_XXXXXX.tmp" ) );
+    return probe.open();
 }
 
 bool FocusPixelMapManager::isDownloaded(mlvObject_t *pMlvObject)
@@ -154,6 +164,12 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
         return 0;
     }
 
+    //No update is offered that could not be saved
+    if( !canStoreMaps() )
+    {
+        return 0;
+    }
+
     int installed = 0;
     QJsonArray files = getMapList();
     if( files.empty() )
@@ -204,7 +220,7 @@ QJsonArray FocusPixelMapManager::getMapList()
     // (isMapAvailable/downloadMap/downloadAllMaps/updateAllMaps) is held --
     // this helper does not try to re-acquire the mutually-exclusive guard.
     QUrl url( "https://api.github.com/repos/ilia3101/MLV-App/contents/pixel_maps" );
-    bool ok = waitForDownload( manager, url, m_downloadTimeoutMs );
+    bool ok = waitForDownload( listManager, url, m_downloadTimeoutMs );
     if( !ok )
     {
         // Timeout, destroyed sender, or a failed request: return an empty
@@ -214,20 +230,12 @@ QJsonArray FocusPixelMapManager::getMapList()
         return a;
     }
 
-    QString fileName = QString( "%1/pixel_maps" ).arg( m_programFolder );
-    QFile file( fileName );
-    if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
-    {
-        qDebug() << "open paths json file failed.";
-        QJsonArray a;
-        return a;
-    }
-    QJsonDocument doc = QJsonDocument::fromJson( file.readAll() );
-    file.close();
+    // The list is never a file: one from an older version beside the program is not read and not changed.
+    QJsonDocument doc = QJsonDocument::fromJson( listManager->body() );
 
     /* JSON is invalid */
     if (doc.isNull()) {
-        qDebug() << "paths json file invalid.";
+        qDebug() << "The list of focus pixel maps is no valid JSON.";
         QJsonArray a;
         return a;
     }
