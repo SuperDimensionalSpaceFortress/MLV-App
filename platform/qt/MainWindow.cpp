@@ -28776,6 +28776,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 return;
             }
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
+            // The keys and the dark frame that they were measured with go into the receipt together. While it still named the one before, the
+            // next setReceipt() would take these keys for the old ones. The check above has compared this digest with the clip on screen.
+            if( requireDarkFrame && !keptSavedEdit )
+                ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) );
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;

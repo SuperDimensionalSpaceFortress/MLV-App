@@ -951,11 +951,16 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
 }
 
 /*! Asked by setReceipt() after it has saved the controls. The Dynamic keys were measured with the external dark frame that the receipt
- *  named by digest until then (savedName, savedDigest). */
+ *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and the open refused
+ *  the grade for it, the receipt must not name the new picture over the old keys: the next open and batch would take them as measured.
+ *  A grade that landed keeps its keys, because it was made with the picture on screen or the user kept it. Another file name is the
+ *  user's own choice. A digest that could not be read decides nothing. */
 template<class Receipt>
-inline bool curveOfAnotherDarkFrame( Receipt &, const QString &, const QString & )
+inline bool curveOfAnotherDarkFrame( Receipt &r, const QString &savedName, const QString &savedDigest )
 {
-    return false;
+    return r.darkFrameEnabled() == 1 && !r.lookAssistGradeLanded()
+        && !savedDigest.isEmpty() && !r.darkFrameDigest().isEmpty()
+        && r.darkFrameFileName() == savedName && r.darkFrameDigest() != savedDigest;
 }
 
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
