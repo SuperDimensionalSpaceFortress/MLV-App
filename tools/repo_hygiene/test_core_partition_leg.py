@@ -3327,6 +3327,13 @@ _CLOCK_APP = {**_APP, "startBeforeFirstPollMs": 50}
 CLOCK_STEPS_MS = (100, 500, 1000)
 # With the start unread at first sight the process refuses whatever the clock did (r3); these steps check that a backward step does not change that.
 CLOCK_START_UNREAD_STEPS_MS = (400, 700, 1000)
+# CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1. hostStall: the host holds the helper once, for ms, at that point of its first pass (enum: after the
+# enumeration's stamp; path, start: in that read). helperStallMs: the helper's own time after enumeration 1. The driver puts the runner's launch 200 ms before the
+# app's start and the job allows 2000 ms from the launch to the first sight, so the birth may be 1800 ms old there; _APP is born 1000 ms before enumeration 1.
+HOST_STALL_POINTS = ("enum", "path", "start")
+HOST_STALLS_MS = (900, 2500)
+BIRTH_AGES_IN_BOUND_MS, BIRTH_AGES_PAST_BOUND_MS = (0, 1000, 1799, 1800), (1801, 1900, 2500)
+HELPER_STALLS_IN_BOUND_MS, HELPER_STALLS_PAST_BOUND_MS = (400, 799, 800), (801, 1500)
 # CORE-PARTITION-HELPER-PID-REUSE-1: the measured app with no handle held (byPid), and the process that takes its pid at enumeration 4 (idFrom/idTo: it holds the
 # pid from 4 to 9 without being listed by name unless from/to say so), started after the app.
 _REUSED_APP = {"id": 5000, "from": 1, "to": 3, "goneAt": 4, "startSec": 1, "handleFail": 1, "byPid": 1}
@@ -3441,6 +3448,14 @@ LATE_READ_SCENARIOS = {
     # runner's launch, as a real app's does (at 20 ms polls it lived about 0.3 s, and a 1000 ms step stamped it gone before its own start)
     **{f"clock-back-path-{ms}": {"stepMs": ms, "sleepMs": 250, "procs": [{**_CLOCK_APP, "pathFail": 1, "pathMode": "empty"}]} for ms in CLOCK_STEPS_MS},
     **{f"clock-back-start-{ms}": {"stepMs": ms, "procs": [{**_CLOCK_APP, "startFail": 1}]} for ms in CLOCK_START_UNREAD_STEPS_MS},
+    # CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1: the host holds the helper between enumeration 1 and its first sight (the two hosted failures' shapes)
+    **{f"host-stall-{at}-{ms}": {"hostStall": {"at": at, "ms": ms}, "procs": [{**_APP, "pathFail": 3, "pathMode": "throw"}]} for at in HOST_STALL_POINTS for ms in HOST_STALLS_MS},
+    **{f"host-stall-id-{what}-unread-pinned": {"hostStall": {"at": "enum", "ms": 2500}, "sleepMs": 250, "stopAt": 12,
+                                               "procs": [{"id": 5000, "from": 1, "to": 9, "goneAt": 10, "startSec": 1, f"id{what.capitalize()}FailFrom": 4}]} for what in ("path", "start")},
+    "host-stall-start-late": {"hostStall": {"at": "enum", "ms": 2500}, "procs": [{**_APP, "startFail": 3}]},
+    # the 2 s launch bound itself: the birth's age at enumeration 1, then the helper's own time between enumeration 1 and its first sight
+    **{f"birth-age-{ms}": {"procs": [{**_APP, "startBeforeFirstPollMs": ms}]} for ms in (*BIRTH_AGES_IN_BOUND_MS, *BIRTH_AGES_PAST_BOUND_MS)},
+    **{f"helper-stall-{ms}": {"helperStallMs": ms, "procs": [_APP]} for ms in (*HELPER_STALLS_IN_BOUND_MS, *HELPER_STALLS_PAST_BOUND_MS)},
 }
 _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
@@ -3454,6 +3469,7 @@ $global:cpPoll = 0
 $global:cpSpec = $env:CP_SPEC | ConvertFrom-Json
 $global:cpLaunch = [DateTime]::new([int64]$env:CP_LAUNCH_TICKS, [DateTimeKind]::Utc)
 function Get-CpNow { $n = [DateTime]::UtcNow; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
+function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and $global:cpPoll -eq 1 -and -not $global:cpHeld) { $global:cpHeld = $true; [Threading.Thread]::Sleep([int]$global:cpSpec.hostStall.ms) } }
 function Test-CpFails($Up, $From) { ($Up -eq -1) -or ($null -ne $Up -and $global:cpPoll -le $Up) -or ($null -ne $From -and $global:cpPoll -ge $From) }
 $global:cpDoubles = @(foreach ($s in @($global:cpSpec.procs)) {
     $d = [pscustomobject]@{ Id = [int]$s.id; cpS = $s; PriorityClass = 'Normal'; ProcessorAffinity = [int64]4095 }
@@ -3464,14 +3480,14 @@ $global:cpDoubles = @(foreach ($s in @($global:cpSpec.procs)) {
     $d | Add-Member -MemberType ScriptMethod -Name Refresh -Force -Value { if ($global:cpPoll -eq $this.cpS.exitedThrowAt) { throw [ComponentModel.Win32Exception]::new(5) } }
     $d | Add-Member -MemberType ScriptProperty -Name Handle -Value { if ($this.cpS.handleFail) { throw [ComponentModel.Win32Exception]::new(5) }; [IntPtr]1 }
     $d | Add-Member -MemberType ScriptProperty -Name Path -Value {
-        $s = $this.cpS
+        $s = $this.cpS; Wait-CpHost 'path'
         if ((Test-CpFails $s.pathFail $s.pathFailFrom) -or $global:cpPoll -eq $s.pathFailAt -or ($this.cpFresh -and (Test-CpFails $null $s.idPathFailFrom))) { if ($s.pathMode -eq 'throw') { throw [ComponentModel.Win32Exception]::new(5) }; return '' }
         # r3 (Dot pr-777 I3): 'angstrom' is the app's path with its U+00C5 (appExe) swapped for U+212B ANGSTROM SIGN, the same length, equal under culture
         # comparison and different under ordinal; 'case' is the app's path with every ASCII lower-case letter upper-cased (the same file).
         if ($s.exe -eq 'other') { 'C:\elsewhere\mlvfake.exe' } elseif ($s.exe -eq 'soft') { $env:MLV_CP_EXE -replace 'mlvfake\.exe$', "mlv$([char]0xAD)fake.exe" } elseif ($s.exe -eq 'angstrom') {
             $env:MLV_CP_EXE.Replace([string][char]0xC5, [string][char]0x212B) } elseif ($s.exe -eq 'case') { [regex]::Replace($env:MLV_CP_EXE, '[a-z]', { $args[0].Value.ToUpperInvariant() }) } else { $env:MLV_CP_EXE } }
     $d | Add-Member -MemberType ScriptProperty -Name StartTime -Value {
-        $s = $this.cpS
+        $s = $this.cpS; Wait-CpHost 'start'
         if ((Test-CpFails $s.startFail $s.startFailFrom) -or $global:cpPoll -eq $s.startFailAt -or ($this.cpFresh -and (Test-CpFails $null $s.idStartFailFrom))) { throw [ComponentModel.Win32Exception]::new(5) }
         if ($null -ne $s.recycleAt -and $global:cpPoll -ge $s.recycleAt) { if ($null -eq $global:cpNew) { $global:cpNew = [DateTime]::UtcNow.AddSeconds(3) }; return $global:cpNew }
         if ($null -ne $s.startBeforeFirstPollMs) { return $global:cpT1.AddMilliseconds(-$s.startBeforeFirstPollMs) }
@@ -3495,6 +3511,8 @@ function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id)
     # the helper's own monotonic stamp of this enumeration ($cw is the helper's stopwatch; this function runs in its scope)
     [IO.File]::AppendAllText("$($env:CP_POLLS)ms", "$($cw.ElapsedMilliseconds)`n")
     if ($global:cpPoll -eq $(if ($global:cpSpec.stopAt) { [int]$global:cpSpec.stopAt } else { 8 })) { [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
+    Wait-CpHost 'enum'
+    if ($global:cpPoll -eq 1 -and $global:cpSpec.helperStallMs) { [Threading.Thread]::Sleep([int]$global:cpSpec.helperStallMs) }
     $global:cpDoubles | Where-Object { $global:cpPoll -ge $_.cpS.from -and $global:cpPoll -le $_.cpS.to } }
 function Start-Sleep { param([int]$Milliseconds) [Threading.Thread]::Sleep([math]::Max(20, [int]$global:cpSpec.sleepMs)) }
 '@
@@ -3912,6 +3930,36 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
                 self.assertEqual(case["instances"], [5000], f"the process was never classed: {case}")
                 self.assertEqual(case["app"], 5000, case)
                 self.assertIn(case["vwhy"], self.ACCEPTED, case)
+
+    def test_host_time_between_the_first_listing_and_the_first_sight_is_not_the_apps_age(self) -> None:
+        """CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1 (jobs 164205061279 and 162583995620, windows heavy 12/23): the app double is born 1 s before
+        enumeration 1, and the host took 0.95 s and 2.03 s from that enumeration's stamp to the helper's first sight, so the verdict was
+        measured-app-seen-after-runner-launch. A host stall at any point between the two must change nothing, in both failures' shapes; and a start unread at
+        first sight still refuses for that reason."""
+        for at in HOST_STALL_POINTS:
+            for ms in HOST_STALLS_MS:
+                with self.subTest(at=at, ms=ms):
+                    case = self.late_read(f"host-stall-{at}-{ms}")
+                    self.assertEqual([case["app"], case["instances"], case["unidentified"], case["vwhy"]], [5000, [5000], [], ""], case)
+        for what in ("path", "start"):
+            with self.subTest(unread=what):
+                case = self.late_read(f"host-stall-id-{what}-unread-pinned")
+                self.assertEqual([case["app"], case["instances"], case["unidentified"], case["vwhy"]], [5000, [5000], [], ""], case)
+                self.assertIs(case["firstApp"]["pinned"], True, case)
+                self.assertGreaterEqual(case["firstApp"]["aliveMs"], case["pollsMs"][8], case)
+        late = self.late_read("host-stall-start-late")
+        self.assertEqual([late["app"], late["instances"], late["unidentified"], late["vwhy"]], [5000, [5000], [5000], "same-path-instance-unidentified"], late)
+
+    def test_the_launch_bound_on_the_first_sight_is_exact_on_both_sides(self) -> None:
+        """CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1, the sweep across the job's 2000 ms from the runner's launch to the first sight: the birth's age
+        at the first listing, and the helper's own time after it (_APP is 1000 ms old there). In the bound is accepted; 1 ms past it is refused, for that reason."""
+        points = [(f"birth-age-{ms}", "") for ms in BIRTH_AGES_IN_BOUND_MS] + [(f"helper-stall-{ms}", "") for ms in HELPER_STALLS_IN_BOUND_MS]
+        points += [(f"birth-age-{ms}", "measured-app-seen-after-runner-launch") for ms in BIRTH_AGES_PAST_BOUND_MS]
+        points += [(f"helper-stall-{ms}", "measured-app-seen-after-runner-launch") for ms in HELPER_STALLS_PAST_BOUND_MS]
+        for mode, why in points:
+            with self.subTest(mode=mode):
+                case = self.late_read(mode)
+                self.assertEqual([case["app"], case["instances"], case["unidentified"], case["vwhy"]], [5000, [5000], [], why], case)
 
     def test_handover_a_late_classed_process_keeps_its_real_first_sight(self) -> None:
         """The job orders start, first sight and exit from these. The first sight is the enumeration that first listed the process, which is before the
