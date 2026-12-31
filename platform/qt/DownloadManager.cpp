@@ -86,6 +86,7 @@ void DownloadManager::doDownload(const QUrl &url)
     QNetworkReply *reply = manager->get(request);
 
     currentDownloads.append(reply);
+    reply->setProperty("requestedName", saveFileName(url));
     if (m_keepInMemory) {
         // Not Qt's transfer timeout: a followed redirect stops that one, and it
         // starts again only with the first byte of the new answer.
@@ -283,6 +284,8 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
         if (filename.isEmpty()) {
             fprintf(stderr, "Rejected invalid pixel-map filename from %s\n",
                     url.toEncoded().constData());
+        } else if (!m_folder.isEmpty() && filename != reply->property("requestedName").toString()) {
+            fprintf(stderr, "Rejected %s: a redirect led to another file\n", url.toEncoded().constData());
         } else {
             m_downloadSucess = saveToDisk(m_folder.isEmpty() ? filename : QDir(m_folder).filePath(filename), reply);
         }

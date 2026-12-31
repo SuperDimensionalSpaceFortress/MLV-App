@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QString>
 #include <QStringList>
 
@@ -27,6 +28,38 @@ struct ProgramFolderEntry
 using ProgramFolderCopy = std::function<bool(const QString &from, const QString &to)>;
 
 inline bool copyPixelMap(const QString &from, const QString &to) { return QFile::copy(from, to); }
+
+// SHA-1 of a file, read piece by piece, or nothing when it is no file that can be read.
+inline QByteArray pixelMapDigest(const QString &path)
+{
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly) || !hash.addData(&file)) return QByteArray();
+    return hash.result();
+}
+
+// Stands for one map that came along: from where, to where and with which bytes.
+inline QString carriedPixelMapMark(const QString &from, const QString &to, const QByteArray &digest)
+{
+    const QByteArray all = from.toUtf8() + '\0' + to.toUtf8() + '\0' + digest;
+    return QString::fromLatin1(QCryptographicHash::hash(all, QCryptographicHash::Sha1).toHex());
+}
+
+// The marks in the settings. Each one is a key of its own, so two apps that start together do not remove each other's marks.
+inline QString carriedPixelMapsGroup() { return QStringLiteral("PixelMapsFromStartFolder"); }
+
+inline QStringList carriedPixelMaps(QSettings &settings)
+{
+    settings.beginGroup(carriedPixelMapsGroup());
+    const QStringList marks = settings.childKeys();
+    settings.endGroup();
+    return marks;
+}
+
+inline void rememberCarriedPixelMaps(QSettings &settings, const QStringList &marks)
+{
+    for (const QString &mark : marks) settings.setValue(carriedPixelMapsGroup() + '/' + mark, true);
+}
 
 inline bool isWorkingFolder(const QString &folder)
 {
@@ -57,36 +90,39 @@ inline ProgramFolderEntry enterProgramFolder(const QString &programFolder, const
     const QDir used = QDir::current();
     const QDir program(programFolder);
     entry.from = used.absolutePath();
+    // The decoder can open a map in a folder that nobody can list.
+    if (!used.isReadable()) entry.notCopied.append(QStringLiteral("(the folder cannot be listed)"));
     // The decoder asks for small letters. Where the system does not tell the letters apart, that opens a name in capitals too.
     static const QRegularExpression mapName(QStringLiteral("\\A[0-9a-f]+_[0-9]+x[0-9]+\\.(?:fpm|bpm)\\z"),
                                             QRegularExpression::CaseInsensitiveOption);
     QStringList names = used.entryList(QDir::Files | QDir::Hidden, QDir::Name).filter(mapName);
     for (QString &name : names) name = name.toLower();
     names.removeDuplicates();
+
+    // First look at all of them: when one cannot come along the app stays here, and then no other one is copied either. A copy
+    // left behind would bring back a map that the user deletes here later.
+    QStringList toCopy;
     for (const QString &name : names) {
-        QFile map(used.absoluteFilePath(name));
-        if (!map.exists()) continue;   // capitals, and the decoder did not find it under its own name
+        const QString from = used.absoluteFilePath(name);
         const QString to = program.absoluteFilePath(name);
-        const bool readable = map.open(QIODevice::ReadOnly);
-        const QByteArray bytes = readable ? map.readAll() : QByteArray();
-        map.close();
-
-        QCryptographicHash hash(QCryptographicHash::Sha1);
-        for (const QString &part : { map.fileName(), to }) hash.addData(part.toUtf8() + '\0');
-        hash.addData(bytes);
-        const QString mark = QString::fromLatin1(hash.result().toHex());
-        if (readable && carriedBefore.contains(mark)) continue;
-
-        if (QFileInfo::exists(to)) {
-            QFile other(to);
-            if (!QFileInfo(to).isFile() || !other.open(QIODevice::ReadOnly)) entry.notCopied.append(name);
-            else if (!readable || other.readAll() != bytes) entry.differing.append(name);
-            else entry.carried.append(mark);
-        } else if (copy(map.fileName(), to)) {
-            entry.carried.append(mark);
-        } else {
-            entry.notCopied.append(name);
+        if (!QFileInfo(from).isFile()) continue;   // capitals, and the decoder did not find it under its own name
+        const QByteArray digest = pixelMapDigest(from);
+        if (!digest.isEmpty() && carriedBefore.contains(carriedPixelMapMark(from, to, digest))) continue;
+        if (!QFileInfo::exists(to)) {
+            if (digest.isEmpty()) entry.notCopied.append(name);
+            else toCopy.append(name);
+            continue;
         }
+        const QByteArray there = pixelMapDigest(to);
+        if (there.isEmpty()) entry.notCopied.append(name);
+        else if (there != digest) entry.differing.append(name);
+        else entry.carried.append(carriedPixelMapMark(from, to, digest));
+    }
+    for (const QString &name : toCopy) {
+        const QString from = used.absoluteFilePath(name);
+        const QString to = program.absoluteFilePath(name);
+        if (entry.notCopied.isEmpty() && copy(from, to)) entry.carried.append(carriedPixelMapMark(from, to, pixelMapDigest(to)));
+        else entry.notCopied.append(name);
     }
     // Files that are in use now must stay in use.
     if (entry.notCopied.isEmpty()) entry.entered = QDir::setCurrent(programFolder);

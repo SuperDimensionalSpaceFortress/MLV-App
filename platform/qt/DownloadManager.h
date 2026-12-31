@@ -107,7 +107,7 @@ public:
     // stays empty.
     explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr, bool keepInMemory = false);
     // The folder that downloaded files are saved in, kept as an absolute path. Empty (the default) means CWD at the
-    // time of saving.
+    // time of saving. With a folder, a redirect to an address with another file name fails.
     void setFolder(const QString &folder);
     // Runs a callback once on the event loop after that many milliseconds.
     using Later = std::function<void(int ms, std::function<void()> wake)>;

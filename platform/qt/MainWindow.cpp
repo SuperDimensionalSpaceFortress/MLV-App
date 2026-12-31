@@ -2843,15 +2843,10 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui(new Ui::MainWindow)
 {
     //Change working directory for C part
-    const QString carriedMapsKey = QStringLiteral( "PixelMaps/CarriedFromStartFolder" );
-    QStringList carriedMaps = automation_settings::openAppSettings()->value( carriedMapsKey ).toStringList();
-    const ProgramFolderEntry programFolder = enterProgramFolder( QCoreApplication::applicationDirPath(), copyPixelMap, carriedMaps );
-    if( !programFolder.carried.isEmpty() )
-    {
-        carriedMaps += programFolder.carried;
-        carriedMaps.removeDuplicates();
-        automation_settings::openAppSettings()->setValue( carriedMapsKey, carriedMaps );
-    }
+    auto mapSettings = automation_settings::openAppSettings();
+    const ProgramFolderEntry programFolder = enterProgramFolder( QCoreApplication::applicationDirPath(), copyPixelMap, carriedPixelMaps( *mapSettings ) );
+    rememberCarriedPixelMaps( *mapSettings, programFolder.carried );
+    mapSettings.reset();
     if( !programFolder.entered )
         qWarning().noquote() << "The program folder could not be made the working folder:" << QCoreApplication::applicationDirPath();
     for( const QString &name : programFolder.differing )
@@ -49038,7 +49033,7 @@ void MainWindow::focusPixelCheckAndInstallation()
         const bool installed = fpmManager->isDownloaded( m_pMlvObject );
         if( !installed && !fpmManager->mapsAreUsed() )
         {
-            statusBar()->showMessage( tr( "No focus pixel map is installed for this clip, and a new one would not be used: the pixel maps in %1 are in use" )
+            statusBar()->showMessage( tr( "No focus pixel map is offered for download, because the app uses the pixel maps in %1" )
                                       .arg( QDir::toNativeSeparators( QDir::currentPath() ) ), 10000 );
             delete fpmManager;
             return;
@@ -49115,7 +49110,7 @@ void MainWindow::focusPixelCheckAndInstallation()
 void MainWindow::checkFocusPixelUpdate()
 {
     FocusPixelMapManager *manager = new FocusPixelMapManager( this );
-    int updateFpm = manager->updateAllMaps( true );
+    int updateFpm = manager->mapsAreUsed() ? manager->updateAllMaps( true ) : 0;
     if( updateFpm > 0 )
     {
         if( QMessageBox::Yes == QMessageBox::information( this, APPNAME, tr( "Update available for %1 focus pixel map(s).\nDownload and install?" ).arg( updateFpm ), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel ) )

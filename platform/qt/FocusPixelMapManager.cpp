@@ -198,6 +198,7 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
             QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
             hash.addData( header.data(), header.size() + 1 );
             hash.addData( f.readAll() );
+            f.close();   // Windows does not replace a file that is open
             shaFile = hash.result().toHex();
 
             //qDebug() << "File" << shaFile;
@@ -255,7 +256,8 @@ QUrl FocusPixelMapManager::mapUrl(const QJsonValue &entry)
 {
     const QString name = entry.toObject().value( "name" ).toString();
     const QUrl url( entry.toObject().value( "download_url" ).toString() );
-    return isValidFpmName( name ) && allowedDownloadBasenameForUrl( url ) == name ? url : QUrl();
+    const bool hasServer = url.isValid() && !url.isRelative() && !url.host().isEmpty();
+    return hasServer && isValidFpmName( name ) && allowedDownloadBasenameForUrl( url ) == name ? url : QUrl();
 }
 
 //Get the map name for the current clip

@@ -19,6 +19,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
@@ -713,4 +714,23 @@ TEST(FocusPixelMapFolder, TheWindowOffersNoUpdateOfMapsThatAreNotUsed)
     ASSERT_TRUE(body >= 0);
     ASSERT_TRUE(source.mid(body, 400).contains(
         QStringLiteral("int updateFpm = manager->mapsAreUsed() ? manager->updateAllMaps( true ) : 0;")));
+}
+
+// Two apps read the settings before either of them writes. Not measured before the fix, where this lay in the window itself.
+TEST(ProgramFolder, TwoStartsTogetherKeepBothMarks)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString file = dir.filePath(QStringLiteral("settings.ini"));
+    {
+        QSettings one(file, QSettings::IniFormat), other(file, QSettings::IniFormat);
+        ASSERT_TRUE(carriedPixelMaps(one).isEmpty() && carriedPixelMaps(other).isEmpty());
+        rememberCarriedPixelMaps(one, { QStringLiteral("aa") });
+        one.sync();
+        rememberCarriedPixelMaps(other, { QStringLiteral("bb") });
+    }
+    QSettings next(file, QSettings::IniFormat);
+    QStringList marks = carriedPixelMaps(next);
+    marks.sort();
+    ASSERT_TRUE(marks == QStringList({ QStringLiteral("aa"), QStringLiteral("bb") }));
 }
