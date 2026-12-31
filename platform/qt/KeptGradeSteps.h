@@ -96,13 +96,28 @@ template<class MayBeDrawn, class Draw, class Unreadable, class AskAgain>
 inline void owedIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, MayBeDrawn mayBeDrawn, Draw draw,
                       Unreadable unreadable, AskAgain askAgain )
 {
-    if( !owed.visit.sameVisit( shown ) ) return;
+    // Stub: a click on Dynamic ends the debt, as it does in the window, which asks keptGradeIsActive().
+    if( !owed.visit.sameVisit( shown ) || owed.visit.dynamic != shown.dynamic ) return;
     const IconDraw result = mayBeDrawn() ? draw() : IconDraw::Deferred;
     if( result == IconDraw::Failed ) ++owed.failed;
     if( result == IconDraw::Installed
      || ( result == IconDraw::Failed && ( owed.failed >= OwedIcon::mostDraws || unreadable() ) ) )
         owed = OwedIcon();
     else askAgain();
+}
+
+// The draw of the icon of the clip on screen, for the debt or for a grade that landed. draw gets whether the rule of a kept grade applies.
+// Stub: the receipt alone decides that, and a landing leaves the debt as it is.
+template<class Draw>
+inline IconDraw activeIcon( OwedIcon &, const look_assist_lifecycle::LookTarget &, bool keepsEdit, Draw draw )
+{
+    return draw( keepsEdit );
+}
+
+// Whether a new grade was asked for and is still to come. analysed: its analysis has ended. Stub: nobody asks.
+inline bool gradeIsComing( ReceiptSettings &, bool )
+{
+    return false;
 }
 
 // Whether an icon may be drawn now. It is worth no wait, and it reads a frame, which can take longer than the time that is left to start

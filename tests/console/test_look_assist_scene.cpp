@@ -15063,21 +15063,30 @@ struct OwedIconWindow
     std::vector<quint64> draws; // the visit of each draw
     int counted = 0;
     std::string icon = "none";
+    std::string picture = "graded";   // what a draw shows now
     bool asked = false;         // the timer is pending
+    bool keepsEdit = true;      // the receipt keeps an edited grade
+    bool rowLoaded = true;      // the active row is the clip that is loaded
 
-    void step()
+    // The draw of the icon of the clip on screen: for the debt, or because a grade landed. One that draws nothing leaves other pixels.
+    kept_grade::IconDraw draw()
     {
-        kept_grade::owedIcon( owed, shown, mayBeDrawn, [this]() {
+        return kept_grade::activeIcon( owed, shown, keepsEdit, [this]( bool kept ) {
             draws.push_back( shown.generation );
             whileDrawing();
             const int drawn = failing > 0 ? 0 : 1;
             if( failing > 0 ) --failing;
-            return kept_grade::iconDrawn( true, drawn, unreadable, [this]() {
+            return kept_grade::iconDrawn( kept, drawn, unreadable, [this, drawn]() {
                 if( withoutPicture-- > 0 ) return false;
-                icon = "graded";
+                icon = drawn ? picture : "stale";
                 return true;
             }, [this]() { ++counted; } );
-        }, [this]() { return unreadable; }, [this]() { asked = true; } );
+        } );
+    }
+    void step()
+    {
+        kept_grade::owedIcon( owed, shown, mayBeDrawn, [this]() { return draw(); },
+                              [this]() { return unreadable; }, [this]() { asked = true; } );
     }
     void show( const Visit &visit )
     {
@@ -15090,7 +15099,7 @@ struct OwedIconWindow
     {
         const bool ran = asked;
         asked = false;
-        if( ran ) step();
+        if( ran && rowLoaded ) step();
         return ran;
     }
     // How often the timer ran until it was not asked for again; the limit is far above every bound.
@@ -15299,6 +15308,219 @@ TEST(LookAssistScene, AnOwedIconNeverCostsAutoPlayNextItsStart)
                 ASSERT_EQ( 1, window.counted );
                 ASSERT_EQ( 1, window.drawsOf( 1 ) );
             }
+}
+
+// The first icon of a session open fails, and the next clip of the session cannot be opened, twice. Each of these steps draws once, and
+// nothing draws in between. Once the frame is known to be bad, no step draws it again in this visit, and neither does a paste.
+TEST(LookAssistScene, AFailedIconIsDrawnOnceForEachStepAndABadFrameNeverAgain)
+{
+    const int receipt = 0;
+    const OwedIconWindow::Visit kept{ 1, &receipt, true, true };
+    const ShowFileOpenFailurePlan switchFailed = showFileOpenFailurePlan( MLV_ERR_CORRUPTED, 1, 0, 1, 2, true );
+    ASSERT_TRUE( switchFailed.oweKeptIcon && !switchFailed.reopenOld );
+    for( const int badAt : { 0, 1, 2, 3 } )   // the draw that finds the frame bad; 0: none does
+    {
+        OwedIconWindow window;
+        window.failing = 1000;
+        window.whileDrawing = [&]() { if( window.drawsOf( 1 ) == badAt ) window.unreadable = true; };
+        const auto drawn = [&]( int steps ) { return badAt ? std::min( steps, badAt ) : steps; };
+        window.show( kept );
+        ASSERT_EQ( 0, window.runTimer() );
+        ASSERT_EQ( drawn( 1 ), window.drawsOf( 1 ) );
+        for( int failedSwitch = 1; failedSwitch <= 2; ++failedSwitch )
+        {
+            window.step();
+            ASSERT_EQ( 0, window.runTimer() );
+            ASSERT_EQ( drawn( 1 + failedSwitch ), window.drawsOf( 1 ) );
+        }
+        window.show( kept );                     // a paste of single values: the same visit
+        ASSERT_EQ( 0, window.runTimer() );
+        ASSERT_EQ( drawn( 4 ), window.drawsOf( 1 ) );
+        ASSERT_EQ( std::string("none"), window.icon );
+        ASSERT_EQ( 0, window.counted );
+
+        window.failing = 0;                      // the next action draws it, once
+        for( int action = 0; action < 2; ++action ) window.step();
+        ASSERT_EQ( badAt ? badAt : 5, window.drawsOf( 1 ) );
+        ASSERT_EQ( std::string( badAt ? "none" : "graded" ), window.icon );
+        ASSERT_EQ( badAt ? 0 : 1, window.counted );
+    }
+}
+
+// The icon waits for a busy clip, and an import is refused because playback still prepares a frame. While the row of the new clip is
+// active, the timer finds another clip than the loaded one, and its turn is gone. Then the earlier clip is active again.
+TEST(LookAssistScene, ARefusedImportAsksForTheOwedIconAgain)
+{
+    const int receipt = 0;
+    for( const int refused : { kClipOpenAbortedPrepBusy, kClipOpenAbortedPrepBusyAfterFree } )
+        for( const bool loaded : { true, false } )
+            for( const bool timerInside : { true, false } )
+            {
+                OwedIconWindow window;
+                bool busy = true;
+                window.mayBeDrawn = [&]() { return !busy; };
+                window.show( { 1, &receipt, true, true } );
+                window.rowLoaded = false;
+                if( timerInside ) window.timer();
+                const bool stays = refused == kClipOpenAbortedPrepBusy && loaded;
+                const RefusedImportPlan plan = refusedImportPlan( refused, loaded );
+                ASSERT_EQ( !stays, plan.detachSliders );
+                window.rowLoaded = stays;
+                if( plan.oweKeptIcon ) window.step();
+                ASSERT_EQ( 0, window.drawsOf( 1 ) );
+                busy = false;
+                window.runTimer();               // no other action of the user
+                ASSERT_EQ( std::string( stays ? "graded" : "none" ), window.icon );   // a clip that was freed is opened again, and that asks
+                ASSERT_EQ( stays ? 1 : 0, window.counted );
+            }
+}
+
+// The icon waits for a busy clip while a switch goes off that keeps the edit: Dynamic, or Look Assist before a grade has landed. The icon
+// still comes and shows the sliders that remain. A draw that fails leaves the old icon in the list and is not counted, whatever the mode.
+static void owedIconAfterAModeWentOff( bool dynamicOff )
+{
+    for( const bool fails : { false, true } )
+    {
+        ReceiptSettings r = receiptWithBaseline( true, dynamicOff );
+        r.setExposure( 90 );
+        r.setLookAssistManualEdit( 1 );
+        OwedIconWindow window;
+        bool busy = true;
+        window.icon = "old";
+        window.mayBeDrawn = [&]() { return !busy && !kept_grade::gradeIsComing( r, true ); };
+        window.show( { 1, &r, true, true } );
+        ASSERT_EQ( std::string("old"), window.icon );
+
+        if( dynamicOff ) window.shown.dynamic = false;
+        else
+        {
+            r.setLookAssistEnabled( false );
+            window.shown.enabled = false;
+        }
+        window.keepsEdit = look_assist_lifecycle::keepsEditedGrade( r );
+        ASSERT_EQ( dynamicOff, window.keepsEdit );
+        window.picture = "edited sliders";
+        window.failing = fails ? 1 : 0;
+        busy = false;
+        window.runTimer();
+        ASSERT_EQ( std::string( fails ? "old" : "edited sliders" ), window.icon );
+        ASSERT_EQ( fails ? 0 : 1, window.counted );
+        ASSERT_EQ( 1, window.drawsOf( 1 ) );
+        window.step();                       // the next action on the clip
+        ASSERT_EQ( std::string("edited sliders"), window.icon );
+        ASSERT_EQ( 1, window.counted );
+        ASSERT_EQ( fails ? 2 : 1, window.drawsOf( 1 ) );
+    }
+}
+
+TEST(LookAssistScene, AnOwedIconComesAfterDynamicWentOff)
+{
+    owedIconAfterAModeWentOff( true );
+}
+
+TEST(LookAssistScene, AnOwedIconComesAfterLookAssistWentOffBeforeAGradeLanded)
+{
+    owedIconAfterAModeWentOff( false );
+}
+
+// The icon waits for a busy clip when the user asks for another look. The new grade draws the icon when it lands. If the click is refused,
+// if the grade fails, or if it lands and its icon does not, the icon is still owed.
+TEST(LookAssistScene, AnOwedIconIsLeftToANewGradeAndOwedStillIfThatFails)
+{
+    enum End { Lands, LandsWithoutAnIcon, FallsBackWithoutAnIcon, Fails, Refused };
+    for( const End end : { Lands, LandsWithoutAnIcon, FallsBackWithoutAnIcon, Fails, Refused } )
+    {
+        ReceiptSettings r = receiptWithBaseline( true, true );
+        r.setLookAssistManualEdit( 1 );
+        OwedIconWindow window;
+        bool busy = true, analysed = true;       // a kept receipt counts as analysed
+        window.icon = "old";
+        window.mayBeDrawn = [&]() { return !busy && !kept_grade::gradeIsComing( r, analysed ); };
+        window.show( { 1, &r, true, true } );
+        if( end != Refused )
+        {
+            r.setLookAssistManualEdit( 0 );      // restoreLookAssistBaseline
+            r.setLookAssistGradeLanded( false );
+            window.keepsEdit = look_assist_lifecycle::keepsEditedGrade( r );
+            window.picture = "baseline";
+            analysed = false;
+        }
+        busy = false;
+        for( int turn = 0; turn < 3; ++turn ) window.timer();
+        ASSERT_EQ( std::string( end == Refused ? "graded" : "old" ), window.icon );
+        ASSERT_EQ( end == Refused ? 1 : 0, window.drawsOf( 1 ) );
+
+        analysed = true;
+        if( end == Lands || end == LandsWithoutAnIcon || end == FallsBackWithoutAnIcon ) r.setLookAssistGradeLanded( true );
+        if( end == Lands || end == LandsWithoutAnIcon ) window.picture = "new grade";
+        if( end == LandsWithoutAnIcon ) window.failing = 1;
+        if( end == Lands || end == LandsWithoutAnIcon )
+        {
+            window.draw();
+            ASSERT_EQ( std::string( end == Lands ? "new grade" : "old" ), window.icon );
+        }
+        window.runTimer();
+        ASSERT_EQ( std::string( end == Refused ? "graded" : end == Lands || end == LandsWithoutAnIcon ? "new grade" : "baseline" ), window.icon );
+        ASSERT_EQ( end == LandsWithoutAnIcon ? 2 : 1, window.drawsOf( 1 ) );
+        window.step();
+        ASSERT_EQ( end == LandsWithoutAnIcon ? 2 : 1, window.drawsOf( 1 ) );
+    }
+}
+
+// The app was started with an automatic playback, which is refused at its limit. The first draw of the icon has just failed. Every time
+// that can be left then, against draws of every length: no thumbnail work follows by itself, so the start keeps the time it had.
+TEST(LookAssistScene, AFailedDrawBeforeTheLimitOfAnAutomaticStartIsFollowedByNoOther)
+{
+    const int receipt = 0;
+    const int limit = look_assist_lifecycle::automatedLookTimeoutMs;
+    for( const int drawTakes : { 1, 25, 250, 500, 2000 } )
+        for( const int left : { 1, 100, 249, 250, 251, 400, 499, 500, 501, 750, 2000, 60000 } )
+        {
+            OwedIconWindow window;
+            window.failing = 1000;
+            window.show( { 1, &receipt, true, true } );
+            int now = limit - left;
+            window.whileDrawing = [&]() { now += drawTakes; };
+            for( int turn = 0; turn < 10 && window.asked; ++turn )
+            {
+                now += 250;
+                window.timer();
+            }
+            ASSERT_EQ( limit - left, now );
+            ASSERT_EQ( 1, window.drawsOf( 1 ) );
+        }
+}
+
+// The icon of a busy clip waits, and the clip becomes idle before the automatic start is decided. Reading the frame can take longer than
+// the time that is left, so the icon waits for that decision too, whatever it is, and comes after the playback.
+TEST(LookAssistScene, AnOwedIconWaitsUntilAnAutomaticStartIsDecided)
+{
+    const int receipt = 0;
+    const int limit = look_assist_lifecycle::automatedLookTimeoutMs;
+    const look_assist_lifecycle::NextClipAdmission noNextClip;
+    for( const int drawTakes : { 1, 25, 500, 2000 } )
+        for( const int left : { 1, 24, 25, 26, 499, 500, 501, 1999, 2000, 2001, 60000 } )
+        {
+            OwedIconWindow window;
+            bool startOpen = true, playing = false, idle = false;
+            int now = limit - left;
+            window.mayBeDrawn = [&]() { return !playing && kept_grade::iconMayBeDrawn( noNextClip, startOpen, 0, [&]() { return idle; } ); };
+            window.whileDrawing = [&]() { now += drawTakes; };
+            window.show( { 1, &receipt, true, true } );
+            idle = true;
+            for( int turn = 0; turn < 3; ++turn ) window.timer();
+            ASSERT_EQ( limit - left, now );
+            ASSERT_EQ( 0, window.drawsOf( 1 ) );
+
+            startOpen = false;                   // decided: the playback starts
+            playing = true;
+            for( int turn = 0; turn < 3; ++turn ) window.timer();
+            ASSERT_EQ( 0, window.drawsOf( 1 ) );
+            playing = false;
+            window.runTimer();
+            ASSERT_EQ( std::string("graded"), window.icon );
+            ASSERT_EQ( 1, window.drawsOf( 1 ) );
+        }
 }
 
 // A pasted exposure or white balance is an edit like a move of the slider, so the saved curve moves by the same amount.

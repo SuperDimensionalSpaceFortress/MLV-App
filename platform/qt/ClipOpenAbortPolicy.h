@@ -131,6 +131,20 @@ inline int refusedImportActiveRow( int previousActive, int activeBeforeRemoval, 
     return row;
 }
 
+// The clip that was open before a refused import is active again. previousLoaded: it is also still the one that is loaded.
+struct RefusedImportPlan
+{
+    bool detachSliders = false;   // the clip was freed, or another one opened meanwhile: the sliders do not describe it
+    bool oweKeptIcon = false;     // Stub: nobody asks for its icon
+};
+
+inline RefusedImportPlan refusedImportPlan( int openResult, bool previousLoaded )
+{
+    RefusedImportPlan plan;
+    plan.detachSliders = !( clipOpenFailureKeptRetainedClip( openResult ) && previousLoaded );
+    return plan;
+}
+
 // showFileInEditor( row ) after openMlv( row ) failed. The active row moves back to the clip the sliders
 // still describe before anything saves a receipt, so a later setReceipt( ACTIVE_RECEIPT ) never writes
 // one clip's sliders into another clip's receipt. The old clip is reopened only when it is no longer loaded.
