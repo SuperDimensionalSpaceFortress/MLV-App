@@ -7,8 +7,8 @@
 //   - Guard2 is the one row where today's answer is wrong. It says so, and names the right one.
 //   - Guard8 is here without its second half. There an older run of the same frame is still under way while the last frame is
 //     drawn; holding a run open needs a pause hook in the product that this code does not have.
-//   - Guard 9 is in test_dual_iso_pipeline.cpp, beside the highlight frame it uses:
-//     DualIsoDimPhaseGuard9KeepsCachedPatternWhenOnlyHighlightsSpeak.
+//   - Guard9 has a frame of its own. It is the one of DualIsoDimPhaseProbeKeepsCachedPatternAgainstSparseProbeSiteHighlights in
+//     test_dual_iso_pipeline.cpp with darker bright rows. It is made again here because that file has a recorded digest.
 // The Reader* rows check tests/common/dual_iso_row_readers.h, which the phase harness prints, against the product.
 #include "../common/dual_iso_row_readers.h"
 #include "../common/minitest.h"
@@ -380,6 +380,45 @@ TEST(DualIsoRowPattern, Guard8AFrameMeasuredAfterASeededPatternDecidesTheNextFla
     ASSERT_EQ(1, clip.run(17, 1, Light::Decided));
     ASSERT_NE(1, movingPattern(18));
     expectDrawnFromCache(clip, 18, flat(1), 1);
+}
+
+// Pattern 0, bright rows at 10 and dark rows at 2 over black, and highlights in the dark rows only, most of them on the pixels of
+// the probe. The probe is silent, and the full detector follows the highlights to pattern 2. The cached pattern is right and stays.
+TEST(DualIsoRowPattern, Guard9AFrameWhereOnlyHighlightsSpeakKeepsTheCachedPattern)
+{
+    readers::ResolverInput input;
+    struct raw_info & raw = input.info;
+    std::memset(&raw, 0, sizeof(raw));
+    raw.width = 1920;
+    raw.height = 804;
+    raw.pitch = raw.width;
+    raw.bits_per_pixel = 14;
+    raw.black_level = 2047;
+    raw.white_level = 16200;
+    raw.active_area.x2 = raw.width;
+    raw.active_area.y2 = raw.height;
+    raw.cfa_pattern = 0x02010100;
+    input.image.resize(static_cast<size_t>(raw.width) * static_cast<size_t>(raw.height));
+    const auto at = [&](int x, int y) -> uint16_t & {
+        return input.image[static_cast<size_t>(y) * static_cast<size_t>(raw.width) + static_cast<size_t>(x)];
+    };
+    for (int y = 0; y < raw.height; ++y)
+        for (int x = 0; x < raw.width; ++x)
+            at(x, y) = static_cast<uint16_t>(raw.black_level + ((y & 3) < 2 ? 10 + x % 8 : 2 + x % 4));
+    for (int y = 2; y <= 3; ++y)
+    {
+        const int green = y == 2 ? 1 : 0;
+        for (int k = 0; k <= 93; ++k) at(green + 8 * k, y) = 10000;
+        for (int k = 0; k <= 293; ++k) at(green + 2 * k, y + 4) = 10000;
+    }
+
+    readers::Scratch scratch;
+    const dualiso_full20bit_timing_t kept = readers::askResolver(input, -1, scratch);
+    ASSERT_EQ(1, kept.phase_probe_attempted);
+    ASSERT_EQ(0, kept.phase_probe_succeeded);
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), kept.pattern_source);
+    ASSERT_EQ(-1, kept.pattern_resolved);
+    ASSERT_EQ(2, readers::detectorPattern(input, scratch));  // the detector alone would be wrong
 }
 
 TEST(DualIsoRowPattern, FixedPatternClipKeepsItsPatternWithoutARedetect)

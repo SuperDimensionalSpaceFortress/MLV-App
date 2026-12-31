@@ -10578,7 +10578,7 @@ static struct raw_info synthetic_dual_iso_sparse_highlight_raw_info()
     return raw;
 }
 
-static std::vector<uint16_t> synthetic_dual_iso_sparse_highlight_frame(const struct raw_info & raw, int bright = 30)
+static std::vector<uint16_t> synthetic_dual_iso_sparse_highlight_frame(const struct raw_info & raw)
 {
     std::vector<uint16_t> frame(static_cast<size_t>(raw.width) * static_cast<size_t>(raw.height));
     auto at = [&](int x, int y) -> uint16_t & {
@@ -10586,7 +10586,7 @@ static std::vector<uint16_t> synthetic_dual_iso_sparse_highlight_frame(const str
     };
     for (int y = 0; y < raw.height; y++)
         for (int x = 0; x < raw.width; x++)
-            at(x, y) = static_cast<uint16_t>((y & 3) < 2 ? raw.black_level + bright + (x % 8)
+            at(x, y) = static_cast<uint16_t>((y & 3) < 2 ? raw.black_level + 30 + (x % 8)
                                                          : raw.black_level + 2 + (x % 4));
     for (int g = 2; g <= 3; g++)
     {
@@ -10632,32 +10632,6 @@ TEST(DualIsoPipeline, DualIsoDimPhaseProbeKeepsCachedPatternAgainstSparseProbeSi
         dualiso_debug_get_full20bit_timing(&timing);
         ASSERT_EQ(0, timing.phase_probe_redetected);
         free_dualiso_full20bit_scratch(&scratch);
-    }
-}
-
-/* DUALISO-DIM-STRETCH-READER-MEASURE-1, guard row 9 (rows 1 to 8 are in test_dual_iso_row_pattern_guard.cpp). The same frame
- * with bright rows at +10: the probe is silent, and the full detector follows the highlights to LLHH. The cached HHLL is
- * right and is kept. This passes today by construction; it is here to fail when a later change installs the detector's
- * answer wherever the probe is silent. */
-TEST(DualIsoPipeline, DualIsoDimPhaseGuard9KeepsCachedPatternWhenOnlyHighlightsSpeak)
-{
-    ScopedDualIsoPhaseEnv phase_env;
-    phase_env.unset();
-    const struct raw_info raw = synthetic_dual_iso_sparse_highlight_raw_info();
-    for (const int cached : {0, -1})   /* 0 = nothing cached: the detector alone decides */
-    {
-        std::vector<uint16_t> frame = synthetic_dual_iso_sparse_highlight_frame(raw, 10);
-        dualiso_full20bit_scratch_t scratch = {};
-        int iso_pattern = cached;
-        dualiso_gpu_recon_state_t state = {};
-        ASSERT_TRUE(synthetic_dual_iso_prepare_state(raw, frame, &iso_pattern, &scratch, &state) != 0);
-        free_dualiso_full20bit_scratch(&scratch);
-        dualiso_full20bit_timing_t timing = {};
-        dualiso_debug_get_full20bit_timing(&timing);
-        ASSERT_EQ(cached ? 1 : 0, timing.phase_probe_attempted);
-        ASSERT_EQ(0, timing.phase_probe_succeeded);
-        ASSERT_EQ(cached ? -1 : -3, iso_pattern);
-        assert_dual_iso_pattern(state, cached ? 0 : 2);
     }
 }
 
