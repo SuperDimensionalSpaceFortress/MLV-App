@@ -427,11 +427,13 @@ TEST(DualIsoPreviewPattern, SwitchedOffKeepsTheFirstPattern)
     }
 }
 
-// Two constant levels give the preview no point to fit, whatever the pattern.
+// Two constant levels give the preview no point to fit, whatever the pattern. This needs a height that puts as many sampled
+// rows (every fifth) in each of the four row phases: 504 has 25 in each. 512 has one more in phase 0, and then the one step
+// of the bright histogram passes the outlier filter for patterns 3 and 4.
 TEST(DualIsoPreviewPattern, RefusedPreviewStaysNotAppliedAndLeavesTheFrame)
 {
     PhaseSwitch phase;
-    Clip clip;
+    Clip clip(2, 640, 504);
     Worker worker;
     clip.run(makeFrame(clip, movingPattern(0), 0), worker);
     ASSERT_EQ(-movingPattern(0), worker.state.diso_pattern);
@@ -442,6 +444,14 @@ TEST(DualIsoPreviewPattern, RefusedPreviewStaysNotAppliedAndLeavesTheFrame)
             rows[i] = kBrightRows[movingPattern(frame) - 1][y & 3] ? 7200 : 4600;
         }
         int outcome = -1;
+        for (int pattern = 1; pattern <= 4; ++pattern) {   // the frame itself is refused under each pattern
+            Clip byHand(2, clip.width, clip.height);
+            byHand.video->llrawproc->diso_pattern = pattern;
+            Worker byHandWorker;
+            byHand.run(rows, byHandWorker, &outcome);
+            ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), outcome);
+        }
+        outcome = -1;
         const std::vector<uint16_t> out = clip.run(rows, worker, &outcome);
         ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), outcome);
         ASSERT_TRUE(out == rows);
