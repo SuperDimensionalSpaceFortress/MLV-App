@@ -3006,6 +3006,7 @@ def test_the_attempts_seam_writes_once_after_the_retry_loop_and_never_changes_it
     out = _driver_cut(tmp_path, "\n".join([
         ". ([scriptblock]::Create((Get-DriverFunction 'Set-Switch')))",
         ". ([scriptblock]::Create((Get-DriverFunction 'Write-SwitchAttempts')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Test-PathThroughLink')))",
         ". ([scriptblock]::Create((Get-DriverFunction 'Get-IsoUtc')))",
         "function Test-HeavySlotAbRetryMayStart([DateTime]$Now, [DateTime]$GiveUp, [double]$MaxJitterMs) { return $script:writes -lt 8 }",
         "Add-Type -TypeDefinition 'public class SlowWriter : System.IO.TextWriter { public static int Ms; public override System.Text.Encoding Encoding { get { return System.Text.Encoding.UTF8; } } public override void WriteLine(string s) { System.Threading.Thread.Sleep(Ms); } }'",
@@ -3044,9 +3045,10 @@ def test_recording_a_refused_attempt_never_moves_its_retry_decision(tmp_path):
     # driver on the simulated clock, with a record that costs time and a jitter at its minimum, and swept over budget x write time x record cost
     # against the same run with no record. The last line is the finding's own input: held until 13 ms, 8 ms writes, 50 ms budget, 3 ms record.
     costs, writes, budgets = (0.5, 1, 2, 3, 5, 10, 50), (0, 8, 30), (50, 100, 1000)
+    jitters = (0, 15, 29)    # r18 A1: the second rule, asked after the sleep, is swept too (both rules of the first attempt, all jitters)
     out = _driver_cut(tmp_path, "\n".join([
         "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost; public void Add(object o) { Sim.Work(Cost); } }"
-        " public class NoJitter { public int Next(int low, int high) { return low; } }'",
+        " public class NoJitter { public static int Add; public int Next(int low, int high) { return low + Add; } }'",
         "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[NoJitter]::new()')",
         ". ([scriptblock]::Create($fn))",
         "$SwitchPath = 'unused'; $script:blockSec = 0",
@@ -3066,20 +3068,23 @@ def test_recording_a_refused_attempt_never_moves_its_retry_decision(tmp_path):
         "    return $r",
         "}",
         "foreach ($budget in " + ", ".join(map(str, budgets)) + ") { foreach ($write in " + ", ".join(map(str, writes)) + ") { foreach ($cost in " + ", ".join(map(str, costs)) + ") {",
-        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write",
-        "    $null = Invoke-Case ([long]::MaxValue) $cost $false; $off = $script:asked[0]",
-        "    $null = Invoke-Case ([long]::MaxValue) $cost $true; $on = $script:asked[0]",
-        "    Write-Output ('{0}|{1}|{2}|{3}|{4}' -f $budget, $write, $cost, $off, $on)",
-        "} } }",
-        "$SwitchRetrySeconds = 0.05; $script:writeTicks = 80000",
+        "  foreach ($jitter in " + ", ".join(map(str, jitters)) + ") {",
+        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write; [NoJitter]::Add = $jitter",
+        "    $null = Invoke-Case ([long]::MaxValue) $cost $false; $off = ($script:asked | Select-Object -First 2) -join ','",
+        "    $null = Invoke-Case ([long]::MaxValue) $cost $true; $on = ($script:asked | Select-Object -First 2) -join ','",
+        "    Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}' -f $budget, $write, $cost, $off, $on, $jitter)",
+        "} } } }",
+        "$SwitchRetrySeconds = 0.05; $script:writeTicks = 80000; [NoJitter]::Add = 0",
         "Write-Output ('{0}|{1}' -f (Invoke-Case 130000 3 $false), (Invoke-Case 130000 3 $true))",
+        "[NoJitter]::Add = 29",    # r18 A1's input: held until 40 ms, 8 ms writes, 50 ms budget, a 39 ms pause, 3 ms record
+        "Write-Output ('{0}|{1}' -f (Invoke-Case 400000 3 $false), (Invoke-Case 400000 3 $true))",
     ]))
     assert out.returncode == 0, out.stdout + out.stderr
     lines = out.stdout.strip().splitlines()
-    assert len(lines) == len(budgets) * len(writes) * len(costs) + 1, out.stdout + out.stderr
-    assert lines[-1] == "returned|returned", ("the finding's input, with no record|with one", lines[-1])
-    moved = [line for line in lines[:-1] if line.split("|")[3] != line.split("|")[4]]
-    assert not moved, ("budget|write ms|record ms|first decision with no record|with one", moved)
+    assert len(lines) == len(budgets) * len(writes) * len(costs) * len(jitters) + 2, out.stdout + out.stderr
+    assert lines[-2:] == ["returned|returned"] * 2, ("the two findings' inputs, with no record|with one", lines[-2:])
+    moved = [line for line in lines[:-2] if line.split("|")[3] != line.split("|")[4]]
+    assert not moved, ("budget|write ms|record ms|the first attempt's rules with no record|with one|jitter", moved[:20])
 
 
 # A stand-in for the module's writer: when the attempts file is written it notes which of the window's three holds are still taken.
@@ -3194,22 +3199,22 @@ def test_an_attempts_line_that_another_writer_or_none_signed_is_refused(tmp_path
 
 def test_a_mapped_drive_is_refused_before_anything_under_it_is_read(tmp_path):
     # sol r17: the name of a mapped drive was resolved (which reads the share) before its root said it is one. The driver's own preflight
-    # statement runs, with the drive type and the resolve as seams: (given, what the resolve answers, refused, resolves).
-    cases = [(r"Z:\attempts.jsonl", r"Z:\attempts.jsonl", True, 0), (r"\\host\share\attempts.jsonl", "unused", True, 0),
-             (r"C:\ab\attempts.jsonl", r"Z:\attempts.jsonl", True, 1), (r"C:\ab\attempts.jsonl", r"\\host\share\a.jsonl", True, 1),
-             (r"C:\ab\attempts.jsonl", r"C:\ab\attempts.jsonl", False, 1)]
+    # statement runs, with the drive type and the walk for links as seams: (given, what the walk answers, the refusal, walks).
+    cases = [(r"Z:\attempts.jsonl", "$false", "attempts-file-not-local", 0), (r"\\host\share\attempts.jsonl", "$false", "attempts-file-not-local", 0),
+             (r"C:\ab\attempts.jsonl", "$true", "attempts-file-through-link", 1), ("   ", "$false", "attempts-file-unusable", 0),
+             (r"C:\ab\attempts.jsonl", "$false", None, 1)]
     out = _driver_cut(tmp_path, "\n".join([
         "$check = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$SwitchAttemptsFile' -and $n.Extent.Text.Contains('attempts-file-not-local') }, $true)",
         ". ([scriptblock]::Create((Get-DriverFunction 'Test-NetworkPath')))",
         "function Get-PathDriveType([string]$Root) { if ($Root -like 'Z:*') { return [IO.DriveType]::Network }; return [IO.DriveType]::Fixed }",
-        "function Get-FullPathSafe([string]$p) { $script:resolved++; return $script:answer }",
+        "function Test-PathThroughLink([string]$p) { $script:walked++; return $script:answer }",
         "function Write-Refused([string]$Reason) { throw $Reason }",
-        *[f"$SwitchAttemptsFile = '{given}'; $script:answer = '{answer}'; $script:resolved = 0\n"
+        *[f"$SwitchAttemptsFile = '{given}'; $script:answer = {answer}; $script:walked = 0\n"
           "try { . ([scriptblock]::Create($check.Extent.Text)); $r = 'accepted' } catch { $r = $_.Exception.Message }\n"
-          "Write-Output ('{0}|{1}' -f $r, $script:resolved)" for given, answer, _, _ in cases],
+          "Write-Output ('{0}|{1}' -f $r, $script:walked)" for given, answer, _, _ in cases],
     ]))
     assert out.returncode == 0, out.stdout + out.stderr
-    wanted = [f"{f'attempts-file-not-local ({given})' if refused else 'accepted'}|{resolves}" for given, _, refused, resolves in cases]
+    wanted = [f"{f'{reason} ({given})' if reason else 'accepted'}|{walks}" for given, _, reason, walks in cases]
     assert out.stdout.strip().splitlines() == wanted, out.stdout + out.stderr
     # the seam stands for the drive's type only: the real one answers for this machine's own drive
     real = _driver_cut(tmp_path, "\n".join([
@@ -3220,12 +3225,61 @@ def test_a_mapped_drive_is_refused_before_anything_under_it_is_read(tmp_path):
     assert real.stdout.strip() == "False", real.stdout + real.stderr
 
 
+def test_a_directory_that_became_a_link_after_the_preflight_is_not_written_through(tmp_path):
+    # r18 A3: the preflight's look is old by the time the window ends. The driver's own writer runs on a path that is a junction by now.
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    out = _driver_cut(tmp_path, "\n".join([
+        f"$null = New-Item -ItemType Junction -Path '{link}' -Target '{real}'",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Test-PathThroughLink')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Write-SwitchAttempts')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Get-IsoUtc')))",
+        "$inv = [Globalization.CultureInfo]::InvariantCulture; $script:windowStart = [DateTime]::UtcNow",
+        "$script:switchAttempts = New-Object System.Collections.Generic.List[object]",
+        "$script:switchAttempts.Add(@{ chose = $null; due = $null; block = 0; state = 'A'; start = $script:windowStart; end = $script:windowStart; result = 'landed' })",
+        f"$SwitchAttemptsFile = '{link / 'attempts.jsonl'}'; Write-SwitchAttempts",
+        f"$through = Test-Path -LiteralPath '{real / 'attempts.jsonl'}'",
+        f"$SwitchAttemptsFile = '{real / 'attempts.jsonl'}'; Write-SwitchAttempts",
+        "Write-Output ('{0}|{1}' -f $through, (Test-Path -LiteralPath $SwitchAttemptsFile))",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.strip() == "False|True", out.stdout + out.stderr
+
+
+def test_the_record_of_an_attempt_moves_no_written_stamp_and_a_record_that_throws_changes_no_rewrite(tmp_path):
+    # r18 A2 and A6: the record stood between the write and its stamp, and inside the write's try. Set-Switch runs on the simulated clock with a
+    # record that costs 300 ms, then with one that throws: the stamp is the 2 ms the write took, and a landed write stays one write.
+    out = _driver_cut(tmp_path, "\n".join([
+        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public void Add(object o) { Sim.Work(3000000); } }"
+        " public class FullList { public void Add(object o) { throw new System.OutOfMemoryException(); } }'",
+        "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()')",
+        ". ([scriptblock]::Create($fn))",
+        "$SwitchPath = 'unused'; $script:blockSec = 0; $SwitchRetrySeconds = 1.0",
+        "function New-SwitchText { return 'x' }",
+        "function Write-AtomicText([string]$Path, [string]$Text) { $script:writes++; [Sim]::Work(20000); if ($script:writes -le $script:refuse) { throw 'held' } }",
+        "function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }",
+        "foreach ($list in ([CostList]::new()), ([FullList]::new())) { foreach ($n in 0, 1) {",
+        "    [Sim]::True = 0; $script:writes = 0; $script:refuse = $n; $script:switchAttempts = $list",
+        "    $from = [Sim]::Read()",
+        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw ' + $_.Exception.Message }",
+        "    Write-Output ('{0}|{1}|{2}' -f $r, $script:writes, ($n -eq 0 -and ($script:switchWrittenAt - $from).TotalMilliseconds -lt 3))",
+        "} }",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.strip().splitlines() == ["returned|1|True", "returned|2|False"] * 2, out.stdout + out.stderr
+
+
 @pytest.mark.parametrize("target, reason", [
     (r"\\localhost\no-such-share\attempts.jsonl", "attempts-file-not-local"),    # A2: a stalled share would hold the driver's exit
     (r"other\ab-stop", "attempts-file-reserved-name"),                           # A3: it would stop another window
     (r"other\AB-SAMPLES.JSONL", "attempts-file-reserved-name"),
     (r"other\ab-stop::$DATA", "attempts-file-reserved-name"),
     (r"other\earlier.jsonl", "attempts-file-exists"),                            # A3: another run's file
+    (r"other\ab-verdict.json", "attempts-file-reserved-name"),                   # r18 A4: the evaluator's outputs
+    (r"other\AB-HOLDS.JSONL", "attempts-file-reserved-name"),
+    (r"other\ab-headroom-summary.json", "attempts-file-reserved-name"),
+    (r"link\attempts.jsonl", "attempts-file-through-link"),                      # r18 A3: a link may name a share
+    ("   ", "attempts-file-unusable"),                                           # r18 A5: no path at all
 ])
 def test_the_attempts_file_is_a_new_local_file_with_a_name_of_its_own(tmp_path, me, target, reason):
     w = World(tmp_path, "ownfile", me)
@@ -3234,7 +3288,10 @@ def test_the_attempts_file_is_a_new_local_file_with_a_name_of_its_own(tmp_path, 
         other.mkdir()
         earlier = other / "earlier.jsonl"
         earlier.write_bytes(b"{}\n")
-        path = target if target.startswith("\\\\") else str(w.root / target)
+        path = target if target.startswith("\\\\") or not target.strip() else str(w.root / target)
+        if target.startswith("link"):
+            made = _ps(["-Command", f"$null = New-Item -ItemType Junction -Path '{w.root / 'link'}' -Target '{other}'"])
+            assert made.returncode == 0, made.stdout + made.stderr
         out = subprocess.run(w.args(0.001, 0.01, ["-SwitchAttemptsFile", path]), capture_output=True, text=True, timeout=120)
         assert out.returncode == 2 and f"AB_REFUSED reason={reason}" in out.stdout, (out.returncode, out.stdout, out.stderr)
         assert sorted(p.name for p in other.iterdir()) == ["earlier.jsonl"] and earlier.read_bytes() == b"{}\n", "a refused run wrote something"
@@ -4161,7 +4218,7 @@ def test_a_clock_step_at_any_reading_of_a_window_fails_no_oracle_of_the_retry_te
 
 def test_the_attempts_seam_changes_no_reading_sleep_row_or_switch_text_of_the_window(tmp_path):
     # The driver with and without -SwitchAttemptsFile, on a clock that only sleeps and writes move: everything the window does is equal, and the
-    # seam's only extra readings are the ends of its attempts.
+    # seam reads the clock no more often (an attempt's end is the one reading taken after it either way).
     slow = {"Hours": 20 / 3600, "BlockMinutes": 0.07, "PollSeconds": POLL, "ProbeDelaySeconds": 5.0, "PostSwitchDelaySeconds": 0.2}
     short = {"Hours": 3 / 3600, "BlockMinutes": 0.01, "PollSeconds": POLL}
     cases = [{"params": short}, {"params": slow}, {"params": slow, "pauseAt": 10_600, "pauseFor": 11_200}, {"params": short, "holdFrom": 100, "holdTo": 1_900},
@@ -4170,7 +4227,9 @@ def test_the_attempts_seam_changes_no_reading_sleep_row_or_switch_text_of_the_wi
     runs = _simulate(tmp_path, cases + [{**c, "params": {**c["params"], "SwitchAttemptsFile": "unused"}} for c in cases])
     for case, off, on in zip(cases, runs, runs[len(cases):]):
         assert off["attempts"] == "" and off["reads"] > 0 and off["naps"] and off["rows"] and off["texts"], (case, off)
-        assert on["reads"] == off["reads"] + len(_attempt_lines(on["attempts"])), (case, off["reads"], on["reads"])
+        assert on["reads"] == off["reads"] and _attempt_lines(on["attempts"]), (case, off["reads"], on["reads"])
+        for row in on["rows"]:      # a row's written stamp IS the end of the attempt that landed its block: nothing stands between them
+            assert row["switchWrittenUtc"] == _landed(_attempt_lines(on["attempts"]), row["block"])["endUtc"], (case, row)
         same = [{k: v for k, v in run.items() if k not in ("reads", "attempts")} for run in (off, on)]
         assert same[0] == same[1], (case, same)
     # the first window's switch texts as a literal (the driver's own pid and start ticks aside), so a shift both arms share is seen too

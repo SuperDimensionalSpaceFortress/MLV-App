@@ -268,6 +268,7 @@ function Get-LiveHolders {
 
 # ---- switch ------------------------------------------------------------------------------------------------------------------
 $script:switchAttemptStart = [DateTime]::UtcNow
+$script:switchWrittenAt = $script:switchAttemptStart
 $script:windowStart = [DateTime]::MinValue
 $script:windowEnd = [DateTime]::MinValue
 $script:selfTicks = 0
@@ -306,24 +307,34 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block, $ChoseRead = $null
         }
         $script:appliedBlock = $Block; $script:appliedState = $State; $script:appliedCount = $Count
         $script:switchAttemptStart = [DateTime]::UtcNow    # the start of the attempt that finally lands is the block's real start (adversary r4 A1)
+        $wrote = $false
         try {
             Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block)
-            # test seam: MEMORY only. No diagnostic I/O happens here or in the polling loop; Write-SwitchAttempts runs when the driver ends.
-            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'landed' }) }
-            return
+            $wrote = $true
         }
-        catch {
-            $lastError = $_
+        catch { $lastError = $_ }
+        # ONE reading after the attempt, with or without the record: a landed write's stamp, or the instant the retry rule is asked
+        $after = [DateTime]::UtcNow
+        $again = $false
+        if ($wrote) { $script:switchWrittenAt = $after }
+        else {
             # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
-            $mayRetry = Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40
-            # the record comes AFTER that decision, so the time it takes cannot turn a retry into a give-up (adversary r17 A1)
-            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'refused' }) }
+            if (Test-HeavySlotAbRetryMayStart -Now $after -GiveUp $giveUp -MaxJitterMs 40) {
+                Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
+                # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the
+                # sleep, so the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
+                $again = Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0
+            }
         }
-        if (-not $mayRetry) { break }
-        Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
-        # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
-        # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
-        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0)) { break }
+        # test seam: MEMORY only. No diagnostic I/O happens here or in the polling loop; Write-SwitchAttempts runs when the driver ends.
+        # The record comes after the write's stamp and both retry rules of this attempt, outside the write's try, and swallows its own
+        # failure: the time it takes or an error in it cannot move a stamp, turn a retry into a give-up or make a landed write a refused one.
+        if ($null -ne $script:switchAttempts) {
+            try { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = $after; result = $(if ($wrote) { 'landed' } else { 'refused' }) }) }
+            catch { }
+        }
+        if ($wrote) { return }
+        if (-not $again) { break }
     }
     throw $lastError
 }
@@ -337,6 +348,8 @@ function Write-SwitchAttempts {
     # may still be where the reader looks, so every line names its writer (driverPid, as the switch and the receipt do; sol r17).
     if ($null -eq $script:switchAttempts -or $script:switchAttempts.Count -eq 0) { return }
     try {
+        # the preflight's rule again, on the path as it is now: a directory turned into a link since then is not written through
+        if (Test-PathThroughLink ([IO.Path]::GetFullPath($SwitchAttemptsFile))) { return }
         $lines = foreach ($a in $script:switchAttempts) {
             [ordered]@{
                 driverPid = $PID; block = $a.block; state = $a.state
@@ -355,6 +368,22 @@ function Write-SwitchAttempts {
 function Get-FullPathSafe([string]$p) { try { return (Resolve-HeavySlotAbRealPath $p) } catch { return $p } }
 function Get-PathDriveType([string]$Root) { return [IO.DriveInfo]::new($Root).DriveType }    # the local mapping table: no share is asked
 function Test-NetworkPath([string]$Path) { return $Path.StartsWith('\\') -or (Get-PathDriveType ([IO.Path]::GetPathRoot($Path))) -eq [IO.DriveType]::Network }
+function Test-PathThroughLink([string]$Path) {
+    # $true when an existing part of $Path is a symlink or junction. Each part is asked for its OWN attributes, from the root down, and the
+    # walk stops at the first link, so nothing is ever read through one (a link may name a share).
+    $at = [IO.Path]::GetPathRoot($Path)
+    foreach ($part in $Path.Substring($at.Length).Split([char[]]'\/', [StringSplitOptions]::RemoveEmptyEntries)) {
+        $at = [IO.Path]::Combine($at, $part)
+        try { $attributes = [IO.File]::GetAttributes($at) }
+        catch {
+            $why = $_.Exception.GetBaseException()
+            if ($why -is [IO.FileNotFoundException] -or $why -is [IO.DirectoryNotFoundException]) { return $false }
+            throw
+        }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) { return $true }
+    }
+    return $false
+}
 function Test-PathInside([string]$Child, [string]$Parent) {
     # $true when $Child is $Parent or lies under it (case-insensitive, junctions / symlinks / short names resolved to the real path first,
     # so an alias into a read-only input cannot slip past the containment check; adversary r3 A1).
@@ -523,11 +552,17 @@ if (-not $createdNew) { Write-Refused 'driver-running' }
 # (adversary r2 A7): a SwitchPath pointed into the HeavySlot dir would overwrite heavy-slot itself.
 $readOnlyInputs = @($HeavySlotDir, $FastSuitesPath, $CoreTempFeed, $MemoryProbeFile, $EventProbeFile, $DiskProbeFile) | Where-Object { $_ }
 # the attempts file is on this machine: a share that stalls would hold the driver's exit. Judged on the name before anything resolves it,
-# so a share is not even asked (adversary r17 A2). A mapped drive is judged by its root alone, before the resolve reads it (sol r17).
+# so a share is not even asked (adversary r17 A2). A mapped drive is judged by its root alone (sol r17), and a path through a link is
+# refused without following it (r18 A3). A name that is no path is a refusal too (r18 A5).
 if ($SwitchAttemptsFile) {
-    $af = [IO.Path]::GetFullPath($SwitchAttemptsFile)
-    if (-not (Test-NetworkPath $af)) { $af = Get-FullPathSafe $af }
-    if (Test-NetworkPath $af) { Write-Refused "attempts-file-not-local ($SwitchAttemptsFile)" }
+    $why = $null
+    try {
+        $af = [IO.Path]::GetFullPath($SwitchAttemptsFile)
+        if (Test-NetworkPath $af) { $why = 'attempts-file-not-local' }
+        elseif (Test-PathThroughLink $af) { $why = 'attempts-file-through-link' }
+    }
+    catch { $why = 'attempts-file-unusable' }
+    if ($why) { Write-Refused "$why ($SwitchAttemptsFile)" }
 }
 # the two source files this run executes are read-only inputs too: the attempts file is appended to (not in the list above, which the
 # simulated window tests evaluate outside a script file, where $PSScriptRoot is empty)
@@ -545,7 +580,7 @@ if ($SwitchAttemptsFile) {
     # it is made new, under a name no window uses: it can stop no other window and add to no other run's file (adversary r17 A3). A colon
     # names a stream of another file (ab-stop::$DATA is ab-stop).
     $leaf = [IO.Path]::GetFileName([IO.Path]::GetFullPath($SwitchAttemptsFile))
-    if ($leaf.Contains(':') -or $leaf -in 'ab-stop', 'ab-blocks.jsonl', 'ab-samples.jsonl', 'ab-receipt.json', 'ab-receipt.json.tmp', 'ab-window.lock') { Write-Refused "attempts-file-reserved-name ($leaf)" }
+    if ($leaf.Contains(':') -or $leaf -in 'ab-stop', 'ab-blocks.jsonl', 'ab-samples.jsonl', 'ab-receipt.json', 'ab-receipt.json.tmp', 'ab-window.lock', 'ab-verdict.json', 'ab-holds.jsonl', 'ab-headroom-summary.json') { Write-Refused "attempts-file-reserved-name ($leaf)" }
     if ([IO.File]::Exists($SwitchAttemptsFile) -or [IO.Directory]::Exists($SwitchAttemptsFile)) { Write-Refused "attempts-file-exists ($SwitchAttemptsFile)" }
 }
 
@@ -666,7 +701,7 @@ try {
             Set-Switch $blockState $cnt $blockIndex $now
             $blockIndex = $script:appliedBlock; $blockState = $script:appliedState; $cnt = $script:appliedCount    # what the landing attempt really wrote
             $startedAt = $script:switchAttemptStart   # taken just before the attempt that landed, not before a retry loop that may have run for seconds
-            $writtenAt = [DateTime]::UtcNow
+            $writtenAt = $script:switchWrittenAt      # read as the write returned, before anything else (a record included)
             $switchTouched = $true
             if ($PostSwitchDelaySeconds -gt 0) { Start-Sleep -Milliseconds ([int]($PostSwitchDelaySeconds * 1000)) }   # test seam: descheduled right after the write
             $schedStart = $script:windowStart.AddTicks($blockLen.Ticks * $blockIndex)

@@ -96,7 +96,8 @@ Verdict (every threshold is printed in the json):
   driver with another `-MutexName` but the same switch is refused. A refusal leaves at most that empty lock file.
 * **Read-only means read-only.** The switch, its lock and the window dir may not be, or lie under, the HeavySlot dir or any input the driver only reads (`path-overlap`);
   the evaluator refuses a window dir under the HeavySlot dir (`AB_EVAL_REFUSED`).
-* **The attempts file (`-SwitchAttemptsFile`, a test seam) is new and local.** A share or network drive is `attempts-file-not-local`, a window's own file name or a stream
+* **The attempts file (`-SwitchAttemptsFile`, a test seam) is new and local.** A share or network drive is `attempts-file-not-local`, a path through a symlink or junction is
+  `attempts-file-through-link`, a name that is no path is `attempts-file-unusable`, a window's or evaluator's own file name or a stream
   is `attempts-file-reserved-name`, a name that is taken is `attempts-file-exists`. It is written once, after the mutex and the locks are released.
   Every line carries the writing driver's `driverPid`: a file that appeared after the preflight stops the write, so a reader takes a line only
   when its `driverPid` is the one in this window's receipt.
