@@ -155,10 +155,13 @@ private:
 class StreamingPipeline
 {
 public:
+    StreamingPipeline() = default;
+    ~StreamingPipeline() { endStages(); }
+
     bool start( const QVector<Invocation> &invocations, int timeoutMs = 10000 )
     {
         if( invocations.isEmpty() ) return false;
-        m_processes.clear();
+        endStages();
         m_diagnosticTail.clear();
         for( int i = 0; i < invocations.size(); ++i )
         {
@@ -176,7 +179,7 @@ public:
                                    QIODevice::ReadWrite );
             if( !m_processes[i]->waitForStarted( timeoutMs ) )
             {
-                captureDiagnostics();
+                captureDiagnosticsNoThrow();
                 cancel();
                 return false;
             }
@@ -231,7 +234,7 @@ public:
         return true;
     }
 
-    void cancel()
+    void cancel() noexcept
     {
         for( const auto &process : m_processes )
             if( process->state() != QProcess::NotRunning ) process->terminate();
@@ -239,19 +242,47 @@ public:
             if( process->state() != QProcess::NotRunning && !waitEnded( *process, 2000 ) ) process->kill();
         for( const auto &process : m_processes )
             if( process->state() != QProcess::NotRunning ) waitEnded( *process, 2000 );
-        captureDiagnostics();
+        captureDiagnosticsNoThrow();
     }
 
     QString diagnostics() const { return QString::fromUtf8( m_diagnosticTail ); }
 
 private:
-    static bool waitEnded( QProcess &process, int timeoutMs )
+    // waitForFinished() reads the child's output into a buffer of Qt and can throw std::bad_alloc: that counts as not ended.
+    static bool waitEnded( QProcess &process, int timeoutMs ) noexcept
     {
+        try
+        {
 #ifdef MLV_EXPORT_PROCESS_WAIT_SEAM
-        if( pipelineWaitHookForTests() ) pipelineWaitHookForTests()( timeoutMs );
+            if( pipelineWaitHookForTests() ) pipelineWaitHookForTests()( timeoutMs );
 #endif
-        process.waitForFinished( timeoutMs );
+            process.waitForFinished( timeoutMs );
+        }
+        catch( ... ) {}
         return process.state() == QProcess::NotRunning;
+    }
+
+    // ~QProcess waits for a child that still runs, and a throw there is std::terminate: the export process would end without its
+    // code. So every stage is ended here first. A QProcess that still says Running after that is leaked on purpose (only after a
+    // throw, or when a killed process does not end in time). 30000 ms is the wait of ~QProcess itself.
+    void endStages() noexcept
+    {
+        for( const auto &process : m_processes )
+            if( process->state() != QProcess::NotRunning ) process->kill();
+        for( auto &process : m_processes )
+        {
+            if( process->state() == QProcess::NotRunning || waitEnded( *process, 30000 ) ) continue;
+            try { process->disconnect(); }
+            catch( ... ) {}
+            static_cast<void>( process.release() );
+        }
+        m_processes.clear();
+    }
+
+    void captureDiagnosticsNoThrow() noexcept
+    {
+        try { captureDiagnostics(); }
+        catch( ... ) {}
     }
 
     void captureDiagnostics()
