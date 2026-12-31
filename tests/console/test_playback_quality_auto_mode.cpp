@@ -1477,7 +1477,7 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
         QStringLiteral( "{ if( !ui->actionPlay->isChecked() ) { return false; }" ) ) );
     ASSERT_TRUE( owns.contains( QStringLiteral(
         /* r7, adversary 2e221bba A4 and 9f20a668 A1: the loss is read last. */
-        "const bool backendUsable = cudaPlaybackReconBackendUsable(); "
+        "const bool backendUsable = cudaPlaybackReconBackendUsable( /*forScaleOwner*/ true ); "
         "const bool reconRequested = playback_recon_requested_by_environment(); "
         "const bool cudaSuppressed = llrpGpuCudaSuppressed() != 0; "
         "const bool deviceLost = GpuDeviceLossBreaker::sessionLost(); "
@@ -1620,8 +1620,9 @@ TEST(PlaybackQualityScaleOwner, ACudaFrameIsNotedForTheWholePlay)
     QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
     ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
     const QString source = QString::fromUtf8( file.readAll() );
-    /* Cleared at Play, set at one frame, read twice in one ownership call. */
-    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "m_cudaReconSeenInThisPlay" ) ) ) );
+    /* Cleared at Play, set at one frame, read twice in one ownership call and once in the
+     * question about the backend that this call asks. */
+    ASSERT_EQ( 5, static_cast<int>( source.count( QStringLiteral( "m_cudaReconSeenInThisPlay" ) ) ) );
     ASSERT_EQ( 3, static_cast<int>( source.count(
         QStringLiteral( "cpuAutoScaleControllerOwnsScale(" ) ) ) );
 }

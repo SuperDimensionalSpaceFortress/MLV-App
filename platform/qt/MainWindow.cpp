@@ -7508,6 +7508,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         task.gpuPresentationOptions ) );
                 if( framePresentedByViewport )
                 {
+                    readyFrame.stageTimingTelemetry.insert(
+                        QStringLiteral("saved_bayer_presented"),
+                        fallbackBayer16 == task.gpuPlaybackReconTextureBayerFrame );
                     texturePresentSource =
                         QStringLiteral("cuda_amaze_readback_rgb16_fallback");
                     readyFrame.usedGpuAmazeDebayer = true;
@@ -8220,6 +8223,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             (mlv_stage_timing_now() - texturePresentStart) * 1000.0;
         if( framePresentedByViewport )
         {
+            readyFrame.stageTimingTelemetry.insert( QStringLiteral("saved_bayer_presented"), true );
             /* LOOK-LABEL-PLAYBACK-INFO-1 r20 A1: the display shader debayers the Bayer texture on the GPU (bilinear). */
             readyFrame.usedGpuBilinearDebayer = true;
             readyFrame.usedGpuAmazeDebayer = false;
@@ -32599,7 +32603,7 @@ bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const
                != PlaybackAutoFastPathDiagnosticMode::Normal;
     /* The loss is read last: GpuDeviceLossBreaker::onFault sets it before the suppression. llrawproc.c
      * suppresses before it reports the loss; such a fault between these reads counts from the next frame. */
-    const bool backendUsable = cudaPlaybackReconBackendUsable();
+    const bool backendUsable = cudaPlaybackReconBackendUsable( /*forScaleOwner*/ true );
     const bool reconRequested = playback_recon_requested_by_environment();
     const bool cudaSuppressed = llrpGpuCudaSuppressed() != 0;
     const bool deviceLost = GpuDeviceLossBreaker::sessionLost();
@@ -33057,12 +33061,14 @@ bool MainWindow::isAutomationPlaybackSession( void ) const
         || qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SECONDS" ) > 0;
 }
 
-bool MainWindow::cudaPlaybackReconBackendUsable( void ) const
+/* The owner of the scale asks about the pictures of this Play. The latch of the session is also set
+ * by a flag that stays over pictures the CPU rebuilt; the other callers keep it. */
+bool MainWindow::cudaPlaybackReconBackendUsable( bool forScaleOwner ) const
 {
     const playback_backend::Decision &decision = playback_backend::sessionDecision();
     const playback_backend::Probe &probe = playback_backend::sessionProbe();
     const bool observedCudaRecon =
-        m_r16AdmissionSeedState.observedCudaRecon
+        ( forScaleOwner ? m_cudaReconSeenInThisPlay : m_r16AdmissionSeedState.observedCudaRecon )
         || m_playbackQualityAutoCapabilityTracker.validatedNoReadbackObserved();
     return mainWindowCudaPlaybackReconBackendUsable(
         llrpGpuCudaSuppressed() != 0,

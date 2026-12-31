@@ -654,8 +654,13 @@ inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJso
     // The count of real runs answers for every route and for a cached frame. The flag above
     // is of the last run of the thread and stays set over frames that the CPU rebuilt, so it
     // says nothing here.
+    // r13: the saved Bayer of the recon worker can be on the screen while the draw rebuilt a
+    // picture of its own. Then the answer is that of the saved one.
+    const bool savedBayerShown =
+        telemetry.value(QStringLiteral("saved_bayer_presented")).toBool();
     frame.anyRecon = cudaTexture
-        || telemetry.value(QStringLiteral("picture_rebuilt_by_cuda")).toBool();
+        || telemetry.value(savedBayerShown ? QStringLiteral("saved_bayer_rebuilt_by_cuda")
+                                           : QStringLiteral("picture_rebuilt_by_cuda")).toBool();
     return frame;
 }
 
@@ -669,6 +674,21 @@ inline double mainWindowReconWorkerMsForCpuAutoScale(
     return requestedScale > 1 && renderedScale <= 1 ? 0.0 : elapsedMs;
 }
 
+// r13: the part of the window time of a frame in which nothing worked on it: from the hand-off
+// until the prepare worker takes the frame, and from its result until the window takes that. The
+// copy before the hand-off is work. A value that is missing or negative takes nothing off.
+inline double mainWindowCpuAutoScaleWaitMs(const QJsonObject &telemetry)
+{
+    const double handOffMs =
+        telemetry.value(QStringLiteral("playback_prep_handoff_ms")).toDouble(-1.0);
+    const double workerQueueMs =
+        telemetry.value(QStringLiteral("playback_prep_worker_queue_ms")).toDouble();
+    const double workerWaitMs = handOffMs < 0.0 ? 0.0 : workerQueueMs - handOffMs;
+    const double resultWaitMs =
+        telemetry.value(QStringLiteral("playback_prep_result_queue_ms")).toDouble();
+    return qMax(0.0, workerWaitMs) + qMax(0.0, resultWaitMs);
+}
+
 // r7: what a presented frame is to the CPU auto-scale controller.
 struct MainWindowCpuAutoScaleSample
 {
@@ -680,9 +700,10 @@ struct MainWindowCpuAutoScaleSample
 // A frame that CUDA rebuilt says nothing about the CPU, also when the device was lost before
 // the frame was presented or when it came from a cache. Nor does an interval that starts or
 // ends at such a frame. The recon worker runs beside the render thread, so the slower side is
-// the work.
+// the work. A wait of the frame in the window is no work; when it makes the picture late, the
+// interval says so.
 inline MainWindowCpuAutoScaleSample mainWindowCpuAutoScaleSample(
-    const QJsonObject &telemetry, double windowWorkMs, double handOffTime, double lastPresentTime)
+    const QJsonObject &telemetry, double windowMs, double handOffTime, double lastPresentTime)
 {
     MainWindowCpuAutoScaleSample sample;
     if (mainWindowCudaReconOfPresentedFrame(telemetry).anyRecon)
@@ -690,7 +711,8 @@ inline MainWindowCpuAutoScaleSample mainWindowCpuAutoScaleSample(
         return sample;
     }
     const double renderMs =
-        telemetry.value(QStringLiteral("render_thread_work_ms")).toDouble() + windowWorkMs;
+        telemetry.value(QStringLiteral("render_thread_work_ms")).toDouble()
+        + qMax(0.0, windowMs - mainWindowCpuAutoScaleWaitMs(telemetry));
     const double workerMs =
         telemetry.value(QStringLiteral("cpu_dualiso_recon_worker_ms")).toDouble();
     sample.workMs = qMax(renderMs, workerMs);

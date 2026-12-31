@@ -471,7 +471,7 @@
       "clock": "other",
       "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() ignores samples when frame budget is non-positive; a validity guard, not a run-proof.",
       "lines": [
-        950
+        977
       ]
     },
     {
@@ -481,7 +481,7 @@
       "clock": "other",
       "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() ignores non-positive CPU work durations before computing rolling averages; a sample-validity filter.",
       "lines": [
-        951
+        978
       ]
     },
     {
@@ -502,6 +502,16 @@
       "justification": "playbackCpuAutoScaleBudgetMs() takes the frame budget of 24 fps when the clip rate gives no positive finite one; a config value, not a measured duration.",
       "lines": [
         1121
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindowGpuPreviewPolicy.h",
+      "anchor": "const double workerWaitMs = handOffMs < 0.0 ? 0.0 : workerQueueMs - handOffMs ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "mainWindowCpuAutoScaleWaitMs() takes no wait for the prepare worker off the frame's work when the hand-off time is missing (read as -1.0) or negative; a data-validity decision, never whether the prepare worker ran.",
+      "lines": [
+        686
       ]
     },
     {

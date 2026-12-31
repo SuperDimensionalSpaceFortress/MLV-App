@@ -2734,7 +2734,7 @@ private:
         bool includeVisibleScopes ) const;
     bool visibleScopesBlockGpuTexturePlayback( void ) const;
     bool isAutomationPlaybackSession( void ) const;
-    bool cudaPlaybackReconBackendUsable( void ) const;
+    bool cudaPlaybackReconBackendUsable( bool forScaleOwner = false ) const;
     MainWindowR16AdmissionSeedInputs currentR16AdmissionSeedInputs( void ) const;
     void scheduleR16AmazeTextureAdmissionSeedIfNeeded( void );
     void seedR16AmazeTextureAdmissionIfNeeded( void );

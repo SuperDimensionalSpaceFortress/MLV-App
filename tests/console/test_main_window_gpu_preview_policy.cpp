@@ -469,6 +469,23 @@ TEST(MainWindowGpuPreviewPolicy, ACudaFrameKeepsTheScaleWhateverTheWindowReads)
 namespace
 {
 
+/* r13: which note the owner of the scale asks for in MainWindow: that of this Play, or the
+ * latch of the session. */
+bool ownerAsksForTheNoteOfThisPlay()
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString owner = functionBodyToBrace(
+        mw, QStringLiteral("bool MainWindow::cpuAutoScaleControllerOwnsScale(")).simplified();
+    const QString usable = functionBodyToBrace(
+        mw, QStringLiteral("bool MainWindow::cudaPlaybackReconBackendUsable(")).simplified();
+    return owner.contains(QStringLiteral(
+               "backendUsable = cudaPlaybackReconBackendUsable( /*forScaleOwner*/ true );"))
+        && usable.contains(QStringLiteral(
+               "const bool observedCudaRecon = ( forScaleOwner ? m_cudaReconSeenInThisPlay "
+               ": m_r16AdmissionSeedState.observedCudaRecon ) || "
+               "m_playbackQualityAutoCapabilityTracker.validatedNoReadbackObserved();"));
+}
+
 /* r5: one presented frame of a Play in Auto, in the order of MainWindow: the telemetry of
  * the frame, what it says about CUDA, the owner of the scale, then the CPU controller. A
  * session without a managed backend decision, as with hand-set environment variables. */
@@ -494,9 +511,11 @@ struct UnmanagedPlay
         const MainWindowCudaReconOfFrame cuda = mainWindowCudaReconOfPresentedFrame(telemetry);
         observed = observed || cuda.playbackRecon;
         seen = seen || cuda.anyRecon;
+        static const bool asksForThisPlay = ownerAsksForTheNoteOfThisPlay();
         const bool backendUsable = mainWindowCudaPlaybackReconBackendUsable(
             cudaSuppressed, deviceLost, /*backendDecisionManaged*/ false,
-            /*backendDecisionEffectiveCuda*/ false, /*backendProbeCudaUsable*/ false, observed);
+            /*backendDecisionEffectiveCuda*/ false, /*backendProbeCudaUsable*/ false,
+            asksForThisPlay ? seen : observed);
         if (playbackCpuAutoScaleControllerOwnsScale(
                 /*playing*/ true,
                 playbackCudaReconUsableForScaleOwner(backendUsable, seen, cudaSuppressed, deviceLost),
@@ -637,6 +656,259 @@ TEST(MainWindowGpuPreviewPolicy, ACpuPictureIsASampleAfterACudaRunOfItsThread)
     for (int i = 0; i < 14; ++i) play.present(frameTelemetry(true, false), 60.0, 60.0);
     ASSERT_FALSE(play.seen);
     ASSERT_EQ(2, play.scale);
+}
+
+/* r13, sol on 02690156c, blocker 1: the same frames with the device alive. The flag of the last
+ * run sets the latch of the session, but no picture of this Play was rebuilt by CUDA, so the CPU
+ * controller owns the scale. One picture that CUDA did rebuild takes it away again. */
+TEST(MainWindowGpuPreviewPolicy, TheLatchOfTheSessionTakesNoScaleFromACpuPlay)
+{
+    UnmanagedPlay play;
+    for (int i = 0; i < 13; ++i) play.present(frameTelemetry(true, false), 60.0, 60.0);
+    ASSERT_EQ(1, play.scale);
+    play.present(frameTelemetry(true, false), 60.0, 60.0);
+    ASSERT_TRUE(play.observed);
+    ASSERT_FALSE(play.seen);
+    ASSERT_EQ(2, play.scale);
+
+    play.present(frameTelemetry(true, true), 60.0, 60.0);
+    ASSERT_TRUE(play.seen);
+    for (int i = 0; i < 100; ++i) play.present(frameTelemetry(true, false), 60.0, 60.0);
+    ASSERT_EQ(2, play.scale);
+}
+
+namespace
+{
+
+/* What the presenter writes on a frame about its waits. The time from the queue entry of the
+ * prepare worker to its start holds the copy before the hand-off. */
+QJsonObject waitTelemetry(double copyMs, double workerWaitMs, double resultWaitMs)
+{
+    QJsonObject telemetry = frameTelemetry(false, false);
+    telemetry.insert(QStringLiteral("playback_prep_handoff_ms"), copyMs);
+    telemetry.insert(QStringLiteral("playback_prep_worker_queue_ms"), copyMs + workerWaitMs);
+    telemetry.insert(QStringLiteral("playback_prep_result_queue_ms"), resultWaitMs);
+    return telemetry;
+}
+
+} // namespace
+
+/* r13, sol on 02690156c, blocker 2: 10 ms of render and 5 ms of window work, every frame on time.
+ * The frame also waits, for the prepare worker, for the window or for both. The wait is in the
+ * time of the window but is no work: a coarser scale makes it no shorter. */
+TEST(MainWindowGpuPreviewPolicy, AWaitOfTheFrameInTheWindowIsNoWork)
+{
+    const double period = 1000.0 / 24.0;
+    for (const double waitMs : {0.0, 10.0, 20.0, 30.0, 45.0})
+    {
+        for (const double workerShare : {0.0, 0.5, 1.0})
+        {
+            UnmanagedPlay play;
+            const QJsonObject frame =
+                waitTelemetry(1.0, workerShare * waitMs, (1.0 - workerShare) * waitMs);
+            for (int i = 0; i < 100; ++i)
+            {
+                play.present(frame, 10.0, period, 5.0 + waitMs);
+                ASSERT_EQ(1, play.scale);
+            }
+        }
+    }
+    // One single wait of 520 ms, wherever it falls in the first 30 frames.
+    for (int longOne = 1; longOne <= 30; ++longOne)
+    {
+        for (const double workerShare : {0.0, 1.0})
+        {
+            UnmanagedPlay play;
+            for (int i = 1; i <= 60; ++i)
+            {
+                const double waitMs = i == longOne ? 520.0 : 0.0;
+                play.present(waitTelemetry(1.0, workerShare * waitMs, (1.0 - workerShare) * waitMs),
+                             10.0, period, 5.0 + waitMs);
+                ASSERT_EQ(1, play.scale);
+            }
+        }
+    }
+}
+
+/* r13: the scale goes by the work, whatever the frame waits: 0 to 600 ms, in either place. At
+ * 24 fps the limits are 39.6 ms for a step down and 17.5 ms for a step up. */
+TEST(MainWindowGpuPreviewPolicy, TheScaleGoesByTheWorkWhateverTheWait)
+{
+    const double period = 1000.0 / 24.0;
+    for (int workerWaitMs = 0; workerWaitMs <= 600; workerWaitMs += 20)
+    {
+        for (int resultWaitMs = 0; resultWaitMs <= 600; resultWaitMs += 20)
+        {
+            const QJsonObject frame = waitTelemetry(2.0, workerWaitMs, resultWaitMs);
+            const double waitMs = workerWaitMs + resultWaitMs;
+
+            UnmanagedPlay light;
+            for (int i = 0; i < 28; ++i) light.present(frame, 10.0, period, 29.0 + waitMs);
+            ASSERT_EQ(1, light.scale);
+
+            UnmanagedPlay heavy;
+            for (int i = 0; i < 13; ++i) heavy.present(frame, 10.0, period, 31.0 + waitMs);
+            ASSERT_EQ(1, heavy.scale);
+            heavy.present(frame, 10.0, period, 31.0 + waitMs);
+            ASSERT_EQ(2, heavy.scale);
+
+            UnmanagedPlay back(2);
+            for (int i = 0; i < 28; ++i) back.present(frame, 10.0, period, 7.0 + waitMs);
+            ASSERT_EQ(1, back.scale);
+
+            UnmanagedPlay stays(2);
+            for (int i = 0; i < 28; ++i) stays.present(frame, 10.0, period, 8.0 + waitMs);
+            ASSERT_EQ(2, stays.scale);
+        }
+    }
+}
+
+/* r13, the other side: what is an overload stays one. Late pictures step down by their
+ * interval, also when the frames spend the time in a wait. */
+TEST(MainWindowGpuPreviewPolicy, AnOverloadStepsDownAlsoWithWaits)
+{
+    const double period = 1000.0 / 24.0;
+    struct Load { double copyMs, workerWaitMs, renderMs, presentMs, windowMs; };
+    const Load loads[] = {
+        {1.0, 0.0, 10.0, period, 35.0},         // the window itself is slow
+        {1.0, 0.0, 45.0, period, 5.0},          // the render is slow
+        {1.0, 30.0, 10.0, 2.0 * period, 35.0},  // every picture is late
+        {40.0, 5.0, 10.0, period, 50.0},        // the copy before the hand-off is slow
+    };
+    for (const Load &load : loads)
+    {
+        UnmanagedPlay play;
+        const QJsonObject frame = waitTelemetry(load.copyMs, load.workerWaitMs, 0.0);
+        for (int i = 0; i < 13; ++i)
+            play.present(frame, load.renderMs, load.presentMs, load.windowMs);
+        ASSERT_EQ(1, play.scale);
+        play.present(frame, load.renderMs, load.presentMs, load.windowMs);
+        ASSERT_EQ(2, play.scale);
+    }
+}
+
+/* r13: 10 ms of render and 50 ms of window. A value that is missing or negative takes nothing
+ * off, and more wait than window leaves the render alone. */
+TEST(MainWindowGpuPreviewPolicy, OnlyAKnownWaitIsTakenOffTheWork)
+{
+    const double none = -1000.0; // the key is missing
+    struct Case { double handOffMs, workerQueueMs, resultQueueMs, workMs; };
+    const Case cases[] = {
+        {none, none, none, 60.0},
+        {none, 30.0, none, 60.0},
+        {-1.0, 30.0, none, 60.0},
+        {10.0, none, none, 60.0},
+        {10.0, -5.0, none, 60.0},
+        {40.0, 30.0, none, 60.0},
+        {none, none, -5.0, 60.0},
+        {40.0, 30.0, 15.0, 45.0},
+        {10.0, 30.0, -5.0, 40.0},
+        {10.0, 30.0, 15.0, 25.0},
+        {none, 30.0, 15.0, 45.0},
+        {0.0, 30.0, none, 30.0},
+        {10.0, 500.0, 500.0, 10.0},
+    };
+    for (const Case &c : cases)
+    {
+        QJsonObject telemetry = frameTelemetry(false, false);
+        telemetry.insert(QStringLiteral("render_thread_work_ms"), 10.0);
+        if (c.handOffMs != none)
+            telemetry.insert(QStringLiteral("playback_prep_handoff_ms"), c.handOffMs);
+        if (c.workerQueueMs != none)
+            telemetry.insert(QStringLiteral("playback_prep_worker_queue_ms"), c.workerQueueMs);
+        if (c.resultQueueMs != none)
+            telemetry.insert(QStringLiteral("playback_prep_result_queue_ms"), c.resultQueueMs);
+        ASSERT_NEAR(c.workMs, mainWindowCpuAutoScaleSample(telemetry, 50.0, 100.0, 99.0).workMs, 1e-9);
+    }
+
+    // Where the three values come from.
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString enqueue = functionBodyToBrace(
+        mw, QStringLiteral("void MainWindow::enqueuePlaybackPrepTask(")).simplified();
+    ASSERT_TRUE(enqueue.contains(QStringLiteral(
+        "QStringLiteral(\"playback_prep_handoff_ms\"), "
+        "( mlv_stage_timing_now() - handoffStartStageTime ) * 1000.0 );")));
+    ASSERT_TRUE(mw.contains(QStringLiteral(
+        "task.workerQueueMs = ( workerStart - task.enqueueTime ) * 1000.0;")));
+    const QString present = functionBodyToBrace(
+        mw, QStringLiteral("void MainWindow::presentPlaybackPreparedFrame(")).simplified();
+    const int workerQueue = present.indexOf(QStringLiteral(
+        "QStringLiteral(\"playback_prep_worker_queue_ms\"), result.workerQueueMs );"));
+    const int resultQueue = present.indexOf(QStringLiteral(
+        "QStringLiteral(\"playback_prep_result_queue_ms\"), prepResultQueueMs );"));
+    ASSERT_TRUE(workerQueue >= 0);
+    ASSERT_TRUE(resultQueue > workerQueue);
+    ASSERT_TRUE(present.lastIndexOf(QStringLiteral("finishPresentedFrame(")) > resultQueue);
+}
+
+/* r13, sol on 02690156c, blocker 3: the window shows the Bayer that the recon worker saved,
+ * while the draw refused the worker's reconstruction and rebuilt a picture of its own. Who
+ * rebuilt the shown picture decides, not who rebuilt that of the draw. */
+TEST(MainWindowGpuPreviewPolicy, TheSavedPictureOnTheScreenAnswersForItself)
+{
+    const char *sources[] = {"cpu16_reconstructed_bayer_fallback", "cuda_amaze_readback_rgb16_fallback"};
+    for (const char *source : sources)
+    {
+        for (const bool savedShown : {false, true})
+        {
+            for (const bool savedByCuda : {false, true})
+            {
+                for (const bool drawnByCuda : {false, true})
+                {
+                    QJsonObject telemetry = textureTelemetry("none", source);
+                    telemetry.insert(QStringLiteral("picture_rebuilt_by_cuda"), drawnByCuda);
+                    telemetry.insert(QStringLiteral("saved_bayer_rebuilt_by_cuda"), savedByCuda);
+                    telemetry.insert(QStringLiteral("saved_bayer_presented"), savedShown);
+                    const bool shownByCuda = savedShown ? savedByCuda : drawnByCuda;
+
+                    UnmanagedPlay play;
+                    for (int i = 0; i < 14; ++i) play.present(telemetry, 60.0, 60.0);
+                    ASSERT_EQ(shownByCuda, play.seen);
+                    ASSERT_EQ(shownByCuda ? 1 : 2, play.scale);
+
+                    // Without the device the controller owns the scale, and the frame is no
+                    // sample and no end of an interval when CUDA rebuilt what is shown.
+                    UnmanagedPlay lost;
+                    lost.deviceLost = true;
+                    for (int i = 0; i < 14; ++i) lost.present(telemetry, 60.0, 60.0);
+                    ASSERT_EQ(shownByCuda ? 1 : 2, lost.scale);
+                    ASSERT_EQ(!shownByCuda, lost.lastPresentTime > 0.0);
+                }
+            }
+        }
+    }
+}
+
+/* The way of that answer: the draw writes the worker's one under a key of its own, and both
+ * places of the presenter that can show the saved picture say when they did. The second one
+ * can also have taken the picture of the draw. */
+TEST(MainWindowGpuPreviewPolicy, ThePresenterSaysWhenItShowsTheSavedPicture)
+{
+    const QString draw = functionBodyToBrace(
+        readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp")),
+        QStringLiteral("void RenderFrameThread::drawFrame(")).simplified();
+    ASSERT_EQ(1, static_cast<int>(draw.count(QStringLiteral(
+        "slot.stageTimingTelemetry.insert( QStringLiteral(\"saved_bayer_rebuilt_by_cuda\"), "
+        "workerRebuiltByCuda );"))));
+
+    const QString present = functionBodyToBrace(
+        readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")),
+        QStringLiteral("void MainWindow::presentPlaybackPreparedFrame(")).simplified();
+    const int readback = present.indexOf(QStringLiteral(
+        "if( framePresentedByViewport ) { readyFrame.stageTimingTelemetry.insert( "
+        "QStringLiteral(\"saved_bayer_presented\"), "
+        "fallbackBayer16 == task.gpuPlaybackReconTextureBayerFrame ); "
+        "texturePresentSource = QStringLiteral(\"cuda_amaze_readback_rgb16_fallback\");"));
+    const int saved = present.indexOf(QStringLiteral(
+        "task.gpuPlaybackReconTextureBayerFrame, sourceWidth, sourceHeight, "
+        "task.gpuPresentationOptions ) ); "
+        "const double texturePresentMs = (mlv_stage_timing_now() - texturePresentStart) * 1000.0; "
+        "if( framePresentedByViewport ) { readyFrame.stageTimingTelemetry.insert( "
+        "QStringLiteral(\"saved_bayer_presented\"), true );"));
+    ASSERT_TRUE(readback >= 0);
+    ASSERT_TRUE(saved > readback);
+    ASSERT_TRUE(present.lastIndexOf(QStringLiteral("finishPresentedFrame(")) > saved);
+    ASSERT_EQ(2, static_cast<int>(present.count(QStringLiteral("\"saved_bayer_presented\""))));
 }
 
 /* r7, adversary 892a2360 A4: the recon worker and the render thread work at the same time.
