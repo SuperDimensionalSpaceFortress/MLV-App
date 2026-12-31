@@ -436,7 +436,7 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyMatchesAnExactOracle )
         int w = next( 65535 );
         if( i % 5 == 0 ) w = h + next( 3 ) - 2;
         if( i % 5 == 1 ) w = static_cast<int>( static_cast<long long>( h ) * sy / ( 2 * sx ) ) + next( 3 ) - 2;
-        if( w <= 0 || sy <= 0 ) continue;
+        if( w <= 0 || w > 65535 || sy <= 0 || sy > 510 ) continue; /* no header can hold it */
         const bool expected = oracle( w, h, sx, sy );
         ASSERT_EQ( expected, CdngSequenceExport::isSuspiciousRawcAspect( w, h, sx, sy ) );
         ++( expected ? flagged : quiet );

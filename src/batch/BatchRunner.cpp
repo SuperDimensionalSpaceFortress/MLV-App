@@ -1091,7 +1091,7 @@ QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pi
 }
 
 /* Both export routes ask the user once per clip to look at a header that describes a very narrow picture. A log line only:
- * no result, exit code, size or record depends on it. */
+ * no result, exit code, size or record depends on it. Called as soon as the clip is open, before a receipt can end the run. */
 static void warnOnRawcAspectAnomaly( const mlvObject_t *mlvObject, const QString &baseName )
 {
     if( !mlvObject->RAWC.blockType[0] ) return;
@@ -1152,6 +1152,7 @@ int BatchRunner::exportRenderedVideoFile(
      * forge an event. */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n")
         .arg( baseName, QString::number( totalFrames ) ));
+    warnOnRawcAspectAnomaly( mlvObject, baseName );
 
     /* ---- Frame range, identical rules to the CDNG runner ---------------- */
     uint32_t cutIn  = receipt->cutIn();
@@ -1320,7 +1321,6 @@ int BatchRunner::exportRenderedVideoFile(
                                           receipt->stretchFactorY(),
                                           getMlvAspectRatio( mlvObject ),
                                           &stretchX, &stretchY );
-    warnOnRawcAspectAnomaly( mlvObject, baseName );
 
     const BatchRenderedVideoSourceMetadata metadata =
         CdngSequenceExport::renderedVideoSourceMetadataFromClipState(
@@ -2739,6 +2739,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     uint32_t totalFrames = getMlvFrames( mlvObject );
     BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n").arg( baseName, QString::number( totalFrames ) )); /* A1 */
+    warnOnRawcAspectAnomaly( mlvObject, baseName );
 
     /* ---- Derive export parameters from receipt ----
      * cutIn/cutOut: use receipt values if set, else export all frames.
@@ -2790,7 +2791,6 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                           receipt->stretchFactorY(),
                                           getMlvAspectRatio( mlvObject ),
                                           &stretchX, &stretchY );
-    warnOnRawcAspectAnomaly( mlvObject, baseName );
 
     /* r15 (sol r14 B3): one CDNG attempt per clip folder at a time. The levels record is the one gate for every credit,
      * and it is true only while no other attempt writes beside it: A published 6000 and wrote frame 0, B completed a

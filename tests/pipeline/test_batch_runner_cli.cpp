@@ -2882,10 +2882,11 @@ const int kPlainFrames = 3;
 const int kPlainFrameBytes = kPlainWidth * kPlainHeight * 3 * 2; /* one rgb48 frame as the encoder gets it */
 
 /* emptyFrame: that frame's VIDF has no payload, which the open marks known bad (mlvFrameIsKnownBad). samplingX and samplingY: over 0
- * they go into a RAWC block, as one binned pixel plus skipped ones; at 0 the clip has no such block. */
+ * they go into a RAWC block, as one binned pixel plus skipped ones (so 256 at most); at 0 the clip has no such block. */
 bool writePlainClip(const QString &path, int emptyFrame = -1, int width = kPlainWidth, int height = kPlainHeight, int samplingX = 0,
                     int samplingY = 0)
 {
+    if( samplingX > 256 || samplingY > 256 ) return false;
     mlv_file_hdr_t mlvi;
     std::memset(&mlvi, 0, sizeof mlvi);
     std::memcpy(mlvi.fileMagic, "MLVI", 4);
@@ -4321,7 +4322,8 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsQuietForAHealthyPortraitCrop)
 }
 
 /* sol r2 blockers 2 and 3: the line is about the clip's header. A stretch in the receipt, one far out of range, or an explicit size
- * neither takes the line away nor changes it, and the export runs. */
+ * neither takes the line away nor changes it, and the exit code is the one of the export: 5 where the rendered route refuses the
+ * receipt's stretch (adversary 7d7a4eb0 A1: that refusal came before the line). */
 TEST(BatchRunnerCli, RawcAspectAnomalyDoesNotDependOnTheReceiptOrTheSize)
 {
     const QString one = QStringLiteral("1");
@@ -4332,23 +4334,27 @@ TEST(BatchRunnerCli, RawcAspectAnomalyDoesNotDependOnTheReceiptOrTheSize)
         runRawcClip("cdng receipt Y=1000000", raw, 3, 5, one, QStringLiteral("1000000"), QSize()),
         runRawcClip("rendered resize 64x48", raw, 3, 5, one, one, QSize(64, 48), true),
         runRawcClip("rendered resize 64x48 receipt Y=1000000", raw, 3, 5, one, QStringLiteral("1000000"), QSize(64, 48), true) };
-    for( const RawcRun &r : runs )
+    const int exitCodes[] = { 0, 0, 0, 0, 5 };
+    for( int i = 0; i < 5; ++i )
     {
-        ASSERT_EQ(0, r.exitCode);
+        const RawcRun &r = runs[i];
+        ASSERT_EQ(exitCodes[i], r.exitCode);
         ASSERT_EQ(1, static_cast<int>(r.lines.size()));
         ASSERT_EQ(std::string(kAnomalyLine), r.lines.first().toStdString());
     }
 }
 
-/* sol r2 blocker 4: a name that holds a whole record behind a line break stays inside the one line. Where such a folder cannot be made
- * (Windows) the clip fails after the line, so the exit code is not part of this row. */
+/* sol r2 blocker 4: a name that holds a record behind a line break stays inside the one line. Other records of the run (FILE, DONE,
+ * FAIL) still print the name as it is and so leave physical lines that start with the tag; this row counts the lines that carry the
+ * raw size. Where such a folder cannot be made (Windows) the clip fails after the line, so the exit code is not part of this row. */
 TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
 {
     const QString one = QStringLiteral("1");
     const RawcRun r = runRawcClip("name with a line break", QSize(48, 60), 3, 5, one, one, QSize(), false,
                                   QStringLiteral("take%2\r\n[BATCH] RAWC_ASPECT_ANOMALY second"));
-    ASSERT_EQ(1, static_cast<int>(r.lines.size()));
+    const QStringList withSize = r.lines.filter(QStringLiteral(" raw=48x60 "));
+    ASSERT_EQ(1, static_cast<int>(withSize.size()));
     ASSERT_EQ(std::string("[BATCH] RAWC_ASPECT_ANOMALY take%2\\u000d\\u000a[BATCH] RAWC_ASPECT_ANOMALY second raw=48x60 sampling=3x5"
                           " ratio=1.667 header_shape=0.480 (from the clip header; the export size can differ)"),
-              r.lines.first().toStdString());
+              withSize.first().toStdString());
 }
