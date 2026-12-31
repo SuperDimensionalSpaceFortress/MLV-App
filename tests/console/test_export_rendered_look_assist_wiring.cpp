@@ -378,7 +378,8 @@ bool analysisIsWiredUnconditionally(const QString & body)
                                  "constQStringevidenceId=evidenceMode?QUuid::createUuid().toString(QUuid::Id128):QString();"
                                  "boollookAssistApplied=false;try{lookAssistApplied=")
         && collapseSpaces(callArguments(body, lookAssist))
-               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn),false,nullptr,evidenceId");
+               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn),false,nullptr,evidenceId,"
+                                 "&BatchRenderCancelScope::cancelled");
 }
 
 const QString kCancelCheck = QStringLiteral("BatchRenderCancelScope::cancelled()");
@@ -465,6 +466,11 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
     unbound.replace(QStringLiteral("false, nullptr, evidenceId"), QStringLiteral("false, nullptr, QString()"));
     ASSERT_TRUE(unbound != body);
     ASSERT_FALSE(analysisIsWiredUnconditionally(unbound));
+    // LOOK-ASSIST-GUI-BATCH-ANCHOR-FRAME-1 r4 (sol r3): the analysis gets the export's own cancel flag.
+    QString deaf = body;
+    deaf.replace(QStringLiteral("&BatchRenderCancelScope::cancelled"), QStringLiteral("{}"));
+    ASSERT_TRUE(deaf != body);
+    ASSERT_FALSE(analysisIsWiredUnconditionally(deaf));
     QString rejectAll = body;
     rejectAll.replace(QStringLiteral("if( requireForcedHq && !receiptPrepareForcedHqRender("),
                       QStringLiteral("if( true || !receiptPrepareForcedHqRender("));
