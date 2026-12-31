@@ -517,7 +517,9 @@ if (-not $createdNew) { Write-Refused 'driver-running' }
 # The files this driver WRITES (the switch and its lock / temp names, the window dir) must never be, or lie under, anything it only READS
 # (adversary r2 A7): a SwitchPath pointed into the HeavySlot dir would overwrite heavy-slot itself.
 $readOnlyInputs = @($HeavySlotDir, $FastSuitesPath, $CoreTempFeed, $MemoryProbeFile, $EventProbeFile, $DiskProbeFile) | Where-Object { $_ }
-foreach ($ro in $readOnlyInputs) {
+# the two source files this run executes are read-only inputs too: the attempts file is appended to (not in the list above, which the
+# simulated window tests evaluate outside a script file, where $PSScriptRoot is empty)
+foreach ($ro in @($readOnlyInputs) + @($PSCommandPath, (Join-Path $PSScriptRoot 'HeavySlotAb.psm1'))) {
     foreach ($w in @($SwitchPath, ($SwitchPath + '.lock'), ($SwitchPath + '.tmp'), $WindowDir, $SwitchAttemptsFile | Where-Object { $_ })) {
         if (Test-PathInside $w $ro) { Write-Refused "path-overlap ($w is, or lies under, the read-only input $ro)" }
     }
