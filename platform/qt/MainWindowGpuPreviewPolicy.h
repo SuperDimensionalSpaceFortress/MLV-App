@@ -676,16 +676,14 @@ inline double mainWindowReconWorkerMsForCpuAutoScale(
 
 // r13: the part of the window time of a frame in which nothing worked on it: from the hand-off
 // until the prepare worker takes the frame, and from its result until the window takes that. The
-// copy before the hand-off is work. A value that is missing or negative takes nothing off.
+// "_queue_ms" values beside these two also hold work, the copy before the hand-off for one. A
+// value that is missing or negative takes nothing off.
 inline double mainWindowCpuAutoScaleWaitMs(const QJsonObject &telemetry)
 {
-    const double handOffMs =
-        telemetry.value(QStringLiteral("playback_prep_handoff_ms")).toDouble(-1.0);
-    const double workerQueueMs =
-        telemetry.value(QStringLiteral("playback_prep_worker_queue_ms")).toDouble();
-    const double workerWaitMs = handOffMs < 0.0 ? 0.0 : workerQueueMs - handOffMs;
+    const double workerWaitMs =
+        telemetry.value(QStringLiteral("playback_prep_worker_wait_ms")).toDouble();
     const double resultWaitMs =
-        telemetry.value(QStringLiteral("playback_prep_result_queue_ms")).toDouble();
+        telemetry.value(QStringLiteral("playback_prep_result_wait_ms")).toDouble();
     return qMax(0.0, workerWaitMs) + qMax(0.0, resultWaitMs);
 }
 
@@ -715,7 +713,7 @@ inline MainWindowCpuAutoScaleSample mainWindowCpuAutoScaleSample(
         + qMax(0.0, windowMs - mainWindowCpuAutoScaleWaitMs(telemetry));
     const double workerMs =
         telemetry.value(QStringLiteral("cpu_dualiso_recon_worker_ms")).toDouble();
-    sample.workMs = qMax(renderMs, workerMs);
+    sample.workMs = qMax(0.0, qMax(renderMs, workerMs));
     if (lastPresentTime > 0.0 && handOffTime >= lastPresentTime)
     {
         sample.presentIntervalMs = (handOffTime - lastPresentTime) * 1000.0;

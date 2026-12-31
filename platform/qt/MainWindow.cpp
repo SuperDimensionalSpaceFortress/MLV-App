@@ -5334,6 +5334,7 @@ void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handof
                 QStringLiteral("playback_prep_handoff_ms"),
                 ( mlv_stage_timing_now() - handoffStartStageTime ) * 1000.0 );
         }
+        m_playbackPrepPending.pendingSinceTime = mlv_stage_timing_now();
     }
     m_playbackPrepCv.notify_one();
 }
@@ -6297,12 +6298,16 @@ void MainWindow::playbackPrepThreadLoop( void )
                     || m_playbackPrepPendingValid;
             } );
             if( m_playbackPrepStop.load( std::memory_order_acquire ) ) return;
+            const double takenTime = mlv_stage_timing_now();
             // CPU-S1-PACE-NEXT-LEVER-1 (Part A): moved out, never copied.
             task = std::move( m_playbackPrepPending );
             task.rebindOwnedImagePointers();
             m_playbackPrepPending = PlaybackPrepTask();
             m_playbackPrepPendingValid = false;
             m_playbackPrepInFlight.beginLocked( task.requestSerial, static_cast<int64_t>( task.displayFrame ) );
+            task.readyFrame.stageTimingTelemetry.insert(
+                QStringLiteral("playback_prep_worker_wait_ms"),
+                ( takenTime - task.pendingSinceTime ) * 1000.0 );
         }
 
         const double workerStart = mlv_stage_timing_now();
@@ -6398,6 +6403,7 @@ void MainWindow::playbackPrepThreadLoop( void )
             m_playbackPrepResults.push_back( std::move( result ) );
             m_playbackPrepResults.back().task.rebindOwnedImagePointers();
             m_playbackPrepInFlight.endLocked();
+            m_playbackPrepResults.back().queuedSinceTime = mlv_stage_timing_now();
         }
         emit playbackPrepResultReady();
     }
@@ -6415,9 +6421,13 @@ void MainWindow::onPlaybackPrepResultReady( void )
     {
         std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
         if( m_playbackPrepResults.empty() ) return;
+        const double takenTime = mlv_stage_timing_now();
         result = std::move( m_playbackPrepResults.front() );
         result.task.rebindOwnedImagePointers();
         m_playbackPrepResults.pop_front();
+        result.task.readyFrame.stageTimingTelemetry.insert(
+            QStringLiteral("playback_prep_result_wait_ms"),
+            ( takenTime - result.queuedSinceTime ) * 1000.0 );
     }
     closeGuiPresentGap();
 

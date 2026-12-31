@@ -758,6 +758,7 @@ private:
         double enqueueTime = 0.0;
         double preEnqueueMs = 0.0;
         double workerQueueMs = 0.0;
+        double pendingSinceTime = 0.0;   // stored for the prep worker; playback_prep_worker_wait_ms starts here
         uint64_t displayFrame = 0;
         double stretchX = 1.0;
         double stretchY = 1.0;
@@ -898,6 +899,7 @@ private:
         double workerQueueMs = 0.0;
         double workerTotalMs = 0.0;
         double resultReadyTime = 0.0;
+        double queuedSinceTime = 0.0;   // in m_playbackPrepResults; playback_prep_result_wait_ms starts here
         QImage preparedOwnedImage;
         std::vector<uint8_t> preparedImage;
         std::vector<uint8_t> scopeSourceImage;

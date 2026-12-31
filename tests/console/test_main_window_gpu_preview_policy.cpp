@@ -680,14 +680,19 @@ TEST(MainWindowGpuPreviewPolicy, TheLatchOfTheSessionTakesNoScaleFromACpuPlay)
 namespace
 {
 
-/* What the presenter writes on a frame about its waits. The time from the queue entry of the
- * prepare worker to its start holds the copy before the hand-off. */
-QJsonObject waitTelemetry(double copyMs, double workerWaitMs, double resultWaitMs)
+/* What a frame says about its waits when it is presented. The two "_queue_ms" values hold the
+ * wait and work beside it: the copy before the hand-off, and handlingMs in each place for what
+ * the window and the prepare worker do around the hand-off and around the result. */
+QJsonObject waitTelemetry(double copyMs, double workerWaitMs, double resultWaitMs,
+                          double handlingMs = 0.0)
 {
     QJsonObject telemetry = frameTelemetry(false, false);
     telemetry.insert(QStringLiteral("playback_prep_handoff_ms"), copyMs);
-    telemetry.insert(QStringLiteral("playback_prep_worker_queue_ms"), copyMs + workerWaitMs);
-    telemetry.insert(QStringLiteral("playback_prep_result_queue_ms"), resultWaitMs);
+    telemetry.insert(QStringLiteral("playback_prep_worker_queue_ms"),
+                     copyMs + workerWaitMs + handlingMs);
+    telemetry.insert(QStringLiteral("playback_prep_result_queue_ms"), resultWaitMs + handlingMs);
+    telemetry.insert(QStringLiteral("playback_prep_worker_wait_ms"), workerWaitMs);
+    telemetry.insert(QStringLiteral("playback_prep_result_wait_ms"), resultWaitMs);
     return telemetry;
 }
 
@@ -787,58 +792,105 @@ TEST(MainWindowGpuPreviewPolicy, AnOverloadStepsDownAlsoWithWaits)
     }
 }
 
+/* r13, adversary 66a9d906 A1 and A2: what is done beside a wait is work. 40 ms of work with 8 ms
+ * of wait are an overload, and 19 ms with 3 ms of wait are too much for x1, although the two
+ * "_queue_ms" values are 2 ms longer than the waits. */
+TEST(MainWindowGpuPreviewPolicy, TheHandlingBesideAWaitIsWork)
+{
+    const double period = 1000.0 / 24.0;
+    UnmanagedPlay heavy;
+    const QJsonObject heavyFrame = waitTelemetry(5.0, 5.0, 3.0, 2.0);
+    for (int i = 0; i < 13; ++i) heavy.present(heavyFrame, 12.0, period, 36.0);
+    ASSERT_EQ(1, heavy.scale);
+    heavy.present(heavyFrame, 12.0, period, 36.0);
+    ASSERT_EQ(2, heavy.scale);
+
+    UnmanagedPlay stays(2);
+    for (int i = 0; i < 100; ++i)
+    {
+        stays.present(waitTelemetry(0.0, 0.0, 3.0, 2.0), 10.0, period, 12.0);
+        ASSERT_EQ(2, stays.scale);
+    }
+}
+
 /* r13: 10 ms of render and 50 ms of window. A value that is missing or negative takes nothing
  * off, and more wait than window leaves the render alone. */
 TEST(MainWindowGpuPreviewPolicy, OnlyAKnownWaitIsTakenOffTheWork)
 {
     const double none = -1000.0; // the key is missing
-    struct Case { double handOffMs, workerQueueMs, resultQueueMs, workMs; };
+    struct Case { double workerWaitMs, resultWaitMs, workMs; };
     const Case cases[] = {
-        {none, none, none, 60.0},
-        {none, 30.0, none, 60.0},
-        {-1.0, 30.0, none, 60.0},
-        {10.0, none, none, 60.0},
-        {10.0, -5.0, none, 60.0},
-        {40.0, 30.0, none, 60.0},
-        {none, none, -5.0, 60.0},
-        {40.0, 30.0, 15.0, 45.0},
-        {10.0, 30.0, -5.0, 40.0},
-        {10.0, 30.0, 15.0, 25.0},
-        {none, 30.0, 15.0, 45.0},
-        {0.0, 30.0, none, 30.0},
-        {10.0, 500.0, 500.0, 10.0},
+        {none, none, 60.0},
+        {-5.0, none, 60.0},
+        {none, -5.0, 60.0},
+        {-5.0, -5.0, 60.0},
+        {20.0, none, 40.0},
+        {none, 15.0, 45.0},
+        {20.0, 15.0, 25.0},
+        {20.0, -5.0, 40.0},
+        {-5.0, 15.0, 45.0},
+        {0.0, 0.0, 60.0},
+        {500.0, 500.0, 10.0},
     };
     for (const Case &c : cases)
     {
         QJsonObject telemetry = frameTelemetry(false, false);
         telemetry.insert(QStringLiteral("render_thread_work_ms"), 10.0);
-        if (c.handOffMs != none)
-            telemetry.insert(QStringLiteral("playback_prep_handoff_ms"), c.handOffMs);
-        if (c.workerQueueMs != none)
-            telemetry.insert(QStringLiteral("playback_prep_worker_queue_ms"), c.workerQueueMs);
-        if (c.resultQueueMs != none)
-            telemetry.insert(QStringLiteral("playback_prep_result_queue_ms"), c.resultQueueMs);
+        // The times that also hold work say nothing here.
+        telemetry.insert(QStringLiteral("playback_prep_handoff_ms"), 1.0);
+        telemetry.insert(QStringLiteral("playback_prep_worker_queue_ms"), 33.0);
+        telemetry.insert(QStringLiteral("playback_prep_result_queue_ms"), 17.0);
+        if (c.workerWaitMs != none)
+            telemetry.insert(QStringLiteral("playback_prep_worker_wait_ms"), c.workerWaitMs);
+        if (c.resultWaitMs != none)
+            telemetry.insert(QStringLiteral("playback_prep_result_wait_ms"), c.resultWaitMs);
         ASSERT_NEAR(c.workMs, mainWindowCpuAutoScaleSample(telemetry, 50.0, 100.0, 99.0).workMs, 1e-9);
     }
 
-    // Where the three values come from.
-    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
-    const QString enqueue = functionBodyToBrace(
-        mw, QStringLiteral("void MainWindow::enqueuePlaybackPrepTask(")).simplified();
-    ASSERT_TRUE(enqueue.contains(QStringLiteral(
-        "QStringLiteral(\"playback_prep_handoff_ms\"), "
-        "( mlv_stage_timing_now() - handoffStartStageTime ) * 1000.0 );")));
-    ASSERT_TRUE(mw.contains(QStringLiteral(
-        "task.workerQueueMs = ( workerStart - task.enqueueTime ) * 1000.0;")));
-    const QString present = functionBodyToBrace(
-        mw, QStringLiteral("void MainWindow::presentPlaybackPreparedFrame(")).simplified();
-    const int workerQueue = present.indexOf(QStringLiteral(
-        "QStringLiteral(\"playback_prep_worker_queue_ms\"), result.workerQueueMs );"));
-    const int resultQueue = present.indexOf(QStringLiteral(
-        "QStringLiteral(\"playback_prep_result_queue_ms\"), prepResultQueueMs );"));
-    ASSERT_TRUE(workerQueue >= 0);
-    ASSERT_TRUE(resultQueue > workerQueue);
-    ASSERT_TRUE(present.lastIndexOf(QStringLiteral("finishPresentedFrame(")) > resultQueue);
+    // Adversary 66a9d906 A3: no input makes the work negative.
+    QJsonObject negative = waitTelemetry(0.0, 5.0, 0.0);
+    negative.insert(QStringLiteral("render_thread_work_ms"), -1.0);
+    negative.insert(QStringLiteral("cpu_dualiso_recon_worker_ms"), -1.0);
+    ASSERT_NEAR(0.0, mainWindowCpuAutoScaleSample(negative, 1.0, 100.0, 99.0).workMs, 1e-9);
+}
+
+/* Where the two waits come from: each has a stamp as the last thing before the other thread can
+ * have the frame, and one as the first thing when that thread has it. The two direct ways to the
+ * presenter wait for nobody and write neither value. */
+TEST(MainWindowGpuPreviewPolicy, AWaitIsMeasuredFromTheHandOverToTheTake)
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")).simplified();
+    const char *pieces[] = {
+        // The window stores the frame for the prepare worker; the copy is over.
+        "m_playbackPrepPending.pendingSinceTime = mlv_stage_timing_now(); } "
+        "m_playbackPrepCv.notify_one();",
+        // The worker has it, before it moves anything.
+        "|| m_playbackPrepPendingValid; } ); "
+        "if( m_playbackPrepStop.load( std::memory_order_acquire ) ) return; "
+        "const double takenTime = mlv_stage_timing_now();",
+        "QStringLiteral(\"playback_prep_worker_wait_ms\"), "
+        "( takenTime - task.pendingSinceTime ) * 1000.0 );",
+        // The worker's result is in the queue, the stale ones are gone.
+        "m_playbackPrepInFlight.endLocked(); "
+        "m_playbackPrepResults.back().queuedSinceTime = mlv_stage_timing_now(); } "
+        "emit playbackPrepResultReady();",
+        // The window has it, before it moves anything.
+        "if( m_playbackPrepResults.empty() ) return; "
+        "const double takenTime = mlv_stage_timing_now(); "
+        "result = std::move( m_playbackPrepResults.front() );",
+        "QStringLiteral(\"playback_prep_result_wait_ms\"), "
+        "( takenTime - result.queuedSinceTime ) * 1000.0 );",
+    };
+    int at = -1;
+    for (const char *piece : pieces)
+    {
+        const QString text = QString::fromLatin1(piece);
+        ASSERT_EQ(1, static_cast<int>(mw.count(text)));
+        ASSERT_TRUE(mw.indexOf(text) > at);
+        at = mw.indexOf(text);
+    }
+    ASSERT_EQ(1, static_cast<int>(mw.count(QStringLiteral("\"playback_prep_worker_wait_ms\""))));
+    ASSERT_EQ(1, static_cast<int>(mw.count(QStringLiteral("\"playback_prep_result_wait_ms\""))));
 }
 
 /* r13, sol on 02690156c, blocker 3: the window shows the Bayer that the recon worker saved,
