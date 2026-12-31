@@ -302,10 +302,11 @@ bool writeText(const QString & path, const char * text)
 // another export has written again, stay where the report says.
 TEST(ScriptingTiffMarker, TheEarlierFolderComesBackAndNothingForeignIsDeleted)
 {
-    withFixture([](ScriptingFixture &) {
-        const QString earlier = QStringLiteral("/tmp/mlvapp_path/earlier.txt");
-        ASSERT_TRUE(QDir().mkdir(kAppPath));
-        ASSERT_TRUE(writeText(earlier, "keep"));
+    withFixture([](ScriptingFixture & fixture) {
+        // The earlier folder is the one of the outer fixture, which also cleans it up. So this row deletes nothing in the folder
+        // that every export uses.
+        fixture.scripting.setMlvFileNames(kNames);
+        fixture.scripting.executePostExportScript();
 
         ScriptingFixture inner(true);
         inner.setUp();
@@ -317,20 +318,18 @@ TEST(ScriptingTiffMarker, TheEarlierFolderComesBackAndNothingForeignIsDeleted)
         // A folder that could not be moved is still the one that every export uses. Then this row fails with the report and
         // deletes nothing. It also never goes on with an empty path, which would be the current folder.
         ASSERT_EQ(std::string(), inner.usedFolder().isEmpty() ? "no used folder; " + problem : std::string());
-        const std::string earlierContent = readText(earlier);
         const QDir used(inner.usedFolder());
-        const bool newFileStayed = used.exists(QStringLiteral("new.txt"));
-        const std::string otherExport = readText(used.filePath(QStringLiteral("output_folder.txt")));
-        // All three were made by this row. The first one is in the folder that every export uses.
-        if (earlierContent == "keep") {
-            QFile::remove(earlier);
-        }
-        QFile::remove(used.filePath(QStringLiteral("new.txt")));
-        QFile::remove(used.filePath(QStringLiteral("output_folder.txt")));
+        // Removes a file of this row, and only while it holds what this row wrote.
+        const auto stayed = [&](const char * name, const std::string & text) {
+            const QString path = used.filePath(QString::fromLatin1(name));
+            return readText(path) == text && QFile::remove(path);
+        };
+        const bool newFileStayed = stayed("new.txt", "");
+        const bool otherExportStayed = stayed("output_folder.txt", "another export");
 
-        ASSERT_EQ(std::string("keep"), earlierContent);
+        ASSERT_EQ(std::string("line one\nline two\n"), readText(QStringLiteral("/tmp/mlvapp_path/file_names.txt")));
         ASSERT_TRUE(newFileStayed);
-        ASSERT_EQ(std::string("another export"), otherExport);
+        ASSERT_TRUE(otherExportStayed);
         ASSERT_NE(std::string(), problem);
         ASSERT_EQ(std::string(), inner.tearDown());
     });
