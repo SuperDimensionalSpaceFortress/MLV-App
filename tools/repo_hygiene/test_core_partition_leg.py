@@ -3465,11 +3465,15 @@ if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor I
 $hb = $hb.Replace($cat, '$cpFakeCat')
 # Every clock read of the helper's goes through the double. A helper whose reads this no longer finds is refused here, so the step cannot go missing unnoticed.
 # CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1: the helper runs on a counted clock, as in B1_DRIVER: it stands at launch +30 s and only the helper's
-# own waits move it (its poll sleep, helperStallMs). Every made-up start is placed on that clock, so the time the host takes between the enumeration that lists a
+# own waits move it (its poll sleep, its load join, helperStallMs). Every made-up start is placed on that clock, so the time the host takes between the enumeration that lists a
 # process and the helper's reads of it (0.95 s and 2.03 s on hosted Windows, over the 0.8 s the app's 1 s age leaves) is in no stamp and no verdict. A wait the
 # counted clock does not count is refused by B1_DRIVER's pin of the helper text.
 $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
 if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
+# The helper's other wait, the join of its load worker, comes before it stamps the app gone (adversary A1 on 815060ee). The worker is a real thread, so the
+# join is counted for as long as it really took, at both places that make it: a long one is in the endpoint gap, as in the job.
+if ([regex]::Matches($hb, '\$ld\.Halt\(\)').Count -ne 2) { throw 'the helper no longer joins its load worker at two places (the join anchor)' }
+$hb = $hb.Replace('$ld.Halt()', '(Stop-CpLoad $ld)')
 # joinHoldMs: the load worker ends that long after it leaves its loop at the stop flag
 $lt = 'Interlocked.Add(ref total, (long)b.Length * 8); }'
 if (-not $hb.Contains($lt)) { throw 'the helper no longer has the load worker loop (the join-hold anchor)' }
@@ -3486,6 +3490,7 @@ function New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
     $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
     $w }
 function Get-CpNow { $n = Get-CpUnstepped; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
+function Stop-CpLoad($Load) { $w = [Diagnostics.Stopwatch]::StartNew(); $joined = $Load.Halt(); $global:cpMs += $w.ElapsedMilliseconds; $joined }
 function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and $global:cpPoll -eq 1 -and -not $global:cpHeld) { $global:cpHeld = $true; [Threading.Thread]::Sleep([int]$global:cpSpec.hostStall.ms) } }
 function Test-CpFails($Up, $From) { ($Up -eq -1) -or ($null -ne $Up -and $global:cpPoll -le $Up) -or ($null -ne $From -and $global:cpPoll -ge $From) }
 $global:cpDoubles = @(foreach ($s in @($global:cpSpec.procs)) {
@@ -3536,6 +3541,10 @@ function Start-Sleep { param([int]$Milliseconds) $z = [math]::Max(20, [int]$glob
 $src = $prelude + "`n" + ((@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n") + "`n" + $hb
 $out = [ordered]@{}
 $names = @($scenarios.PSObject.Properties.Name)
+# a stall this driver would skip, round or read backwards is refused, never run as no stall (adversary A2 and A4 on 815060ee)
+foreach ($n in $names) { $s = $scenarios.$n
+    if ($null -ne $s.hostStall -and $s.hostStall.at -cnotin 'enum', 'path', 'start') { throw "$n names no stall point: $($s.hostStall.at)" }
+    foreach ($ms in @($s.hostStall.ms, $s.helperStallMs, $s.joinHoldMs)) { if ($null -ne $ms -and ($ms -isnot [long] -or $ms -lt 1)) { throw "$n has a stall that is no positive whole number of ms: $ms" } } }
 for ($b = 0; $b -lt $names.Count; $b += 4) {
     $runs = @(foreach ($mode in @($names[$b..([math]::Min($b + 3, $names.Count - 1))])) {
         $spec = $scenarios.$mode
