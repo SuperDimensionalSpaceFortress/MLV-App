@@ -606,6 +606,15 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
  * ORDERING matches setSliders() exactly.
  * ----------------------------------------------------------------------- */
 
+/* AUTO-DISO-PIXEL-RESCUE-1: the match of a forced clip, as dualisopixels::forcedMatchOf reads it from the receipt, into the decoder. */
+static void setForcedMatch( llrawprocObject_t *raw, const dualisopixels::ForcedMatch &match )
+{
+    raw->diso_pattern = match.pattern;
+    raw->diso_auto_correction = -2;
+    raw->diso_ev_correction = match.ev();
+    raw->diso_black_delta = match.blackDelta;
+}
+
 bool ReceiptApplier::hasLiveDualIsoCalibration(ReceiptSettings &receipt)
 {
     // Fast previews set autoCorrected without populating the HQ sliders.
@@ -759,6 +768,7 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
 
     /* Step 4: Handle auto-corrected vs non-auto-corrected dual ISO */
     const int requestedDualIsoMode = receipt->dualIso();
+    const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
     if( !receipt->dualIsoAutoCorrected() )
     {
         if( requestedDualIsoMode != 2 && receipt->dualIsoForced() == DISO_VALID )
@@ -796,27 +806,15 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         }
 
         /* Forced overrides — after the above branches */
-        if( receipt->dualIsoForced() == DISO_FORCED )
-        {
-            mlvObject->llrawproc->diso_pattern =
-                dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoForced(),
-                                                        receipt->dualIsoAutoCorrected(), receipt->dualIsoPattern() );
-            mlvObject->llrawproc->diso_auto_correction = -2;
-            const int evSliderVal = receipt->dualIsoEvCorrection();
-            const int bdSliderVal = receipt->dualIsoBlackDelta();
-            if( requestedDualIsoMode == DISO_20BIT
-             && ( evSliderVal == 1 || ( evSliderVal <= -100 && evSliderVal >= -1200 ) )
-             && bdSliderVal >= -1 && bdSliderVal <= 100 )
-            {
-                mlvObject->llrawproc->diso_ev_correction = evSliderVal == 1 ? 1.0 : evSliderVal / 200.0;
-                mlvObject->llrawproc->diso_black_delta = bdSliderVal;
-            }
-            else
-            {
-                mlvObject->llrawproc->diso_ev_correction = 1;
-                mlvObject->llrawproc->diso_black_delta = -1;
-            }
-        }
+        if( receipt->dualIsoForced() == DISO_FORCED ) setForcedMatch( mlvObject->llrawproc, forcedMatch );
+    }
+    else if( receipt->dualIsoForced() == DISO_FORCED )
+    {
+        /* AUTO-DISO-PIXEL-RESCUE-1: a forced clip is always matched by histogram, because its two ISO values are the same. The method has
+         * no effect while EV and black delta are both explicit. LiveControls keeps the row pattern that the controls show. */
+        setForcedMatch( mlvObject->llrawproc, forcedMatch );
+        if( selection == DualIsoSelection::LiveControls )
+            mlvObject->llrawproc->diso_pattern = dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
     }
     else
     {
@@ -824,31 +822,14 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
          * mapping used by on_DualIsoPatternComboBox_currentIndexChanged,
          *  on_horizontalSliderDualIsoEvCorrection_valueChanged,
          *  on_horizontalSliderDualIsoBlackDelta_valueChanged) */
-        /* AUTO-DISO-PIXEL-RESCUE-1: on a found clip, 1 to 4 in the receipt is the pattern of the frame the GUI showed last. The
-         * pattern may move from frame to frame, so it is looked for again, as setSliders does (diso_pattern 0). 5 is "Auto
-         * Detect Every Frame", which only the user sets. LiveControls keeps what the controls show. */
-        const bool savedFind = selection == DualIsoSelection::ImportedReceipt && receipt->dualIsoPixelCheck() == dualisopixels::Found;
         mlvObject->llrawproc->diso_pattern =
-            savedFind ? dualisopixels::savedPatternToStartWith( dualisopixels::Found, receipt->dualIsoForced(),
-                                                                receipt->dualIsoAutoCorrected(), receipt->dualIsoPattern() )
-                      : dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
+            dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
 
         /* EV correction: receipt stores the slider int value.
          * Slider value 1 is special (triggers auto-correct toggle),
          * other values are divided by 200.0 for the actual EV offset. */
         int evSliderVal = receipt->dualIsoEvCorrection();
-        const bool forcedAutomatic = receipt->dualIsoForced() == DISO_FORCED
-                                  && ( evSliderVal == 1 || receipt->dualIsoBlackDelta() == -1 );
-        if( forcedAutomatic )
-        {
-            /* AUTO-DISO-PIXEL-RESCUE-1 r14: an automatic value of a forced clip means here what it means in the branch above
-             * and in receiptPrepareForcedHqRender: match by histogram, because the two ISO values of such a clip are the same.
-             * The sign toggles below left EV at 0, and a merge with EV 0 is refused. */
-            mlvObject->llrawproc->diso_auto_correction = -2;
-            mlvObject->llrawproc->diso_ev_correction = evSliderVal == 1 ? 1.0 : evSliderVal / 200.0;
-            mlvObject->llrawproc->diso_black_delta = receipt->dualIsoBlackDelta();
-        }
-        else if( evSliderVal != 1 )
+        if( evSliderVal != 1 )
         {
             mlvObject->llrawproc->diso_ev_correction = evSliderVal / 200.0;
         }
@@ -862,11 +843,7 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         /* Black delta: -1 is special (triggers auto-correct toggle),
          * other values are used directly. */
         int bdSliderVal = receipt->dualIsoBlackDelta();
-        if( forcedAutomatic )
-        {
-            /* done above */
-        }
-        else if( bdSliderVal != -1 )
+        if( bdSliderVal != -1 )
         {
             mlvObject->llrawproc->diso_black_delta = bdSliderVal;
         }
@@ -898,13 +875,12 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         raw->analysis_calibration = { raw->diso_pattern, raw->diso_auto_correction,
                                       raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
     }
-    else if( selection == DualIsoSelection::ImportedReceipt && receipt->dualIsoForced() == DISO_FORCED
-             && receipt->dualIso() == DISO_20BIT && hasLiveDualIsoCalibration( *receipt ) )
+    else if( selection == DualIsoSelection::ImportedReceipt && receipt->dualIsoForced() == DISO_FORCED && receipt->dualIso() == DISO_20BIT )
     {
         /* AUTO-DISO-PIXEL-RESCUE-1: an isolated read starts from this seed and not from the fields above, so without it Look Assist
-         * measured a forced clip with an automatic match while the frames are merged with the EV, black delta and pattern of the receipt. */
-        auto *raw = mlvObject->llrawproc;
-        raw->analysis_calibration = { raw->diso_pattern, -2, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
+         * measured a forced clip with an automatic match while the frames are merged with the match of the receipt. Also with an EV that no
+         * merge works with: the isolated read is refused then, as the frames are. */
+        mlvObject->llrawproc->analysis_calibration = { forcedMatch.pattern, -2, forcedMatch.ev(), forcedMatch.blackDelta, 0, 0, 0 };
     }
     processingSetBlackAndWhiteLevel( mlvObject->processing,
                                      getMlvBlackLevel( mlvObject ),

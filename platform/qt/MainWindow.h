@@ -32,6 +32,7 @@
 #include <QToolButton>
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
+#include "../../src/batch/DualIsoPixelCheck.h"    // dualisopixels::MatchEdit (AUTO-DISO-PIXEL-RESCUE-1)
 #include "LookAssistAnalysisPump.h"
 #include "LookAssistLifecyclePolicy.h"
 #include "ModalPromptHold.h"
@@ -1050,6 +1051,8 @@ private:
     bool m_frameStillDrawing;
     int m_pendingDualIsoPattern = -1;   // the Dual ISO pattern picked while a frame was drawing; -1: none
     void applyPendingDualIsoPattern();
+    bool m_pendingDualIsoMatch = false;   // AUTO-DISO-PIXEL-RESCUE-1: the receipt of the found clip holds an edit that the decoder may not have yet
+    void applyPendingDualIsoMatch();
     bool m_fileLoaded = false;
     // PLAYER-CURSOR-AUTOHIDE-1: fullscreen cursor auto-hide (one idle clock, shared later by
     // PLAYER-FULLSCREEN-CONTROL-BAR-1; no second timer).
@@ -2950,9 +2953,8 @@ private:
     bool resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );   // true: it read the sampled frames from the file
     void resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt, bool framesRead );   // AUTO-DISO-PIXEL-RESCUE-1
     void markDualIsoDecidedByUser( void );
-    void noteDualIsoMatchEditedByUser( void );
+    void noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit edit, int value );
     void captureDualIsoChoices( ReceiptSettings *receipt );
-    int decoderDualIsoBlackDelta( void ) const;
     void markActiveRawLevelsSource( int source );
     ReceiptSettings *rawLevelsActionOwner( void );
     void markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation );

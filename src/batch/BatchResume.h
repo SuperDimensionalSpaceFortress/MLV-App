@@ -121,13 +121,12 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
          + " la=" + ( lookAssistApplied ? "1" : "0" );
 }
 
-/* AUTO-DISO-PIXEL-RESCUE-1: the match that the frames of a forced clip are merged with: the EV and the black delta of the receipt (1 and -1
- * are automatic) and the pattern that counts for the picture. Frames of another match are not continued. The empty text is a receipt that
- * nobody and no drawn frame wrote a match into: an earlier build merged it as this one does. An "auto corrected" receipt always has a
- * text, because earlier builds wrote its automatic values with black delta 0, or unmerged, under the same levels. */
-inline std::string forcedMatchRecord( bool forcedFullMerge, bool autoCorrected, int evSlider, int blackDelta, int pattern )
+/* AUTO-DISO-PIXEL-RESCUE-1: the match that the frames of a forced clip are merged with (dualisopixels::forcedMatchOf), so frames of another
+ * match are not continued. Every forced clip has a text. An earlier build wrote none, and its record cannot tell with which match its frames
+ * were merged, so such an export starts again once. */
+inline std::string forcedMatchRecord( bool forcedFullMerge, int evSlider, int blackDelta, int pattern )
 {
-    if( !forcedFullMerge || ( !autoCorrected && evSlider == 1 && blackDelta == -1 && pattern == 0 ) ) return "";
+    if( !forcedFullMerge ) return "";
     return " match=" + std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
 }
 

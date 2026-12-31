@@ -5,6 +5,7 @@
 #include "mlv_pipeline_fixture.h"
 
 #include "../../platform/qt/ExportCodecIds.h"
+#include "../../src/batch/BatchResume.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/DualIsoPixelCheck.h"
 #include "../../src/batch/DualIsoPixelCheckXml.h"
@@ -23,10 +24,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <random>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace
@@ -575,14 +580,11 @@ TEST(DualIsoPixelCheckPipeline, AnAutomaticValueOfAForcedClipMeansTheHistogram)
         ASSERT_EQ( black, llrawproc_analysis_seed( raw ).diso_black_delta );
         ASSERT_EQ( raw->diso_pattern, llrawproc_analysis_seed( raw ).diso_pattern );
     }
-    // An EV that no merge works with, and a forced clip with Dual ISO off, give no seed.
+    // a forced clip with Dual ISO off gives no seed
     ReceiptSettings switchedOff = shownFind( -400, 5 );
     switchedOff.setDualIso( 0 );
-    for( const ReceiptSettings &unusable : { shownFind( 0, 5 ), switchedOff } )
-    {
-        UnmarkedFixture clip( unusable );
-        ASSERT_EQ( 0, clip.fixture.video()->llrawproc->analysis_calibration.diso_auto_correction );
-    }
+    UnmarkedFixture offClip( switchedOff );
+    ASSERT_EQ( 0, offClip.fixture.video()->llrawproc->analysis_calibration.diso_auto_correction );
     // a clip whose header names it is matched by its ISO values, as on master
     MlvPipelineFixture marked;
     QString error;
@@ -645,6 +647,71 @@ TEST(DualIsoPixelCheckPipeline, AnIsolatedReadOfAForcedClipUsesTheMatchOfItsRece
     ASSERT_EQ( rows, same );
     // The control: with automatic values the picture is another one, so the row above can tell the two apart.
     ASSERT_TRUE( merge( shownFind(), false ).pixels != merge( shownFind( -400, 0 ), false ).pixels );
+
+    // r18: EV 0 and black delta 0. In a receipt that is not "auto corrected" they mean automatic. In the other one they are a match that no
+    // merge works with: every read is refused, also the isolated one, which matched the clip by itself until r17.
+    for( const int check : { dualisopixels::Decided, dualisopixels::Found } )
+        for( const int corrected : { 0, 1 } )
+        {
+            ReceiptSettings receipt = shownFind( 0, 0 );
+            receipt.setDualIsoPixelCheck( check );
+            receipt.setDualIsoAutoCorrected( corrected );
+            const Merge shown = merge( receipt, false );
+            const Merge measured = merge( receipt, true );
+            std::printf( "    check %d corrected %d EV 0 black 0: outcome %d, isolated %d\n", check, corrected, shown.outcome, measured.outcome );
+            const int want = static_cast<int>( corrected ? LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED : LLRP_DUAL_ISO_OUTCOME_APPLIED );
+            ASSERT_EQ( want, shown.outcome );
+            ASSERT_EQ( want, measured.outcome );
+            if( !corrected ) ASSERT_TRUE( shown.pixels == measured.pixels );
+        }
+}
+
+// r18: one function says which match a receipt gives. Here it is held against the decoder: for every receipt of a forced clip the frames, the
+// isolated reads and the record of --resume have the same match, and two receipts have one record exactly when the decoder gets one match.
+TEST(DualIsoPixelCheckPipeline, TheDecoderTheSeedAndTheRecordHaveTheSameMatch)
+{
+    MadeUpClip clip( dualScene(), 5 );
+    std::map<std::string, std::array<int, 3>> decoderOf;
+    std::set<std::array<int, 3>> matches;
+    int receipts = 0;
+    int wrong = 0;
+    for( const int check : { dualisopixels::Decided, dualisopixels::Found } )
+        for( const int corrected : { 0, 1 } )
+            for( const int ev : { -1201, -1200, -400, -100, -99, 0, 1 } )
+                for( const int black : { -2, -1, 0, 64, 100, 101 } )
+                    for( const int pattern : { 0, 1, 5 } )
+                    {
+                        ReceiptSettings receipt = shownFind( ev, black );
+                        receipt.setDualIsoPixelCheck( check );
+                        receipt.setDualIsoAutoCorrected( corrected );
+                        receipt.setDualIsoPattern( pattern );
+                        ReceiptApplier::applyToMlv( &receipt, clip.video(), clip.video()->processing, nullptr );
+                        const dualisopixels::ForcedMatch match = dualisopixels::forcedMatchOf( receipt );
+                        const llrawprocObject_t *raw = clip.video()->llrawproc;
+                        const llrawproc_runtime_state_t seed = llrawproc_analysis_seed( raw );
+                        const bool equal = raw->diso_pattern == match.pattern && raw->diso_ev_correction == match.ev()
+                            && raw->diso_black_delta == match.blackDelta && raw->diso_auto_correction == -2
+                            && seed.diso_pattern == match.pattern && seed.diso_ev_correction == match.ev()
+                            && seed.diso_black_delta == match.blackDelta && seed.diso_auto_correction == -2;
+                        const std::array<int, 3> decoder = { static_cast<int>( std::lround( raw->diso_ev_correction * 200.0 ) ),
+                                                             raw->diso_black_delta, raw->diso_pattern };
+                        const std::string record =
+                            batch_resume::forcedMatchRecord( true, match.evSlider, match.blackDelta, match.pattern );
+                        const bool one = decoderOf.emplace( record, decoder ).first->second == decoder;
+                        matches.insert( decoder );
+                        if( !equal || !one )
+                        {
+                            ++wrong;
+                            std::printf( "    check %d corrected %d EV %d black %d pattern %d: decoder %.3f/%d/%d seed %.3f/%d/%d record%s\n",
+                                         check, corrected, ev, black, pattern, raw->diso_ev_correction, raw->diso_black_delta, raw->diso_pattern,
+                                         seed.diso_ev_correction, seed.diso_black_delta, seed.diso_pattern, record.c_str() );
+                        }
+                        ++receipts;
+                    }
+    std::printf( "    %d receipts, %d matches, %d wrong\n", receipts, static_cast<int>( matches.size() ), wrong );
+    ASSERT_EQ( 504, receipts );
+    ASSERT_EQ( 0, wrong );
+    ASSERT_EQ( matches.size(), decoderOf.size() );
 }
 
 // r15: a forced clip with an explicit EV and an automatic black delta. A CDNG export calls applyToMlv alone, a rendered batch export also

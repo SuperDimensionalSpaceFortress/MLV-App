@@ -1,5 +1,7 @@
 #include "DualIsoPixelCheck.h"
 
+#include "../../platform/qt/DualIsoPatternMapping.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/ReceiptSettings.h"
 
 #include <QStringList>
@@ -55,9 +57,7 @@ bool sameDualIsoPicture( ReceiptSettings &a, ReceiptSettings &b )
     if( a.dualIsoForced() != b.dualIsoForced() || a.dualIsoInterpolation() != b.dualIsoInterpolation()
      || a.dualIsoAliasMap() != b.dualIsoAliasMap() || a.dualIsoFrBlending() != b.dualIsoFrBlending() )
         return false;
-    return a.dualIsoForced() == DISO_VALID
-        || ( patternOfPicture( a ) == patternOfPicture( b ) && a.dualIsoEvCorrection() == b.dualIsoEvCorrection()
-             && a.dualIsoBlackDelta() == b.dualIsoBlackDelta() );
+    return a.dualIsoForced() == DISO_VALID || forcedMatchOf( a ) == forcedMatchOf( b );
 }
 
 Decision decide( const std::vector<llrpDualIsoPixelAnswer_t> &answers, uint32_t frameCount )
@@ -170,10 +170,51 @@ int savedPatternToStartWith( int check, int forced, int autoCorrected, int recei
     return kept && receiptPattern == 5 ? 5 : 0;
 }
 
-int patternOfPicture( ReceiptSettings &r )
+ForcedMatch forcedMatchOf( ReceiptSettings &r )
 {
-    return r.dualIsoPixelCheck() != Found ? r.dualIsoPattern()
-         : savedPatternToStartWith( Found, r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern() );
+    ForcedMatch match;
+    match.pattern = r.dualIsoPixelCheck() == Found || !r.dualIsoAutoCorrected()
+                  ? savedPatternToStartWith( r.dualIsoPixelCheck(), r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern() )
+                  : dualIsoCorePatternFromUiIndex( r.dualIsoPattern() );
+    const int ev = r.dualIsoEvCorrection();
+    const int black = r.dualIsoBlackDelta();
+    const bool usable = ( ev == 1 || ( ev >= -1200 && ev <= -100 ) ) && black >= -1 && black <= 100;
+    if( !r.dualIsoAutoCorrected() && !usable ) return match;
+    match.evSlider = ev;
+    match.blackDelta = black;
+    return match;
+}
+
+bool holdsOwnMatch( ReceiptSettings &r )
+{
+    return r.dualIsoPixelCheck() == Found && r.dualIsoForced() == DISO_FORCED;
+}
+
+void keepHeldMatch( ReceiptSettings *receipt, ReceiptSettings &before )
+{
+    if( !receipt || !holdsOwnMatch( before ) ) return;
+    receipt->setDualIsoPattern( before.dualIsoPattern() );
+    receipt->setDualIsoEvCorrection( before.dualIsoEvCorrection() );
+    receipt->setDualIsoBlackDelta( before.dualIsoBlackDelta() );
+}
+
+bool holdMatchEdit( ReceiptSettings *receipt, MatchEdit edit, int value, const ForcedMatch &shown )
+{
+    if( !receipt || !holdsOwnMatch( *receipt ) ) return false;
+    const bool again = edit == MatchEdit::Pattern || edit == MatchEdit::MatchAgain;
+    if( edit == MatchEdit::Pattern ) receipt->setDualIsoPattern( value );
+    receipt->setDualIsoEvCorrection( again ? 1 : edit == MatchEdit::Ev ? value : shown.evSlider );
+    receipt->setDualIsoBlackDelta( again ? -1 : edit == MatchEdit::BlackDelta ? value : shown.blackDelta );
+    receipt->setDualIsoAutoCorrected( 1 );   /* so that a chosen EV 0 is one: see forcedMatchOf */
+    return true;
+}
+
+ForcedMatch matchOfDecoder( double evCorrection, int blackDelta )
+{
+    ForcedMatch match;
+    if( evCorrection != 1.0 ) match.evSlider = look_assist_lifecycle::dualIsoEvSliderValueFromCore( evCorrection, -1200, 0 );
+    match.blackDelta = blackDelta;
+    return match;
 }
 
 int checkAfterUserChoice( int check )
@@ -200,22 +241,9 @@ void keepFindAfterPaste( ReceiptSettings *target )
 
 bool thumbnailStillFits(ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now )
 {
+    if( made.dualIsoPixelCheck() == Found && now.dualIsoPixelCheck() != Found && !now.wasNeverLoaded() ) return false;
     return ( started.dualIsoPixelCheck() == now.dualIsoPixelCheck() && sameDualIsoPicture( started, now ) )
         || sameDualIsoPicture( made, now );
-}
-
-void keepAutomaticCalibration( ReceiptSettings *receipt, int blackDeltaBefore, int decoderBlackDelta )
-{
-    if( !receipt || receipt->dualIsoPixelCheck() != Found ) return;
-    const int slider = receipt->dualIsoBlackDelta();
-    if( slider != decoderBlackDelta )
-    {
-        /* the slider is where the receipt put it: nobody moved it, and the receipt keeps what it held */
-        if( slider == std::clamp( blackDeltaBefore, 0, 100 ) ) receipt->setDualIsoBlackDelta( blackDeltaBefore );
-        /* a receipt without a merged frame opens with the slider at 0, whatever it holds */
-        else if( slider == 0 && decoderBlackDelta == -1 ) receipt->setDualIsoBlackDelta( -1 );
-    }
-    if( receipt->dualIsoEvCorrection() == 0 ) receipt->setDualIsoEvCorrection( 1 );
 }
 
 void clearForDefaultReceipt( ReceiptSettings *receipt )

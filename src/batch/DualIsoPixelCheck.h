@@ -84,9 +84,9 @@ bool disabledByEnvironment();
  * bytes the RAW levels step just read. A receipt with the levels pinned to the header has no such read; its clip stays NotAsked in the
  * editor (DISO-PIXEL-CHECK-READ-OFF-GUI-THREAD-1 is the card for a read on a worker). The thumbnail worker gives the same, although it
  * may read, so an icon never shows a mode that the editor does not open. Batch reads in any case.
- * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. The GUI later
- * writes the pattern of the frame it shows into the receipt (1 to 4). A pattern of 1 to 4 that the user picked looks the same,
- * so on a found clip neither is taken from a receipt: setSliders and applyToMlv both start with savedPatternToStartWith.
+ * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. A pattern of 1 to 4 in
+ * the receipt of a found clip can be the one of a frame of another clip (a paste of the Dual ISO box), so none is taken from a receipt:
+ * setSliders and applyToMlv both start with savedPatternToStartWith.
  *
  * The answer belongs to the receipt, like every other setting in it: a file replaced at the same path, or a found receipt
  * applied to another clip, is not asked again.
@@ -104,8 +104,43 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
  * merges, also as on master. */
 int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern );
 
-/* The pattern of a receipt that counts for the picture: on a found clip 1 to 4 is only the pattern of the frame that was shown last. */
-int patternOfPicture( ReceiptSettings &receipt );
+/* The match that a forced clip is merged with. evSlider is in slider units (1 = automatic, else EV * 200), blackDelta -1 is automatic, and
+ * pattern is llrawproc's diso_pattern (0 = found for every frame). */
+struct ForcedMatch
+{
+    int pattern = 0;
+    int evSlider = 1;
+    int blackDelta = -1;
+    double ev() const { return evSlider == 1 ? 1.0 : evSlider / 200.0; }
+    bool operator==( const ForcedMatch &o ) const
+    { return pattern == o.pattern && evSlider == o.evSlider && blackDelta == o.blackDelta; }
+};
+
+/* The ONE answer to "which match does this receipt give". applyToMlv, the seed of the isolated reads, the --resume record, the comparison of
+ * a thumbnail and setSliders (for a found clip) all take it from here.
+ *   not auto corrected: EV 1 or -1200..-100 together with black delta -1..100 count as they are; anything else (the 0 and 0 that the
+ *                       controls leave behind) is automatic, as on master.
+ *   auto corrected:     both values as they are. EV 0 is a value there, and no merge works with it.
+ *   pattern:            of a found clip, and of a receipt that is not auto corrected, savedPatternToStartWith; else as it is. */
+ForcedMatch forcedMatchOf( ReceiptSettings &receipt );
+
+/* A found clip keeps the user's own EV, black delta and pattern in its receipt: they get there when the user makes the choice, and only
+ * then. The controls show the match of the frame on screen, so they are never read back into it. For every other clip, also one that the
+ * user forced, the controls are saved, as on master. */
+bool holdsOwnMatch( ReceiptSettings &receipt );
+
+/* `receipt` was `before` until it was filled from the controls: a found clip gets its own match back. */
+void keepHeldMatch( ReceiptSettings *receipt, ReceiptSettings &before );
+
+enum class MatchEdit { Ev, BlackDelta, Pattern, MatchAgain };
+
+/* The user edited the match of a found clip. An EV or a black delta is held together with the other value of `shown`, the match that the
+ * decoder has at this moment: once a frame was matched the decoder keeps that other value, so an export has to use it too. Another pattern
+ * and the match buttons start the match again, as they do in the decoder. False: not a found clip, nothing was held. */
+bool holdMatchEdit( ReceiptSettings *receipt, MatchEdit edit, int value, const ForcedMatch &shown );
+
+/* The match that the decoder has: llrawproc's diso_ev_correction and diso_black_delta. */
+ForcedMatch matchOfDecoder( double evCorrection, int blackDelta );
 
 /* The field after the user clicked a Dual ISO button. A find stays a find whatever mode is chosen, the mode
  * itself says Off: after Off and On again the receipt still opens in mode 1 before a frame was merged, and the pattern of the frame
@@ -126,16 +161,9 @@ void keepFindAfterPaste( ReceiptSettings *target );
  * picture was made with, `now` the receipt that the clip has at this moment. The picture stays when the Dual ISO settings did not
  * change since the start, or when they are the very ones it was made with: opening the clip meanwhile writes the same answer into its
  * receipt, and its first frame the pattern (1 to 4) that it shows. Anything else is a choice that was made meanwhile (a click, a paste),
- * and the picture is thrown away. The raw fix switch counts too, because it decides whether the clip is asked. */
+ * and the picture is thrown away. The raw fix switch counts too, because it decides whether the clip is asked. So is the merged picture of a
+ * job that found the clip, when the editor has opened it since and did not: it left the clip unasked, and shows it unmerged. */
 bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now );
-
-/* A receipt that was just filled from the controls. The sliders end at 0 and cannot show "automatic" (EV 1, black delta -1), so a found
- * clip that is saved before a merged frame moved them would hold EV 0, which a rendered batch export refuses. No merge works with EV 0.
- * Black delta 0 is a real value, also one that the user chose. blackDeltaBefore is what the receipt held before the controls were read into
- * it, and decoderBlackDelta is llrawproc's diso_black_delta. An edit and a merged frame leave slider and decoder at the same value, and
- * that value is saved. While they differ, a slider that still stands where blackDeltaBefore put it was not moved, so the receipt keeps
- * blackDeltaBefore; any other 0 beside an automatic decoder was chosen by nobody. The black delta does not depend on the EV. */
-void keepAutomaticCalibration( ReceiptSettings *receipt, int blackDeltaBefore, int decoderBlackDelta );
 
 /* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
  * saved from goes back to a new receipt's, so the next clip is asked for itself. That holds for a template with Dual ISO off
