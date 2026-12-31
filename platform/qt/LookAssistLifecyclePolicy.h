@@ -955,9 +955,9 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
  *  the grade for it, the receipt must not name the new picture over the old keys: the next open and batch would take them as measured.
  *  A grade that landed keeps its keys, because it was made with the picture on screen or the user kept it. Another file name is the
  *  user's own choice. White space or capital letters in a digest are no other picture. One that is missing, could not be read or is
- *  damaged decides nothing. */
+ *  damaged decides nothing, nor does one in a receipt that did not use the external dark frame (savedMode). */
 template<class Receipt>
-inline bool curveOfAnotherDarkFrame( Receipt &r, int /*savedMode*/, const QString &savedName, const QString &savedDigest )
+inline bool curveOfAnotherDarkFrame( Receipt &r, int savedMode, const QString &savedName, const QString &savedDigest )
 {
     // The 64 hexadecimal digits, or nothing. fromHex() alone skips a strange character and pads an odd number of digits.
     const auto wholeDigest = []( const QString &text ) {
@@ -966,7 +966,7 @@ inline bool curveOfAnotherDarkFrame( Receipt &r, int /*savedMode*/, const QStrin
     };
     const QByteArray before = wholeDigest( savedDigest );
     const QByteArray now = wholeDigest( r.darkFrameDigest() );
-    return r.darkFrameEnabled() == 1 && !r.lookAssistGradeLanded()
+    return savedMode == 1 && r.darkFrameEnabled() == 1 && !r.lookAssistGradeLanded()
         && r.darkFrameFileName() == savedName
         && !before.isEmpty() && !now.isEmpty() && before != now;
 }
