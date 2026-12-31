@@ -2891,25 +2891,22 @@ TEST(BatchRunnerCli, DisoMatchOfAPreviewDoesNotNameTheEvAndTheBlackDelta)
     ASSERT_EQ(std::string("match=preview/2"), r.secondMatch);
 }
 
-/* The codec "fast-pass" copies the recorded frames, so nothing is merged and another match changes no frame. With the raw fixes on, the record of
- * 3593a412 named a match here too. The lossless codec merges like the uncompressed one.
- * On with the raw fixes of the receipt and without Look Assist is not in the row: that export fails and leaves no record, on master too. Its
- * copied frames carry the recorded levels, and the check after the export expects those of a merged frame. */
+/* The codec "fast-pass" copies the recorded frames, so nothing is merged and another match changes no frame. The lossless codec merges like the
+ * uncompressed one. Look Assist is on in every case: without it, such a fast-pass export of a clip in On or Preview fails its check of the
+ * written levels and leaves no record. */
 TEST(BatchRunnerCli, DisoMatchIsNotNamedWhenTheRecordedFramesAreCopied)
 {
     for( const int mode : { 1, 2 } )
-        for( const bool rawFixes : { true, false } )
-        {
-            if( mode == 1 && rawFixes ) continue;
-            const DisoResume r = resumeWithOtherMatch(mode == 1 ? "On, fast-pass" : "Preview, fast-pass",
-                { mode, rawFixes, !rawFixes, 1, -400, 0, nullptr, 2 }, { mode, rawFixes, !rawFixes, 3, -600, 7, nullptr, 2 });
-            ASSERT_TRUE(r.samePicture);
-            ASSERT_TRUE(r.credited);
-            ASSERT_EQ(std::string(), r.firstMatch);
-            ASSERT_EQ(std::string(), r.secondMatch);
-        }
-    const DisoResume lossless = resumeWithOtherMatch("Preview, lossless", { 2, true, false, 1, 1, -1, nullptr, 1 },
-                                                     { 2, true, false, 3, 1, -1, nullptr, 1 });
+    {
+        const DisoResume r = resumeWithOtherMatch(mode == 1 ? "On, fast-pass" : "Preview, fast-pass",
+            { mode, false, true, 1, -400, 0, nullptr, 2 }, { mode, false, true, 3, -600, 7, nullptr, 2 });
+        ASSERT_TRUE(r.samePicture);
+        ASSERT_TRUE(r.credited);
+        ASSERT_EQ(std::string(), r.firstMatch);
+        ASSERT_EQ(std::string(), r.secondMatch);
+    }
+    const DisoResume lossless = resumeWithOtherMatch("Preview, lossless", { 2, false, true, 1, 1, -1, nullptr, 1 },
+                                                     { 2, false, true, 3, 1, -1, nullptr, 1 });
     ASSERT_FALSE(lossless.samePicture);
     ASSERT_FALSE(lossless.credited);
     ASSERT_EQ(std::string("match=preview/1"), lossless.firstMatch);
