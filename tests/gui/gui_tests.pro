@@ -12,7 +12,12 @@ win32: LIBS += -llibgomp-1 -lole32
 
 SOURCES += \
     $$REPO_ROOT/src/processing/cube_lut.c \
+    $$REPO_ROOT/src/processing/interpolation/spline_helper.cpp \
+    $$REPO_ROOT/src/processing/interpolation/cosine_interpolation.c \
     $$REPO_ROOT/platform/qt/ColorToolButton.cpp \
+    $$REPO_ROOT/platform/qt/Curves.cpp \
+    $$REPO_ROOT/platform/qt/HueVsDiagram.cpp \
+    $$REPO_ROOT/platform/qt/ReceiptSettings.cpp \
     $$REPO_ROOT/platform/qt/GpuDebayer.cpp \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.cpp \
     $$REPO_ROOT/platform/qt/GpuGlComputeContext.cpp \
@@ -30,6 +35,7 @@ SOURCES += \
     $$REPO_ROOT/tests/common/repo_paths.cpp \
     $$REPO_ROOT/tests/gui/raw_processing_gpu_preview_stubs.cpp \
     $$REPO_ROOT/tests/gui/gpu_field_telemetry_stub.cpp \
+    $$REPO_ROOT/tests/gui/curve_engine_recorder.cpp \
     $$REPO_ROOT/tests/gui/test_gui_smoke.cpp \
     $$REPO_ROOT/platform/qt/FullscreenControlBar.cpp \
     $$REPO_ROOT/platform/qt/GraphicsZoomView.cpp \
@@ -39,6 +45,11 @@ HEADERS += \
     $$REPO_ROOT/src/processing/cube_lut.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/ColorToolButton.h \
+    $$REPO_ROOT/platform/qt/Curves.h \
+    $$REPO_ROOT/platform/qt/HueVsDiagram.h \
+    $$REPO_ROOT/platform/qt/ReceiptSettings.h \
+    $$REPO_ROOT/tests/common/curve_text_cases.h \
+    $$REPO_ROOT/tests/gui/curve_engine_recorder.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
     $$REPO_ROOT/platform/qt/GpuDebayer.h \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.h \
