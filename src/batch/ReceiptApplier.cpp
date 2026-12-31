@@ -1703,8 +1703,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int entryReceiptRawWhite = receipt->rawWhite();
 
     // Temperature -1 on a first solve: the camera's balance goes into the processing object too, before the first analysis
-    // picture is rendered, because the viewer solves from there. A manual Dual ISO clip keeps its pictures at the opened
-    // balance, and 6000 K / 0 is not pushed: that is the opened balance already.
+    // picture is rendered, because the viewer solves from there. A camera Kelvin outside 2000..10000 is limited first, as a
+    // normal open in the viewer does when it restores the baseline before its solve. A manual Dual ISO clip keeps its
+    // pictures at the opened balance, and 6000 K / 0 is not pushed: that is the opened balance already.
     const ReceiptSettings entryReceipt = *receipt;
     const int entryReceiptTemperature = receipt->temperature();
     const int entryReceiptTint = receipt->tint();
@@ -1712,16 +1713,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const bool cameraBalance = !receipt->lookAssistBaselineValid() && entryReceiptTemperature == -1
                             && !useManualDualIsoAnchor( mlvObject );
     resolveLookAssistBaselineWhiteBalance( receipt, mlvObject );
-    // Read only with cameraBalance: where that solve starts. The receipt and the baseline hold the Kelvin limited to the
-    // slider's range; the viewer starts from the recorded one, so batch does too. A recorded -1 is no Kelvin: the limited value.
-    // 0..1000000 holds every value a camera records; what a damaged clip records outside it would overflow the solver's int.
-    int cameraKelvin = -1, cameraTint = 0;
-    if( cameraBalance ) asShotWhiteBalanceControls( mlvObject, &cameraKelvin, &cameraTint );
-    cameraKelvin = cameraKelvin == -1 ? receipt->temperature() : qBound( 0, cameraKelvin, 1000000 );
     const double liveKelvinOnEntry = processingGetWhiteBalanceKelvin( processingObject );
     const double liveTintOnEntry = processingGetWhiteBalanceTint( processingObject );
-    if( cameraBalance && ( cameraKelvin != 6000 || receipt->tint() != 0 ) )
-        processingSetWhiteBalance( processingObject, cameraKelvin, receipt->tint() / 10.0 );
+    if( cameraBalance && ( receipt->temperature() != 6000 || receipt->tint() != 0 ) )
+        processingSetWhiteBalance( processingObject, receipt->temperature(), receipt->tint() / 10.0 );
     // The stored tint is set first, so the setter keeps it to the last bit.
     const auto giveBackEntryBalance = [&]()
     {
@@ -1733,7 +1728,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         processingSetWhiteBalance( processingObject, liveKelvinOnEntry, liveTintOnEntry );
     };
     // Every return of false below, a skip or a deadline: a solve at the camera's balance gives back the entry balance and leaves
-    // no valid baseline. A skip cleared the baseline and has written nothing else. A solve that is cut short gives the whole
+    // no valid baseline. A skip has cleared the baseline, and what else the capture below wrote stays, as on master: when the
+    // receipt held a laid Film curve and no valid baseline, the saved curve is back in its place and its record is gone. A
+    // deadline that leaves the first analysis picture empty ends as a skip. Any other solve that is cut short gives the whole
     // receipt back, or the next one would take what this one wrote for the user's look, and its chroma smoothing. Raw levels:
     // only the skips give them back, themselves. Nothing in here can throw: it also runs while an exception leaves the solve.
     auto giveBackOnFailure = qScopeGuard( [&]()
@@ -1984,8 +1981,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         useProcessedColorStats ? &processedColorStats : nullptr,
         displayStatsValid ? &displayStats : nullptr,
         flavor, receipt->lookAssistDynamic() );
-    const int baseTemperature = cameraBalance ? cameraKelvin
-                              : receipt->temperature() == -1
+    const int baseTemperature = receipt->temperature() == -1
                               ? 6000
                               : qBound( 2000, receipt->temperature(), 10000 );
     const int baseTint = qBound( -100, receipt->tint(), 100 );
@@ -2144,8 +2140,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         // passed back unchanged, so the stored tint is set first; the multipliers and matrices rebuild from it.
         processingObject->wb_tint = entryRenderTint;
         processingSetWhiteBalance( processingObject, entryKelvin, entryRenderTint );
-        // From the camera's balance, master's pass is a first solve again: it sets that balance itself (a baseline cannot carry
-        // a Kelvin outside the slider's range), captures the same baseline, and gives the entry balance back itself when it fails.
+        // From the camera's balance, master's pass is a first solve again: it sets that balance itself, captures the same
+        // baseline, and gives the entry balance back itself when it fails.
         if( cameraBalance ) { *receipt = entryReceipt; giveBackEntryBalance(); }
         giveBackOnFailure.dismiss();
         // The daylight pass's solver and analysis renders leave the single cached debayered frame behind; master's pass
@@ -2381,9 +2377,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                   finalTint );
         safetyInput.flavor = flavor;
 
-        // As in the viewer, a start outside the slider's range is no balance to retreat to: it could not be written.
         if( !windowLitApplied && !manualDaylightApplied && !masterScenePass
-         && baseTemperature >= 2000 && baseTemperature <= 10000
          && lookAssistTryBaselineWhiteBalance(
                 preset, safetyInput, preset.exposure, baselineExposure, minColorBalanceSamples,
                 [&]( int temp, int tintValue, LookAssistStats *out ) {

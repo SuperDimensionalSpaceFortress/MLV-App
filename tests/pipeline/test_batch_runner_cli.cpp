@@ -4634,7 +4634,9 @@ QString appliedLine(const QString &log)
 }
 
 /* The log of a solve of the clip's first frame as the viewer starts it: the camera's balance in the receipt and in the
- * processing object. Its own clip object, nothing from BatchRunner. */
+ * processing object, the Kelvin limited to 2000..10000. The viewer has captured the camera's Kelvin as its baseline by then,
+ * and restoring that before the solve limits it (MainWindow: prepareBaselineBeforeApply). Its own clip object, nothing from
+ * BatchRunner. */
 QString viewerSolveLog(const QString &clip, const QString &receiptPath, int cameraTemperature, const QString &logPath)
 {
     int code = 0;
@@ -4658,9 +4660,9 @@ QString viewerSolveLog(const QString &clip, const QString &receiptPath, int came
     ASSERT_TRUE(ReceiptApplier::asShotWhiteBalanceControls(video, &temperature, &tint));
     ASSERT_EQ(cameraTemperature, temperature);
     ASSERT_EQ(0, tint);
-    receipt.setTemperature(cameraTemperature);
+    receipt.setTemperature(qBound(2000, cameraTemperature, 10000));
     receipt.setTint(0);
-    processingSetWhiteBalance(processing, cameraTemperature, 0.0);
+    processingSetWhiteBalance(processing, receipt.temperature(), 0.0);
     BatchLogger::init(logPath);
     const bool applied = ReceiptApplier::applyHeadlessLookAssist(&receipt, video, processing, 0);
     BatchLogger::shutdown();
@@ -4719,31 +4721,23 @@ QString fieldOf(const QString &line, const char *name)
     return at < 0 ? QString() : line.mid(at + key.size()).section(QLatin1Char(' '), 0, 0);
 }
 
-/* A camera Kelvin outside 2000..10000. The viewer solves from the recorded value (MainWindow: baseTemperature is the receipt's,
- * and setWhiteBalanceFromMlv puts the recorded Kelvin there), and what it writes stays inside the range. viewerSolveLog cannot
- * give the expected end: it runs the batch solver with an explicit temperature, which is limited. At these balances the clip
- * shows no neutral patch, so the solve ends on the limit of the range. From the recorded start that is a shift of 800 K or more,
- * which the function the viewer calls wants verified; the dark clip cannot be verified, so the solve is given up. From the
- * limited start it is no shift, and the solve is kept. */
-void assertRouteStartsAtTheRecordedKelvin(bool rendered, int kelvin, PlainPicture picture)
+/* A camera Kelvin outside 2000..10000 starts at the limit (see viewerSolveLog). At these balances the clip shows no neutral
+ * patch, so the solve ends on the limit too: that is no shift, and the look is kept. From the recorded value it would be a shift
+ * of 800 K or more, which has to be verified; the dark clip cannot be verified, so the solve would be given up. */
+void assertRouteStartsAtTheLimitedKelvin(bool rendered, int recorded, int start, PlainPicture picture)
 {
     using namespace lookassist;
     QString viewer;
-    const QString log = exportLogOf(rendered, { 9, kelvin }, kelvin, picture, &viewer);
+    const QString log = exportLogOf(rendered, { 9, recorded }, recorded, picture, &viewer);
+    assertRouteSolvedLikeTheViewer(rendered ? "rendered" : "cdng", log, viewer);
     const QString line = appliedLine(log);
-    const char *route = rendered ? "rendered" : "cdng";
-    std::printf("[AS-SHOT] %s %d K batch:  %s\n[AS-SHOT] %s %d K batch:  %s\n", route, kelvin, meterLine(log).toUtf8().constData(),
-                route, kelvin, line.toUtf8().constData());
-    ASSERT_FALSE(line.isEmpty() || meterLine(viewer).isEmpty());
-    ASSERT_TRUE(meterLine(log) == meterLine(viewer));
     ASSERT_TRUE(fieldOf(line, "scene") == QStringLiteral("night") && fieldOf(line, "patchValid") == QStringLiteral("false"));
 
-    const int limited = qBound(2000, kelvin, 10000);
     const QString noPatch = QStringLiteral("none");
-    ASSERT_TRUE(lookAssistNeedsPostBalanceVerification(kelvin, limited, noPatch, false));
-    ASSERT_FALSE(lookAssistNeedsPostBalanceVerification(limited, limited, noPatch, false));
-    ASSERT_TRUE(log.contains(QStringLiteral("LOOK_ASSIST safety_fallback ")));
-    ASSERT_EQ(limited, fieldOf(line, "temperature").toInt());
+    ASSERT_TRUE(lookAssistNeedsPostBalanceVerification(recorded, start, noPatch, false));
+    ASSERT_FALSE(lookAssistNeedsPostBalanceVerification(start, start, noPatch, false));
+    ASSERT_FALSE(log.contains(QStringLiteral("LOOK_ASSIST safety_fallback ")));
+    ASSERT_EQ(start, fieldOf(line, "temperature").toInt());
     ASSERT_TRUE(fieldOf(line, "tint") == QStringLiteral("0"));
 }
 
@@ -4787,7 +4781,7 @@ struct SolveStart
     int baseline;         /* expected: what the receipt keeps as its baseline */
 };
 
-/* One solve of the generated clip. Whatever it starts from, what it writes stays inside 2000..10000. */
+/* One solve of the generated clip. What it writes stays inside 2000..10000 too. */
 void assertSolveStart(const SolveStart &c)
 {
     QTemporaryDir dir;
@@ -4975,41 +4969,43 @@ TEST(BatchRunnerCli, ARenderedExportSolvesTheCameraBalanceLikeTheViewer)
     assertRouteSolvedLikeTheViewer("rendered", log, viewer);
 }
 
-TEST(BatchRunnerCli, ACdngExportStartsAtACameraKelvinAboveTheRange)
+TEST(BatchRunnerCli, ACdngExportLimitsACameraKelvinAboveTheRange)
 {
-    assertRouteStartsAtTheRecordedKelvin(false, 12000, PlainPicture::NeutralPatch);
+    assertRouteStartsAtTheLimitedKelvin(false, 12000, 10000, PlainPicture::NeutralPatch);
 }
 
-TEST(BatchRunnerCli, ARenderedExportStartsAtACameraKelvinAboveTheRange)
+TEST(BatchRunnerCli, ARenderedExportLimitsACameraKelvinAboveTheRange)
 {
-    assertRouteStartsAtTheRecordedKelvin(true, 12000, PlainPicture::NeutralPatch);
+    assertRouteStartsAtTheLimitedKelvin(true, 12000, 10000, PlainPicture::NeutralPatch);
 }
 
-TEST(BatchRunnerCli, ACdngExportStartsAtACameraKelvinBelowTheRange)
+TEST(BatchRunnerCli, ACdngExportLimitsACameraKelvinBelowTheRange)
 {
-    assertRouteStartsAtTheRecordedKelvin(false, 1200, PlainPicture::DimPatch);
+    assertRouteStartsAtTheLimitedKelvin(false, 1200, 2000, PlainPicture::DimPatch);
 }
 
-TEST(BatchRunnerCli, ARenderedExportStartsAtACameraKelvinBelowTheRange)
+TEST(BatchRunnerCli, ARenderedExportLimitsACameraKelvinBelowTheRange)
 {
-    assertRouteStartsAtTheRecordedKelvin(true, 1200, PlainPicture::DimPatch);
+    assertRouteStartsAtTheLimitedKelvin(true, 1200, 2000, PlainPicture::DimPatch);
 }
 
-/* The start value itself. The viewer's is the recorded Kelvin, without a limit. */
-TEST(BatchRunnerCli, AFirstSolveStartsAtTheRecordedKelvinOutsideTheRange)
+/* The start value itself, and the live Kelvin of the first picture. */
+TEST(BatchRunnerCli, AFirstSolveStartsAtTheLimitOfTheRange)
 {
-    for( const int kelvin : { 12000, 10001, 1999, 1200 } ) assertSolveStart({ kelvin, -1, kNoSavedBaseline, kelvin, qBound(2000, kelvin, 10000) });
-}
-
-/* A damaged clip can record any 32 bits as its Kelvin; the first of these reads as INT_MIN. The solve subtracts its start from
- * temperatures in int, so the start is kept where that cannot overflow. No camera records such a value. */
-TEST(BatchRunnerCli, ADamagedCameraKelvinStartsWhereTheSolveCannotOverflow)
-{
-    const SolveStart cases[] = { { INT_MIN, -1, kNoSavedBaseline, 0, 2000 }, { INT_MAX, -1, kNoSavedBaseline, 1000000, 10000 } };
+    const SolveStart cases[] = { { 12000, -1, kNoSavedBaseline, 10000, 10000 }, { 10001, -1, kNoSavedBaseline, 10000, 10000 },
+                                 { 1999, -1, kNoSavedBaseline, 2000, 2000 },    { 1200, -1, kNoSavedBaseline, 2000, 2000 } };
     for( const SolveStart &c : cases ) assertSolveStart(c);
 }
 
-/* The unchanged cases: inside the range, a recorded -1 (the viewer's slider then stands at 2000), an explicit temperature, a saved
+/* A damaged clip can record any 32 bits as its Kelvin; the first of these reads as INT_MIN. The solve subtracts its start from
+ * temperatures in int, and the same limit keeps that from overflowing. No camera records such a value. */
+TEST(BatchRunnerCli, ADamagedCameraKelvinStartsWhereTheSolveCannotOverflow)
+{
+    const SolveStart cases[] = { { INT_MIN, -1, kNoSavedBaseline, 2000, 2000 }, { INT_MAX, -1, kNoSavedBaseline, 10000, 10000 } };
+    for( const SolveStart &c : cases ) assertSolveStart(c);
+}
+
+/* The other cases: inside the range, a recorded -1 (the viewer's slider then stands at 2000), an explicit temperature, a saved
  * baseline. */
 TEST(BatchRunnerCli, ASolveStartsInsideTheRangeInEveryOtherCase)
 {

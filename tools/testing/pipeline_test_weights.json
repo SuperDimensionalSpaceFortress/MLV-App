@@ -260,7 +260,7 @@
   "LookAssistFixtureScene.HeadlessRefusesABlueAtAsShotInitialPatchThroughTheRealRenderer": 94433,
   "LookAssistFixtureScene.HeadlessTakesMastersPathForAnInitialPatchItCannotVerify": 79227,
   "LookAssistFixtureScene.HeadlessWithTheRefinementOffIsMastersAnalysisOnTheFixtureStates": 45771,
-  "LookAssistFixtureScene.MastersPassOfAFirstSolveStartsAtTheRecordedKelvinToo": 30000,
+  "LookAssistFixtureScene.MastersPassOfAFirstSolveStartsAtTheLimitedKelvinToo": 30000,
   "LookAssistFixtureScene.TheApertureBoundThroughTheRealHeadlessPath": 18921,
   "LookAssistFixtureScene.TheLiveWhiteBalanceSolverPutsTheStoredBalanceBackExactly": 8978,
   "LookAssistFixtureScene.WindowLitDisplayLevelRendersAreTheDisplaysLevelsAndLeaveLowLevelRawStateUntouched": 21071,

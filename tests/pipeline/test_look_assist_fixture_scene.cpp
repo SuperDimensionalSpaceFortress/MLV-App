@@ -898,9 +898,9 @@ TEST(LookAssistFixtureScene, ABatchSolveAtAShadeCameraBalanceEqualsTheViewers)
     expectBatchSolvesLikeTheViewer( 8, 0, 7000 );
 }
 
-// The daylight pass gives up, and master's pass solves the clip again. A camera Kelvin above the range is still the start there,
-// while the baseline that master's pass captures is the limited one.
-TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheRecordedKelvinToo)
+// The daylight pass gives up, and master's pass solves the clip again. A camera Kelvin above the range is limited there too, for
+// the start and for the baseline that master's pass captures.
+TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheLimitedKelvinToo)
 {
     const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
     MlvPipelineFixture fixture;
@@ -923,7 +923,7 @@ TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheRecordedKelvinTo
                   qPrintable( solve.receipt ), qPrintable( solve.live ), qPrintable( solve.line ) );
     ASSERT_TRUE( solve.applied );
     ASSERT_TRUE( solve.mastersPass && solve.line.contains( QStringLiteral("masterScenePass=true") ) );
-    ASSERT_EQ( 12000, solve.startTemperature );
+    ASSERT_EQ( 10000, solve.startTemperature );
     ASSERT_TRUE( grade.lookAssistBaselineValid() );
     ASSERT_EQ( 10000, solve.baselineTemperature );
     ASSERT_EQ( 0, solve.baselineTint );
@@ -1007,7 +1007,7 @@ TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
 TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
 {
     QString viewer, viewerMeter, viewerLine;
-    // The last case: the camera's Kelvin is above the range. A manual Dual ISO solve starts from the limited value.
+    // The last case: the camera's Kelvin is above the range. A manual Dual ISO solve starts from the limited value too.
     const int cases[][3] = { { 4300, 4300, 4300 }, { 4300, -1, 4300 }, { 12000, -1, 10000 } };
     for (const auto &c : cases)
     {

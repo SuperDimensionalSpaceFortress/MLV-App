@@ -158,8 +158,8 @@ public:
 
     /* Replaces temperature -1 ("the camera's balance") in what a solve starts from, for every clip: in the receipt when no
      * Look Assist baseline is valid, otherwise in the baseline. The camera's balance and a saved baseline are limited to
-     * 2000..10000 K and tint -100..100; the first solve itself starts from the recorded Kelvin (applyHeadlessLookAssist). An
-     * explicit temperature in the receipt keeps its value and its tint. */
+     * 2000..10000 K and tint -100..100, and the solve starts from the limited value. An explicit temperature in the receipt
+     * keeps its value and its tint. */
     static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
     /* The clip's recorded (as-shot) white balance as the app's temperature / tint controls
      * (tint in receipt units), decoded by WBAL.wb_mode: kelvin only in WB_KELVIN, the wbgain_* neutral
