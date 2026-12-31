@@ -3,9 +3,12 @@
 // same pattern resolver the GPU prepare uses) and prints one CSV row per frame:
 // the camera frame number from the VIDF header, the raw mod-4 green row-group means
 // (the decode-level truth), the resolver's cached/resolved pattern and probe flags,
-// and a row-banding metric of the processed output.
+// and a row-banding metric of the processed output. The last nine columns are what the two
+// readers of the row pattern see on this frame alone (tests/common/dual_iso_row_readers.h).
+// The truth column is the order of the raw row means and nothing more: see kColumnHelp.
 // Usage: diso_phase_harness <clip path> <receipt path> <start> <count> [out.csv]
 //        diso_phase_harness --synthetic <bright_signal> <dark_signal> <steps>
+#include "../common/dual_iso_row_readers.h"
 #include "../common/test_runtime.h"
 
 #include "../../src/mlv_include.h"
@@ -24,6 +27,18 @@
 #include <vector>
 
 static const int kPatterns[4][4] = {{1, 1, 0, 0}, {1, 0, 0, 1}, {0, 0, 1, 1}, {0, 1, 1, 0}};
+
+static const char * const kColumnHelp =
+    "columns of the clip mode, patterns counted 0..3 unless noted:\n"
+    "  truth             the two brightest raw row means. NOT always the true pattern: a black offset between bright\n"
+    "                    and dark rows can invert it on a dim frame. Take the true pattern of a dim frame from the\n"
+    "                    cam_frame law of the clearly read frames on both sides of it.\n"
+    "  initial,resolved  the pattern before and after the frame as the product stores it: -1..-4 = pattern 0..3 cached\n"
+    "  iq0..iq3          interquartile mean over black of the cheap probe's samples, per row y % 4\n"
+    "  spread0..spread3  99.8 % level minus 5 % level of the green samples, per row y % 4 (the full detector's input)\n"
+    "  detector          the pattern the full detector names, -1 = none, -2 = the product did not ask it\n"
+    "The last nine columns read the frame as the resolver gets it: after the raw corrections and, on a lossless clip with\n"
+    "a restricted range, after the range scaling. stderr counts the frames on which the probe answers differently there.\n";
 
 // Truth: green-site means per y%4 over the whole frame, black subtracted. Returns the
 // iso_patterns index of the two brightest groups (or -1 when they are not adjacent).
@@ -150,7 +165,7 @@ int main(int argc, char ** argv)
     if (argc < 5)
     {
         fprintf(stderr, "usage: %s <clip path> <receipt path> <start> <count> [out.csv]\n"
-                        "       %s --synthetic <bright_signal> <dark_signal> <steps>\n", argv[0], argv[0]);
+                        "       %s --synthetic <bright_signal> <dark_signal> <steps>\n%s", argv[0], argv[0], kColumnHelp);
         return 2;
     }
     test_runtime::force_single_threaded_pipeline();
@@ -195,7 +210,9 @@ int main(int argc, char ** argv)
 
     std::vector<uint16_t> raw((size_t)w * h);
     std::vector<uint16_t> rgb((size_t)w * h * 3);
-    fprintf(out, "idx,cam_frame,g0,g1,g2,g3,truth,truth_margin,initial,resolved,source,probe_ok,probe_decisive,implied,redetected,resolved_matches_truth,out_row_alt,out_group_spread,out_mean,out_fnv1a\n");
+    fprintf(out, "idx,cam_frame,g0,g1,g2,g3,truth,truth_margin,initial,resolved,source,probe_ok,probe_decisive,implied,redetected,resolved_matches_truth,out_row_alt,out_group_spread,out_mean,out_fnv1a,%s\n",
+            dual_iso_row_readers::csvHeader().c_str());
+    unsigned readings = 0, reading_differs = 0;
     for (uint64_t i = start; i < start + count && i < frames; i++)
     {
         getMlvRawFrameUint16(video, i, raw.data());
@@ -214,15 +231,32 @@ int main(int argc, char ** argv)
         banding(rgb, w, h, &row_alt, &spread, &mean);
         uint64_t fnv = 1469598103934665603ull;
         for (uint16_t v : rgb) { fnv = (fnv ^ v) * 1099511628211ull; }
-        fprintf(out, "%llu,%u,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%016llx\n",
+
+        /* after the render, whose timing is already copied: the readers run the product's functions again */
+        dual_iso_row_readers::ResolverInput input;
+        dual_iso_row_readers::Readings reader;
+        readings++;
+        if (dual_iso_row_readers::resolverInput(video, raw.data(), &input))
+        {
+            reader = dual_iso_row_readers::read(input);
+            const dualiso_full20bit_timing_t again = dual_iso_row_readers::askResolver(input, t.pattern_initial);
+            reading_differs += (again.phase_probe_succeeded != t.phase_probe_succeeded
+                                || again.phase_implied_pattern != t.phase_implied_pattern
+                                || again.pattern_resolved != t.pattern_resolved);
+        }
+        else reading_differs++;
+        fprintf(out, "%llu,%u,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%016llx,%s\n",
                 (unsigned long long)i, (unsigned)video->video_index[i].frame_number,
                 g[0], g[1], g[2], g[3], truth, margin,
                 t.pattern_initial, t.pattern_resolved, t.pattern_source,
                 t.phase_probe_succeeded, t.phase_probe_decisive, t.phase_implied_pattern - 1,
                 t.phase_probe_redetected, resolved_idx == truth ? 1 : 0,
-                row_alt, spread, mean, (unsigned long long)fnv);
+                row_alt, spread, mean, (unsigned long long)fnv,
+                dual_iso_row_readers::csvValues(reader).c_str());
         fflush(out);
     }
+    fprintf(stderr, "reader input: the probe answers differently on %u of %u frames%s\n", reading_differs, readings,
+            reading_differs ? "; do not use the last nine columns" : "");
     if (out != stdout) fclose(out);
     freeMlvObject(video);
     freeProcessingObject(processing);
