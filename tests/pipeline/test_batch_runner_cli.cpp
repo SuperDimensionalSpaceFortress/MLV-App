@@ -3494,6 +3494,20 @@ void holdAtTheFirstFrame(const QString &line)
         qputenv(kEncoderStandInVar, standInMark(kPlainHeight / 2).toLatin1());
 }
 
+const QString kKeptLine = QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=");
+bool s_loseTheKeptLine = false; /* no memory for the kept-file line: it throws inside the call that makes and writes it (loseTheLine) */
+int s_keptLinesLost = 0;
+
+void recordOfAFailedExit(const QString &record)
+{
+    if( s_loseTheKeptLine && record.startsWith(kKeptLine) )
+    {
+        ++s_keptLinesLost;
+        throw std::bad_alloc();
+    }
+    captureRecord(record);
+}
+
 /* failedCall: 1-based AMaZE call that fails, 0 for none. forcedHqRawFailure: forced dual ISO HQ and every raw read fails.
  * removal: another program opens the partial while the frame fails (the hook runs on the rendering thread), as it says.
  * failedExit: no render fails; the other program opens the partial after the first frame instead (holdAtTheFirstFrame). */
@@ -3525,7 +3539,7 @@ PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRa
             firstFrame.folder = out;
             s_firstFrameHold = &firstFrame;
             clock.reset(new FakeRemovalScope(removal));
-            BatchLogger::setProgressSink(&holdAtTheFirstFrame, &captureRecord); /* the scope takes both off */
+            BatchLogger::setProgressSink(&holdAtTheFirstFrame, &recordOfAFailedExit); /* the scope takes both off */
         }
         else if( removal )
         {
@@ -3764,46 +3778,65 @@ struct FailedExitRun
     qint64 fakeMs = 0;
     int errors = 0;         /* the line of the exit the run is meant for */
     QStringList kept;       /* the kept-file lines */
+    QString keptPath;       /* the whole path in the first of them */
     bool keptFirst = false; /* the kept-file line stands before the exit's line */
-    int keptEvents = 0;     /* the warning events that name a kept file */
+    int keptEvents = 0;     /* the warning events of a kept file */
+    int keptEventsOfThePath = 0; /* and those with that path */
+    bool threw = false;     /* the run ended with an exception, not with an exit code */
+    int linesLost = 0;
 };
 
-FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt)
+/* loseTheKeptLine: there is no memory for the kept-file line. */
+FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt, bool loseTheKeptLine = false)
 {
     const bool encode = exit == FailedExit::Encode;
     const bool verification = exit == FailedExit::Verification;
     const QString errorLine = encode ? QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=plain frames=1/3 ")
         : verification ? QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=plain ")
                        : QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=plain ");
-    const QString keptLine = QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=");
     FakeRemoval removal;
     removal.releaseAt = releaseAt;
     FailedExitRun run;
     run.name = encode ? "encode" : verification ? "verification" : "publish";
+    s_keptLinesLost = 0;
     {
+        struct LineLost
+        {
+            explicit LineLost(bool lost) { s_loseTheKeptLine = lost; }
+            ~LineLost() { s_loseTheKeptLine = false; }
+        } lineLost(loseTheKeptLine);
         EvidenceModeScope evidence(encode); /* an evidence run refuses the frame without a payload, here the second one */
-        run.r = exportPlainClip(0, encode ? 1 : -1, false, &removal, exit);
+        try { run.r = exportPlainClip(0, encode ? 1 : -1, false, &removal, exit); }
+        catch( const std::bad_alloc & ) { run.threw = true; }
     }
     run.heldPath = removal.heldPath;
     run.waits = removal.waits;
     run.fakeMs = removal.now;
+    run.linesLost = s_keptLinesLost;
     run.errors = static_cast<int>(linesStartingWith(run.r.log, errorLine).size());
-    run.kept = linesStartingWith(run.r.log, keptLine);
-    run.keptFirst = !run.kept.isEmpty() && run.r.log.indexOf(keptLine) < run.r.log.indexOf(errorLine);
+    run.kept = linesStartingWith(run.r.log, kKeptLine);
+    run.keptFirst = !run.kept.isEmpty() && run.r.log.indexOf(kKeptLine) < run.r.log.indexOf(errorLine);
+    if( !run.kept.isEmpty() ) run.keptPath = run.kept.first().mid(kKeptLine.size()).section(QStringLiteral(" (could not be removed)"), 0, 0);
     for( const QJsonObject &event : s_events )
-        if( event.value(QStringLiteral("event")).toString() == QStringLiteral("warning")
-            && event.value(QStringLiteral("message")).toString().contains(QStringLiteral("RENDER_PARTIAL_KEPT")) ) ++run.keptEvents;
-    std::printf("[FAILED-EXIT] %s let go at %lld ms: held=%d exit=%d finals=%d partials=%d error_lines=%d kept_lines=%d kept_first=%d "
-                "kept_events=%d waits=%d fake_ms=%lld\n", run.name, static_cast<long long>(releaseAt), run.heldPath.isEmpty() ? 0 : 1,
-                run.r.exitCode, run.r.finals, run.r.partials, run.errors, static_cast<int>(run.kept.size()), run.keptFirst ? 1 : 0,
-                run.keptEvents, run.waits, static_cast<long long>(run.fakeMs));
+    {
+        const QString message = event.value(QStringLiteral("message")).toString();
+        if( event.value(QStringLiteral("event")).toString() != QStringLiteral("warning")
+            || !message.contains(QStringLiteral("RENDER_PARTIAL_KEPT")) ) continue;
+        ++run.keptEvents;
+        if( !run.keptPath.isEmpty() && message.contains(run.keptPath) ) ++run.keptEventsOfThePath;
+    }
+    std::printf("[FAILED-EXIT] %s let go at %lld ms: held=%d threw=%d exit=%d finals=%d partials=%d error_lines=%d kept_lines=%d kept_first=%d "
+                "kept_events=%d with_path=%d lines_lost=%d waits=%d fake_ms=%lld\n", run.name, static_cast<long long>(releaseAt),
+                run.heldPath.isEmpty() ? 0 : 1, run.threw ? 1 : 0, run.r.exitCode, run.r.finals, run.r.partials, run.errors,
+                static_cast<int>(run.kept.size()), run.keptFirst ? 1 : 0, run.keptEvents, run.keptEventsOfThePath, run.linesLost, run.waits,
+                static_cast<long long>(run.fakeMs));
     return run;
 }
 
-std::vector<FailedExitRun> exportsThatFailAt(std::initializer_list<FailedExit> exits, qint64 releaseAt)
+std::vector<FailedExitRun> exportsThatFailAt(std::initializer_list<FailedExit> exits, qint64 releaseAt, bool loseTheKeptLine = false)
 {
     std::vector<FailedExitRun> runs;
-    for( const FailedExit exit : exits ) runs.push_back(exportThatFailsAt(exit, releaseAt));
+    for( const FailedExit exit : exits ) runs.push_back(exportThatFailsAt(exit, releaseAt, loseTheKeptLine));
     return runs;
 }
 
@@ -3835,11 +3868,30 @@ TEST(BatchRunnerCli, AFailedExitNamesAPartialThatStaysHeld)
         ASSERT_EQ(0, run.r.finals);
         ASSERT_EQ(1, run.r.partials);
         ASSERT_EQ(1, static_cast<int>(run.kept.size()));
-        ASSERT_TRUE(run.kept.first().contains(QFileInfo(run.heldPath).fileName()));
+        ASSERT_EQ(QDir::cleanPath(run.heldPath).toStdString(), QDir::cleanPath(run.keptPath).toStdString()); /* the file, not just its name */
         ASSERT_TRUE(run.keptFirst);
         ASSERT_EQ(1, run.keptEvents);
+        ASSERT_EQ(1, run.keptEventsOfThePath);
         ASSERT_TRUE(run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
         ASSERT_EQ(2000, static_cast<int>(run.fakeMs)); /* it tried up to the bound, and no longer */
+    }
+}
+
+/* Adversary A1 on a01f1a70: these exits had no kept-file line before, so one that cannot be made must not cost the clip its exit
+ * code, its own line and its place in the count of failed clips. */
+TEST(BatchRunnerCli, AFailedExitWhoseKeptLineCannotBeMadeIsStillAFailedClip)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    for( const FailedExitRun &run : exportsThatFailAt({ FailedExit::Encode, FailedExit::Verification, FailedExit::Publish }, -1, true) )
+    {
+        ASSERT_FALSE(run.heldPath.isEmpty());
+        ASSERT_EQ(1, run.linesLost);
+        ASSERT_FALSE(run.threw);
+        ASSERT_EQ(4, run.r.exitCode);
+        ASSERT_EQ(1, run.errors);
+        ASSERT_EQ(0, run.r.finals);
+        ASSERT_EQ(1, run.r.partials);
+        ASSERT_TRUE(run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
     }
 }
 

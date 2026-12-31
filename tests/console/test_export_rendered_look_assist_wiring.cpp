@@ -656,16 +656,23 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     // answer in their line. The exits of a failed encode (a scale pool that cannot start is one), of too few frames, of a failed
     // verification and of a failed publish drop it: a file that stays is named by the helper's own warning.
     // BATCH-SCALE-POOL-HOIST-1 r11: the encode exit's removal and line run as steps of a failed exit, so a line that cannot be
-    // made does not keep the clip from exit 4. The three counts are printed first, so one run shows all of them.
+    // made does not keep the clip from exit 4. Adversary A1 on a01f1a70: so does the removal of the other three, whose kept-file
+    // line is new there. No run reaches the exit of too few frames, so its text is pinned (A3). All counts are printed first.
     const int helperCalls = countOccurrences(collapsed, QStringLiteral("removeRenderedPartial("));
-    const int plainCalls = countOccurrences(renderedBody(), QStringLiteral("QFile::remove( partialPath )"));
+    const int plainCalls = countOccurrences(collapsed, QStringLiteral("QFile::remove(partialPath)"));
+    const int stepCalls = countOccurrences(collapsed, QStringLiteral("failedExitStep([&](){removeRenderedPartial(partialPath);});"));
+    const int framesExit = countOccurrences(collapsed, QStringLiteral(
+        "if(framesWritten!=framesToExport){failedExitStep([&](){removeRenderedPartial(partialPath);});BatchLogger::err("));
     const int encodeExit = countOccurrences(collapsed, QStringLiteral(
         "failedExitStep([&](){removeRenderedPartial(partialPath);});"
         "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed."));
-    std::printf("[FAILED-EXIT-PINS] helper_calls=%d plain_calls=%d encode_exit=%d\n", helperCalls, plainCalls, encodeExit);
+    std::printf("[FAILED-EXIT-PINS] helper_calls=%d plain_calls=%d step_calls=%d encode_exit=%d frames_exit=%d\n", helperCalls,
+                plainCalls, stepCalls, encodeExit, framesExit);
     ASSERT_EQ(6, helperCalls);
     ASSERT_EQ(0, plainCalls);
+    ASSERT_EQ(4, stepCalls);
     ASSERT_EQ(1, encodeExit);
+    ASSERT_EQ(1, framesExit);
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
         "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
