@@ -86,6 +86,12 @@ _TASKKILL_S = 30      # the tree stop's own limit for taskkill, its way without 
 _OWN_END_S = 300      # how long a live row's blocker lasts by itself: far past any start of a process. A cut is judged by it
 
 
+def _not_confirmed(unended: str) -> str:
+    """What every failed row says of its clean-up, with whatever was seen to fail."""
+    seen = f"its process tree was NOT ended: {unended}" if unended else "a child it started may still run"
+    return f"clean-up not confirmed: {seen}"
+
+
 class _RowTimeout(subprocess.TimeoutExpired):
     """A row's time-out. No clean-up here can prove that everything the row started has ended: the row runs before it joins
     its job, a child can leave its process group, and the tree stop drops a killpg error. So the text always says that,
@@ -99,12 +105,11 @@ class _RowTimeout(subprocess.TimeoutExpired):
         self.clean_up_s, self.unended, self.job_refused = clean_up_s, unended, job_refused
 
     def __str__(self) -> str:
-        seen = f"its process tree was NOT ended: {self.unended}" if self.unended else "a child it started may still run"
         outside = "the OS calls that start a process, put it in its job or end it, decoding what it wrote"
         if self.clean_up_s != _ROW_CLEANUP_S:
             outside += ", starting taskkill, or ending one that overruns"
         return (f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up (not counting {outside}); "
-                f"clean-up not confirmed: {seen}")
+                f"{_not_confirmed(self.unended)}")
 
     def __repr__(self) -> str:
         return f"TimeoutExpired({str(self)!r})"
@@ -131,29 +136,43 @@ def _shorten(owner, name: str, left) -> None:
     setattr(owner, name, lambda timeout: wait(min(timeout, left())))
 
 
+# The two modules that start a process, and what in each starts one (or hands the module's names out as data).
+_LAUNCHERS = {"subprocess": r"Popen|run|call|check_call|check_output|getoutput|getstatusoutput|__dict__|__getattribute__",
+              "os": r"system|popen|startfile|fork|forkpty|spawn\w*|exec\w*|posix_spawnp?|__dict__|__getattribute__"}
+
+
 def _launches_outside_run(source: str) -> list[int]:
-    """The lines of `source` that could start a child past _run: a subprocess launcher named (called or not), or a way
-    to a second name for one. A type annotation names a launcher and starts nothing."""
+    """The lines of `source` that could start a child past _run: a launcher of subprocess or os named (called or not), a
+    second name for either module, or a module looked up by its name. The one launch of _run is excused; mock.patch.object
+    and a type annotation name a launcher and start nothing. It is a guard against an accident, not a sandbox: a launch
+    built from text (eval, exec) is not looked for."""
     tree = ast.parse(source)
-    allowed = {node.func for top in tree.body if isinstance(top, ast.FunctionDef) and top.name == "_run"
-               for node in ast.walk(top)
-               if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Popen"}
+    own = [node.func for top in tree.body if isinstance(top, ast.FunctionDef) and top.name == "_run"
+           for node in ast.walk(top)
+           if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Popen"]
+    allowed = set(own) if len(own) == 1 else set()
     for node in ast.walk(tree):
         for hint in (getattr(node, "annotation", None), getattr(node, "returns", None)):
             if hint is not None:
                 allowed.update(ast.walk(hint))
+        if isinstance(node, ast.Attribute):
+            allowed.add(node.value)   # a module named to reach one of its attributes is not a second name for it
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) == "mock.patch.object" and node.args:
+            allowed.add(node.args[0])
     found = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
-            found.append(node.lineno)
+        if isinstance(node, ast.ImportFrom) and node.module in _LAUNCHERS:
+            found += [node.lineno for name in node.names if re.fullmatch(_LAUNCHERS[node.module] + r"|\*", name.name)]
         elif isinstance(node, ast.Import):
-            found += [node.lineno for name in node.names if name.name == "subprocess" and name.asname]
-        elif (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "subprocess"
-                and node not in allowed
-                and node.attr in ("Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput")):
+            found += [node.lineno for name in node.names if name.name in _LAUNCHERS and name.asname]
+        elif isinstance(node, ast.Name) and node.id in _LAUNCHERS and node not in allowed:
+            found.append(node.lineno)   # handed on, bound to another name, or given to getattr or vars
+        elif (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in _LAUNCHERS
+                and node not in allowed and re.fullmatch(_LAUNCHERS[node.value.id], node.attr)):
             found.append(node.lineno)
-        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
-                and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == "subprocess"):
+        elif (isinstance(node, ast.Call) and ast.unparse(node.func) in ("__import__", "importlib.import_module")
+                or isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
+                and node.slice.value in ("subprocess", "os")):
             found.append(node.lineno)
     return found
 
@@ -194,22 +213,28 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
         options["start_new_session"] = True   # its own process group, so the tree can be signalled as one
     begun = time.monotonic()
     proc = job = None
-    try:   # from the start: an interrupt once the process exists, or while it joins its job, still ends it
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
-        job = _row_job(proc)
-        out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
-        if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
-            raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other: the tree stop runs
-    except subprocess.TimeoutExpired as expired:
-        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
-                          getattr(proc, "job_refused", False)) from expired
-    except BaseException:
-        if proc is not None:
-            _end_row_tree(proc, job)
-        raise
-    if job is not None:
-        job.close()
-    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+    try:
+        try:   # from the start: an interrupt once the process exists, or while it joins its job, still ends it
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
+            job = _row_job(proc)
+            out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
+            if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
+                raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other: the tree stop
+            if job is not None:
+                job.close()
+            return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+        except subprocess.TimeoutExpired as expired:
+            raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
+                              getattr(proc, "job_refused", False)) from expired
+        except BaseException as error:   # any other failure, decoding the output too: by then a POSIX row is reaped
+            if proc is not None:
+                error.add_note(_not_confirmed(_end_row_tree(proc, job)))
+            raise
+    finally:
+        # An interrupt inside a handler above, or in the clean-up it called: closing the job still ends what is in it.
+        # Closing it twice does nothing.
+        if job is not None:
+            job.close()
 
 
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -1394,12 +1419,31 @@ $reports = foreach ($path in $Gate) {
     $call = [System.Management.Automation.Language.Parser]::ParseInput($Statement, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { $refused.Add("<statement>: the statement does not parse: $($errors[0].Message)") }
     $everything = @(Read-Source $file) + @(Read-Source $call)
+    # A return or an exit at load ends it, and so does a break or a continue outside a loop: what is written after one
+    # may never be defined. A trap can run after any statement, so a return in one ends the load from the start.
+    $ends = [int]::MaxValue
+    # Every depth is searched: a search that leaves out nested blocks leaves out a trap's body too.
+    foreach ($n in $file.EndBlock.FindAll({ $true }, $true)) {
+        if ($n -isnot "$L.ReturnStatementAst" -and $n -isnot "$L.ExitStatementAst" -and
+            $n -isnot "$L.BreakStatementAst" -and $n -isnot "$L.ContinueStatementAst") { continue }
+        $loop = $false; $trap = $false; $inner = $false
+        for ($p = $n.Parent; $p -and $p -ne $file.EndBlock; $p = $p.Parent) {
+            if ($p -is "$L.FunctionDefinitionAst" -or $p -is "$L.ScriptBlockExpressionAst") { $inner = $true }
+            if ($p -is "$L.LoopStatementAst" -or $p -is "$L.SwitchStatementAst") { $loop = $true }
+            if ($p -is "$L.TrapStatementAst") { $trap = $true }
+        }
+        if ($inner) { continue }   # it leaves its own function or block
+        if (($n -is "$L.BreakStatementAst" -or $n -is "$L.ContinueStatementAst") -and ($loop -or $trap)) { continue }
+        $ends = [Math]::Min($ends, $(if ($trap) { 0 } else { $n.Extent.StartOffset }))
+    }
     $functions = @{}
     foreach ($n in $everything) {
         if ($n -isnot "$L.FunctionDefinitionAst") { continue }
         # A Verb-Noun name is one no alias has; an alias would run in the function's place.
         if ($n.Name -notmatch '^[A-Za-z]+-[A-Za-z0-9]+$' -or $n.Parent -ne $file.EndBlock -or $functions.ContainsKey($n.Name)) {
             $refused.Add("<file>: a function that is not defined once, at the top level, under a Verb-Noun name: $($n.Name)")
+        } elseif ($n.Extent.StartOffset -gt $ends) {
+            $refused.Add("<file>: a function written after a statement that ends the load: $($n.Name)")
         }
         $functions[$n.Name] = $n
     }
@@ -1433,9 +1477,15 @@ $reports = foreach ($path in $Gate) {
     }
     $roots = @(foreach ($n in (Read-Source $call)) {
             if ($n -is "$L.CommandAst" -and $n.GetCommandName() -and $functions.ContainsKey($n.GetCommandName())) { $n.GetCommandName() } })
-    # Where the file first runs a command as it loads: a function it enters then finds only what is defined by there.
-    $loadRuns = @($file.FindAll({ $args[0] -is "$L.CommandAst" }, $false) | ForEach-Object { $_.Extent.StartOffset }) +
-        [int]::MaxValue | Sort-Object | Select-Object -First 1
+    # Where the load first can enter one of the file's functions: a function it enters then finds only what is defined by
+    # there. It enters one by a statement that names it, or calls a block, at any depth; a trap can run after any statement.
+    $enters = { param($n) $n -is "$L.CommandAst" -and ($n.InvocationOperator -ne 'Unknown' -or
+            ($n.GetCommandName() -and $functions.ContainsKey($n.GetCommandName()))) }
+    $loadRuns = [int]::MaxValue
+    foreach ($s in $file.EndBlock.Statements) {
+        if ($s -isnot "$L.FunctionDefinitionAst" -and $s.Find($enters, $true)) { $loadRuns = $s.Extent.StartOffset; break }
+    }
+    foreach ($s in $file.EndBlock.Traps) { if ($s.Find($enters, $true)) { $loadRuns = 0 } }
     $queue = [System.Collections.Generic.Queue[object]]::new()
     $seen = [ordered]@{}
     foreach ($name in $roots) { $seen[$name] = $true; $queue.Enqueue(@($name, $functions[$name])) }
@@ -1703,10 +1753,42 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 "function Read-GateEarly { Get-Content fixture.ready }\n$seen = Read-GateEarly\n"
                 "function Get-Content { 'deny' }\n" + source),
         })
+        # The other ways a load enters a function before a later definition takes the name: by a block it calls or a
+        # filter runs, or by a trap, which can run after any statement.
+        early = "function Read-GateEarly { Get-Content fixture.ready }\n"
+        late = "\nfunction Get-Content { 'deny' }\n" + source
+        for name, load in (("a filter at load", "$seen = 1 | Where-Object { Read-GateEarly }"),
+                           ("a called block at load", "$enter = { Read-GateEarly }\n$seen = & $enter"),
+                           ("a trap at load", "trap { $null = Read-GateEarly; continue }\n$seen = [int]'x'")):
+            mutated_sources[f"{name} enters a function before the name is defined"] = early + load + late
+        # sol r13 2: what follows a statement that ends the load is never defined, so it cannot take a cmdlet's name.
+        shared = source.replace(verdict, f"\n    $null = Get-Content -LiteralPath fixture.ready{verdict}")
+        for name, ends in (("a return", "return"), ("a return in a branch", "if ($true) { return }"),
+                           ("a return in a loop", "foreach ($one in 1) { return }"), ("an exit", "exit 0"),
+                           ("a break outside a loop", "break"), ("a continue outside a loop", "continue"),
+                           ("a trap that returns", "trap { return }\n$seen = [int]'x'")):
+            mutated_sources[f"{name} before a shadow definition"] = (
+                f"{shared}\n{ends}\nfunction Get-Content {{ 'deny' }}\n")
         mutants = [self.tmp_gate(text) for text in mutated_sources.values()]
         for name, report in zip(mutated_sources, self._shared_state_reports(mutants), strict=True):
             with self.subTest(name):
                 self.assertTrue(report["refused"], f"mutation '{name}' survived the check")
+
+    def test_the_reads_and_waits_on_nothing_check_passes_a_harmless_load(self) -> None:
+        # sol r13 1: a load command that enters no function refused the gate's own calls to functions written below them.
+        source = GATE.read_text(encoding="utf-8")
+        preambles = {
+            "a filter": "$null = 1 | Where-Object { $true }",
+            "a new list": "$null = New-Object System.Collections.Generic.List[string]",
+            "a loop left by break": "foreach ($one in 1, 2) { if ($one) { break } }",
+            "a loop left by continue": "foreach ($one in 1, 2) { continue }",
+            "a trap that goes on": "trap { continue }",
+        }
+        gates = [self.tmp_gate(f"{preamble}\n{source}") for preamble in preambles.values()]
+        for name, report in zip(preambles, self._shared_state_reports(gates), strict=True):
+            with self.subTest(name):
+                self.assertIn("Get-GuiSmokeLoopVerdict", report["roots"])
+                self.assertEqual(report["refused"], [])
 
     def test_a_failing_row_names_itself_and_hides_no_other(self) -> None:
         # adversary A2 on 186e587a: the first failing row raised before any subTest, unnamed, and the rest were never judged.
@@ -1847,12 +1929,15 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
             # The healthy row beside it has a limit of its own: how long pwsh takes to start is not what this row is about.
             rows = _each_row([held, lambda: _pwsh("1", timeout=_ROW_LIMIT_S)])
-            if record.is_file():
+            # sol r13 4: the worker looks after its report, by as long as it is off, so a mark seen here cannot be put
+            # before or after the report: the attempt decides nothing and the next one is made. A report that waits for
+            # its child shows the mark every time.
+            if record.is_file() and ran_out == [False]:
                 break
         self.assertTrue(record.is_file(), "no row started its child within its limit")
         # The report came before the child ran out its own time. No number of seconds is asked: the OS calls that start
         # and end a process have no limit here (sol r10 2).
-        self.assertEqual(ran_out, [False], "the report waited for the child to end by itself")
+        self.assertEqual(ran_out, [False], "the report waited for the child to end by itself, on every attempt")
         self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
         self.assertEqual(rows[1][0].stdout.strip(), "1", rows[1])
 
@@ -2031,6 +2116,107 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             finally:
                 sys.settrace(before)
         self.assertEqual(ended, [["x"]])
+
+    def test_an_interrupt_at_any_line_of_the_launcher_closes_the_job(self) -> None:
+        # sol r13 5: one interrupt between the collected output and the close left the job open, and with it any child
+        # that had let go of the pipes. Swept: the row passes or times out x the interrupt on each line that runs once
+        # the job exists, in the launcher and in its clean-up.
+        for times_out in (False, True):
+            for at in itertools.count(1):
+                closed, made, lines, fired = [], [], [], []
+
+                class Job:
+                    def kill_and_wait(self, timeout):
+                        return 0
+
+                    def close(self):
+                        closed.append(True)
+
+                class Popen:
+                    pid, returncode = 0, None
+
+                    def __init__(self, args, **_options):
+                        self.args, self.timed_out = args, times_out
+
+                    def communicate(self, input=None, timeout=None):
+                        if self.timed_out:
+                            self.timed_out = False
+                            raise subprocess.TimeoutExpired(self.args, timeout)
+                        self.returncode = 0
+                        return "", ""
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                def job(_proc):
+                    made.append(True)
+                    return Job()
+
+                def interrupt(frame, event, _arg):
+                    if frame.f_code not in (_run.__code__, _end_row_tree.__code__):
+                        return None
+                    if event == "line" and made:
+                        lines.append(frame.f_lineno)
+                        if len(lines) == at:
+                            fired.append(frame.f_lineno)
+                            raise KeyboardInterrupt   # a trace that raises is switched off: one interrupt
+                    return interrupt
+
+                before = sys.gettrace()
+                with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", job), \
+                        mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda _proc, _job: None):
+                    try:
+                        sys.settrace(interrupt)
+                        _settled(lambda: _run(["x"], timeout=5))
+                    except KeyboardInterrupt:
+                        pass
+                    finally:
+                        sys.settrace(before)
+                if not fired:
+                    break
+                with self.subTest(times_out=times_out, line=fired[0]):
+                    self.assertTrue(closed, "the job was left open")
+            self.assertGreater(at, 3)
+
+    def test_an_error_that_is_not_a_time_out_says_what_its_clean_up_cannot_prove(self) -> None:
+        # sol r13 6: a row whose output cannot be decoded has been reaped, so on POSIX its group is not signalled, and
+        # the caller got the decode error alone. Swept: host x reaped or not x the error x the tree stop fails or not.
+        errors = (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), MemoryError(), KeyboardInterrupt())
+        for host, reaped, thrown, stops in itertools.product(("posix", "nt"), (True, False), errors, (True, False)):
+            thrown.__traceback__, thrown.__notes__ = None, []
+
+            class Popen:
+                pid, returncode = 4242, None
+
+                def __init__(self, args, **_options):
+                    self.args, self.calls = args, 0
+
+                def communicate(self, input=None, timeout=None):
+                    self.calls += 1
+                    if self.calls > 1:
+                        return "", ""
+                    self.returncode = 0 if reaped else None
+                    raise thrown
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def stop(_proc, _job):
+                if not stops:
+                    raise PermissionError("access denied")
+
+            with self.subTest(host=host, reaped=reaped, thrown=type(thrown).__name__, stops=stops), \
+                    mock.patch.object(subprocess, "Popen", Popen), \
+                    mock.patch(f"{__name__}.os", SimpleNamespace(name=host)), \
+                    mock.patch(f"{__name__}._row_job", lambda _proc: None), \
+                    mock.patch.object(doctrine_outbox, "_kill_route_tree", stop):
+                with self.assertRaises(type(thrown)) as caught:
+                    _run(["x"], timeout=5)
+                self.assertIs(caught.exception, thrown)   # the failure itself is kept
+                note = " ".join(getattr(thrown, "__notes__", []))
+                signalled = not (host == "posix" and reaped)
+                self.assertIn("clean-up not confirmed", note)
+                self.assertIn("NOT ended" if signalled and not stops else "may still run", note)
 
     def test_a_timed_out_row_leaves_no_process_behind(self) -> None:
         # sol r3 B1: the time-out killed only the row's own pwsh, and a child it had started lived on. Both shapes: the
@@ -2502,10 +2688,13 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         for control in (0, 9.999, 10, 10.001, 10.1, 30, 45, 119.999, 120, 120.001):
             # adversary A2 on 38934d5d: a row cut before it started its child shows nothing. `starts` is the first
             # attempt whose row gets that far; None is never.
-            # sol r11 3: `ran_out` is when the child ran out its own time: never, before the hung row's report, or only
-            # after it, while the control was still running. Only "before" says the report waited for the child.
+            # sol r11 3: `ran_out` is when the child ran out its own time: never, only after the hung row's report, while
+            # the control was still running, or already there when the report is looked at, on the attempts named.
+            # sol r13 4: a look comes after its report, by as long as the worker is off, so a mark seen there on one
+            # attempt orders nothing. Only a report that waits for its child shows the mark on every attempt.
+            marked = [frozenset(chosen) for count in (1, 2, 3) for chosen in itertools.combinations((1, 2, 3), count)]
             for settles, ran_out, starts in itertools.product(
-                    (10, 50.001, 56, 289, 299), (None, "before", "after"), (1, 2, 3, None)):
+                    (10, 50.001, 56, 289, 299), (None, "after", *marked), (1, 2, 3, None)):
                 attempts, records = [], []
 
                 def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
@@ -2515,7 +2704,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                         if starts is not None and len(attempts) >= starts:
                             records.append(Path(_record_of(script)))
                             records[-1].write_text("1", encoding="utf-8")
-                            if ran_out == "before":
+                            if isinstance(ran_out, frozenset) and len(attempts) in ran_out:
                                 records[-1].with_suffix(".ran-out").write_text("", encoding="utf-8")
                         raise subprocess.TimeoutExpired("pwsh", timeout)
                     now[0] = max(now[0], min(control, timeout))
@@ -2530,7 +2719,9 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 with mock.patch(f"{__name__}._pwsh", stand_in), mock.patch(f"{__name__}._ROW_WORKERS", 1), \
                         mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
                     type(self)("test_a_timed_out_row_is_not_held_open_by_a_child_it_started").run(result)
-                if result.wasSuccessful() != (starts is not None and ran_out != "before" and control <= _ROW_LIMIT_S):
+                unmarked = starts is not None and (not isinstance(ran_out, frozenset)
+                                                   or any(attempt not in ran_out for attempt in range(starts, 4)))
+                if result.wasSuccessful() != (unmarked and control <= _ROW_LIMIT_S):
                     wrong.append((control, settles, ran_out, starts, result.wasSuccessful()))
         self.assertEqual(wrong[:3], [])
 
@@ -2934,9 +3125,28 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                       "subprocess.getoutput('x')", "def fixture():\n    return subprocess.check_output(['x'])",
                       # adversary A5 on 6c79a68c: a second name taken without a call.
                       "fixture_run = subprocess.run", "list(map(subprocess.check_call, ['x']))",
-                      "getattr(subprocess, 'run')(['x'])", "def fixture(start=subprocess.Popen):\n    start(['x'])"):
+                      "getattr(subprocess, 'run')(['x'])", "def fixture(start=subprocess.Popen):\n    start(['x'])",
+                      # sol r13 3: a second name for the module or for getattr; the module's other doors; os's own.
+                      "processes = subprocess\nprocesses.Popen(['x'])", "read_attr = getattr\nread_attr(subprocess, 'run')(['x'])",
+                      "vars(subprocess)['run'](['x'])", "subprocess.__dict__['run'](['x'])",
+                      "__import__('subprocess').run(['x'])", "importlib.import_module('subprocess').run(['x'])",
+                      "sys.modules['subprocess'].run(['x'])", "globals()['subprocess'].run(['x'])",
+                      "os.system('x')", "os.popen('x')", "os.spawnv(0, 'x', ['x'])", "os.execv('x', ['x'])",
+                      "os.startfile('x')", "from os import system", "import os as host", "host = os\nhost.system('x')"):
             with self.subTest(added):
                 self.assertTrue(_launches_outside_run(f"{source}\n{added}\n"), "not seen")
+        # sol r13 3: the one launch of _run is excused, never a second one beside it, in it or in a second _run.
+        anchor = "            job = _row_job(proc)\n"
+        self.assertIn(anchor, source)
+        for name, mutated in (
+                ("a second launch inside _run", source.replace(anchor, "            subprocess.Popen(argv)\n" + anchor, 1)),
+                ("a second _run", source + "\ndef _run(argv):\n    proc = subprocess.Popen(argv)\n")):
+            with self.subTest(name):
+                self.assertTrue(_launches_outside_run(mutated), "not seen")
+        for harmless in ("with mock.patch.object(subprocess, 'Popen', None):\n    pass", "def f(x: subprocess.Popen): pass",
+                         "seen = os.environ.get(subprocess.__name__)"):
+            with self.subTest(harmless):
+                self.assertEqual(_launches_outside_run(f"{source}\n{harmless}\n"), [])
 
     def test_every_row_without_the_verdict_fields_is_refused_and_named(self) -> None:
         # sol r3 B3: two rows that gave `{}` settled as good ones; the first KeyError named neither and hid the second.
