@@ -402,8 +402,10 @@ if ($Model) {
         if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
         $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
         try { $mj = ConvertFrom-CodexTierResult -Text $mr.out -Tier $tierName } catch { $mj = $null }
-        if ($null -eq $mj -or -not $mj.Ok) {
-            $why = if ($null -eq $mj) { 'unparseable or malformed resolver output' } elseif ($mj.Error) { $mj.Error } else { 'unknown' }
+        # A lane refuses a resolver that ran out of time, ended with another code than 0, or wrote more than white space to stderr.
+        if ($null -eq $mj -or -not $mj.Ok -or $mr.timedOut -or $mr.exit -ne 0 -or $mr.err -match '[^ \t\r\n]') {
+            $why = if ($null -eq $mj) { 'unparseable or malformed resolver output' } elseif ($mj.Error) { $mj.Error } elseif ($mr.timedOut) { 'the resolver ran out of time' }
+                elseif ($mr.exit -ne 0) { "the resolver ended with exit code $($mr.exit)" } elseif (-not $mj.Ok) { 'unknown' } else { 'the resolver wrote to its error stream' }
             Add-Step "model-$tierName" "FAILED: $why" $mr
             Stop-Promotion 18 "tier '$tierName' did not resolve: $why"
         }
@@ -507,20 +509,24 @@ try {
     $replacedVersion = [string]$replaced.version
     $replacedSandbox = [string]$replaced.windowsSandbox
     if ($replacedVersion -match $CODEX_PIN_VERSION_PATTERN -and $replacedVersion -cne $Version -and @('elevated', 'unelevated') -ccontains $replacedSandbox) {
+        $listed = $replaced.PSObject.Properties['probedModels']   # an older pin has none: it is kept, with no model proven
         $pin.previous = [ordered]@{ version = $replacedVersion; windowsSandbox = $replacedSandbox
-            probedModels = @($replaced.probedModels | Where-Object { $_ -is [string] -and $_ }) }
+            probedModels = @($(if ($listed) { $listed.Value }) | Where-Object { $_ -is [string] -and $_ }) }
     }
 } catch { }  # no old pin, or one that does not read: there is nothing proven to keep
+$lock = $null
 try {
     $tmp = "$PinFile.tmp$PID"
     [System.IO.File]::WriteAllText($tmp, (($pin | ConvertTo-Json -Depth 4) + "`n"), [System.Text.UTF8Encoding]::new($false))
-    # `previous` names the pin read above, so that pin must still be the one this move replaces.
+    # `previous` names the pin read above, so that pin must still be the one this move replaces. One promoter at a time checks and
+    # moves: the second one cannot open the lock, or finds the pin changed. The lock file goes when it is closed.
+    $lock = [System.IO.FileStream]::new("$PinFile.lock", [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1, [System.IO.FileOptions]::DeleteOnClose)
     if ((Read-PinText) -cne $replacedText) { throw 'the pin changed during this promotion; promote again' }
     Move-Item -LiteralPath $tmp -Destination $PinFile -Force
 } catch {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
-}
+} finally { if ($lock) { $lock.Dispose() } }
 $evidence.result = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = 0
 Write-Evidence
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"

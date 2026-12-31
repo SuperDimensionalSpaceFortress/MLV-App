@@ -202,6 +202,7 @@ run for a dry run. The new-machine phases refuse to run on VIRTUAL-TEN unless yo
    After a pin move, a lane runs the old version (receipt: `PINNED_PREVIOUS`) only when the new one is missing or
    does not report its version, the old one reports its own, and the old one proved the lane's model. When neither
    version fits, it runs the global CLI. Install the new version in the pin folder that the host's lanes use.
+   A pin that differs from the install only in the letter case of its version is invalid: the lane runs the global CLI, not the old version.
    `-Phase Verify` reports the version that the pinned `codex.cmd` gave, the seconds it took, and each tier whose current model the pin does not list. The launcher decides again for each lane.
 5. Tailscale sign-in, then `tailscale ping bachelor.tail47abfa.ts.net`.
 6. BACHELOR: append `C:\Users\obabalola\.ssh\id_ed25519_bachelor.pub` to user `layib`'s authorized keys

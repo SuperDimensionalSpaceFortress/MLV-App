@@ -386,7 +386,9 @@ historical receipts.
 Which mode a read-only codex key lane really runs is decided in
 `Invoke-Lane.ps1` (`$windowsSandbox`): when the codex pin is in force
 (`pinState=PINNED`, or `PINNED_PREVIOUS` when the pin's own install is missing or
-does not report its version and the `previous` install, 0.160.1, reports its own)
+does not report its version and the `previous` install, 0.160.1, reports its own;
+a pin `version` that differs from the install's answer only in letter case is
+`PIN_INVALID` instead, and then `previous` is not tried)
 it is that entry's mode, `windowsSandbox` in
 `tools/coordination/codex-pin.json` (`elevated` for 0.168.0); the
 **unelevated** mode (PR #329) is only the fallback for a lane that is not
