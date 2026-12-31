@@ -1392,7 +1392,7 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
         text = " ".join(playback_handoffs.__doc__.split())
         for part in ("unknown_timeline_travel", "The app moves the slider forward only from before cut-in",
                      "It is the net travel between the two moments", "render_input of a row is not a place of the slider",
-                     "Without that trace the figure rests on the catch-up alone"):
+                     "Without the frame records and the trace the figure rests on the catch-up alone"):
             self.assertIn(part, text)
 
 
@@ -1453,7 +1453,8 @@ class EveryRecordOfTheSliderCounts(unittest.TestCase):
         # The app writes it before the start record, in one unbroken call. Only the last one is of this Play.
         text = replay(*self.PLAY)
         line = text.split("playback_smoke.", 1)[0] + "interaction_trace event=play.toggled.begin checked={} position={}\r\n"
-        for lines, why in (([(1, 10)], None), ([(1, 9)], 9), ([(1, 11)], 11), ([(1, 9), (0, 9), (1, 10)], None), ([(0, 9)], None)):
+        for lines, why in (([(1, 10)], None), ([(1, 9)], 9), ([(1, 11)], 11), ([(1, 9), (0, 9), (1, 10)], None), ([(0, 9)], None),
+                           ([(1, 9), (0, 9)], None)):
             app = inspect("".join(line.format(*said) for said in lines) + text, pipeline="cpu", presenter="none")["presentation_window"]
             with self.subTest(lines=lines):
                 self.assertEqual((app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")), (16.949, None) if why is None else (

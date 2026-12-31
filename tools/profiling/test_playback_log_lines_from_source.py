@@ -697,11 +697,20 @@ class EveryPlaceOfTheSliderIsReadOrHasItsReason(unittest.TestCase):
     read by the hand-off reader, or the reason why it says nothing about the travel stands here. A new field of the app fails here first."""
 
     SLIDER = re.compile(r"\.arg\( (?:ui->horizontalSliderPosition(?: \? ui->horizontalSliderPosition)?->value\(\)|m_newPosDropMode|dropModeBefore"
-                        r"|static_cast<double>\( m_newPosDropMode \)|requestedFrame|activePlaybackTarget)[ ,]")
+                        r"|static_cast<double>\( m_newPosDropMode \)|requestedFrame|activePlaybackTarget|positionBeforePlayback|baselineFrame|fallbackFrame"
+                        r"|m_playbackSmokeStartPosition|currentPosition)[ ,]")
+    # A frame that the app noted earlier, maybe before Play, when it put off an analysis of the look. It is no place of the line's own moment.
+    EARLIER = {*((f"look_assist.apply.{why}", "frame") for why in ("skip_while_playing", "skip_manual_edit", "dedup_skip")),
+               *((f"look_assist.{by}.frame_ready_apply", "baseline_frame") for by in ("setSliders", "toggle")),
+               *((f"look_assist.{by}.frame_ready_wait_retry", "target_frame") for by in ("setSliders", "toggle")),
+               ("look_assist.apply.defer_auto_warmup", "baseline_frame"), ("gui_smoke.look_assist_safety_fallback_settle", "frame")}
+    PROFILE = "a profile run writes this to its own trace file, not to the log"
+    # Variables of these names are printed elsewhere, but not in the log of a Play with a place of the slider.
+    OTHER = {"position": "the argument of the handlers of the look's controls", "analysisFrame": "the frame that an analysis of the look read",
+             "playActionSmokeInitialFrame": PROFILE, "playActionSmokeFinalFrame": PROFILE}
     # Lines that the app fills from the slider and that the reader takes from elsewhere, or not at all.
     AUDITED = {("playback_smoke.start", "position"), ("playback_smoke.summary", "start_position"), ("playback_smoke.summary", "current_position"),
                ("playback_smoke.frame", "position")}
-    PROFILE = "the render-prep lines go to the trace file of a profile run, not to the log"
     # The other fields of the smoke records of a Play, by name. READ: a test below or in test_playback_handoffs.py changes it.
     READ = "read"
     SHOWN = "the number of a frame that was shown, which its row holds"
@@ -743,7 +752,7 @@ class EveryPlaceOfTheSliderIsReadOrHasItsReason(unittest.TestCase):
         clean = inspect(replay(*play), **options)
         self.assertEqual(clean["presentation_window"]["timeline_fps_after_first_present"], 16.949)
         sites, profile, checked = list(self.sites()), 0, set()
-        self.assertTrue(self.AUDITED <= {site[:2] for site in sites})
+        self.assertEqual((self.AUDITED | self.EARLIER) - {site[:2] for site in sites}, set())
         for name, field, text, number in sites:
             if text.startswith("render-"):
                 profile += 1
@@ -756,13 +765,24 @@ class EveryPlaceOfTheSliderIsReadOrHasItsReason(unittest.TestCase):
                     return filled if text.startswith(name) else f"interaction_trace event={name} {filled}"
                 with self.subTest(name=name, field=field, place=place):
                     self.assertEqual(inspect(replay(*play, during=[line("11")]), **options), clean)
-                    app = inspect(replay(*play, during=[line(place)]), **options)["presentation_window"]
+                    result = inspect(replay(*play, during=[line(place)]), **options)
+                    app = result["presentation_window"]
+                    if (name, field) in self.EARLIER:
+                        self.assertEqual(result, clean)
+                        continue
                     self.assertIsNone(app["timeline_fps_after_first_present"])
                     self.assertEqual(app["unknown_timeline_travel"].partition(": ")[2],
                                      f"{field} of {name} says 8, Play started on 10")
             checked.add((name, field))
         self.assertEqual(profile, 3, self.PROFILE)
         self.assertGreater(len(checked), 35)
+
+    def test_no_variable_that_holds_the_slider_is_logged_unseen(self):
+        # sites() finds a variable by its name. Another one that the app fills from the slider and logs fails here.
+        held = set(re.findall(r"(\w+) = (?:ui->horizontalSliderPosition->value\(\)|m_newPosDropMode);", MAIN))
+        logged = {name for name in held if re.search(rf"\.arg\( {name}[ ,]", MAIN)}
+        self.assertEqual({name for name in logged if not self.SLIDER.search(f".arg( {name} )")}, set(self.OTHER))
+        self.assertGreater(len(logged - set(self.OTHER)), 5)
 
     def test_the_place_of_a_legacy_audio_sync_counts(self):
         # Such a sync starts the sound where the engine stands. The app writes that after the close. The other modes name frames that were shown.
