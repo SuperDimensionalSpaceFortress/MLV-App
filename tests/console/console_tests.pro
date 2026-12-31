@@ -80,6 +80,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_rendered_video_runner.cpp \
     $$REPO_ROOT/tests/console/test_sync_download_waiter.cpp \
     $$REPO_ROOT/tests/console/test_download_manager.cpp \
+    $$REPO_ROOT/platform/qt/FocusPixelMapManager.cpp \
+    $$REPO_ROOT/tests/console/test_focus_pixel_map_folder.cpp \
     $$REPO_ROOT/tests/console/test_playback_gate_policy.cpp \
     $$REPO_ROOT/tests/console/test_async_h2d_counter_contract.cpp \
     $$REPO_ROOT/tests/console/test_gpu_window_swap_telemetry.cpp \
@@ -196,6 +198,8 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
+    $$REPO_ROOT/platform/qt/FocusPixelMapManager.h \
+    $$REPO_ROOT/platform/qt/ProgramFolder.h \
     $$REPO_ROOT/platform/qt/Updater/Updater.h \
     $$REPO_ROOT/platform/qt/Updater/StartupUpdateCheck.h \
     $$REPO_ROOT/platform/qt/ModalPromptHold.h \
