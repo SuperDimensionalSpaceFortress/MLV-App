@@ -47,7 +47,10 @@ render_failed, render_failed_frames names the frame, and it is no delivery: pres
 hand-overs of the window less one, wherever the failed ones stand, and the rates of new frames in window_swap_trace count the good
 ones only. The window itself, the gaps and the counts of swaps and rows still hold every hand-over. An older log does not say
 which renders failed. That is not a run without failures: render_failed_frames and these rates are then null, and
-unknown_render_status gives the reason. A frame the app already knows to be unreadable is not counted as a failed render.
+unknown_render_status gives the reason. The app does not count a frame that it already knows to be unreadable as a failed render. It shows
+such a frame black when no other can stand in, and names it in a line playback.bad_frame. Such a row is the issue known_unreadable: the
+row and that line disagree, so render_failed_frames and these rates are null then too. Lines before Play count as well, as the app names
+a frame once. A frame that it calls unreadable only after the close says nothing of a row.
 timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
 the first wait at that count. Travel that repays that wait after the first count is in it. The app leaves it out of its own figure
 of this name and adds it to first_present_catchup_frames; slip_summary says how much it was.
@@ -81,7 +84,8 @@ of the summary and the lines that switch Play on. At a count: the frame record a
 switches Play off. For the way from the start to the close: timeline_advance_by_path, and for the part after the first count:
 timeline_frames_after_first, both of slip_summary. A line that the app writes during Play at another moment and that names the slider's
 place, or the frame it asks for, counts only when that is before the start position. So does the place in the record of an audio start
-of the legacy way. test_playback_log_lines_from_source.py holds the list of these fields, and the reason for each one that is left out.
+of the legacy way. drop_pos_before does not: it is a cursor that a Play of every frame can leave where it was.
+test_playback_log_lines_from_source.py holds the list of these fields, and the reason for each one that is left out.
 Without the frame records and the trace the figure rests on the catch-up alone, or on it and slip_summary. A slider that was put back
 during the first wait and moved on again before any frame there was shown is then not noticed, and the figure is too low. The trace or
 a frame record without the catch-up gives no figure.
@@ -178,7 +182,8 @@ LOCATION = re.compile(r" \([^\r\n]+\.(?:c|cc|cpp|h|hpp|m|mm):[1-9][0-9]*\)")
 LIMIT = 128 * 1024 * 1024
 TWICE = "the log holds two values for one place or way of the slider"
 # The lines besides the audited records that name the slider's place, or the one the app asks for: these fields in any line, and more in some.
-PLACE = {"position", "position_before", "position_after", "current_frame", "drop_pos_before"}
+# drop_pos_before is none of them: a Play that shows every frame leaves that cursor where it was. The same line names the slider in position.
+PLACE = {"position", "position_before", "position_after", "current_frame"}
 SOUND = "playback_smoke.audio_start"
 PLACE_IN = {"playback.av_sync": {"timeline"}, "draw_frame.request": {"requested_frame"}, "draw_frame.lookahead_reuse": {"requested_frame"},
             "draw_frame.lookahead_request": {"origin"}, "draw_frame.lookahead_skip_existing": {"origin"},
@@ -192,15 +197,16 @@ STATED = re.compile(" (" + "|".join(sorted(PLACE.union(*PLACE_IN.values()))) + r
 NAMED = re.compile(r"(?:interaction_trace event=)?([A-Za-z0-9_.]+)(?= )")
 QUOTED = re.compile(r'"[^"]*"')
 SWITCH = "play.toggled.begin"
+UNREADABLE = re.compile(r"interaction_trace event=playback\.bad_frame frame=([0-9]+)(?= )")
 STARTING = ("play.toggled.end", "play.triggered.begin", "play.triggered.end")     # written in the call that starts Play
 ADVANCE = re.compile(r"drop_tick:(-?[0-9]+)/whole_frame:(-?[0-9]+)/loop_wrap:(-?[0-9]+)/other:(-?[0-9]+)")
 
 
 class Places:
     """What the lines besides the audited records say of the slider: seen holds (field and line, place) at any moment of Play, started and
-    closed hold (line, place) at its two ends."""
+    closed hold (line, place) at its two ends. unreadable holds the frames that the app called unreadable up to the close."""
     def __init__(self):
-        self.seen, self.started, self.closed = [], [], []
+        self.seen, self.started, self.closed, self.unreadable = [], [], [], set()
 
     def read(self, line, previous):
         """Take the places a line names. previous is the audited record before it, and None before the start of Play."""
@@ -208,6 +214,9 @@ class Places:
         named = NAMED.match(line, head.end()) if head else None
         if not named:
             return
+        unreadable = UNREADABLE.match(line, head.end())
+        if unreadable and previous in (None, "start", "gpu_window.swap"):
+            self.unreadable.add(int(unreadable[1]))
         name, text = named[1], QUOTED.sub('""', line[named.end():])
         if previous is None:
             counts = name == SWITCH
@@ -935,6 +944,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                 "engine_setting": mode != engine_mode,
                 "presenter": selected not in EXPECTED[presenter] or (route == 4) != (selected != 0),
                 "render_failed": failed is not None and failed[-1],
+                # The app draws such a frame only when no other can stand in, and does not count that as a failed render.
+                "known_unreadable": source in places.unreadable and not (failed and failed[-1]),
             }
             if observed and pipeline == "cpu":
                 checks["cpu_observation"] = observation == "ambiguous" or (
@@ -953,6 +964,11 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             last_serial = max(last_serial, serial)
             index += 1
     require(index == n, "incomplete trace")
+    unknown_status = "the log does not say whether the render of a frame failed" if failed is None else None
+    if failed and issues["known_unreadable"]:
+        # Two records of one frame disagree, so what was delivered is unknown.
+        unknown_status = f"the app called frame {sources[first['known_unreadable']]} unreadable, and its row says that its render did not fail"
+        failed = None
     require(not timed or clock[0] <= handed[0] + 1 and handed[-1] <= clock[2] + 1
             and all(a <= b for a, b in zip(handed, handed[1:])), "impossible hand-over times")
     if require_cpu_observations:
@@ -1013,8 +1029,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                                                        repaid, others, twice, min(named, key=lambda item: item[1]), swap_beside_stop)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
-    if failed is None:
-        extra["unknown_render_status"] = "the log does not say whether the render of a frame failed"
+    if unknown_status:
+        extra["unknown_render_status"] = unknown_status
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.
     cpu_run = (next(iter(cpu)) if len(cpu) == 1 else "mixed") if observed and pipeline == "cpu" else None
     return dict(cpu_run=cpu_run, cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
