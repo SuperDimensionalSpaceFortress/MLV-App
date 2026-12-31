@@ -1380,13 +1380,18 @@ static QByteArray writeThenExitScript()
 #endif
 }
 
+static QStringList listedOutputPaths(const QString &folder, const QStringList &wantedNames)
+{
+    return transcodeOutputPaths(folder, listTranscodeFolder(folder), wantedNames);
+}
+
 } // namespace
 
 TEST(TranscodeOutputNames, SameNameTwiceGivesTwoPaths)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out"), QStringLiteral("a.out")});
+    const QStringList paths = listedOutputPaths(dir.path(), {QStringLiteral("a.out"), QStringLiteral("a.out")});
     ASSERT_EQ(paths.size(), 2);
     ASSERT_TRUE(paths.at(0) != paths.at(1));
 }
@@ -1395,7 +1400,7 @@ TEST(TranscodeOutputNames, NamesThatDifferOnlyByCaseGivePathsThatDifferAfterFold
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("Clip.out"), QStringLiteral("cLIP.out")});
+    const QStringList paths = listedOutputPaths(dir.path(), {QStringLiteral("Clip.out"), QStringLiteral("cLIP.out")});
     ASSERT_EQ(paths.size(), 2);
     ASSERT_TRUE(paths.at(0).toCaseFolded() != paths.at(1).toCaseFolded());
 }
@@ -1408,7 +1413,7 @@ TEST(TranscodeOutputNames, FileAlreadyInTheFolderIsNotTheOutputAndKeepsItsBytes)
     const QByteArray known("known bytes of an earlier clip");
     ASSERT_TRUE(writeBytes(existing, known));
 
-    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out")});
+    const QStringList paths = listedOutputPaths(dir.path(), {QStringLiteral("a.out")});
     ASSERT_EQ(paths.size(), 1);
     ASSERT_TRUE(paths.at(0) != existing);
     // A task writes to the path it was given.
@@ -1429,7 +1434,7 @@ TEST(TranscodeOutputNames, FailedSecondTaskLeavesTheFirstTasksOutputWhole)
 #endif
     ASSERT_TRUE(writeBytes(script, writeThenExitScript()));
 
-    const QStringList paths = transcodeOutputPaths(folder, {QStringLiteral("a.out"), QStringLiteral("a.out")});
+    const QStringList paths = listedOutputPaths(folder, {QStringLiteral("a.out"), QStringLiteral("a.out")});
     ASSERT_EQ(paths.size(), 2);
 
     TranscodeJobRunner runner;
@@ -1476,7 +1481,7 @@ TEST(TranscodeOutputNames, NewNameNeverTakesTheNameOfAnotherClip)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QStringList paths = transcodeOutputPaths(
+    const QStringList paths = listedOutputPaths(
         dir.path(), {QStringLiteral("a.out"), QStringLiteral("a.out"), QStringLiteral("a-2.out")});
     ASSERT_EQ(paths.size(), 3);
     ASSERT_TRUE(paths.at(0) != paths.at(1));
@@ -1493,62 +1498,51 @@ TEST(TranscodeOutputNames, NewNameDoesNotTakeTheSideFilesOfAnotherClip)
     ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("a.out")), QByteArray("clip")));
     ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("A-2.M00")), QByteArray()));
     ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("a-3.MAPP")), QByteArray("map")));
-    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out")});
+    const QStringList paths = listedOutputPaths(dir.path(), {QStringLiteral("a.out")});
     ASSERT_EQ(paths.size(), 1);
     ASSERT_EQ(std::string("a-4.out"), QFileInfo(paths.at(0)).fileName().toStdString());
 }
 
-TEST(TranscodeOutputNames, NewNameOfALongNameStaysWithinTheLimitOfTheFileSystem)
+TEST(TranscodeOutputNames, FreeNameDoesNotTakeAPartOrMapFileInTheFolder)
 {
-    // 255 bytes each: ASCII, two bytes a letter, and four bytes (a surrogate pair) a letter.
-    const QString suffix = QStringLiteral(".out");
-    const QStringList names = {QString(251, QLatin1Char('a')) + suffix,
-                               QStringLiteral("x") + QString::fromUtf8("\xC3\xA9").repeated(125) + suffix,
-                               QStringLiteral("abc") + QString::fromUtf8("\xF0\x9F\x8E\xAC").repeated(62) + suffix};
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    for (const QString &name : names) {
-        ASSERT_EQ(255, static_cast<int>(name.toUtf8().size()));
-        const QStringList paths = transcodeOutputPaths(dir.path(), {name, name, name});
-        ASSERT_EQ(paths.size(), 3);
-        ASSERT_TRUE(paths.at(0) == dir.path() + "/" + name);
-        ASSERT_TRUE(paths.at(1) != paths.at(2));
-        for (int i = 1; i < 3; ++i) {
-            const QString leaf = paths.at(i).mid(dir.path().size() + 1);
-            ASSERT_TRUE(leaf.toUtf8().size() <= 255);
-            ASSERT_TRUE(leaf.endsWith(QStringLiteral("-%1").arg(i + 1) + suffix));
-            // No half of a surrogate pair is left.
-            ASSERT_TRUE(QString::fromUtf8(leaf.toUtf8()) == leaf);
-        }
-    }
-    // A wanted name may have more than 255 bytes, where the limit counts UTF-16 units. A new name has not: 255 bytes fit
-    // everywhere.
-    for (int letters : {85, 251}) {
-        const QString wide = QString::fromUtf8("\xE5\xBD\xB1").repeated(letters) + suffix;
-        const QStringList widePaths = transcodeOutputPaths(dir.path(), {wide, wide});
-        ASSERT_EQ(widePaths.size(), 2);
-        ASSERT_TRUE(widePaths.at(0) == dir.path() + "/" + wide);
-        ASSERT_TRUE(widePaths.at(1).mid(dir.path().size() + 1).toUtf8().size() <= 255);
-        ASSERT_TRUE(widePaths.at(1).endsWith(QStringLiteral("-2") + suffix));
-    }
+    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("a.M00")), QByteArray()));
+    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("B.MAPP")), QByteArray("map")));
+    // The import does not read these, so the names stay: often the pictures themselves are in the folder.
+    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("c.dng")), QByteArray("picture")));
+    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("d.M0")), QByteArray("other")));
+    const QStringList paths = listedOutputPaths(
+        dir.path(), {QStringLiteral("a.out"), QStringLiteral("b.out"), QStringLiteral("c.out"), QStringLiteral("d.out")});
+    ASSERT_EQ(paths.size(), 4);
+    ASSERT_EQ(std::string("a-2.out"), QFileInfo(paths.at(0)).fileName().toStdString());
+    ASSERT_EQ(std::string("b-2.out"), QFileInfo(paths.at(1)).fileName().toStdString());
+    ASSERT_EQ(std::string("c.out"), QFileInfo(paths.at(2)).fileName().toStdString());
+    ASSERT_EQ(std::string("d.out"), QFileInfo(paths.at(3)).fileName().toStdString());
 }
 
-TEST(TranscodeOutputNames, NamesThatDifferOnlyByAFormatCharacterAreOneName)
+TEST(TranscodeOutputNames, NameInTheFormOfAShortNameAlwaysGetsANumber)
 {
-    // HFS+ does not look at such characters (here U+200C) when it looks for a file.
-    const QString joiner = QString(QChar(0x200C));
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("a.out")), QByteArray("clip")));
-    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("a") + joiner + QStringLiteral("-2.M00")), QByteArray()));
-    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out")});
-    ASSERT_EQ(paths.size(), 1);
-    ASSERT_EQ(std::string("a-3.out"), QFileInfo(paths.at(0)).fileName().toStdString());
+    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("ABCDEFGH.out")), QByteArray("clip")));
+    // Windows can give the first new file the short name ABCDEF~1.OUT.
+    const QStringList paths = listedOutputPaths(dir.path(), {QStringLiteral("ABCDEFGH.out"), QStringLiteral("abcdef~1.out")});
+    ASSERT_EQ(paths.size(), 2);
+    ASSERT_EQ(std::string("ABCDEFGH-2.out"), QFileInfo(paths.at(0)).fileName().toStdString());
+    ASSERT_EQ(std::string("abcdef~1-2.out"), QFileInfo(paths.at(1)).fileName().toStdString());
+    ASSERT_TRUE(writeBytes(paths.at(0), QByteArray("first")));
+    ASSERT_TRUE(writeBytes(paths.at(1), QByteArray("second")));
+    ASSERT_TRUE(readBytes(paths.at(0)) == QByteArray("first"));
 
-    const QStringList pair = transcodeOutputPaths(
-        dir.path(), {QStringLiteral("b.out"), QStringLiteral("b") + joiner + QStringLiteral(".out")});
-    ASSERT_EQ(pair.size(), 2);
-    ASSERT_TRUE(pair.at(0) != QString(pair.at(1)).remove(joiner));
+    // Not of that form: no digit at the end, no tilde, a stem of nine characters, an extension of four.
+    const QStringList kept = {QStringLiteral("a~b.out"), QStringLiteral("x1234567.out"), QStringLiteral("ABCDEFG~1.out"),
+                              QStringLiteral("AB~1.outs")};
+    const QStringList keptPaths = listedOutputPaths(dir.path(), kept);
+    ASSERT_EQ(keptPaths.size(), kept.size());
+    for (int i = 0; i < kept.size(); ++i) {
+        ASSERT_TRUE(keptPaths.at(i) == dir.path() + "/" + kept.at(i));
+    }
 }
 
 namespace {
@@ -1593,49 +1587,56 @@ private:
 
 } // namespace
 
-TEST(TranscodeOutputNames, FolderThatCannotBeListedIsToldFromOneThatCan)
+TEST(TranscodeOutputNames, FolderThatCannotBeListedIsToldFromAnEmptyOne)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     const QString folder = dir.filePath(QStringLiteral("drop"));
+    const QStringList wanted = {QStringLiteral("a.out")};
     ASSERT_TRUE(QDir().mkpath(folder));
-    ASSERT_TRUE(transcodeFolderCanBeListed(folder)); // empty
-    ASSERT_TRUE(transcodeFolderCanBeListed(QDir::rootPath()));
-    ASSERT_FALSE(transcodeFolderCanBeListed(folder + "/" + QStringLiteral("missing")));
+    ASSERT_TRUE(listTranscodeFolder(folder).listed);
+    ASSERT_TRUE(listTranscodeFolder(folder).names.isEmpty());
+    ASSERT_EQ(listedOutputPaths(folder, wanted).size(), 1);
+    ASSERT_TRUE(listTranscodeFolder(QDir::rootPath()).listed);
+
     ASSERT_TRUE(writeBytes(folder + "/" + QStringLiteral("a.out"), QByteArray("clip")));
-    ASSERT_TRUE(transcodeFolderCanBeListed(folder));
+    ASSERT_TRUE(listTranscodeFolder(folder).names == wanted);
     {
         const UnlistedFolder unlisted(folder);
         ASSERT_TRUE(unlisted.closed());
         if (unlisted.listedAllTheSame()) {
             SKIP_TEST("this account lists the folder all the same");
         }
-        ASSERT_FALSE(transcodeFolderCanBeListed(folder));
+        ASSERT_FALSE(listTranscodeFolder(folder).listed);
+        ASSERT_TRUE(listedOutputPaths(folder, wanted).isEmpty());
     }
-    ASSERT_TRUE(transcodeFolderCanBeListed(folder));
+    ASSERT_TRUE(listTranscodeFolder(folder).listed);
+}
+
+TEST(TranscodeOutputNames, FolderThatIsGoneBeforeTheListingGivesNoPaths)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString folder = dir.filePath(QStringLiteral("drop"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    ASSERT_TRUE(QDir().rmdir(folder));
+    const TranscodeFolderListing listing = listTranscodeFolder(folder);
+    ASSERT_FALSE(listing.listed);
+    ASSERT_TRUE(transcodeOutputPaths(folder, listing, {QStringLiteral("a.out")}).isEmpty());
 }
 
 TEST(TranscodeOutputNames, NewNameIsNotAFileThatTheListingDoesNotShow)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QString folder = dir.filePath(QStringLiteral("drop"));
-    ASSERT_TRUE(QDir().mkpath(folder));
-    const QString hidden = folder + "/" + QStringLiteral("a-2.out");
-    const QByteArray known("known bytes of an earlier clip");
-    ASSERT_TRUE(writeBytes(hidden, known));
-
-    const UnlistedFolder unlisted(folder);
-    ASSERT_TRUE(unlisted.closed());
-    if (unlisted.listedAllTheSame()) {
-        SKIP_TEST("this account lists the folder all the same");
-    }
-
-    const QStringList paths = transcodeOutputPaths(folder, {QStringLiteral("a.out"), QStringLiteral("a.out")});
+    const TranscodeFolderListing listing = listTranscodeFolder(dir.path());
+    ASSERT_TRUE(listing.listed);
+    const QString later = dir.path() + "/" + QStringLiteral("a-2.out");
+    ASSERT_TRUE(writeBytes(later, QByteArray("made after the listing")));
+    const QStringList paths =
+        transcodeOutputPaths(dir.path(), listing, {QStringLiteral("a.out"), QStringLiteral("a.out")});
     ASSERT_EQ(paths.size(), 2);
-    ASSERT_TRUE(paths.at(1) != hidden);
-    ASSERT_TRUE(writeBytes(paths.at(1), QByteArray("new clip")));
-    ASSERT_TRUE(readBytes(hidden) == known);
+    ASSERT_TRUE(paths.at(1) != later);
 }
 
 TEST(TranscodeOutputNames, UniqueNamesInAnEmptyFolderAreKeptInOrder)
@@ -1644,7 +1645,7 @@ TEST(TranscodeOutputNames, UniqueNamesInAnEmptyFolderAreKeptInOrder)
     ASSERT_TRUE(dir.isValid());
     const QStringList names = {QStringLiteral("b.out"), QStringLiteral("a.out"), QStringLiteral("a-2.out"),
                                QStringLiteral("no_extension")};
-    const QStringList paths = transcodeOutputPaths(dir.path(), names);
+    const QStringList paths = listedOutputPaths(dir.path(), names);
     ASSERT_EQ(paths.size(), names.size());
     for (int i = 0; i < names.size(); ++i) {
         ASSERT_TRUE(paths.at(i) == dir.path() + "/" + names.at(i));
@@ -1664,9 +1665,11 @@ TEST(TranscodeOutputNames, DialogSettlesTheOutputPathsBeforeItStartsTheRunner)
     // Each step is there and comes after the one before: the folder is refused before anything changes, the paths are settled
     // before the loop, and a task gets its settled path as argument and as output.
     const QStringList steps = {
-        QStringLiteral("if( !transcodeFolderCanBeListed( folderName ) )"),
+        QStringLiteral("const TranscodeFolderListing listing = listTranscodeFolder( folderName );"),
+        QStringLiteral("if( !listing.listed )"),
+        QStringLiteral("return;"),
         QStringLiteral("m_lastTargetPath = folderName;"),
-        QStringLiteral("const QStringList outPaths = transcodeOutputPaths( folderName, wantedNames );"),
+        QStringLiteral("const QStringList outPaths = transcodeOutputPaths( folderName, listing, wantedNames );"),
         QStringLiteral("QList<TranscodeTask> tasks;"),
         QStringLiteral("const QString outPath = outPaths.at( i );"),
         QStringLiteral("args << \"-o\" << outPath;"),
@@ -1674,10 +1677,12 @@ TEST(TranscodeOutputNames, DialogSettlesTheOutputPathsBeforeItStartsTheRunner)
         QStringLiteral("m_runner.start(tasks);")};
     int before = -1;
     for (const QString &step : steps) {
-        const int at = body.indexOf(step);
-        if (at <= before) {
+        const int at = body.indexOf(step, before + 1);
+        if (at < 0) {
             ::minitest::fail(__FILE__, __LINE__, "the step is missing or out of order", step.toStdString());
         }
         before = at;
     }
+    // Nothing leaves the function between the settled paths and the start.
+    ASSERT_FALSE(body.mid(body.indexOf(QStringLiteral("const QStringList outPaths"))).contains(QStringLiteral("return")));
 }

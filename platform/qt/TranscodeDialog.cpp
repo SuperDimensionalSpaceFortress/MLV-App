@@ -179,7 +179,8 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
     if( folderName.length() == 0 ) return;
 
     //Without the list of its files a clip in there could be overwritten. No state is changed yet
-    if( !transcodeFolderCanBeListed( folderName ) )
+    const TranscodeFolderListing listing = listTranscodeFolder( folderName );
+    if( !listing.listed )
     {
         QMessageBox::warning( this, tr( "Transcode" ),
                               tr( "The folder cannot be read, so nothing was started:\n%1" ).arg( QDir::toNativeSeparators( folderName ) ) );
@@ -195,7 +196,7 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
     {
         wantedNames << ui->treeWidget->topLevelItem(i)->text(2);
     }
-    const QStringList outPaths = transcodeOutputPaths( folderName, wantedNames );
+    const QStringList outPaths = transcodeOutputPaths( folderName, listing, wantedNames );
 
     QList<TranscodeTask> tasks;
     //For all clips
