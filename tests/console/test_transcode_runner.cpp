@@ -1,5 +1,7 @@
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
 #include "../../platform/qt/TranscodeJobRunner.h"
+#include "../../platform/qt/TranscodeOutputNames.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -1336,4 +1338,172 @@ TEST(TranscodeRunner, DestroyActiveRunnerWithDirectDeletingListenerDoesNotCrash)
     ASSERT_EQ(callbackCount, 0);
     ASSERT_FALSE(attemptedDeleteInTeardown);
     ASSERT_FALSE(reentrantStartSucceeded);
+}
+
+// ASYNC-TRANSCODE-OUTPUT-IDENTITY-1: every task of a batch gets an output of its own, settled before the first task starts.
+namespace {
+
+static bool writeBytes(const QString &path, const QByteArray &bytes)
+{
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
+}
+
+static QByteArray readBytes(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+// A child that writes the text to its output and exits with the code. The script takes all three as arguments.
+static TranscodeTask writeThenExitTask(const QString &scriptPath, const QString &output, const QString &text, int code)
+{
+#ifdef Q_OS_WIN
+    return {shellExe(),
+            {QStringLiteral("/c"), QDir::toNativeSeparators(scriptPath), QDir::toNativeSeparators(output), text,
+             QString::number(code)},
+            output};
+#else
+    return {shellExe(), {scriptPath, output, text, QString::number(code)}, output};
+#endif
+}
+
+static QByteArray writeThenExitScript()
+{
+#ifdef Q_OS_WIN
+    return "@echo off\r\n>\"%~1\" echo %~2\r\nexit /b %~3\r\n";
+#else
+    return "printf '%s\\n' \"$2\" > \"$1\"\nexit \"$3\"\n";
+#endif
+}
+
+} // namespace
+
+TEST(TranscodeOutputNames, SameNameTwiceGivesTwoPaths)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out"), QStringLiteral("a.out")});
+    ASSERT_EQ(paths.size(), 2);
+    ASSERT_TRUE(paths.at(0) != paths.at(1));
+}
+
+TEST(TranscodeOutputNames, NamesThatDifferOnlyByCaseGivePathsThatDifferAfterFolding)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("Clip.out"), QStringLiteral("cLIP.out")});
+    ASSERT_EQ(paths.size(), 2);
+    ASSERT_TRUE(paths.at(0).toCaseFolded() != paths.at(1).toCaseFolded());
+}
+
+TEST(TranscodeOutputNames, FileAlreadyInTheFolderIsNotTheOutputAndKeepsItsBytes)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString existing = dir.path() + "/" + QStringLiteral("a.out");
+    const QByteArray known("known bytes of an earlier clip");
+    ASSERT_TRUE(writeBytes(existing, known));
+
+    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out")});
+    ASSERT_EQ(paths.size(), 1);
+    ASSERT_TRUE(paths.at(0) != existing);
+    // A task writes to the path it was given.
+    ASSERT_TRUE(writeBytes(paths.at(0), QByteArray("new clip")));
+    ASSERT_TRUE(readBytes(existing) == known);
+}
+
+TEST(TranscodeOutputNames, FailedSecondTaskLeavesTheFirstTasksOutputWhole)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+#ifdef Q_OS_WIN
+    const QString script = dir.filePath(QStringLiteral("write_then_exit.cmd"));
+#else
+    const QString script = dir.filePath(QStringLiteral("write_then_exit.sh"));
+#endif
+    ASSERT_TRUE(writeBytes(script, writeThenExitScript()));
+
+    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out"), QStringLiteral("a.out")});
+    ASSERT_EQ(paths.size(), 2);
+
+    TranscodeJobRunner runner;
+    QEventLoop loop;
+    bool finishedFired = false;
+    bool guardFired = false;
+    QStringList succeededOut;
+    QStringList errorsOut;
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &loop, [&](const QStringList &s, const QStringList &e, bool) {
+        finishedFired = true;
+        succeededOut = s;
+        errorsOut = e;
+        loop.quit();
+    });
+    // Only a guard against a child that never ends; the finished signal ends the wait.
+    QTimer guard;
+    guard.setSingleShot(true);
+    QObject::connect(&guard, &QTimer::timeout, &loop, [&]() {
+        guardFired = true;
+        loop.quit();
+    });
+    guard.start(60000);
+
+    ASSERT_TRUE(runner.start({
+        writeThenExitTask(script, paths.at(0), QStringLiteral("full"), 0),
+        writeThenExitTask(script, paths.at(1), QStringLiteral("partial"), 7),
+    }));
+    if (!finishedFired) {
+        loop.exec();
+    }
+    if (guardFired) {
+        ::minitest::fail(__FILE__, __LINE__, "the runner did not finish both tasks", "the 60 s guard fired");
+    }
+
+    ASSERT_EQ(errorsOut.size(), 1);
+    ASSERT_TRUE(errorsOut.at(0).contains(QStringLiteral("Exit code 7")));
+    ASSERT_EQ(succeededOut.size(), 1);
+    ASSERT_EQ(std::string("full"), readBytes(succeededOut.at(0)).trimmed().toStdString());
+}
+
+TEST(TranscodeOutputNames, NewNameNeverTakesTheNameOfAnotherClip)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QStringList paths = transcodeOutputPaths(
+        dir.path(), {QStringLiteral("a.out"), QStringLiteral("a.out"), QStringLiteral("a-2.out")});
+    ASSERT_EQ(paths.size(), 3);
+    ASSERT_TRUE(paths.at(0) != paths.at(1));
+    ASSERT_TRUE(paths.at(0) != paths.at(2));
+    ASSERT_TRUE(paths.at(1) != paths.at(2));
+    ASSERT_TRUE(paths.at(2) == dir.path() + "/" + QStringLiteral("a-2.out"));
+}
+
+TEST(TranscodeOutputNames, UniqueNamesInAnEmptyFolderAreKeptInOrder)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QStringList names = {QStringLiteral("b.out"), QStringLiteral("a.out"), QStringLiteral("a-2.out"),
+                               QStringLiteral("no_extension")};
+    const QStringList paths = transcodeOutputPaths(dir.path(), names);
+    ASSERT_EQ(paths.size(), names.size());
+    for (int i = 0; i < names.size(); ++i) {
+        ASSERT_TRUE(paths.at(i) == dir.path() + "/" + names.at(i));
+    }
+}
+
+TEST(TranscodeOutputNames, DialogSettlesTheOutputPathsBeforeItStartsTheRunner)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/TranscodeDialog.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    const int begin = source.indexOf(QStringLiteral("void TranscodeDialog::on_pushButtonTranscode_clicked()"));
+    ASSERT_TRUE(begin >= 0);
+    const int end = source.indexOf(QStringLiteral("\n}\n"), begin);
+    ASSERT_TRUE(end > begin);
+    const QString body = source.mid(begin, end - begin);
+    const int call = body.indexOf(QStringLiteral("transcodeOutputPaths("));
+    const int start = body.indexOf(QStringLiteral("m_runner.start("));
+    ASSERT_TRUE(call >= 0);
+    ASSERT_TRUE(start >= 0);
+    ASSERT_TRUE(call < start);
 }

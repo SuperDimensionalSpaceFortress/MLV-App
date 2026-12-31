@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include "AutomationSettings.h"
+#include "TranscodeOutputNames.h"
 
 //Constructor
 TranscodeDialog::TranscodeDialog(QWidget *parent) :
@@ -179,6 +180,14 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
     m_lastTargetPath = folderName;
     m_importList.clear();
 
+    //Settle every output path before the first task starts
+    QStringList wantedNames;
+    for( int i = 0; i < ui->treeWidget->topLevelItemCount(); i++ )
+    {
+        wantedNames << ui->treeWidget->topLevelItem(i)->text(2);
+    }
+    const QStringList outPaths = transcodeOutputPaths( folderName, wantedNames );
+
     QList<TranscodeTask> tasks;
     //For all clips
     for( int i = 0; i < ui->treeWidget->topLevelItemCount(); i++ )
@@ -207,7 +216,7 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
         }
 
         //Output
-        const QString outPath = folderName + "/" + ui->treeWidget->topLevelItem(i)->text(2);
+        const QString outPath = outPaths.at( i );
         args << "-o" << outPath;
 
         //Compress

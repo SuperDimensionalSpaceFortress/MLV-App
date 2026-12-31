@@ -604,6 +604,7 @@ HEADERS += MainWindow.h \
     NoScrollComboBox.h \
     TranscodeDialog.h \
     TranscodeJobRunner.h \
+    TranscodeOutputNames.h \
     CrossElement.h \
     BadPixelFileHandler.h \
     ../../src/processing/tinyexpr/tinyexpr.h \
