@@ -937,7 +937,9 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     # The job's exit code and RESULT token are not in any file the job wrote: record them as a hashed file too, so the outcome is
     # re-derivable (a capture that exited non-zero is not evidence).
     $umRunLocal = Join-Path $evidenceDir 'um-run.json'
-    $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token } | ConvertTo-Json -Compress) + "`n")
+    $umRunRecord = [ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token }
+    if ($FrameHandoffs) { $umRunRecord['frameHandoffs'] = $true }   # PLAYBACK-FRAME-HANDOFF-LAND-1 r40: no file of the job says that the record was asked for
+    $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(($umRunRecord | ConvertTo-Json -Compress) + "`n")
     Invoke-DvCollect 'write' $umRunLocal { [IO.File]::WriteAllBytes($umRunLocal, $umRunBytes) }
     $receipt.evidence.umRunJsonSha256 = Get-DvSha256OfBytes $umRunBytes
     $summaryLocal = Join-Path $evidenceDir 'summary.json'

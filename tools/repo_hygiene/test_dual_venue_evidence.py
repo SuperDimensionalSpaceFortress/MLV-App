@@ -1875,11 +1875,11 @@ class RunnerHarness:
         self.artifacts.mkdir(parents=True, exist_ok=True)
         for stale in ("logs/smoke-run.log", "result.json", "contact-sheet/sheet.png", "contact-sheet/compose-status.txt"):
             (self.artifacts / stale).unlink(missing_ok=True)   # a case that omits a record must not inherit the previous case's
-        fields = {"source_advanced": 960, "required_source_frames": 600, "native_fps": "23.976", "pace_fps": "23.976", "fps_override": 0,
+        fields = {"presented_frames": 900, "source_advanced": 960, "required_source_frames": 600, "native_fps": "23.976", "pace_fps": "23.976", "fps_override": 0,
                   "wrapped": 0, "wrap_count": 0, "scale_request_last": 4, "scale_active_last": 4}
         fields.update(line or {})
         observed = nonce if observed_nonce is True else observed_nonce
-        summary_line = ("playback_smoke.summary session=3 reason=play-stop elapsed_ms=30000.000 presented_frames=900 "
+        summary_line = ("playback_smoke.summary session=3 reason=play-stop elapsed_ms=30000.000 "
                         + " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
                         + (f" run_nonce={observed}" if observed is not None else ""))
         log_lines = []
@@ -2039,10 +2039,13 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
             for name, lines, extra in (("ordinary", [], []), ("ordinary with the record", handoff_lines(9), []), ("old build", [], ["-FrameHandoffs"]),
                                        ("no rows", handoff_lines(0), ["-FrameHandoffs"]), ("recorded", handoff_lines(9), ["-FrameHandoffs"])):
                 with self.subTest(backend=backend, leg=name):
-                    self.write_artifacts(extra_log_lines=lines)
+                    self.write_artifacts(line={"presented_frames": 9}, extra_log_lines=lines)
                     proc, receipt, _ = self.run_leg("bachelor", spec, extra=["-Backend", backend, *extra])
                     self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
                     receipts[name] = receipt
+                    # the hashed um-run.json holds the request, so a receipt that lost its block is found out; without the switch it is the text it always was
+                    um_run = (Path(receipt["evidence"]["localEvidenceDir"]) / "um-run.json").read_text(encoding="utf-8")
+                    self.assertEqual(um_run, '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"MEASUREMENT_CAPTURED"' + (',"frameHandoffs":true' if extra else "") + "}\n")
                     if name in ("old build", "no rows"):
                         self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
                         self.assertIn("FRAME_HANDOFFS_NOT_RECORDED: ", receipt["outcomeDetail"])
@@ -18060,22 +18063,43 @@ class WorkerThreadsReceiptBlockIsReDerivedTests(EvidenceFactory, unittest.TestCa
 class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
     """PLAYBACK-FRAME-HANDOFF-LAND-1 r40: what counts as the record that -FrameHandoffs asks for, and the receipt's own frameHandoffs block re-derived from it."""
 
-    LOG = ["playback_smoke.measured_session id=3", "playback_smoke.summary session=3 reason=play-stop presented_frames=17"]
+    MARK, AFTER = "playback_smoke.measured_session id=3", "interaction_trace event=play.toggled.end checked=0"
     BLOCK = {"requested": True, "rows": 17, "verdict": "RECORDED"}
 
     def setUp(self) -> None:
         self.make_harness()
 
+    @staticmethod
+    def summary(shown: int, session: int = 3) -> str:
+        return f"playback_smoke.summary session={session} reason=play-stop presented_frames={shown}"
+
     def test_only_a_whole_record_of_the_measured_play_counts(self) -> None:
-        good = handoff_lines(17)
+        good, two = handoff_lines(17), handoff_lines(2)
         framed = [f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] {line} (C:/a b/MainWindow.cpp:41313)" for line in good]
-        cases = {"whole": (good, True), "framed, with a source location": (framed, True), "one row": (handoff_lines(1), True), "an earlier Play too": (handoff_lines(3, session=1) + good, True),
-                 "nothing": ([], False), "no rows": (handoff_lines(0), False), "header only": (good[:1], False), "rows only": (good[1:], False),
-                 "another Play": (handoff_lines(17, session=1), False), "a batch missing": ([good[0], good[1], good[3]], False), "the last batch missing": (good[:-1], False),
-                 "a batch twice": ([*good[:2], *good[1:]], False), "two headers": ([good[0], *good], False), "a capped record": (handoff_lines(17, seen=18), False),
-                 "text inside another line": ([f"run_metadata cmd {line}" for line in good], False), "a cut row list": ([*good[:-1], good[-1].split(" data=")[0]], False),
-                 "an empty row": ([*good[:2], good[2].replace(";", ";;", 1), good[3]], False), "rows is no number": ([good[0].replace("rows=17", "rows=x"), *good[1:]], False)}
-        logs = ["\n".join([*self.LOG, *lines]) + "\n" for lines, _ in cases.values()]
+        def log(lines: list[str], shown: int = 17, marks: tuple[str, ...] = (self.MARK,), after: tuple[str, ...] = (self.AFTER,), end: str = "\n") -> str:
+            return "\n".join([*marks, self.summary(shown), *lines, *after]) + end
+        cases = {"whole": (log(good), True), "framed, with a source location": (log(framed), True), "one row": (log(handoff_lines(1), 1), True),
+                 "an earlier Play too": (log(handoff_lines(3, session=1) + good), True), "a full batch and no more": (log(handoff_lines(16), 16), True),
+                 "nothing": (log([]), False), "no rows": (log(handoff_lines(0), 0), False), "header only": (log(good[:1]), False), "rows only": (log(good[1:]), False),
+                 "another Play": (log(handoff_lines(17, session=1)), False), "a batch missing": (log([good[0], good[1], good[3]]), False), "the last batch missing": (log(good[:-1]), False),
+                 "a batch twice": (log([*good[:2], *good[1:]]), False), "two headers": (log([good[0], *good]), False), "a capped record": (log(handoff_lines(17, seen=18), 18), False),
+                 "text inside another line": (log([f"run_metadata cmd {line}" for line in good]), False), "a cut row list": (log([*good[:-1], good[-1].split(" data=")[0]]), False),
+                 "an empty row": (log([*good[:2], good[2].replace(";", ";;", 1), good[3]]), False), "rows is no number": (log([good[0].replace("rows=17", "rows=x"), *good[1:]]), False),
+                 # the adversary pass on a82b6f47: A1, a record of fewer frames than the Play showed
+                 "fewer rows than the summary's frames": (log(handoff_lines(1)), False), "more rows than the summary's frames": (log(good, 16), False),
+                 "a summary that names no frames": (log(good).replace(" presented_frames=17", ""), False),
+                 # A2: a last row cut at the end of the file, or cut there and ended by another writer, placeholder data, missing columns, a split batch
+                 "a last row that lost its last column": (log([*two[:-1], two[-1].rsplit(",", 1)[0]], 2, after=(), end=""), False),
+                 "a last row that lost its line end": (log(two, 2, after=(), end=""), False), "a last row with nothing after it": (log(two, 2, after=()), False),
+                 "placeholder data": (log([two[0], "playback_smoke.handoff_batch session=3 first=0 data=x;y"], 2), False),
+                 "a row that lacks a column": (log([two[0], two[1].replace("14,0,", "14,", 1)], 2), False),
+                 "a batch in two parts": (log([two[0], *(f"playback_smoke.handoff_batch session=3 first={i} data={row}" for i, row in enumerate(two[1].split(" data=")[1].split(";")))], 2), False),
+                 "columns this reader does not know": (log([two[0].replace("cols=serial,display", "cols=display,serial"), two[1]], 2), False),
+                 "a batch before the header": (log([two[1], two[0]], 2), False), "a second batch line that is no batch": (log([*two, "playback_smoke.handoff_batch session=3 first=2 data="], 2), False),
+                 # A3: a log that does not say, or says twice, which Play was measured
+                 "no marker": (log(two, 2, marks=(), after=(self.summary(2, session=4),)), False), "two markers": (log(two, 2, marks=(self.MARK, "playback_smoke.measured_session id=4")), False),
+                 "the marker twice": (log(two, 2, marks=(self.MARK, self.MARK)), False), "two summaries": (log([self.summary(2), *two], 2), False)}
+        logs = [text for text, _ in cases.values()]
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "logs.json"
             path.write_text(json.dumps(logs), encoding="utf-8")
@@ -18092,16 +18116,32 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
 
     def test_the_validator_re_derives_the_block_of_the_receipt(self) -> None:
         repo = self.prod_repo()
-        whole, old = self.evidence("fh-whole", extra_log_lines=handoff_lines(17)), self.evidence("fh-old")
+        def evidence(name, asked, **options):
+            ev = self.evidence(name, **options)
+            if asked is not None:   # what the runner writes there for a leg with the switch
+                path = ev / "um-run.json"
+                path.write_text(json.dumps(dict(json.loads(path.read_text(encoding="utf-8")), frameHandoffs=asked)), encoding="utf-8")
+            return ev
+        record = {"line": {"presented_frames": 17}, "extra_log_lines": handoff_lines(17)}
+        whole, old, ordinary = evidence("fh-whole", True, **record), evidence("fh-old", True), evidence("fh-ordinary", None)
+        whole_unasked, odd = evidence("fh-unasked", None, **record), evidence("fh-odd", "yes", **record)
+        absent = object()
         def receipt(ev, block):
             made = self.receipt_for(repo, ev)
-            return made if block is None else dict(made, frameHandoffs=block)
-        cases = [("ordinary leg", old, None, "ADVISORY", None), ("recorded", whole, self.BLOCK, "ADVISORY", None),
+            return made if block is absent else dict(made, frameHandoffs=block)
+        cases = [("ordinary leg", ordinary, absent, "ADVISORY", None), ("recorded", whole, self.BLOCK, "ADVISORY", None),
                  ("an old build that claims it", old, self.BLOCK, "INVALID", "FRAME_HANDOFFS_NOT_RECORDED"),
                  ("another number of rows", whole, dict(self.BLOCK, rows=18), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
                  ("another verdict", whole, dict(self.BLOCK, verdict="NOT_RECORDED"), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
                  ("a request that is no boolean", whole, dict(self.BLOCK, requested="true"), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
-                 ("a block that asks for nothing", old, dict(self.BLOCK, requested=False), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE")]
+                 ("a block that asks for nothing", old, dict(self.BLOCK, requested=False), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 # the adversary pass on a82b6f47, A5: the parser keeps the last of two members of one name, so a null after the block reads as a null block
+                 ("a block that is null", old, None, "INVALID", "FRAME_HANDOFFS_NOT_RECORDED"), ("a block that was left out", old, absent, "INVALID", "FRAME_HANDOFFS_NOT_RECORDED"),
+                 ("a null block and a whole record", whole, None, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a block left out and a whole record", whole, absent, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a null block of a leg that was not asked", ordinary, None, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a request that the evidence does not hold", whole_unasked, self.BLOCK, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a request in the evidence that is no boolean", odd, self.BLOCK, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE")]
         for (name, _, _, kind, needle), got in zip(cases, self.status_batch(repo, [(receipt(ev, block), None) for _, ev, block, _, _ in cases])):
             with self.subTest(case=name):
                 self.expect(got, kind, name, needle)

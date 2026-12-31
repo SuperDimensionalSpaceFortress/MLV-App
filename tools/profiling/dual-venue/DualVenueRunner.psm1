@@ -1870,6 +1870,9 @@ function Get-DvUnpacedEvidence {
     [ordered]@{ requested = $requested; active = $active; dropFrame = $dropFrame; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
+# The columns every frame hand-off record starts with (PlaybackFrameHandoff.h columns(); playback_handoffs.py COLUMNS). Later builds added theirs at the end.
+$script:DvHandoffColumns = 'serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter'
+
 function Get-DvFrameHandoffsEvidence {
     <#
     .SYNOPSIS
@@ -1877,6 +1880,9 @@ function Get-DvFrameHandoffsEvidence {
     app's own `playback_smoke.handoffs` header and `playback_smoke.handoff_batch` rows of the MEASURED session. FAIL CLOSED: `blocks` is true when the leg asked and the
     header is absent or unreadable, says no row or fewer than the app saw (its record is full, and playback_handoffs.py refuses such a log), or its rows are not all
     there. A build from before the record ignores the variable and writes neither. What the rows say is playback_handoffs.py's to judge, not this function's.
+    The adversary pass on a82b6f47 added what that reader asks for too: the log names one measured Play, in one marker and one summary (A3: the older readers take the
+    first summary when there is no marker, and the first of two markers); the rows are as many as the frames of that summary (A1); each batch is whole, so every row has
+    a number for every column of the header, and something follows the line (A2: a last line can be cut, whoever added its line end; the app writes on after its rows).
     A leg that was not asked never blocks. Pure and shared: the runner gates on it, and Test-DvReceiptValid re-derives a receipt's frameHandoffs block from it.
     #>
     param([Parameter(Mandatory)][bool]$Requested, [AllowNull()][AllowEmptyString()][string]$LogText)
@@ -1888,25 +1894,52 @@ function Get-DvFrameHandoffsEvidence {
         $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'handoffs'
         $rows = ConvertTo-DvInt64 $read.fields['rows']
         $seen = ConvertTo-DvInt64 $read.fields['seen']
+        $columns = [string]$read.fields['cols']
+        $session = [regex]::Escape([string]$read.fields['session'])
+        $bodies = Get-DvLogRecordBodies -LogText $LogText
+        # how many records name the measured Play, and how many sum it up (in any case, as the session readers find theirs)
+        $marks = 0
+        $summaries = 0
+        $marker = [regex]::new($script:DvRecordStart + 'playback_smoke\.(?:(?<mark>measured_session)|summary session=' + $session + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
+        foreach ($body in $bodies) {
+            if ($body.IndexOf('playback_smoke.', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            $m = $marker.Match($body)
+            if ($m.Success) { if ($m.Groups['mark'].Success) { $marks++ } else { $summaries++ } }
+        }
+        $shown = (Get-DvSmokeSummaryFields -LogText $LogText).fields['presented_frames']
         if ($read.unreadable) { $reason = "the measured session's playback_smoke.handoffs record is unreadable ($($read.count) records)" }
         elseif (-not $read.found) { $reason = 'the run log has no playback_smoke.handoffs line for the measured session, so this build wrote no frame hand-off record' }
+        elseif ($marks -ne 1 -or $summaries -ne 1) { $reason = "the run log has $marks playback_smoke.measured_session lines and $summaries playback_smoke.summary lines of that session, not one of each, so it does not say which Play the record is of" }
         elseif ($null -eq $rows -or $rows -lt 1) { $reason = "playback_smoke.handoffs says rows=$($read.fields['rows']), so the record holds no frame" }
         elseif ($seen -ne $rows) { $reason = "playback_smoke.handoffs says seen=$($read.fields['seen']) rows=$rows, so the record does not hold every frame" }
+        elseif ((ConvertTo-DvInt64 $shown) -ne $rows) { $reason = "playback_smoke.summary says presented_frames=$shown and playback_smoke.handoffs says rows=$rows, so the record is not the one of these frames" }
+        elseif (-not ($columns + ',').StartsWith($script:DvHandoffColumns + ',', [StringComparison]::Ordinal)) { $reason = "playback_smoke.handoffs names columns this reader does not know (cols=$columns)" }
         else {
-            # the batches in the app's order: each starts at the count of the rows before it, and each row is some text between the semicolons
-            $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + [regex]::Escape([string]$read.fields['session']) +
-                                    ' first=(?<first>0|[1-9][0-9]{0,9}) data=(?<data>[^\s;]+(?:;[^\s;]+)*)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            # the batches in the app's order: after the header, each starts at the count of the rows before it and holds eight rows, or the rest
+            $row = '-?[0-9]{1,20}(?:,-?[0-9]{1,20}){' + ($columns.Split(',').Count - 1) + '}'
+            $invariant = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+            $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + $session + ' first=(?<first>0|[1-9][0-9]{0,9}) data=(?<data>' + $row + '(?:;' + $row + '){0,7})\z', $invariant)
+            $header = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoffs session=' + $session + ' ', $invariant)
+            $batch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch(?!' + $script:DvNameChar + ')(?! session=(?!' + $session + ' )[0-9]+ )', $script:DvCi)   # not one of another Play
+            $last = $bodies.Count - 1
+            while ($last -ge 0 -and [string]::IsNullOrWhiteSpace($bodies[$last])) { $last-- }
             [int64]$held = 0
-            $inOrder = $true
-            foreach ($body in (Get-DvLogRecordBodies -LogText $LogText)) {
-                if ($body.IndexOf('playback_smoke.handoff_batch', [StringComparison]::Ordinal) -lt 0) { continue }
+            $begun = $false
+            $broken = $null
+            for ($i = 0; $i -le $last -and $null -eq $broken; $i++) {
+                $body = $bodies[$i]
+                if ($body.IndexOf('playback_smoke.hand', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                if ($header.IsMatch($body)) { $begun = $true; continue }
+                if (-not $batch.IsMatch($body)) { continue }
                 $m = $rowLine.Match($body)
-                if (-not $m.Success) { continue }
-                if ([int64]$m.Groups['first'].Value -ne $held) { $inOrder = $false }
-                $held += $m.Groups['data'].Value.Split(';').Count
+                if ($i -eq $last) { $broken = 'the log ends at the next one, which may be cut short' }
+                elseif (-not $begun) { $broken = 'one stands before the header' }
+                elseif (-not $m.Success) { $broken = 'the next one is not whole' }
+                elseif ([int64]$m.Groups['first'].Value -ne $held -or $m.Groups['data'].Value.Split(';').Count -ne [Math]::Min([int64]8, $rows - $held)) { $broken = 'the next one is not the batch that follows' }
+                else { $held += $m.Groups['data'].Value.Split(';').Count }
             }
-            if ($inOrder -and $held -eq $rows) { $verdict = 'RECORDED' }
-            else { $reason = "playback_smoke.handoffs says rows=$rows, and the playback_smoke.handoff_batch lines hold $held$(if (-not $inOrder) { ', not one after the other' }), so rows are missing" }
+            if ($null -eq $broken -and $held -eq $rows) { $verdict = 'RECORDED' }
+            else { $reason = "playback_smoke.handoffs says rows=$rows, and the playback_smoke.handoff_batch lines hold $held$(if ($null -ne $broken) { ", then $broken" }), so rows are missing" }
         }
     }
     [ordered]@{ requested = $Requested; rows = $rows; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_RECORDED') }
@@ -8313,10 +8346,14 @@ function Test-DvReceiptValid {
             # CUDA-HEADROOM-1: an unpaced leg the app did not run unpaced is the pace wall, not throughput (Get-DvUnpacedEvidence).
             $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $ev.logText
             if ($unpacedVerdict.blocks) { $invalid.Add("UNPACED_NOT_HONOURED: $($unpacedVerdict.reason); a paced run is no throughput measurement") }
-            # PLAYBACK-FRAME-HANDOFF-LAND-1 r40: a receipt that says its leg was asked for the frame hand-off record must be backed by the hashed run log. The switch is the
-            # runner's own (no spec and no summary names it), so only the claim is re-derived; a receipt without the block claims nothing.
+            # PLAYBACK-FRAME-HANDOFF-LAND-1 r40: a leg that was asked for the frame hand-off record must be backed by the hashed run log. The switch is the runner's own: no spec
+            # and no summary names it, but the hashed um-run.json does (adversary pass on a82b6f47, A5). So a receipt whose block is gone, null or given twice is found out, and
+            # so is a block for a leg that was not asked. A receipt and an um-run.json that both do not have the member are an ordinary leg.
             $storedFrameHandoffs = Get-DvProp $Receipt 'frameHandoffs'
-            if ($null -ne $storedFrameHandoffs) {
+            $askedFrameHandoffs = Get-DvProp $ev.umRun 'frameHandoffs'
+            $receiptNamesHandoffs = $(if ($Receipt -is [System.Collections.IDictionary]) { $Receipt.Contains('frameHandoffs') } else { $null -ne $Receipt.PSObject.Properties['frameHandoffs'] })
+            if ($receiptNamesHandoffs -or $null -ne $askedFrameHandoffs) {
+                if (-not ($askedFrameHandoffs -is [bool] -and $askedFrameHandoffs)) { $invalid.Add('FRAME_HANDOFFS_NOT_FROM_EVIDENCE: the hashed um-run.json does not say that the leg was asked for the frame hand-off record') }
                 $frameHandoffsVerdict = Get-DvFrameHandoffsEvidence -Requested $true -LogText $ev.logText
                 if ($frameHandoffsVerdict.blocks) { $invalid.Add("FRAME_HANDOFFS_NOT_RECORDED: $($frameHandoffsVerdict.reason); a leg without the evidence it was asked for does not pass") }
                 foreach ($f in @('requested', 'rows', 'verdict')) {

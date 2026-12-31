@@ -1508,6 +1508,17 @@ class EveryRecordOfTheSliderCounts(unittest.TestCase):
         self.assertEqual(self.travel(*self.PLAY, during=[early]),
                          (None, self.BEFORE + ": position of timer_frame.idle says 8, Play started on 10"))
 
+    def test_the_source_location_after_a_message_names_no_place(self):
+        # Review finding A4 of a82b6f47: a build folder whose name looks like a field. The line itself says 101, and Play started on 100.
+        play = (100, [100, 101], [101, 102], 102, [100, 140], 160)
+        event = "interaction_trace event=draw_frame_ready.present_content display_frame=101 play_checked=1 position=101 hash=1234"
+        for where in ("", " (C:/build position=0 !/MainWindow.cpp:45844)", " (C:/build (x86) position=0 !/MainWindow.cpp:45844)"):
+            with self.subTest(where=where):
+                self.assertEqual(self.travel(*play, during=[event + where]), (16.667, None))
+        # What stands before the location still counts.
+        told = self.travel(*play, during=[event.replace("position=101", "position=99") + " (C:/build position=101 !/MainWindow.cpp:45844)"])
+        self.assertEqual(told, (None, self.BEFORE + ": position of draw_frame_ready.present_content says 99, Play started on 100"))
+
     def test_the_cursor_of_drop_frame_mode_is_no_place_of_the_slider(self):
         # Review finding A1 of 41b5c67f. A Play that shows every frame can leave this cursor where an earlier one put it. The line names the
         # slider too, and that place counts.
@@ -1836,6 +1847,7 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
     FREE = "interaction_trace event=clip_lifecycle.free reason=open_clip generation=7"
     SAMPLE = "interaction_trace event=look_assist.dynamic.sample_complete keyframes=2 open_generation={} inputs_sha256=0"
     PLAY = "interaction_trace event=play.triggered.end checked=1 open_generation={} play_raw=1"
+    WHERE = " (C:/build open_generation=2 !/MainWindow.cpp:28801)"
 
     def test_a_report_of_another_clip_is_no_finding_of_this_play(self):
         # Blocker 1 of sol's review of 60cff145: clip B is on frame 0, then clip A plays, and its frame 0 was read well.
@@ -1878,7 +1890,9 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
                                          ("the first clip of the app", [bad], [self.PLAY.format(1)]),
                                          ("the clip that was named before it", [self.SAMPLE.format(5), bad], [self.PLAY.format(5)]),
                                          ("a sample during Play names it", [self.SAMPLE.format(5), bad], [self.SAMPLE.format(5)]),
-                                         ("during Play, between two names", [], [self.PLAY.format(5), bad, self.SAMPLE.format(5)])):
+                                         ("during Play, between two names", [], [self.PLAY.format(5), bad, self.SAMPLE.format(5)]),
+                                         # Review finding A4 of a82b6f47: the folder of the build is no second name.
+                                         ("a build folder that looks like a name", [], [bad, self.SAMPLE.format(1) + self.WHERE])):
                 with self.subTest(ring=ring, report=name):
                     result = self.told(ring, before, during)
                     self.assertEqual((result["issue_counts"], result["first_issue_index"]), ({"known_unreadable": 1}, {"known_unreadable": 0}))
@@ -1888,11 +1902,11 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
     def test_a_report_is_bound_as_an_app_that_knows_its_clip_would_bind_it(self):
         """Random runs of an app that opens clips, names some of them and reports frame 0. The oracle goes through every way to open clips
         that fits the lines. A report is of this Play's clip when it is so in all of them. With the trace on, the app writes each change,
-        so there is one way only."""
+        so there is one way only. In every second run each line ends with a source location, which must change nothing."""
         import random
         rng = random.Random(1185)
         seen = set()
-        for _ in range(600):
+        for run in range(600):
             trace, clip, play = rng.random() < .4, 1, rng.randint(0, 5)
             lines, items = ([], []), []                             # items: (kind, the clip that was open)
             if trace:
@@ -1925,8 +1939,8 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
                     own = all(world[i] == world[at] for world in worlds)
                     known = known or own and not changed
                     withheld = withheld or (own and changed if i < at else changed or not own)
-            result = self.told(rng.random() < .5, *lines)
-            with self.subTest(trace=trace, lines=lines):
+            result = self.told(rng.random() < .5, *([line + self.WHERE * (run % 2) for line in part] for part in lines))
+            with self.subTest(trace=trace, lines=lines, located=run % 2):
                 self.assertEqual(result["issue_counts"], {"known_unreadable": 1} if known else {})
                 self.assertEqual(result["render_failed_frames"], None if known or withheld else [])
                 self.assertEqual("of which clip" in result.get("unknown_render_status", ""), withheld and not known)

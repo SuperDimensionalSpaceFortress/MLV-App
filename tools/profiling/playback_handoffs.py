@@ -192,6 +192,7 @@ MESSAGE = re.compile(r"(?:\[[^]\r\n]*\] ){3}")
 FIELD = re.compile(r' ([a-zA-Z0-9_]+)=("[^"\r\n]*"|[^\s"]*)(?= |$)')
 # The source location the app's log writer appends when Qt knows it (LogLineField.h, locationSuffix).
 LOCATION = re.compile(r" \([^\r\n]+\.(?:c|cc|cpp|h|hpp|m|mm):[1-9][0-9]*\)")
+LOCATED = re.compile(LOCATION.pattern + r"\Z")
 # 4096 frames of a HEAVY arm, at about 12 to 16 KB of log for each, with room to spare.
 LIMIT = 128 * 1024 * 1024
 TWICE = "the log holds two values for one place or way of the slider"
@@ -275,7 +276,8 @@ class Places:
         named = NAMED.match(line, head.end()) if head else None
         if not named:
             return
-        name, text = named[1], QUOTED.sub('""', line[named.end():])
+        # The path of the source location is no part of the message, whatever a build folder is called.
+        name, text = named[1], LOCATED.sub(" ", QUOTED.sub('""', line[named.end():]))
         self.note(line, name, " " + text, head.end(), previous)
         if previous is None:
             counts = name == SWITCH

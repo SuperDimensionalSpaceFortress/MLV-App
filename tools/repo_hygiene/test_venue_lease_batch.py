@@ -4343,8 +4343,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # PLAYBACK-FRAME-HANDOFF-LAND-1 r40, blocker 2 of sol's review of 60cff145: build A is from before the record. The leg here judges its log by the rule of the real leg
         # (Get-DvFrameHandoffsEvidence), and its first try meets a busy venue, so what is judged is the retry in the same lease.
         head = "playback_smoke.measured_session id=3\nplayback_smoke.summary session=3 reason=play-stop presented_frames=1\n"
-        record = ("playback_smoke.handoffs session=3 seen=1 rows=1 cols=serial start_qpc_ms=86.000 stop_qpc_ms=427.000 closed_qpc_ms=427.000 closed_cut_in=1 cut_in_moved=0\n"
-                  "playback_smoke.handoff_batch session=3 first=0 data=14\n")
+        cols = "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter"
+        record = (f"playback_smoke.handoffs session=3 seen=1 rows=1 cols={cols} start_qpc_ms=86.000 stop_qpc_ms=427.000 closed_qpc_ms=427.000 closed_cut_in=1 cut_in_moved=0\n"
+                  "playback_smoke.handoff_batch session=3 first=0 data=14,0,0,0,1808,2268,0,0,1,0,1,0\ninteraction_trace event=play.toggled.end checked=0\n")
         leg = self.tmp / "fake-leg-judges-log.ps1"
         leg.write_text(FAKE_LEG_JUDGES_LOG.replace("MODULE_PATH", psq(ROOT / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1")), encoding="utf-8")
         for extra, want in (((), ["PASS", "PASS"]), (("-FrameHandoffs",), ["INVALID", "PASS"])):
