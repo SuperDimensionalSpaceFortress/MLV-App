@@ -827,6 +827,44 @@ TEST(McrawDecoderThrow, ABatchAnalysisThatThrewWritesNoAppliedLineFromMastersPas
     ASSERT_EQ( 0, applied );
 }
 
+namespace
+{
+
+struct ThumbnailRun
+{
+    bool over = false;   // the job has ended, and everything that it queued was given out
+    int delivered = 0;
+};
+
+// One job for a clip, through the queue and the threads of the worker. The job holds a copy of the callback until it has ended, and what
+// it queued holds one until it was given out, so with no copy left nothing can come any more. A second job behind this one would not
+// show that: the worker has two threads. The 60 s only end the row; a run that needs them is not over.
+ThumbnailRun runThumbnailJob( const McrawClip &clip, const std::function<bool()> &threw )
+{
+    ThumbnailRun run;
+    QObject receiver;
+    const auto held = std::make_shared<int>( 0 );
+    SessionThumbnailLookAssistWorker worker;
+    worker.setCallback( &receiver, [&run, held]( const SessionThumbnailLookAssistWorker::Result & ) { ++run.delivered; } );
+    const long idle = held.use_count();
+    SessionThumbnailLookAssistWorker::Job job;
+    job.clipPtrKey = 1;
+    job.clipPath = clip.path;
+    job.initialReceipt.setLookAssistEnabled( true );
+    worker.enqueue( job );
+    const auto late = after( std::chrono::seconds( 60 ) );
+    while( !run.over && !late() )
+    {
+        QCoreApplication::processEvents();
+        run.over = ( threw() || run.delivered ) && held.use_count() == idle;
+        if( !run.over ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    }
+    worker.shutdown();
+    return run;
+}
+
+} // namespace
+
 // The same for the job of a thumbnail, whose cancel question every render asks.
 TEST(McrawDecoderThrow, AThumbnailJobStartsNoRenderAfterAThrow)
 {
@@ -838,35 +876,16 @@ TEST(McrawDecoderThrow, AThumbnailJobStartsNoRenderAfterAThrow)
     for( int n = 1; n < kMoreRendersThanAnyAnalysis; ++n )
     {
         const ThrowInRender decoder( other, n );
-        QObject receiver;
-        int delivered = 0;
-        const auto held = std::make_shared<int>( 0 );   // a job holds a copy of the callback until it is over
-        SessionThumbnailLookAssistWorker worker;
-        worker.setCallback( &receiver, [&delivered, held]( const SessionThumbnailLookAssistWorker::Result & ) { ++delivered; } );
-        const long idle = held.use_count();
-        SessionThumbnailLookAssistWorker::Job job;
-        job.clipPtrKey = 1;
-        job.clipPath = clip.path;
-        job.initialReceipt.setLookAssistEnabled( true );
-        worker.enqueue( job );
-        const auto late = after( std::chrono::seconds( 60 ) );
-        bool over = false;
-        while( !over && !late() )
-        {
-            QCoreApplication::processEvents();
-            over = ( decoder.thrown() || delivered ) && held.use_count() == idle;
-            if( !over ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-        }
-        worker.shutdown();
-        ASSERT_TRUE( over );
+        const ThumbnailRun run = runThumbnailJob( clip, [&decoder]() { return decoder.thrown(); } );
+        ASSERT_TRUE( run.over );
         ASSERT_FALSE( decoder.missed() );
         if( !decoder.thrown() )
         {
-            ASSERT_EQ( 1, delivered );   // control: more renders than there are, so nothing threw
+            ASSERT_EQ( 1, run.delivered );   // control: more renders than there are, so nothing threw
             break;
         }
         ++renders;
-        ASSERT_EQ( 0, delivered );
+        ASSERT_EQ( 0, run.delivered );
         if( decoder.rendersAfterIt() != 0 ) std::printf( "[throw] thumbnail render=%d after=%d\n", n, decoder.rendersAfterIt() );
         ASSERT_EQ( 0, decoder.rendersAfterIt() );
     }
@@ -881,23 +900,10 @@ TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered)
         McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
         ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
         const FrameWithoutMemory lost( fails ? 4 : -1, true );
-        QObject receiver;
-        int delivered = 0;
-        SessionThumbnailLookAssistWorker worker;
-        worker.setCallback( &receiver, [&delivered]( const SessionThumbnailLookAssistWorker::Result & ) { ++delivered; } );
-        SessionThumbnailLookAssistWorker::Job job;
-        job.clipPtrKey = 1;
-        job.clipPath = clip.path;
-        job.initialReceipt.setLookAssistEnabled( true );
-        worker.enqueue( job );
-        const auto late = after( std::chrono::seconds( fails ? 10 : 60 ) );
-        while( !delivered && !late() )
-        {
-            QCoreApplication::processEvents();
-            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
-        }
+        const ThumbnailRun run = runThumbnailJob( clip, [&lost]() { return lost.throws() > 0; } );
+        ASSERT_TRUE( run.over );
         ASSERT_EQ( fails, lost.throws() > 0 );
-        ASSERT_EQ( fails ? 0 : 1, delivered );
+        ASSERT_EQ( fails ? 0 : 1, run.delivered );
     }
 }
 

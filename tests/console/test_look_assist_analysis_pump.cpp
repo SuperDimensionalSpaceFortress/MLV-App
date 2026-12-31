@@ -1606,6 +1606,49 @@ TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWithdrawsTheDiagnosticsOfAQue
     ASSERT_TRUE( restore > withdraw && restore < search.indexOf( QStringLiteral( "return true; }" ), threw ) );
 }
 
+namespace
+{
+
+// One record for a search that threw, whoever asked for it, in the simplified text of MainWindow.cpp. The search writes it, and it marks
+// the failed call as undone first, so the undo behind the direct caller finds nothing left to do. The queued landings must not take the
+// undo instead: the worker counts itself out only after its landing is queued, and the undo writes nothing while one is counted.
+bool aSearchThatThrewHasOneRecord( const QString &source )
+{
+    const int begin = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
+    const int threw = source.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ), begin );
+    const int ends = source.indexOf( QStringLiteral( "return true; }" ), threw );
+    if( begin < 0 || threw < begin || ends < threw ) return false;
+    const QString branch = source.mid( threw, ends - threw );
+    const QString record = QStringLiteral( "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" );
+    const int undone = branch.indexOf( QStringLiteral( "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();" ) );
+    if( undone < 0 || branch.indexOf( record ) < undone || branch.count( record ) != 1 ) return false;
+    // The undo asks for a failed call that is not marked, before anything else. It holds the second record, and the third is for a
+    // thread that threw, which queues no landing.
+    return source.count( record ) == 3 && source.contains( QStringLiteral(
+        "const bool callFailed = std::exchange( m_lookAssistFailedCallsSeen, failedCalls ) != failedCalls;" ) );
+}
+
+} // namespace
+
+// There is no harness that drives the window, so this reads its text.
+TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWritesOneRecordForEachOfItsThreeCallers)
+{
+    const QString source = mainWindowSource().simplified();
+    ASSERT_TRUE( aSearchThatThrewHasOneRecord( source ) );
+    const int search = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
+    for( const char *step : { "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();",
+             "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" } )
+    {
+        QString without = source;
+        without.remove( without.indexOf( QString::fromLatin1( step ), search ), static_cast<int>( std::strlen( step ) ) );
+        ASSERT_EQ( source.size() - static_cast<int>( std::strlen( step ) ), without.size() );
+        ASSERT_FALSE( aSearchThatThrewHasOneRecord( without ) );
+    }
+    // The failed calls count from the start of an apply, so the mark of one search is not taken for the next apply's own failure.
+    ASSERT_TRUE( source.contains( QStringLiteral(
+        "if( m_lookAssistApplyTimingDepth == 0 ) m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();" ) ) );
+}
+
 // The opt-in analysis on its own thread does not run in the pump, so it asks for a throw of the decoder itself, and does so before each
 // render and before it delivers. Then nothing lands, the baseline goes back, and there is no automatic retry. The end of the thread
 // must not throw either: it is a destructor, so that would end the app with the worker still counted.
