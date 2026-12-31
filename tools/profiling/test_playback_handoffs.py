@@ -1016,10 +1016,37 @@ class ASwapIsDatedAtItsReturnOrItsTimeIsUnknown(unittest.TestCase):
             with self.subTest(new=new), self.assertRaisesRegex(ValueError, "mark of a swap time"):
                 inspect(text.replace(old, new, 1), **self.OPTIONS)
 
+    def test_known_limit_a_thread_stopped_before_the_clock_read_moves_two_gaps_and_nothing_refuses(self):
+        # Known limit, not repaired. The app can read the clock only after the swap returned, and the system can stop the thread between
+        # the two. The second swap returns at 150 ms and is read 5 ms later. The swap record and the row hold that one reading, so they
+        # agree, at_return is 1, and the log cannot show it.
+        for ring in (False, True):
+            got = {}
+            for name, read in (("on time", 150), ("late", 155)):
+                text = painted([(100, 14), (read, 15)], ring)
+                for old, new in (("86000,0,0", "100000,1,0"), ("86001,0,0", f"{read}000,1,0")):
+                    self.assertEqual(text.count(old), 1)
+                    text = text.replace(old, new)
+                result = inspect(text, **self.OPTIONS)
+                trace = result["window_swap_trace"]
+                play = trace["playback_window"]
+                self.assertNotIn("unknown_swap_times", trace)
+                self.assertNotIn("unknown_handoff_times", result["presentation_window"])
+                got[name] = (play["max_gap_ms"], play["last_new_frame_to_play_stop_ms"], trace["max_swap_gap_ms"],
+                             trace["max_between_frames_ms"], trace["last_new_frame_to_gate_ms"])
+            with self.subTest(ring=ring):
+                self.assertEqual(got, {"on time": (50, 10, 50, 50, 66), "late": (55, 5, 55, 55, 61)})
+
     def test_the_help_states_the_limit(self):
         from tools.profiling import playback_handoffs
         for part in ("MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0", "at_return", "unknown_swap_times"):
             self.assertIn(part, playback_handoffs.__doc__)
+        # r38: what the time of a swap is, and what it is not, and where the swap ring ends.
+        text = " ".join(playback_handoffs.__doc__.split())
+        for part in ("right after that return, before any other work (at_return=1)", "Such a reading is never early.",
+                     "the log cannot show it when it happens", "one outlier gap alone is no proof of a late frame",
+                     "The ring holds 2048 swaps while the record holds 4096 frames"):
+            self.assertIn(part, text)
 
 
 class AHandOverTimeSaysWhichMomentItIs(unittest.TestCase):
@@ -1089,7 +1116,7 @@ class AHandOverTimeSaysWhichMomentItIs(unittest.TestCase):
     def test_the_help_and_the_app_say_the_same(self):
         from tools.profiling import playback_handoffs
         text = " ".join(playback_handoffs.__doc__.split())
-        self.assertIn("the time at which the swap returned when the app paints at the submission, and the time at which the presenter "
+        self.assertIn("a clock read right after the swap returned when the app paints at the submission, and right after the presenter "
                       "returned otherwise", text)
         header = (Path(__file__).resolve().parents[2] / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
         self.assertIn("when the swap returned if the app painted at the submission, else when the presenter returned",

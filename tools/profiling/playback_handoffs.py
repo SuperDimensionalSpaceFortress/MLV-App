@@ -22,6 +22,9 @@ swap ring to submissions. A wrapped ring or counters alone cannot establish
 this mapping. Stop-gate time includes end-of-session logging. Only interior
 intervals identify a pair of frame sources. Never change the timing
 arm's logging settings for this check, as synchronous logging affects cadence.
+The ring holds 2048 swaps while the record holds 4096 frames. So with the per-swap log lines off
+(MLVAPP_PLAYBACK_SMOKE_TELEMETRY_DISABLE_FRAME_LOG) a Play of more than 2048 window swaps has no ring (rows=0), and this flag
+refuses it.
 For new GPU runs use --require-swap-trace --require-stop-clock, and leave painting at the submission on. The nested
 playback_window measures first swap through Play stop, including a genuine
 terminal pause. The original gate-based metrics also include summary overhead.
@@ -32,15 +35,16 @@ A frame first painted after Play stop is outside playback_window; painted_after_
 A tick of the last frame's own finish can stop Play. The app then still writes that frame's row, so its count time lies after
 the stop and its hand-over before it. The finish-part timings of that one frame are missing from the app's averages.
 presentation_window runs from the first hand-over to Play stop, and its presented rate counts the hand-overs in it. Both use
-handoff_us of each row. That is the time at which the swap returned when the app paints at the submission, and the time at
-which the presenter returned otherwise. handoff_at_swap of each row says which (1 or 0). These are two moments of one frame, so
-compare only figures of the same kind: first_present_time names the kind of the first hand-over, and a presented rate is given
+handoff_us of each row. That is a clock read right after the swap returned when the app paints at the submission, and right after
+the presenter returned otherwise; how late such a reading can be is said below, at the time of a swap. handoff_at_swap of each
+row says which (1 or 0). These are two moments of one frame, so compare only figures of the same kind: first_present_time names the kind of the first hand-over, and a presented rate is given
 only when all rows are of that kind. A log with rows of both kinds gives null for the rate. An older log that does not say the
 kind gives null for the window as well. unknown_handoff_times gives the reason for these and the next two cases. The app's own first_present_ms,
 paced_elapsed_ms and rates run from the time a frame was counted, which is later; they are checked, not reported.
 submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out. When a hand-over falls in the
 microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null. With
---require-swap-trace the row and the swap record hold one return, each rounded on its own. What one of them leaves open, both do.
+--require-swap-trace the row and the swap record hold one reading of the clock for one return, each rounded on its own. What one
+of them leaves open, both do.
 A log without handoff_us gives null for all of these, whatever other times it holds.
 A frame whose render failed was handed over without a picture. render_failed of its row says so (1 or 0). Such a row is the issue
 render_failed, render_failed_frames names the frame, and it is no delivery: presented_fps_after_first_present counts the good
@@ -94,12 +98,15 @@ this figure as it is. The app's own figure of this name ignores the direction. I
 never reported.
 Qt can repaint the frame of before Play until the first new one is painted. Its serial is below start_serial. Such swaps
 are checked with the app's totals and then left out of every figure; repaints_before_first_frame counts them.
-A swap's own time is the moment it returned. The app reads that moment for the swaps it makes itself. For a swap that Qt makes
-on its own (all of them with MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0) it has only a later signal, and other work can run in
-between, so that time is late by an unknown amount. The log says which of the two each time is (at_return). Figures of the
-swaps come from return times only. The first swap is unknown when its own time is not one, every figure of the gaps and rates
-of new frames when the time of any new frame is not one, and those of all swaps when the time of any swap is not one. They are
-then null, and unknown_swap_times gives the reason. The figures up to Play stop are also null when a new frame is dated in the
+The time of a swap is a clock that the app reads after the swap returned, as a program cannot read it in the return itself. For
+a swap that the app makes itself it reads the clock right after that return, before any other work (at_return=1). Such a reading
+is never early. It is late by as long as the thread was stopped in between, which is normally nothing that can be seen in the
+log, and the log cannot show it when it happens. So a single gap can be too long or too short by such a stop, and every figure
+that stands on that time moves with it: one outlier gap alone is no proof of a late frame. For a swap that Qt makes on its own
+(all of them with MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0) the app has only a later signal, and other work can run in between, so
+that time is late by an unknown amount (at_return=0). Figures of the swaps come from times with at_return=1 only. The first swap
+is unknown when its own time is not such a one, every figure of the gaps and rates of new frames when the time of any new frame is
+not, and those of all swaps when the time of any swap is not. They are then null, and unknown_swap_times gives the reason. The figures up to Play stop are also null when a new frame is dated in the
 microsecond of the stop, by its swap or by its row, as the log does not say which came first. An older log does not say it for any
 swap, so there all of them are null.
 A null figure is unknown; take it from no other field.
@@ -114,7 +121,8 @@ The outer before/after IDs describe only the largest gap between frames.
 playback_window.longest_gap identifies the first maximum through Play stop,
 with no following frame for a terminal pause. Equal maxima are counted at logged precision.
 Count intervals spanning at least two native periods separately from skipped
-source IDs. source_jump_timing counts missing IDs across each long interval,
+source IDs. The decimals of a logged time are how it is printed, not how close it is to the return that it dates.
+source_jump_timing counts missing IDs across each long interval,
 on the next new frame if its interval is shorter, or elsewhere. The first
 largest forward jump includes both intervals when available. Repaints and
 the stop tail have no source transition. The log gives the native rate to 0.001 fps and the times to 0.001 ms. An interval so
@@ -622,7 +630,7 @@ def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact,
             and all(a < b for a, b in zip(painted, painted[1:])), "swap and request serials disagree")
     open_side = False
     if marks != {None}:
-        # The app reads the clock once when its own swap returns, and writes that value in the row and here, each rounded on its own.
+        # The app reads the clock once, right after its own swap returned, and writes that value in the row and here, each rounded on its own.
         own = {}
         for event, now, at_return in zip(events, times, returned):
             if at_return:
@@ -686,7 +694,7 @@ def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact,
 
     reasons = []
     if not all(returned):
-        reasons.append("the log does not say which swap times were read at the return of the swap" if marks == {None} else
+        reasons.append("the log does not say which swap times were read right after the swap returned" if marks == {None} else
                        f"{returned.count(False)} of {count} swaps are dated after their return, by Qt's signal")
     if clock is not None:
         start, stop, closed = clock
