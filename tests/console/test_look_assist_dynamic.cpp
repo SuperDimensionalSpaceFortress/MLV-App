@@ -1470,6 +1470,11 @@ TEST(LookAssistDynamic, SavedKeysStayWhenTheSameDigestIsWrittenInAnotherWay)
     ASSERT_EQ(kept, keysAfterSave(written, kDigestA).toStdString());
     written.setDarkFrameDigest(QStringLiteral("  "));
     ASSERT_EQ(kept, keysAfterSave(written, kDigestB).toStdString());
+    written.setDarkFrameDigest(kDigestA.left(32) + QLatin1Char('\n') + kDigestA.mid(32));
+    ASSERT_EQ(kept, keysAfterSave(written, kDigestA).toStdString());
+    ASSERT_TRUE(keysAfterSave(written, kDigestB).isEmpty());
+    written.setDarkFrameDigest(kDigestA.left(40));   // cut off: it names no picture
+    ASSERT_EQ(kept, keysAfterSave(written, kDigestB).toStdString());
 }
 
 // captureReceiptControls() writes the new name and digest over the old ones, and the keys are written from the active curve.
