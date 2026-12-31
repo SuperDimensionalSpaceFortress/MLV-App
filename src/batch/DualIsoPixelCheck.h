@@ -82,7 +82,8 @@ bool disabledByEnvironment();
  * user wants no frame read on open: this check then reads none either, and the field stays NotAsked.
  * mayReadFirst: the editor asks on its GUI thread and gives rawlevels::Resolution::payloadsRead here, so it only reads frames whose
  * bytes the RAW levels step just read. A receipt with the levels pinned to the header has no such read; its clip stays NotAsked in the
- * editor (DISO-PIXEL-CHECK-READ-OFF-GUI-THREAD-1 is the card for a read on a worker). Batch and the thumbnails run on other threads.
+ * editor (DISO-PIXEL-CHECK-READ-OFF-GUI-THREAD-1 is the card for a read on a worker). The thumbnail worker gives the same, although it
+ * may read, so an icon never shows a mode that the editor does not open. Batch reads in any case.
  * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. The GUI later
  * writes the pattern of the frame it shows into the receipt (1 to 4). A pattern of 1 to 4 that the user picked looks the same,
  * so on a found clip neither is taken from a receipt: setSliders and applyToMlv both start with savedPatternToStartWith.
@@ -113,11 +114,16 @@ int checkAfterUserChoice( int check );
  * NotAsked for it, or the find of the clip that was copied before would go along. */
 int checkAfterPaste( int targetCheck, int sourceCheck );
 
+/* After the whole Dual ISO box was pasted. The box of a clip with a Dual ISO header brings DISO_VALID along. On a found clip the sanitizer
+ * takes that back to DISO_INVALID and Off, the clip is not asked again, and On would merge nothing. So a found clip stays forced and
+ * matches itself; the pasted mode, and a pasted "Auto Detect Every Frame", stay. */
+void keepFindAfterPaste( ReceiptSettings *target );
+
 /* True when the picture of a finished thumbnail job may still be shown. `started` is the receipt that the job got, `made` the one its
  * picture was made with, `now` the receipt that the clip has at this moment. The picture stays when the Dual ISO settings did not
  * change since the start, or when they are the very ones it was made with: opening the clip meanwhile writes the same answer into its
- * receipt. Anything else is a choice that was made meanwhile (a click, a paste), and the picture is thrown away. The raw fix switch
- * counts too, because it decides whether the clip is asked. */
+ * receipt, and its first frame the pattern (1 to 4) that it shows. Anything else is a choice that was made meanwhile (a click, a paste),
+ * and the picture is thrown away. The raw fix switch counts too, because it decides whether the clip is asked. */
 bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now );
 
 /* A receipt that was just filled from the controls. The sliders end at 0 and cannot show "automatic" (EV 1, black delta -1), so a found

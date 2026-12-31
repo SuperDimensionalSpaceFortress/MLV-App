@@ -571,7 +571,9 @@ TEST(DualIsoPixelCheckPipeline, AnAutomaticValueOfAForcedClipMeansTheHistogram)
 }
 
 // r15: a forced clip with an explicit EV and an automatic black delta. A CDNG export calls applyToMlv alone, a rendered batch export also
-// receiptPrepareForcedHqRender. Until r14 the first one merged with black delta 0 and the second one with the matched value.
+// receiptPrepareForcedHqRender. Until r14 the first one merged with black delta 0 and the second one with the matched value. This is an
+// export from the first frame on. With a later cut-in the CDNG export still matches frame 0, as on master for a Force On clip: a resumed
+// export then goes on with the values of the frames that are written already. The rendered export matches the first frame that it writes.
 TEST(DualIsoPixelCheckPipeline, ACdngExportAndARenderedExportUseTheSameBlackDelta)
 {
     // both exports of the recorded frame

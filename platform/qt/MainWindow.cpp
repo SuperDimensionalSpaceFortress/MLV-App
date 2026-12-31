@@ -26315,6 +26315,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoFrBlending( receiptSource->dualIsoFrBlending() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoWhite( receiptSource->dualIsoWhite() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoBlack( receiptSource->dualIsoBlack() );
+    if( paste && cdui->checkBoxDualIso->isChecked() )          dualisopixels::keepFindAfterPaste( receiptTarget );
     if( paste && cdui->checkBoxRawBlackLevel->isChecked() )    receiptTarget->setRawBlack( receiptSource->rawBlack() );
     if( paste && cdui->checkBoxRawWhiteLevel->isChecked() )    receiptTarget->setRawWhite( receiptSource->rawWhite() );
     if( paste && cdui->checkBoxRawBlackLevel->isChecked() && cdui->checkBoxRawWhiteLevel->isChecked() )
@@ -26824,7 +26825,18 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 // AUTO-DISO-PIXEL-RESCUE-1: a click or a paste changed the Dual ISO settings while the job ran, so this is not its picture.
                 ReceiptSettings started = result.initialReceipt;
                 ReceiptSettings made = result.gradedReceipt;
-                if( !dualisopixels::thumbnailStillFits( started, made, *targetReceipt ) ) return;
+                ReceiptSettings now = *targetReceipt;
+                // The controls of the clip on screen reach its receipt only when it is left or saved, so a click is looked up there.
+                if( targetRow == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( "thumbnail-dual-iso" ) )
+                {
+                    now.setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() );
+                    now.setDualIso( toolButtonDualIsoCurrentIndex() );
+                    now.setDualIsoPattern( ui->DualIsoPatternComboBox->currentIndex() );
+                    now.setDualIsoInterpolation( toolButtonDualIsoInterpolationCurrentIndex() );
+                    now.setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() );
+                    now.setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
+                }
+                if( !dualisopixels::thumbnailStillFits( started, made, now ) ) return;
                 m_preGradedThumbnailClips.insert( result.clipPtrKey );
                 if( targetReceipt->lookAssistGradeLanded() ) return;
 

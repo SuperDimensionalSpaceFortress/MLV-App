@@ -1340,10 +1340,57 @@ TEST(DualIsoPixelDecision, AThumbnailStaysWhenTheOpenedClipGaveTheSameAnswer)
         ASSERT_EQ( row.check, now.dualIsoPixelCheck() );
         ASSERT_EQ( row.mode, now.dualIso() );
         ASSERT_TRUE( dualisopixels::thumbnailStillFits( started, made, now ) );
+        // Showing a frame marks the receipt and writes that frame's pattern into it. On a found clip this is no choice, so the picture
+        // still stays; "Auto Detect Every Frame" is one.
+        for( int pattern = 1; row.mode == 1 && pattern <= 5; ++pattern )
+        {
+            ReceiptSettings shown = now;
+            shown.setDualIsoAutoCorrected( 1 );
+            shown.setDualIsoPattern( pattern );
+            ASSERT_EQ( pattern != 5, dualisopixels::thumbnailStillFits( started, made, shown ) );
+        }
         // one click on the other mode, and it is another picture
         now.setDualIso( 1 - row.mode );
         ASSERT_FALSE( dualisopixels::thumbnailStillFits( started, made, now ) );
     }
+}
+
+/* The Dual ISO box of any clip, pasted onto a found one, which is then opened again: what counts is the state after the sanitizer. With a
+ * pasted DISO_VALID the sanitizer took mode and validity away, and On merged nothing afterwards. */
+TEST(DualIsoPixelDecision, AFindSurvivesThePasteOfAnyDualIsoBox)
+{
+    for( const int forced : { DISO_INVALID, DISO_FORCED, DISO_VALID } )
+        for( int mode = 0; mode <= 2; ++mode )
+            for( const int pattern : { 0, 1, 5 } )
+            {
+                ReceiptSettings target;
+                target.setDualIsoPixelCheck( dualisopixels::Found );
+                target.setDualIsoForced( forced );
+                target.setDualIso( mode );
+                target.setDualIsoAutoCorrected( 1 );
+                target.setDualIsoPattern( pattern );
+                target.setDualIsoEvCorrection( -600 );
+                target.setDualIsoBlackDelta( 3 );
+                dualisopixels::keepFindAfterPaste( &target );
+                FakeVideo video( 5 );
+                receiptSanitizeClipLocalDualIsoState( &target, &video.video );
+                ASSERT_EQ( DISO_FORCED, target.dualIsoForced() );
+                ASSERT_EQ( mode, target.dualIso() );
+                ASSERT_EQ( dualisopixels::Found, target.dualIsoPixelCheck() );
+                // the calibration of a clip with other validity says nothing about this one
+                const bool own = forced == DISO_FORCED;
+                ASSERT_EQ( own ? 1 : 0, target.dualIsoAutoCorrected() );
+                ASSERT_EQ( own ? pattern : pattern == 5 ? 5 : 0, target.dualIsoPattern() );
+                ASSERT_EQ( own ? -600 : 1, target.dualIsoEvCorrection() );
+                ASSERT_EQ( own ? 3 : -1, target.dualIsoBlackDelta() );
+            }
+    // a clip that was not found is left alone
+    ReceiptSettings ordinary;
+    ordinary.setDualIsoPixelCheck( dualisopixels::Decided );
+    ordinary.setDualIsoForced( DISO_VALID );
+    dualisopixels::keepFindAfterPaste( &ordinary );
+    ASSERT_EQ( DISO_VALID, ordinary.dualIsoForced() );
+    dualisopixels::keepFindAfterPaste( nullptr );
 }
 
 /* Kept on a found clip, and on a Force On clip that a merged frame made "auto corrected": the choice in it is the user's. A clip with a
@@ -1617,8 +1664,10 @@ TEST(DualIsoPixelGuiWiring, EveryCallerSanitizesThenValidatesTheLevelsThenAsks)
           "dualisopixels::resolveReceiptDualIso( receipt, mlvObject, *rawLevels, reader );", "if( receipt->dualIsoForced() == -1 )" },
         { "platform/qt/SessionThumbnailLookAssistWorker.h", "static Result runJob(",
           "receiptSanitizeClipLocalDualIsoState(&result.gradedReceipt, mlv);",
-          "rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);",
-          "dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv, job.rawPolicy);", "ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv," },
+          // the icon asks a clip only when the editor does
+          "const bool framesRead = rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy).payloadsRead;",
+          "dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv, job.rawPolicy, rawlevels::FrameReader(), rawlevels::Clock(), "
+          "framesRead);", "ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv," },
     };
     for( const Order &o : orders )
     {
@@ -1659,11 +1708,16 @@ TEST(DualIsoPixelGuiWiring, ALateThumbnailIsComparedBeforeItIsShown)
     const QString body = memberBody( mainWindowSource(), "void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )" );
     const qsizetype started = body.indexOf( QStringLiteral( "ReceiptSettings started = result.initialReceipt;" ) );
     const qsizetype made = body.indexOf( QStringLiteral( "ReceiptSettings made = result.gradedReceipt;" ) );
-    const qsizetype compared = body.indexOf(
-        QStringLiteral( "if( !dualisopixels::thumbnailStillFits( started, made, *targetReceipt ) ) return;" ) );
+    // a click on the clip on screen is in the controls, not yet in its receipt
+    const qsizetype live = body.indexOf( QStringLiteral(
+        "ReceiptSettings now = *targetReceipt; // The controls of the clip on screen reach its receipt only when it is left or saved, so a "
+        "click is looked up there. if( targetRow == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( \"thumbnail-dual-iso\" ) ) "
+        "{ now.setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() ); now.setDualIso( toolButtonDualIsoCurrentIndex() ); "
+        "now.setDualIsoPattern( ui->DualIsoPatternComboBox->currentIndex() ); " ) );
+    const qsizetype compared = body.indexOf( QStringLiteral( "if( !dualisopixels::thumbnailStillFits( started, made, now ) ) return;" ) );
     const qsizetype counted = body.indexOf( QStringLiteral( "m_preGradedThumbnailClips.insert( result.clipPtrKey );" ) );
     const qsizetype shown = body.indexOf( QStringLiteral( "QIcon( pic ), Qt::DecorationRole" ) );
-    ASSERT_TRUE( started >= 0 && made >= 0 && started < compared && made < compared && compared < counted && counted < shown );
+    ASSERT_TRUE( started >= 0 && made >= 0 && started < live && made < live && live < compared && compared < counted && counted < shown );
 }
 
 TEST(DualIsoPixelGuiWiring, ASavedAutoDetectEveryFrameReachesTheRenderer)
@@ -1708,6 +1762,10 @@ TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
           "if( paste && cdui->checkBoxDualIso->isChecked() ) receiptTarget->setDualIsoPixelCheck( dualisopixels::checkAfterPaste( "
           "receiptTarget == m_pReceiptClipboard ? int( dualisopixels::NotAsked ) : receiptTarget->dualIsoPixelCheck(), "
           "receiptSource->dualIsoPixelCheck() ) );" },
+        // after the last field of the box
+        { "void MainWindow::replaceReceipt(",
+          "receiptTarget->setDualIsoBlack( receiptSource->dualIsoBlack() ); "
+          "if( paste && cdui->checkBoxDualIso->isChecked() ) dualisopixels::keepFindAfterPaste( receiptTarget );" },
         // Every save fills the receipt from the controls here. The shared capture itself must not do it: the private look compares its
         // receipt with the sliders.
         { "void MainWindow::setReceipt( ReceiptSettings *receipt )",

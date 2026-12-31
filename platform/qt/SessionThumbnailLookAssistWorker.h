@@ -421,10 +421,11 @@ private:
         setMlvProcessing(mlv, proc);
         // The order of setSliders and of a batch export: the sanitizer, the RAW levels, the Dual ISO check, then the receipt.
         receiptSanitizeClipLocalDualIsoState(&result.gradedReceipt, mlv);
-        rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
+        const bool framesRead = rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy).payloadsRead;
         if (isCancelled()) return result;
-        // AUTO-DISO-PIXEL-RESCUE-1: the icon of a clip with unmarked Dual ISO rows is graded as the clip will open.
-        dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv, job.rawPolicy);
+        // AUTO-DISO-PIXEL-RESCUE-1: the icon of a clip with unmarked Dual ISO rows is graded as the clip will open, so a clip that the
+        // editor does not ask (no frame read by the step above) is not asked here either.
+        dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv, job.rawPolicy, rawlevels::FrameReader(), rawlevels::Clock(), framesRead);
         if (isCancelled()) return result;
         ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc, nullptr,
                                    ReceiptApplier::DualIsoSelection::ImportedReceipt, isCancelled);

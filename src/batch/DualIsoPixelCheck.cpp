@@ -46,6 +46,13 @@ const char *decisionName( Decision decision )
     }
 }
 
+/* The pattern that counts for the picture: on a found clip 1 to 4 is only the pattern of the frame that was shown last. */
+int patternOfPicture( ReceiptSettings &r )
+{
+    return r.dualIsoPixelCheck() != Found ? r.dualIsoPattern()
+         : savedPatternToStartWith( Found, r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern() );
+}
+
 /* Both receipts give the same Dual ISO picture. With the mode off nothing else counts. A clip whose header names it opens at automatic
  * whatever pattern, EV and black delta its receipt holds. */
 bool sameDualIsoPicture( ReceiptSettings &a, ReceiptSettings &b )
@@ -56,7 +63,7 @@ bool sameDualIsoPicture( ReceiptSettings &a, ReceiptSettings &b )
      || a.dualIsoAliasMap() != b.dualIsoAliasMap() || a.dualIsoFrBlending() != b.dualIsoFrBlending() )
         return false;
     return a.dualIsoForced() == DISO_VALID
-        || ( a.dualIsoPattern() == b.dualIsoPattern() && a.dualIsoEvCorrection() == b.dualIsoEvCorrection()
+        || ( patternOfPicture( a ) == patternOfPicture( b ) && a.dualIsoEvCorrection() == b.dualIsoEvCorrection()
              && a.dualIsoBlackDelta() == b.dualIsoBlackDelta() );
 }
 
@@ -180,7 +187,19 @@ int checkAfterPaste( int targetCheck, int sourceCheck )
     return checkAfterUserChoice( targetCheck == Found ? targetCheck : sourceCheck );
 }
 
-bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now )
+void keepFindAfterPaste( ReceiptSettings *target )
+{
+    if( !target || target->dualIsoPixelCheck() != Found || target->dualIsoForced() == DISO_FORCED ) return;
+    target->setDualIsoForced( DISO_FORCED );
+    target->setDualIsoAutoCorrected( 0 );
+    target->setDualIsoPattern( target->dualIsoPattern() == 5 ? 5 : 0 );
+    target->setDualIsoEvCorrection( 1 );
+    target->setDualIsoBlackDelta( -1 );
+    target->setDualIsoWhite( 0 );
+    target->setDualIsoBlack( 0 );
+}
+
+bool thumbnailStillFits(ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now )
 {
     return ( started.dualIsoPixelCheck() == now.dualIsoPixelCheck() && sameDualIsoPicture( started, now ) )
         || sameDualIsoPicture( made, now );
