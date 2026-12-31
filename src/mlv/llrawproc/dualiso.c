@@ -7163,33 +7163,38 @@ static int dualiso_final_blend_will_fuse_to_16bit(int fullres_mesh_guard)
  * pattern of some real dual-ISO clips ROTATES per camera frame; the cached
  * diso_pattern is only a prior and must be verified against each frame. ---- */
 
+/* Render workers read these at the same time: atomic, and each reader returns the value it read or made. */
 static int g_dualiso_phase_verify_enabled_cache = -1;
 static int g_dualiso_phase_log_enabled_cache = -1;
 
 void dualiso_debug_reset_phase_verify_env_cache(void)
 {
-    g_dualiso_phase_verify_enabled_cache = -1;
-    g_dualiso_phase_log_enabled_cache = -1;
+    __atomic_store_n(&g_dualiso_phase_verify_enabled_cache, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dualiso_phase_log_enabled_cache, -1, __ATOMIC_RELAXED);
 }
 
 static int dualiso_phase_verify_enabled(void)
 {
-    if (g_dualiso_phase_verify_enabled_cache < 0)
+    int enabled = __atomic_load_n(&g_dualiso_phase_verify_enabled_cache, __ATOMIC_RELAXED);
+    if (enabled < 0)
     {
         const char * v = getenv("MLVAPP_DISO_PER_FRAME_PHASE");
-        g_dualiso_phase_verify_enabled_cache = (v && v[0] == '0') ? 0 : 1;   /* default ON */
+        enabled = (v && v[0] == '0') ? 0 : 1;   /* default ON */
+        __atomic_store_n(&g_dualiso_phase_verify_enabled_cache, enabled, __ATOMIC_RELAXED);
     }
-    return g_dualiso_phase_verify_enabled_cache;
+    return enabled;
 }
 
 static int dualiso_phase_log_enabled(void)
 {
-    if (g_dualiso_phase_log_enabled_cache < 0)
+    int enabled = __atomic_load_n(&g_dualiso_phase_log_enabled_cache, __ATOMIC_RELAXED);
+    if (enabled < 0)
     {
         const char * v = getenv("MLVAPP_LOG_DISO_PHASE");
-        g_dualiso_phase_log_enabled_cache = (v && v[0] && v[0] != '0') ? 1 : 0;
+        enabled = (v && v[0] && v[0] != '0') ? 1 : 0;
+        __atomic_store_n(&g_dualiso_phase_log_enabled_cache, enabled, __ATOMIC_RELAXED);
     }
-    return g_dualiso_phase_log_enabled_cache;
+    return enabled;
 }
 
 /* Orders four row-group levels; returns 1 with the iso_patterns index when the two
@@ -7494,16 +7499,19 @@ void diso_verify_cached_pattern(struct raw_info raw_info,
 {
     if (!image_data || !iso_pattern || !scratch || *iso_pattern > -1 || *iso_pattern < -4) return;
 
-    /* The same CFA rule as diso_get_full20bit. */
+    /* The probe and the detector read the green sites of an RGGB frame, which are also those of a BGGR one. GBRG and GRBG have
+     * them one row on, so such a frame is read from its second row, as diso_get_full20bit reads GBRG. (The full merge refuses
+     * BGGR and GRBG; the preview renders them.) A pattern found there is the preview's, whose rows count from the first row,
+     * one step on. */
     const int rggb = ((raw_info.cfa_pattern == 0)
-                   || (raw_info.cfa_pattern == 0x02010100)) ? 1 : 0;
-    const int gbrg = (raw_info.cfa_pattern == 0x01000201) ? 1 : 0;
-    if (!rggb && !gbrg) return;
+                   || (raw_info.cfa_pattern == 0x02010100)
+                   || (raw_info.cfa_pattern == 0x00010102)) ? 1 : 0;
+    const int one_row_on = ((raw_info.cfa_pattern == 0x01000201)
+                         || (raw_info.cfa_pattern == 0x01020001)) ? 1 : 0;
+    if (!rggb && !one_row_on) return;
 
-    /* The probe and the detector read the green sites of an RGGB frame, so diso_get_full20bit hands them a GBRG frame from
-     * its second row on. A pattern found there is the preview's (whose rows count from the first row) one step on. */
     int pattern = *iso_pattern;
-    if (gbrg)
+    if (one_row_on)
     {
         if (raw_info.height <= 1) return;
         image_data += raw_info.width;
@@ -7518,7 +7526,7 @@ void diso_verify_cached_pattern(struct raw_info raw_info,
     int is_bright[4];
     if (dualiso_resolve_iso_pattern(raw_info, image_data, rggb, &pattern, is_bright, scratch))
     {
-        *iso_pattern = gbrg ? -((-pattern + 2) % 4 + 1) : pattern;
+        *iso_pattern = one_row_on ? -((-pattern + 2) % 4 + 1) : pattern;
     }
     g_dualiso_full20bit_timing = full20_timing;
 }

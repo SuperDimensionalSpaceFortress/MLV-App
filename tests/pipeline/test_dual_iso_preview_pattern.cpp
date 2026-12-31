@@ -29,6 +29,8 @@ namespace
 
 constexpr int kRggb = 0x02010100;
 constexpr int kGbrg = 0x01000201;
+constexpr int kBggr = 0x00010102;
+constexpr int kGrbg = 0x01020001;
 
 // Bright rows by pattern 1..4 (dualiso.c dualiso_resolve_iso_pattern).
 const int kBrightRows[4][4] = { { 1, 1, 0, 0 }, { 1, 0, 0, 1 }, { 0, 0, 1, 1 }, { 0, 1, 1, 0 } };
@@ -119,20 +121,24 @@ struct Scene
     double blue = 1.0;
 };
 
-// A smooth textured scene that differs per `seed`, with the rows of `pattern` (1..4) bright.
+// A smooth textured scene that differs per `seed`, with the rows of `pattern` (1..4) bright. The MCRAW reader moves every
+// sensor layout to RGGB and keeps the clip's cfa_pattern (video_mlv.c).
 std::vector<uint16_t> makeFrame(const Clip & clip, int pattern, int seed, const Scene & scene = Scene())
 {
     const int black = clip.video->RAWI.raw_info.black_level;
     const int span = clip.video->RAWI.raw_info.white_level - black;
-    const bool gbrg = clip.video->RAWI.raw_info.cfa_pattern == kGbrg;
+    const bool mcraw = (clip.video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_MCRAW) != 0;
+    const int cfa = mcraw ? kRggb : clip.video->RAWI.raw_info.cfa_pattern;
+    const bool greenFirst = cfa == kGbrg || cfa == kGrbg;
+    const bool redRowOdd = cfa == kGbrg || cfa == kBggr;
     std::vector<uint16_t> frame(static_cast<std::size_t>(clip.width) * static_cast<std::size_t>(clip.height));
     for (int y = 0; y < clip.height; ++y) {
         const double gain = scene.brightSignal * span / (kBrightRows[pattern - 1][y & 3] ? 1.0 : scene.ratio);
         for (int x = 0; x < clip.width; ++x) {
             const int place = (x / 4 + y / 8 + seed * 5) % 64;
             const double light = 0.1 + 0.9 * (place < 32 ? place : 63 - place) / 31.0;
-            const bool green = gbrg ? ((x ^ y) & 1) == 0 : ((x ^ y) & 1) != 0;
-            const bool redRow = ((y & 1) != 0) == gbrg;
+            const bool green = greenFirst ? ((x ^ y) & 1) == 0 : ((x ^ y) & 1) != 0;
+            const bool redRow = ((y & 1) != 0) == redRowOdd;
             const double colour = green ? 1.0 : (redRow ? scene.red : scene.blue);
             const int noise = ((x * 7 + y * 13 + seed * 11) & 7) - 4;
             frame[static_cast<std::size_t>(y) * static_cast<std::size_t>(clip.width) + static_cast<std::size_t>(x)] =
@@ -140,6 +146,29 @@ std::vector<uint16_t> makeFrame(const Clip & clip, int pattern, int seed, const 
         }
     }
     return frame;
+}
+
+// Two flat halves: bright rows 6048 | 8048, dark rows 3048 | 3548.
+std::vector<uint16_t> makeSplitFrame(const Clip & clip, int pattern)
+{
+    std::vector<uint16_t> frame(static_cast<std::size_t>(clip.width) * static_cast<std::size_t>(clip.height));
+    for (std::size_t i = 0; i < frame.size(); ++i) {
+        const std::size_t y = i / static_cast<std::size_t>(clip.width);
+        const bool right = i % static_cast<std::size_t>(clip.width) >= static_cast<std::size_t>(clip.width / 2);
+        frame[i] = kBrightRows[pattern - 1][y & 3] ? (right ? 8048 : 6048) : (right ? 3548 : 3048);
+    }
+    return frame;
+}
+
+// Sets the pixels that the resolver's probe reads (dualiso_phase_probe) in the rows `rows` (y & 3).
+void setProbeSites(const Clip & clip, std::vector<uint16_t> & frame, const int (&rows)[4], uint16_t value)
+{
+    for (int y = 0; y < clip.height; ++y) {
+        if (y % 16 >= 4 || !rows[y & 3]) continue;
+        for (int x = 1 - y % 2; x < clip.width; x += 8) {
+            frame[static_cast<std::size_t>(y) * static_cast<std::size_t>(clip.width) + static_cast<std::size_t>(x)] = value;
+        }
+    }
 }
 
 // `frame` rendered in preview mode with the pattern set by hand (1..4), on the levels of `like`.
@@ -178,6 +207,32 @@ void useRestrictedRange(Clip & clip)
 {
     clip.video->MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_LJ92;   // with white < 15000: llrawproc.c scale_restricted_range
     clip.video->RAWI.raw_info.white_level = 6000;
+}
+
+// A moving clip of another sensor layout. The red rows stay brighter than the blue ones whatever their ISO, so a check that
+// reads the red and blue pixels for the green ones sees no pattern, or a wrong one.
+void movingClipOfLayoutUsesItsOwnPatterns(int cfa, bool mcraw)
+{
+    PhaseSwitch phase;
+    Clip clip;
+    clip.video->RAWI.raw_info.cfa_pattern = cfa;
+    if (mcraw) clip.video->MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_MCRAW;
+    Scene coloured;
+    coloured.red = 0.9;
+    coloured.blue = 0.15;
+    clip.video->llrawproc->diso_pattern = -movingPattern(0);
+    Worker worker;
+    for (int frame = 0; frame < 11; ++frame) {
+        const int pattern = frame < 8 ? movingPattern(frame) : (frame == 9 ? 3 : 1);
+        const std::vector<uint16_t> source =
+            frame < 8 ? makeFrame(clip, pattern, frame, coloured) : makeSplitFrame(clip, pattern);
+        int outcome = -1;
+        const std::vector<uint16_t> out = clip.run(source, worker, &outcome);
+        if (worker.state.diso_pattern != -pattern) std::fprintf(stderr, "cfa=%08x mcraw=%d frame=%d\n", cfa, mcraw ? 1 : 0, frame);
+        ASSERT_EQ(-pattern, worker.state.diso_pattern);
+        ASSERT_TRUE(out == renderWithExplicitPattern(clip, source, pattern));
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), outcome);
+    }
 }
 
 } // namespace
@@ -293,27 +348,78 @@ TEST(DualIsoPreviewPattern, TwoWorkersOutOfOrderEachUseThePatternOfTheirOwnFrame
     }
 }
 
-// A GBRG frame has its green pixels where an RGGB frame has red and blue, and here the red rows stay brighter than the blue
-// ones whatever their ISO: read as RGGB, no frame shows a pattern. diso_get_full20bit starts such a frame one row down.
+// A GBRG or GRBG frame has its green pixels where an RGGB frame has red and blue. diso_get_full20bit starts a GBRG frame one
+// row down.
 TEST(DualIsoPreviewPattern, MovingClipWithAGbrgSensorUsesTheRowsOfThePreview)
 {
+    movingClipOfLayoutUsesItsOwnPatterns(kGbrg, false);
+}
+
+// The full merge refuses the two layouts below, the preview renders them.
+TEST(DualIsoPreviewPattern, MovingClipWithAGrbgSensorUsesTheRowsOfThePreview)
+{
+    movingClipOfLayoutUsesItsOwnPatterns(kGrbg, false);
+}
+
+TEST(DualIsoPreviewPattern, MovingClipWithABggrSensorUsesItsOwnPatterns)
+{
+    movingClipOfLayoutUsesItsOwnPatterns(kBggr, false);
+}
+
+TEST(DualIsoPreviewPattern, MovingClipFromTheMcrawReaderUsesItsOwnPatterns)
+{
+    for (const int cfa : { kRggb, kGbrg, kBggr, kGrbg }) movingClipOfLayoutUsesItsOwnPatterns(cfa, true);
+}
+
+// The preview takes the resolver's word, also where bright spots on its probe sites make it name the wrong rows (here 3 for 1).
+TEST(DualIsoPreviewPattern, FrameTheResolverMisreadsGetsThePatternOfTheFullMerge)
+{
     PhaseSwitch phase;
-    Clip clip;
-    clip.video->RAWI.raw_info.cfa_pattern = kGbrg;
-    Scene coloured;
-    coloured.red = 0.9;
-    coloured.blue = 0.15;
-    clip.video->llrawproc->diso_pattern = -movingPattern(0);
-    Worker worker;
-    for (int frame = 0; frame < 8; ++frame) {
-        const std::vector<uint16_t> source = makeFrame(clip, movingPattern(frame), frame, coloured);
-        int outcome = -1;
-        const std::vector<uint16_t> out = clip.run(source, worker, &outcome);
-        if (worker.state.diso_pattern != -movingPattern(frame)) std::fprintf(stderr, "frame=%d\n", frame);
-        ASSERT_EQ(-movingPattern(frame), worker.state.diso_pattern);
-        ASSERT_TRUE(out == renderWithExplicitPattern(clip, source, movingPattern(frame)));
-        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), outcome);
+    Clip preview;
+    Clip merge(1);
+    Worker previewWorker;
+    Worker mergeWorker;
+    const std::vector<uint16_t> seed = makeSplitFrame(preview, 1);
+    std::vector<uint16_t> spots = seed;
+    setProbeSites(preview, spots, kBrightRows[2], 9500);
+    for (const std::vector<uint16_t> & source : { seed, spots, seed }) {
+        preview.run(source, previewWorker);
+        merge.run(source, mergeWorker);
+        dualiso_full20bit_timing_t timing = {};
+        dualiso_debug_get_full20bit_timing(&timing);
+        std::printf("[diso-preview-pattern] spots=%d preview=%d merge=%d\n", source == spots ? 1 : 0,
+                    previewWorker.state.diso_pattern, timing.pattern_resolved);
+        ASSERT_EQ(timing.pattern_resolved, previewWorker.state.diso_pattern);
     }
+}
+
+// A refused frame leaves the cached pattern as it found it, so an undecided frame after it is still read with the pattern of
+// the last frame that was rendered.
+TEST(DualIsoPreviewPattern, RefusedPreviewDoesNotChangeThePatternOfTheNextFrame)
+{
+    PhaseSwitch phase;
+    Clip clip(2, 640, 504);
+    Worker worker;
+    clip.run(makeSplitFrame(clip, 1), worker);
+    ASSERT_EQ(-1, worker.state.diso_pattern);
+
+    std::vector<uint16_t> flat(static_cast<std::size_t>(clip.width) * static_cast<std::size_t>(clip.height));
+    for (std::size_t i = 0; i < flat.size(); ++i) {
+        flat[i] = kBrightRows[3][(i / static_cast<std::size_t>(clip.width)) & 3] ? 7200 : 4600;
+    }
+    int outcome = -1;
+    clip.run(flat, worker, &outcome);
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), outcome);
+    ASSERT_EQ(-1, worker.state.diso_pattern);
+    ASSERT_EQ(-1, clip.video->llrawproc->diso_pattern);
+
+    std::vector<uint16_t> undecided = makeSplitFrame(clip, 1);
+    const int allRows[4] = { 1, 1, 1, 1 };
+    setProbeSites(clip, undecided, allRows, 4200);
+    const std::vector<uint16_t> out = clip.run(undecided, worker, &outcome);
+    ASSERT_EQ(-1, worker.state.diso_pattern);
+    ASSERT_TRUE(out == renderWithExplicitPattern(clip, undecided, 1));
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), outcome);
 }
 
 // MLVAPP_DISO_PER_FRAME_PHASE=0 is the preview as it was before the check (SwitchedOffKeepsTheFirstPattern).
@@ -500,7 +606,7 @@ TEST(DualIsoPreviewPattern, PreviewLeavesTheFullMergeTimingRecordAlone)
 // about time.
 TEST(DualIsoPreviewPattern, PreviewFrameTimeBench)
 {
-    const int runs = qgetenv("MLVAPP_DISO_PREVIEW_PATTERN_BENCH").toInt();
+    const int runs = std::min(qgetenv("MLVAPP_DISO_PREVIEW_PATTERN_BENCH").toInt(), 10000);
     if (runs <= 0) SKIP_TEST("Set MLVAPP_DISO_PREVIEW_PATTERN_BENCH=<frames per case> to run the preview time bench.");
 
     PhaseSwitch phase;

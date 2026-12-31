@@ -8101,8 +8101,12 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         {
             const double dual_iso_start = mlv_stage_timing_now();
             /* The row pattern of some clips moves per camera frame: check the cached one against this frame, as the
-             * full merge does (isolated analysis seeds 0 or an explicit pattern in this mode, never a cached one). */
-            diso_verify_cached_pattern(raw_info,
+             * full merge does (isolated analysis seeds 0 or an explicit pattern in this mode, never a cached one). The MCRAW
+             * reader hands out RGGB rows whatever sensor layout the clip names. */
+            const int cached_pattern = worker->diso_pattern;
+            struct raw_info pattern_raw_info = raw_info;
+            if (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_MCRAW) pattern_raw_info.cfa_pattern = 0x02010100;
+            diso_verify_cached_pattern(pattern_raw_info,
                                        raw_image_buff,
                                        &worker->diso_pattern,
                                        &worker->diso_full20bit_scratch);
@@ -8115,6 +8119,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                  &worker->diso_pattern,
                                  0,
                                  &worker->diso_preview_scratch);
+            /* A refused frame leaves the cached pattern as it found it, as a refused full merge does. */
+            if (!dual_iso_preview_ok && cached_pattern < 0) worker->diso_pattern = cached_pattern;
             g_llrawproc_last_dual_iso_outcome = dual_iso_preview_ok
                 ? LLRP_DUAL_ISO_OUTCOME_APPLIED
                 : LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
