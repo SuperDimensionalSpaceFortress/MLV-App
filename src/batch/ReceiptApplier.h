@@ -166,8 +166,7 @@ public:
      * only in WB_CUSTOM (DNG sequences), presets mapped to their kelvin, default 6000 K. The ONE
      * decoder: MainWindow::setWhiteBalanceFromMlv calls it, and Look Assist (GUI and headless) uses it
      * as the balance a batch solve starts from (temperature -1) and as the fallback prior when no neutral
-     * patch can be trusted. Batch input is MLV files and batch never opens a DNG sequence, so no batch solve
-     * starts from a fitted WB_CUSTOM balance. */
+     * patch can be trusted. Batch input is MLV files; batch never opens a DNG sequence. */
     static bool asShotWhiteBalanceControls(mlvObject_t *mlvObject,
                                            int *temperature,
                                            int *tint);
