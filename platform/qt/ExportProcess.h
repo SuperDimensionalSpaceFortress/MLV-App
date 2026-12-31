@@ -7,9 +7,22 @@
 #include <QStringList>
 #include <QVector>
 #include <memory>
+#ifdef MLV_EXPORT_PROCESS_WAIT_SEAM
+#include <functional>
+#endif
 
 namespace export_process
 {
+
+#ifdef MLV_EXPORT_PROCESS_WAIT_SEAM
+// Test-only seam (console_tests.pro defines it; MLVApp.pro never does, so the app build carries none of it): called before
+// every wait of StreamingPipeline::waitEnded. It may shorten the wait and it may throw, as a wait without memory does.
+inline std::function<void( int &timeoutMs )> &pipelineWaitHookForTests()
+{
+    static std::function<void( int & )> hook;
+    return hook;
+}
+#endif
 
 struct Invocation
 {
@@ -223,15 +236,24 @@ public:
         for( const auto &process : m_processes )
             if( process->state() != QProcess::NotRunning ) process->terminate();
         for( const auto &process : m_processes )
-            if( process->state() != QProcess::NotRunning && !process->waitForFinished( 2000 ) ) process->kill();
+            if( process->state() != QProcess::NotRunning && !waitEnded( *process, 2000 ) ) process->kill();
         for( const auto &process : m_processes )
-            if( process->state() != QProcess::NotRunning ) process->waitForFinished( 2000 );
+            if( process->state() != QProcess::NotRunning ) waitEnded( *process, 2000 );
         captureDiagnostics();
     }
 
     QString diagnostics() const { return QString::fromUtf8( m_diagnosticTail ); }
 
 private:
+    static bool waitEnded( QProcess &process, int timeoutMs )
+    {
+#ifdef MLV_EXPORT_PROCESS_WAIT_SEAM
+        if( pipelineWaitHookForTests() ) pipelineWaitHookForTests()( timeoutMs );
+#endif
+        process.waitForFinished( timeoutMs );
+        return process.state() == QProcess::NotRunning;
+    }
+
     void captureDiagnostics()
     {
         for( const auto &process : m_processes )

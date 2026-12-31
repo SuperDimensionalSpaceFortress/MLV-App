@@ -2,7 +2,178 @@
 #include "../../platform/qt/ExportProcess.h"
 
 #include <QCoreApplication>
+#include <QFile>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QThread>
+
+#include <algorithm>
+#include <new>
+#include <vector>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/types.h>
+#include <sys/wait.h>
+#endif
+
+#ifndef MLV_EXPORT_PROCESS_WAIT_SEAM
+#error "console_tests.pro must define MLV_EXPORT_PROCESS_WAIT_SEAM: the cancel rows below make the waits of StreamingPipeline throw"
+#endif
+
+namespace
+{
+
+// The helpers of one cancel row (test_main.cpp: --pipeline-stubborn-helper, --pipeline-eof-marker-helper). Declare it before the
+// pipeline: it goes last, clears the wait hook and ends every helper that is still alive, also when an assertion fails.
+// A helper is known by the id it wrote and by a handle opened before the cancel, never by its name.
+class PipelineHelpers
+{
+public:
+    PipelineHelpers() = default;
+    PipelineHelpers( const PipelineHelpers & ) = delete;
+    PipelineHelpers &operator=( const PipelineHelpers & ) = delete;
+
+    ~PipelineHelpers()
+    {
+        clearHook();
+        for( Helper &helper : m_helpers )
+        {
+#ifdef Q_OS_WIN
+            if( !ended( helper, 0 ) )
+            {
+                TerminateProcess( helper.handle, 99 );
+                ended( helper, 5000 );
+            }
+            CloseHandle( helper.handle );
+#else
+            // Not ended means waitpid() still knows it as a child of this process, so the id is not one of another process.
+            if( !ended( helper, 0 ) )
+            {
+                ::kill( helper.id, SIGKILL );
+                ended( helper, 5000 );
+            }
+#endif
+        }
+    }
+
+    QString file( const char *name ) const { return m_dir.filePath( QString::fromLatin1( name ) ); }
+
+    static export_process::Invocation invocation( const char *mode, const QString &file )
+    {
+        return export_process::Invocation{ QCoreApplication::applicationFilePath(), { QString::fromLatin1( mode ), file } };
+    }
+
+    // Waits at most 10 s for the id file, which a helper writes once it is ready.
+    bool adopt( const QString &idFile )
+    {
+        QElapsedTimer timer;
+        timer.start();
+        while( !QFile::exists( idFile ) )
+        {
+            if( timer.elapsed() >= 10000 ) return false;
+            QThread::msleep( 20 );
+        }
+        QFile file( idFile );
+        if( !file.open( QIODevice::ReadOnly ) ) return false;
+        Helper helper;
+        const qint64 id = file.readAll().toLongLong();
+        if( id <= 0 ) return false;
+#ifdef Q_OS_WIN
+        helper.handle = OpenProcess( SYNCHRONIZE | PROCESS_TERMINATE, FALSE, static_cast<DWORD>( id ) );
+        if( !helper.handle ) return false;
+#else
+        helper.id = static_cast<pid_t>( id );
+#endif
+        m_helpers.push_back( helper );
+        return true;
+    }
+
+    bool ended( size_t index, int timeoutMs = 5000 ) { return ended( m_helpers.at( index ), timeoutMs ); }
+
+    template <typename Hook> void setHook( Hook hook ) { export_process::pipelineWaitHookForTests() = hook; }
+    void clearHook() { export_process::pipelineWaitHookForTests() = nullptr; }
+
+    int waits = 0; // here and not in the row, because the hook can still run while the pipeline goes
+
+private:
+    struct Helper
+    {
+#ifdef Q_OS_WIN
+        HANDLE handle = nullptr;
+#else
+        pid_t id = 0;
+        bool gone = false;
+#endif
+    };
+
+    static bool ended( Helper &helper, int timeoutMs )
+    {
+#ifdef Q_OS_WIN
+        return WaitForSingleObject( helper.handle, static_cast<DWORD>( timeoutMs ) ) == WAIT_OBJECT_0;
+#else
+        QElapsedTimer timer;
+        timer.start();
+        while( !helper.gone )
+        {
+            const pid_t answer = ::waitpid( helper.id, nullptr, WNOHANG );
+            helper.gone = answer == helper.id || ( answer < 0 && errno == ECHILD );
+            if( helper.gone || timer.elapsed() >= timeoutMs ) break;
+            QThread::msleep( 20 );
+        }
+        return helper.gone;
+#endif
+    }
+
+    QTemporaryDir m_dir;
+    std::vector<Helper> m_helpers;
+};
+
+bool exceptionLeavesCancel( export_process::StreamingPipeline &pipeline )
+{
+    try { pipeline.cancel(); }
+    catch( ... ) { return true; }
+    return false;
+}
+
+// Collects what Qt prints until it goes.
+class MessageCapture
+{
+public:
+    MessageCapture()
+    {
+        QMutexLocker lock( &mutex() );
+        messages().clear();
+        m_previous = qInstallMessageHandler( &MessageCapture::take );
+    }
+    ~MessageCapture() { qInstallMessageHandler( m_previous ); }
+    MessageCapture( const MessageCapture & ) = delete;
+    MessageCapture &operator=( const MessageCapture & ) = delete;
+
+    QString text() const
+    {
+        QMutexLocker lock( &mutex() );
+        return messages().join( QLatin1Char('\n') );
+    }
+
+private:
+    static QMutex &mutex() { static QMutex value; return value; }
+    static QStringList &messages() { static QStringList value; return value; }
+    static void take( QtMsgType, const QMessageLogContext &, const QString &message )
+    {
+        QMutexLocker lock( &mutex() );
+        messages() << message;
+    }
+
+    QtMessageHandler m_previous = nullptr;
+};
+
+} // namespace
 
 TEST( ExportProcess, RawVideoInvocationPreservesProgramAndArgumentBoundaries )
 {
@@ -193,4 +364,106 @@ TEST( ExportProcess, PipelineCancellationTerminatesAllStagesWithinBound )
     pipeline.cancel();
     ASSERT_TRUE( timer.elapsed() < 6000 );
     ASSERT_TRUE( pipeline.diagnostics().contains( QStringLiteral("CANCEL-MARKER") ) );
+}
+
+// EXPORT-PIPELINE-CANCEL-KILL-FIRST-1: a wait of cancel() reads the encoder's output into a buffer of Qt and can throw
+// std::bad_alloc. The hook throws at the pipeline's own wait, not inside Qt.
+TEST( ExportProcess, CancelKillsAnEncoderWhoseWaitThrows )
+{
+    PipelineHelpers helpers;
+    const QString id = helpers.file( "encoder" );
+    export_process::StreamingPipeline pipeline;
+    ASSERT_TRUE( pipeline.start( { PipelineHelpers::invocation( "--pipeline-stubborn-helper", id ) } ) );
+    ASSERT_TRUE( helpers.adopt( id ) );
+    helpers.setHook( [&helpers]( int & ) { if( ++helpers.waits == 1 ) throw std::bad_alloc(); } );
+
+    const bool escaped = exceptionLeavesCancel( pipeline );
+    const bool dead = helpers.ended( 0 );
+    std::cout << "[INFO] waits=" << helpers.waits << " escaped=" << escaped << " dead=" << dead << "\n";
+    ASSERT_TRUE( helpers.waits >= 1 );
+    ASSERT_FALSE( escaped );
+    ASSERT_TRUE( dead );
+}
+
+TEST( ExportProcess, CancelKillsEveryStageWhicheverWaitThrows )
+{
+    int bad = 0;
+    for( int k = 1; k <= 4; ++k )
+    {
+        PipelineHelpers helpers;
+        const QString first = helpers.file( "first" );
+        const QString second = helpers.file( "second" );
+        export_process::StreamingPipeline pipeline;
+        ASSERT_TRUE( pipeline.start( { PipelineHelpers::invocation( "--pipeline-stubborn-helper", first ),
+                                       PipelineHelpers::invocation( "--pipeline-stubborn-helper", second ) } ) );
+        ASSERT_TRUE( helpers.adopt( first ) );
+        ASSERT_TRUE( helpers.adopt( second ) );
+        helpers.setHook( [&helpers, k]( int &timeoutMs ) {
+            timeoutMs = std::min( timeoutMs, 50 );
+            if( ++helpers.waits == k ) throw std::bad_alloc();
+        } );
+
+        const bool escaped = exceptionLeavesCancel( pipeline );
+        helpers.clearHook();
+        const bool firstDead = helpers.ended( 0 );
+        const bool secondDead = helpers.ended( 1 );
+        std::cout << "[INFO] k=" << k << " waits=" << helpers.waits << " escaped=" << escaped
+                  << " first_dead=" << firstDead << " second_dead=" << secondDead << "\n";
+        if( helpers.waits < k || escaped || !firstDead || !secondDead ) ++bad;
+    }
+    ASSERT_EQ( 0, bad );
+}
+
+// ~QProcess waits for a child that still runs and can throw there, which ends the whole process. It says so with this message.
+TEST( ExportProcess, DestroyedPipelineLeavesNoRunningProcessToQt )
+{
+    PipelineHelpers helpers;
+    const QString id = helpers.file( "encoder" );
+    MessageCapture messages;
+    bool escaped = false;
+    {
+        export_process::StreamingPipeline pipeline;
+        ASSERT_TRUE( pipeline.start( { PipelineHelpers::invocation( "--pipeline-stubborn-helper", id ) } ) );
+        ASSERT_TRUE( helpers.adopt( id ) );
+        helpers.setHook( [&helpers]( int & ) { ++helpers.waits; throw std::bad_alloc(); } );
+        escaped = exceptionLeavesCancel( pipeline );
+    }
+    helpers.clearHook();
+    const bool dead = helpers.ended( 0 );
+    const std::string printed = messages.text().toStdString();
+    std::cout << "[INFO] waits=" << helpers.waits << " escaped=" << escaped << " dead=" << dead << " qt=[" << printed << "]\n";
+    ASSERT_TRUE( helpers.waits >= 1 );
+    ASSERT_TRUE( printed.find( "Destroyed while process" ) == std::string::npos );
+    ASSERT_TRUE( dead );
+}
+
+// The ordinary way: the first stage is killed when its 2 s are over, and the last stage then reads the end of its input and
+// finishes its file inside its own 2 s. A kill of all stages first, or one deadline for all, would lose that file.
+TEST( ExportProcess, CancelStillGivesTheLastStageItsOwnTime )
+{
+    PipelineHelpers helpers;
+    const QString id = helpers.file( "stubborn" );
+    const QString marker = helpers.file( "marker" );
+    export_process::StreamingPipeline pipeline;
+    ASSERT_TRUE( pipeline.start( { PipelineHelpers::invocation( "--pipeline-stubborn-helper", id ),
+                                   PipelineHelpers::invocation( "--pipeline-eof-marker-helper", marker ) } ) );
+    ASSERT_TRUE( helpers.adopt( id ) );
+    ASSERT_TRUE( helpers.adopt( marker + QStringLiteral(".pid") ) );
+    ASSERT_FALSE( QFile::exists( marker ) );
+
+    QElapsedTimer timer;
+    timer.start();
+    const bool escaped = exceptionLeavesCancel( pipeline );
+    const qint64 elapsedMs = timer.elapsed();
+    const bool written = QFile::exists( marker );
+    const bool firstDead = helpers.ended( 0 );
+    const bool secondDead = helpers.ended( 1 );
+    std::cout << "[INFO] elapsed_ms=" << elapsedMs << " escaped=" << escaped << " marker=" << written
+              << " first_dead=" << firstDead << " second_dead=" << secondDead << "\n";
+    ASSERT_FALSE( escaped );
+    ASSERT_TRUE( written );
+    ASSERT_TRUE( firstDead );
+    ASSERT_TRUE( secondDead );
+    ASSERT_TRUE( elapsedMs >= 1500 );
+    ASSERT_TRUE( elapsedMs < 10000 );
 }
