@@ -91,6 +91,8 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
     begun = time.monotonic()
     done = subprocess.run(argv, capture_output=True, timeout=timeout, **options)
     done.took_s, done.limit_s = time.monotonic() - begun, timeout
+    if done.took_s > timeout:   # the wait can hand over a result that it saw only after the limit: a time-out like any
+        raise subprocess.TimeoutExpired(argv, timeout, done.stdout, done.stderr)
     encoding = locale.getpreferredencoding(False)   # what text=True decodes with
     refused = []
     for name in ("stdout", "stderr"):
@@ -1788,8 +1790,26 @@ class RuntimeBackstopBehaviourTests(_RowCase):
 
         rows = _each_row([lambda: signal.getsignal(signal.SIGINT)])
         with mock.patch.object(subprocess.Popen, "communicate", looked):
-            _run([sys.executable, "-c", ""], timeout=_ROW_LIMIT_S)
+            proc = _run([sys.executable, "-c", ""], timeout=_ROW_LIMIT_S)
+        self.assertEqual(proc.returncode, 0, _row_report(proc, "the row's process failed"))
         self.assertEqual(([value for value, _error in rows], seen), ([before], [before]))
+
+    def test_a_result_seen_after_the_limit_is_a_time_out(self) -> None:
+        # adversary A2 on d89d5187: the wait can return a result that it saw only after the limit (on Windows the joins of
+        # the pipe readers run late), and the row passed. Swept on a stand-in clock: the limit x when the result is seen.
+        for limit, seen in itertools.product((0.001, 5, 119.999, 120), (0, 0.001, 4.999, 5, 5.001, 119.999, 120, 120.001, 130)):
+            now, asked = [0.0], []
+
+            def late(argv, *, timeout, **_options):
+                asked.append(timeout)
+                now[0] = seen
+                return subprocess.CompletedProcess(argv, 0, b"1", b"")
+
+            with self.subTest(limit=limit, seen=seen), mock.patch.object(subprocess, "run", late), \
+                    mock.patch.object(time, "monotonic", lambda: now[0]):
+                _proc, error = _settled(lambda: _run(["x"], timeout=limit))
+                self.assertEqual((asked, type(error)),
+                                 ([limit], type(None) if seen <= limit else subprocess.TimeoutExpired))
 
     def test_a_child_output_that_does_not_decode_is_reported_with_its_exit_code(self) -> None:
         # sol r17: decoded inside subprocess, a bad byte raised with the whole output and no exit code (POSIX), or died
@@ -1802,7 +1822,8 @@ class RuntimeBackstopBehaviourTests(_RowCase):
         for name, (out, err, code, stream) in cases.items():
             script = (f"import sys; sys.stdout.buffer.write({out}); sys.stderr.buffer.write({err}); "
                       f"raise SystemExit({code})")
-            with self.subTest(name):
+            # utf-8 on every host: another code page reads 0x81 as a letter (adversary A4 on d89d5187)
+            with self.subTest(name), mock.patch.object(locale, "getpreferredencoding", lambda *_args: "utf-8"):
                 with self.assertRaises(AssertionError) as caught:
                     _run([sys.executable, "-c", script], timeout=_ROW_LIMIT_S)
                 report = str(caught.exception)
@@ -2124,7 +2145,8 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             "        except AssertionError:\n"
             "            print('refused')\n")
         proc = _run([sys.executable, "-O", "-c", script], timeout=_ROW_LIMIT_S, cwd=ROOT)
-        self.assertEqual((proc.returncode, proc.stdout.split()), (0, ["refused"] * 4 + ["accepted"]), proc.stderr)
+        self.assertEqual((proc.returncode, proc.stdout.split()), (0, ["refused"] * 4 + ["accepted"]),
+                         _row_report(proc, "the optimised-Python check failed"))
 
     def test_doubled_fields_and_a_verdict_against_its_own_failures_are_refused(self) -> None:
         # sol r4 B5: json.loads keeps the last of two fields with one name, and `invalid` was not held against `failures`.
