@@ -1089,11 +1089,16 @@ class PortableToolScriptTests(unittest.TestCase):
             (begin, stop, duration, failures, 0, 0) for begin in (0, 573.75, 583.75, 588, 588.75) for stop in (0.25, 1.5, 6.5, 600)
             for duration, failures in ((0, 3), (0.5, 0), (0.5, 1), (180, 3))
         ]
-        # The two inputs of the review of 497dd4ae.
+        # The two inputs of the reviews of 497dd4ae and 666f86e8. Both are rows of the table above, pinned by name below.
         late_transfer, late_wait = (588.75, 1.5, 0.5, 0, 0, 0), (583.75, 6.5, 0, 3, 0, 0)
         driver = self.root / "sweep.ps1"
         driver.write_text(textwrap.dedent(r"""
             param($Script, $Rows, [int]$Part)
+            # A transfer and a wait record the simulated clock at the moment they START. A start is late at 589 s or more:
+            # the limit of the script in whole seconds seen (590 s real), so a look at that moment would already refuse.
+            function Add-Start([string]$What) {
+                if ($global:clock -ge 589) { $global:lateStarts += "$What@$($global:clock)@$($global:looks)" }
+            }
             # Each wait and each transfer needs a look at the clock of its own, right before it, that saw time left.
             function Use-Look([string]$What, [double]$Given, [double]$Least, [double]$Most) {
                 if ($null -eq $global:look) { $global:bad += "$What-without-a-look" }
@@ -1109,6 +1114,7 @@ class PortableToolScriptTests(unittest.TestCase):
                     switch -CaseSensitive ($args[$i]) { '--max-time' { $most = $args[$i + 1] } '--retry' { $retries = $args[$i + 1] } '--output' { $file = $args[$i + 1] } }
                 }
                 $right = [Math]::Min(180, 589 - $global:seen)
+                Add-Start 'transfer'
                 Use-Look 'transfer' $most $right $right
                 if ($most -le 0) { $most = [double]::PositiveInfinity }
                 for ($try = 0; $true; $try++) {
@@ -1122,7 +1128,7 @@ class PortableToolScriptTests(unittest.TestCase):
             function Start-Sleep {
                 param([double]$Seconds, [double]$Milliseconds)
                 $asked = $Seconds + $Milliseconds / 1000
-                if ($asked) { Use-Look 'wait' $asked 0 0.25; $global:clock += $asked + $late }
+                if ($asked) { Add-Start 'wait'; Use-Look 'wait' $asked 0 0.25; $global:clock += $asked + $late }
             }
             # Like the real one it counts whole seconds, so it can be almost one behind. The process can stand still after it.
             function Get-Uptime {
@@ -1134,7 +1140,7 @@ class PortableToolScriptTests(unittest.TestCase):
             }
             Set-Alias -Name "$env:SystemRoot\System32\curl.exe" -Value Use-StandIn
             function Test-Point([int]$at) {
-                $global:clock = 0; $global:calls = 0; $global:looks = 0; $global:bad = @()
+                $global:clock = 0; $global:calls = 0; $global:looks = 0; $global:bad = @(); $global:lateStarts = @()
                 # A program that ran before the script ended well.
                 $global:LASTEXITCODE = 0
                 try { & $Script -Tool mingw; $end = 'none' } catch { $end = "$_".Split(':')[0] }
@@ -1147,7 +1153,8 @@ class PortableToolScriptTests(unittest.TestCase):
                 elseif ($worked -or $global:calls -lt 3) {
                     if ($global:seen -lt 589 - $(if ($worked) { 0 } else { (0, 5, 15)[$global:calls] })) { $global:bad += 'gave-up-early' }
                 }
-                "$row $at $global:looks $global:clock $end $($global:bad | Select-Object -Unique)"
+                $started = if ($global:lateStarts) { $global:lateStarts -join ';' } else { '-' }
+                "$row $at $global:looks $global:clock $end $started $($global:bad | Select-Object -Unique)"
             }
             $row = 0
             foreach ($values in Get-Content -LiteralPath $Rows -Raw | ConvertFrom-Json) {
@@ -1176,19 +1183,35 @@ class PortableToolScriptTests(unittest.TestCase):
         runs: dict[tuple, list] = {row: [] for row in rows}
         self.assertEqual(len(runs), len(rows), "a row stands there twice")
         for line in "".join(part.stdout for part in parts).splitlines():
-            number, at, looks, clock, end, *bad = line.split()
-            runs[rows[int(number)]].append((int(at), int(looks), float(clock), end, bad))
+            number, at, looks, clock, end, started, *bad = line.split()
+            late = [] if started == "-" else [(what, float(when), int(look)) for what, when, look in (item.split("@") for item in started.split(";"))]
+            runs[rows[int(number)]].append((int(at), int(looks), float(clock), end, late, bad))
         for row, points in runs.items():
             # The stop came after every look that the run without it makes.
             last = points[0][1] if points and row[1] else 0
             self.assertEqual([point[0] for point in points], list(range(last + 1)), f"{row}\n{[part.stderr[-2000:] for part in parts]}")
-        with self.subTest("a transfer that ends after the limit does not count, also when curl ended with 0"):
-            ends = {point[2:4] for point in runs[late_transfer]}
-            self.assertIn((590.75, "PORTABLE_TOOL_DOWNLOAD"), ends)
-            self.assertNotIn((590.75, "PORTABLE_TOOL_HASH"), ends)
+        # A process that stands still between a look and the next command cannot be kept from starting that command, so one
+        # late start is possible. The clock never goes back: any start behind a late one would be late too and counted.
+        late_points = [(row, at, clock, end, late) for row, points in runs.items() for at, _, clock, end, late, _ in points if late]
+
+        def broken(rule) -> list[str]:
+            return [f"{row}, stop after look {at}: {end} at {clock:g} s, late starts {late}" for row, at, clock, end, late in late_points if rule(at, end, late)][:5]
+
+        with self.subTest("a: without a stop of the process nothing starts late"):
+            self.assertEqual(broken(lambda at, end, late: not at), [])
+        with self.subTest("b: one stop gives at most one late start, directly behind the look where the process stood"):
+            self.assertEqual(broken(lambda at, end, late: at and (len(late) > 1 or late[0][2] != at)), [])
+        with self.subTest("c: behind a late start come no other start and no hash"):
+            self.assertEqual(broken(lambda at, end, late: len(late) > 1 or end != "PORTABLE_TOOL_DOWNLOAD"), [])
+        with self.subTest("the sweep reaches a late transfer and a late wait"):
+            self.assertEqual({what for *_, late in late_points for what, _, _ in late}, {"transfer", "wait"})
+        with self.subTest("look at 588.75 s, curl starts at 590.25 s and ends with 0 at 590.75 s: refused"):
+            self.assertEqual(runs[late_transfer][3][2:5], (590.75, "PORTABLE_TOOL_DOWNLOAD", [("transfer", 590.25, 3)]))
+        with self.subTest("look at 583.75 s, a 250 ms wait starts at 590.25 s: refused at 590.50 s"):
+            self.assertEqual(runs[late_wait][6][2:5], (590.5, "PORTABLE_TOOL_DOWNLOAD", [("wait", 590.25, 6)]))
         with self.subTest("a stop between the failed transfer and the wait: no wait follows"):
-            self.assertEqual([point[2:4] for point in runs[late_wait][4:6]], [(590.25, "PORTABLE_TOOL_DOWNLOAD")] * 2)
-        wrong = [f"{row}, stop after look {at}: {end} at {clock:g} s, {' '.join(bad)}" for row, points in runs.items() for at, _, clock, end, bad in points if bad]
+            self.assertEqual([point[2:5] for point in runs[late_wait][4:6]], [(590.25, "PORTABLE_TOOL_DOWNLOAD", [])] * 2)
+        wrong = [f"{row}, stop after look {at}: {end} at {clock:g} s, {' '.join(bad)}" for row, points in runs.items() for at, _, clock, end, _, bad in points if bad]
         self.assertEqual(wrong[:5], [], f"{len(wrong)} of {sum(map(len, runs.values()))} points")
         on_time = {row: points[0][2] for row, points in runs.items() if row[0] < 589 and not row[5]}
         self.assertLessEqual(max(on_time.values()), 590)

@@ -41,11 +41,11 @@ $folder = Join-Path $env:RUNNER_TEMP ("portable-$Tool-" + [guid]::NewGuid().ToSt
 $null = New-Item -ItemType Directory -Path $folder
 $archive = Join-Path $folder 'archive'
 # Three attempts of at most 180 s with pauses of 5 and 15 s are 560 s. The limit is 590 s, less than a third of the
-# shortest job that calls this script (30 minutes). The clock is read before each short wait of a pause, before each
-# transfer and after it; a transfer that ends past the limit does not count, whatever curl says. What is left is one stop
-# of the process between a look at the clock and the next command: the next look refuses. curl does not retry: it would
-# wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit code 0. Get-Uptime
-# does not jump; it counts whole seconds, so one second of the 590 stays unused.
+# shortest job that calls this script (30 minutes). The clock is read before every short wait of a pause and every
+# transfer, and again after every transfer. If the process is stopped between a look and the wait or transfer behind it,
+# that one can start after the limit; the next look then refuses, and its result does not count. curl does not retry: it
+# would wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit code 0.
+# Get-Uptime does not jump; it counts whole seconds, so one second of the 590 stays unused.
 $start = Get-Uptime
 $failure = 'the time limit passed before the first attempt'
 function Get-SecondsLeft { 589 - [int]((Get-Uptime) - $start).TotalSeconds }
