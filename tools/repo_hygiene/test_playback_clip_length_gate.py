@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import bdb
 import contextlib
 import ctypes
 import itertools
@@ -2311,6 +2312,147 @@ class RuntimeBackstopBehaviourTests(_RowCase):
     def test_a_row_ended_by_a_real_signal_names_it(self) -> None:
         proc = _run([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"], timeout=60)
         self.assertIn("exit code -9: ended by signal 9 (SIGKILL)", _row_report(proc, "a row"))
+
+    def test_an_output_that_does_not_decode_is_reported_like_a_failed_exit(self) -> None:
+        # adversary A4, A5, A6 on 3dcb40c9: a decoder's own error could carry the whole output into the report, escape it
+        # (a too deep value) or be the only word from a child that exited 0 and printed nothing.
+        early = "X" * 501
+        doubled = '{\n"early":"' + early + '",\n' + "\n" * 21 + '"invalid":false,"invalid":true,"failures":[]}'
+        cases = {   # name: (stdout, what the report says)
+            "a doubled field": (doubled, "a field is doubled"),
+            "no JSON constant": (doubled.replace('"invalid":true,', '"value":NaN,'), "NaN is not JSON"),
+            "a too deep value": ("[" * 100000 + "]" * 100000, "RecursionError"),
+        }
+        for name, (out, why) in cases.items():
+            def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+                return subprocess.CompletedProcess([], 0, out, "a warning")
+            with self.subTest(name), mock.patch(f"{__name__}._pwsh", stand_in):
+                with self.assertRaises(AssertionError) as caught:
+                    _loop_verdict("", 24)
+                report = str(caught.exception)
+                for part in (why, "exit code 0", "a warning"):
+                    self.assertIn(part, report)
+                self.assertNotIn(early, report)
+
+        def silent(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        checks = {"_gate": lambda: _gate(Path("x"), 24), "_policy": lambda: _policy("x"),
+                  "_pass_through": lambda: _pass_through([]), "_run_oracle_table": lambda: _run_oracle_table("", [])}
+        for name, check in checks.items():
+            with self.subTest(name), mock.patch(f"{__name__}._pwsh", silent):
+                with self.assertRaises(AssertionError) as caught:
+                    check()
+                self.assertIn("exit code 0", str(caught.exception))
+
+    def test_a_second_ctrl_c_inside_the_first_ones_mark_waits_on_no_lock(self) -> None:
+        # adversary A1 on 3dcb40c9: the batch's mark was a threading.Event, whose set() holds a lock that is not
+        # re-entrant. A second Ctrl+C inside the first one's set() waited for that lock on its own thread for ever.
+        blocked, cuts, real_set = [], [1], threading.Event.set
+
+        def cut_set(event) -> None:
+            # By ident: a thread that is starting sets an Event before current_thread() knows it.
+            if threading.get_ident() != threading.main_thread().ident:
+                return real_set(event)
+            if not event._cond.acquire(blocking=False):
+                return blocked.append(True)   # the real set() would wait here for ever
+            try:
+                if cuts:
+                    cuts.pop()
+                    signal.raise_signal(signal.SIGINT)
+            finally:
+                event._cond.release()
+            real_set(event)
+
+        class Pool(ThreadPoolExecutor):
+            def submit(self, fn, *args, **kwargs):
+                future = super().submit(fn, *args, **kwargs)
+                future.result = lambda timeout=None: signal.raise_signal(signal.SIGINT)
+                return future
+
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with mock.patch.object(threading.Event, "set", cut_set), mock.patch(f"{__name__}.ThreadPoolExecutor", Pool):
+                with self.assertRaises(KeyboardInterrupt):
+                    _each_row([lambda: None])
+        finally:
+            signal.signal(signal.SIGINT, before)
+        self.assertEqual(blocked, [])
+
+    def test_a_ctrl_c_at_either_end_of_a_batch_leaves_the_handler_as_it_was(self) -> None:
+        # adversary A2 on 3dcb40c9: one between the install and the try, or one that cut the restore, left the batch's
+        # handler installed, and every later row then took it for a handler of the caller's.
+        real = signal.signal
+        for where in ("as it is installed", "before it is restored"):
+            cut = []
+
+            def put(number, handler):
+                restoring = handler is signal.default_int_handler
+                if where == "before it is restored" and restoring and not cut:
+                    cut.append(True)
+                    signal.raise_signal(signal.SIGINT)
+                old = real(number, handler)
+                if where == "as it is installed" and not restoring and not cut:
+                    cut.append(True)
+                    signal.raise_signal(signal.SIGINT)
+                return old
+
+            before = real(signal.SIGINT, signal.default_int_handler)
+            try:
+                with self.subTest(where):
+                    with mock.patch.object(signal, "signal", put), self.assertRaises(KeyboardInterrupt):
+                        _each_row([])
+                    self.assertEqual(cut, [True])
+                    self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+            finally:
+                real(signal.SIGINT, before)
+
+    def test_a_row_reaped_as_an_exception_left_its_wait_is_not_signalled(self) -> None:
+        # adversary A3 on 3dcb40c9: only a Ctrl+C is held while the leader is waited for. Any other exception that leaves
+        # the wait between the reap and the store of the status leaves returncode unset on a number that is free.
+        stopped = []
+
+        class Popen(subprocess.Popen):
+            pid = 4242
+
+            def __init__(self, args, **_options):
+                self.args, self.returncode, self._child_created = args, None, True
+
+            def communicate(self, input=None, timeout=None):
+                raise bdb.BdbQuit()
+
+            def __del__(self):
+                pass
+
+        def waitid(_kind, _pid, _options):
+            raise ChildProcessError(10, "No child processes")
+
+        host = SimpleNamespace(name="posix", waitid=waitid, P_PID=1, WEXITED=4, WNOHANG=1, WNOWAIT=0x01000000)
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}.os", host), \
+                mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda row, _job: stopped.append(row.pid)):
+            with self.assertRaises(bdb.BdbQuit):
+                _run(["x"], timeout=5)
+        self.assertEqual(stopped, [])
+
+    def test_a_group_is_signalled_only_while_the_kernel_still_holds_the_leader(self) -> None:
+        # adversary A4 on 0ffa99c0: a wait reaps before it stores the status, so an exception between the two leaves
+        # returncode unset on a number that may already be another's. Swept: status stored x the kernel still holds it.
+        for stored, held in itertools.product((None, 0), (True, False)):
+            stopped, looked = [], []
+
+            def waitid(_kind, pid, options):
+                looked.append(options)
+                if not held:
+                    raise ChildProcessError(10, "No child processes")
+
+            host = SimpleNamespace(name="posix", waitid=waitid, P_PID=1, WEXITED=4, WNOHANG=1, WNOWAIT=0x01000000)
+            proc = SimpleNamespace(pid=4242, returncode=stored, _child_created=True, wait=lambda timeout: 0,
+                                   communicate=lambda timeout: ("", ""))
+            with self.subTest(stored=stored, held=held), mock.patch(f"{__name__}.os", host), \
+                    mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda row, _job: stopped.append(row.pid)):
+                self.assertEqual(_end_row_tree(proc, None), "")
+                self.assertEqual(stopped, [4242] if stored is None and held else [])
+                self.assertTrue(all(options & host.WNOWAIT for options in looked), looked)   # a look, never a reap
 
     def test_a_row_interrupted_while_it_is_set_up_is_still_ended(self) -> None:
         # adversary A3 on d9f8c283: the job was made before the clean-up's `try`, so an interrupt there left the row running.
