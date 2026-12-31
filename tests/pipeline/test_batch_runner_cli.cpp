@@ -5104,6 +5104,7 @@ TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
     ASSERT_TRUE(receipt.lookAssistKeyframes().isEmpty());
     processingSetWhiteBalance(processing, 5600, -3.0);
     const ReceiptSettings entryReceipt = receipt;
+    const int entryExposure = receipt.exposure();
     const double kelvin = processing->kelvin;
     const double tint = processing->wb_tint;
     const QString entry = balanceAndLook(fixture);
@@ -5124,7 +5125,7 @@ TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
         return solveLog(fixture, dir, &applied, &result, [&]() {
             const int question = ++asked;
             const bool stored = !receipt.lookAssistKeyframes().isEmpty();
-            if( askedAtTheGrade == 0 && receipt.exposure() != entryReceipt.exposure() ) askedAtTheGrade = question;
+            if( askedAtTheGrade == 0 && receipt.exposure() != entryExposure ) askedAtTheGrade = question;
             if( !ranOut && (deadline == whenTheKeysAreStored ? stored : question >= deadline) )
             {
                 keysWereStored = stored;
@@ -5177,7 +5178,7 @@ TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
     ASSERT_TRUE(ranOut && keysWereStored); /* of the last point */
     ASSERT_EQ(0, finished);
     ASSERT_EQ(0, kept);
-    ASSERT_TRUE(receipt.lookAssistKeyframes() == entryReceipt.lookAssistKeyframes());
+    ASSERT_TRUE(receipt.lookAssistKeyframes().isEmpty());
 
     ASSERT_TRUE(solve(INT_MAX).contains(sampled));
     ASSERT_TRUE(applied);
