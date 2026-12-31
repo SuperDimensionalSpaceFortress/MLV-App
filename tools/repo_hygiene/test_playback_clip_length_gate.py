@@ -32,9 +32,11 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -105,7 +107,8 @@ class _RowTimeout(subprocess.TimeoutExpired):
         self.clean_up_s, self.unended, self.job_refused = clean_up_s, unended, job_refused
 
     def __str__(self) -> str:
-        outside = "the OS calls that start a process, put it in its job or end it, decoding what it wrote"
+        outside = ("the OS calls that start a process, put it in its job or end it, decoding what it wrote, "
+                   "the time this thread is not run")
         if self.clean_up_s != _ROW_CLEANUP_S:
             outside += ", starting taskkill, or ending one that overruns"
         return (f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up (not counting {outside}); "
@@ -205,6 +208,23 @@ def _end_row_tree(proc: subprocess.Popen, job) -> str:
     return "; ".join(problems)
 
 
+@contextlib.contextmanager
+def _interrupts_held():
+    """A Ctrl+C that arrives inside is delivered on the way out, so it cannot land between making a process or a job and
+    keeping it, or part way through ending one. Python delivers signals to the main thread only."""
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGINT) is None:
+        yield
+        return
+    held = []
+    before = signal.signal(signal.SIGINT, lambda number, _frame: held.append(number))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+        if held:
+            signal.raise_signal(signal.SIGINT)
+
+
 def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedProcess:
     # One limit covers the run AND its output, which ends only when every process holding the pipes (the child and any
     # process it started) has let go. Not subprocess.run or `with`: after a timeout run() on Windows reads the pipes to their
@@ -215,26 +235,33 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
     proc = job = None
     try:
         try:   # from the start: an interrupt once the process exists, or while it joins its job, still ends it
-            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
-            job = _row_job(proc)
+            with _interrupts_held():   # each is made and kept in one piece
+                proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
+                job = _row_job(proc)
             out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
             if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
                 raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other: the tree stop
             if job is not None:
-                job.close()
+                with _interrupts_held():
+                    job.close()
             return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
         except subprocess.TimeoutExpired as expired:
-            raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
+            with _interrupts_held():
+                unended = _end_row_tree(proc, job)
+            raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), unended,
                               getattr(proc, "job_refused", False)) from expired
         except BaseException as error:   # any other failure, decoding the output too: by then a POSIX row is reaped
             if proc is not None:
-                error.add_note(_not_confirmed(_end_row_tree(proc, job)))
+                with _interrupts_held():
+                    unended = _end_row_tree(proc, job)
+                error.add_note(_not_confirmed(unended))
             raise
     finally:
-        # An interrupt inside a handler above, or in the clean-up it called: closing the job still ends what is in it.
+        # A failure inside a handler above, or in the clean-up it called: closing the job still ends what is in it.
         # Closing it twice does nothing.
         if job is not None:
-            job.close()
+            with _interrupts_held():
+                job.close()
 
 
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -1423,7 +1450,8 @@ $reports = foreach ($path in $Gate) {
     # may never be defined. A trap can run after any statement, so a return in one ends the load from the start.
     $ends = [int]::MaxValue
     # Every depth is searched: a search that leaves out nested blocks leaves out a trap's body too.
-    foreach ($n in $file.EndBlock.FindAll({ $true }, $true)) {
+    # A file may have no end block at all (only begin, process or clean): that is refused below, not a crash here.
+    foreach ($n in @(if ($file.EndBlock) { $file.EndBlock.FindAll({ $true }, $true) })) {
         if ($n -isnot "$L.ReturnStatementAst" -and $n -isnot "$L.ExitStatementAst" -and
             $n -isnot "$L.BreakStatementAst" -and $n -isnot "$L.ContinueStatementAst") { continue }
         $loop = $false; $trap = $false; $inner = $false
@@ -1742,6 +1770,10 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             "a function declares another one's name as its alias": source + (
                 "\nfunction Test-GateShadow { [Alias('Test-GuiSmokeIntegerLiteral')] param([string]$Text) " + read + " }\n"),
             "source that does not parse": source + "\n<# never closed\n",
+            # adversary A5 on 8cfb81d7: a gate with no end block stopped the check itself, and no gate got a report.
+            "only a begin block": "begin { $null = 1 }",
+            "only a process block": "process { $null = 1 }",
+            "only a clean block": "clean { $null = 1 }",
             "the gate reads itself again at its top level": source + (
                 "\nif (-not $reviewSawGate) { $reviewSawGate = $true; "
                 "if ($false) { $PSCommandPath = { $null } }; & $PSCommandPath }\n"),
@@ -1929,6 +1961,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
             # The healthy row beside it has a limit of its own: how long pwsh takes to start is not what this row is about.
             rows = _each_row([held, lambda: _pwsh("1", timeout=_ROW_LIMIT_S)])
+            control = rows[1]
             # sol r13 4: the worker looks after its report, by as long as it is off, so a mark seen here cannot be put
             # before or after the report: the attempt decides nothing and the next one is made. A report that waits for
             # its child shows the mark every time.
@@ -1939,7 +1972,8 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # and end a process have no limit here (sol r10 2).
         self.assertEqual(ran_out, [False], "the report waited for the child to end by itself, on every attempt")
         self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
-        self.assertEqual(rows[1][0].stdout.strip(), "1", rows[1])
+        self.assertEqual((control[1], control[0] and (control[0].returncode, control[0].stdout.strip())),
+                         (None, (0, "1")), control)
 
     def test_a_row_is_judged_on_all_its_output_and_within_its_limit(self) -> None:
         # sol A3 and A4 on 0f9e893c8, swept over every limit, row duration and child lifetime with no process and no
@@ -1994,7 +2028,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # sol A3 on 0f9e893c8: a verdict followed by more output must not be judged on the part written first.
         # sol r3 B2: only an event may order the two, never a number of seconds.
         proc = self._late_output()
-        self.assertEqual(proc.stdout.split(), ["first", "7"], proc.stderr)
+        self.assertEqual((proc.returncode, proc.stdout.split()), (0, ["first", "7"]), proc.stderr)
 
     def _late_output(self, tail: str = "") -> subprocess.CompletedProcess:
         """A row that prints `first`, then runs `tail`; the child it started prints `7` once the row's own process has ENDED.
@@ -2020,7 +2054,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
     def test_the_late_output_comes_after_the_row_has_really_ended(self) -> None:
         # sol r4 B3: a row still running a second after its first line had its child's output read before its own last line.
         proc = self._late_output("; Start-Sleep -Seconds 1; [Console]::Out.WriteLine('last'); [Console]::Out.Flush()")
-        self.assertEqual(proc.stdout.split(), ["first", "last", "7"], proc.stderr)
+        self.assertEqual((proc.returncode, proc.stdout.split()), (0, ["first", "last", "7"]), proc.stderr)
 
     def test_every_failed_row_of_a_batch_is_named(self) -> None:
         # sol A2 on 0f9e893c8: a batch raised its first failed row only, and the others vanished.
@@ -2177,6 +2211,112 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 with self.subTest(times_out=times_out, line=fired[0]):
                     self.assertTrue(closed, "the job was left open")
             self.assertGreater(at, 3)
+
+    def test_a_ctrl_c_never_lands_between_making_a_thing_and_keeping_it(self) -> None:
+        # adversary A1 and A2 on 8cfb81d7: a Ctrl+C inside Popen or the job's set-up left nobody holding the process or
+        # the job, and one part way through a close made the next close act on a handle that was no longer the row's.
+        # A real SIGINT, swept: where it lands x the row passes or times out.
+        for where, times_out in itertools.product(("the process starts", "the job is made", "the job is killed",
+                                                   "the job is closing"), (False, True)):
+            sent, handle, closed, ended = [], [], [], []
+
+            def ctrl_c(place: str) -> None:
+                if place == where and not sent:
+                    sent.append(place)
+                    signal.raise_signal(signal.SIGINT)
+
+            class Job:
+                def kill_and_wait(self, timeout):
+                    ctrl_c("the job is killed")
+                    return 0
+
+                def close(self):
+                    if handle:
+                        closed.append(handle[0])   # the handle is gone, and not yet forgotten
+                        ctrl_c("the job is closing")
+                        handle.clear()
+
+            class Popen:
+                pid, returncode = 0, None
+
+                def __init__(self, args, **_options):
+                    self.args, self.timed_out = args, times_out
+                    ctrl_c("the process starts")
+
+                def communicate(self, input=None, timeout=None):
+                    if self.timed_out:
+                        self.timed_out = False
+                        raise subprocess.TimeoutExpired(self.args, timeout)
+                    self.returncode = 0
+                    return "", ""
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def job(_proc):
+                handle.append(44)
+                ctrl_c("the job is made")
+                return Job()
+
+            before = signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", job), \
+                        mock.patch.object(doctrine_outbox, "_kill_route_tree",
+                                          lambda proc, held: ended.append(proc) or held.kill_and_wait(10)):
+                    try:
+                        _settled(lambda: _run(["x"], timeout=5))
+                        interrupted = False
+                    except KeyboardInterrupt:
+                        interrupted = True
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+            finally:
+                signal.signal(signal.SIGINT, before)
+            with self.subTest(where=where, times_out=times_out):
+                self.assertEqual(interrupted, bool(sent))   # the Ctrl+C still arrives
+                self.assertEqual(closed, [44])              # once: never left open, never closed twice
+
+    def test_a_row_that_failed_is_not_taken_for_a_healthy_one(self) -> None:
+        # adversary A7 on 8cfb81d7: the control beside the held row, and the two late-output rows, were judged on what
+        # they printed and not on how they ended.
+        for method, printed in (("test_a_timed_out_row_is_not_held_open_by_a_child_it_started", "1\n"),
+                                ("test_output_a_child_writes_after_the_row_exits_is_still_read", "first\n7\n"),
+                                ("test_the_late_output_comes_after_the_row_has_really_ended", "first\nlast\n7\n")):
+            for code in (0, 1):
+                def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
+                    if "[IO.File]::Move(" in script:
+                        Path(_record_of(script)).write_text("1", encoding="utf-8")
+                        raise subprocess.TimeoutExpired("pwsh", timeout)
+                    return subprocess.CompletedProcess([], code, printed, "")
+
+                result = unittest.TestResult()
+                with mock.patch(f"{__name__}._pwsh", stand_in):
+                    type(self)(method).run(result)
+                with self.subTest(method, code=code):
+                    self.assertEqual(result.wasSuccessful(), code == 0, (result.errors + result.failures)[:2])
+
+    def test_the_named_clean_up_limit_leaves_out_the_time_the_thread_is_not_run(self) -> None:
+        # adversary A3 on 8cfb81d7: a thread that is off the processor before the tree stop still leaves taskkill its whole
+        # 30 s, so the clean-up outlasts the named number. Swept: host x the pause x how long the tree stop takes.
+        stop_tree = doctrine_outbox._kill_route_tree
+        for name, (host, _clean_up) in self._stand_in_hosts().items():
+            over, unsaid = [], []
+            for pause, stop in itertools.product((0, 9.999, 10, 10.001, 11, 120), (0, 30, float("inf"))):
+                with self._stand_in_row(*host) as run:
+                    clock = sys.modules[__name__].time
+
+                    def late(proc, job, pause=pause):
+                        run.now[0] += pause
+                        stop_tree(proc, job)
+
+                    with mock.patch.object(doctrine_outbox, "_kill_route_tree", late):
+                        _settled_at, error = run(5, float("inf"), 0, stop, 0, 0)
+                        named = float(re.search(r"at most (\d+) s", str(error))[1])
+                        if clock.monotonic() - 5 - pause > named + 1e-6:
+                            over.append((pause, stop))
+                        if "the time this thread is not run" not in str(error):
+                            unsaid.append((pause, stop))
+            with self.subTest(name):
+                self.assertEqual((over[:3], unsaid[:3]), ([], []))
 
     def test_an_error_that_is_not_a_time_out_says_what_its_clean_up_cannot_prove(self) -> None:
         # sol r13 6: a row whose output cannot be decoded has been reaped, so on POSIX its group is not signalled, and
@@ -2578,6 +2718,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             _proc, error = _settled(lambda: _pwsh("x", timeout=limit))
             return now[0], error
 
+        run.now = now   # a test may move the clock itself
         system = SimpleNamespace(name=host, killpg=killpg or (lambda _pid, _signal: None))
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(subprocess, "run", taskkill), \
                 mock.patch(f"{__name__}.os", system), mock.patch.object(doctrine_outbox, "os", system), \
