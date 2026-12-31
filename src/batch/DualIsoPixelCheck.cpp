@@ -166,6 +166,7 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
 
 int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern )
 {
+    if( check == Found && forced == DISO_FORCED ) return dualIsoCorePatternFromUiIndex( receiptPattern );
     const bool kept = check == Found || ( forced == DISO_FORCED && autoCorrected );
     return kept && receiptPattern == 5 ? 5 : 0;
 }
@@ -173,9 +174,8 @@ int savedPatternToStartWith( int check, int forced, int autoCorrected, int recei
 ForcedMatch forcedMatchOf( ReceiptSettings &r )
 {
     ForcedMatch match;
-    match.pattern = r.dualIsoPixelCheck() == Found || !r.dualIsoAutoCorrected()
-                  ? savedPatternToStartWith( r.dualIsoPixelCheck(), r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern() )
-                  : dualIsoCorePatternFromUiIndex( r.dualIsoPattern() );
+    match.pattern = r.dualIsoAutoCorrected() ? dualIsoCorePatternFromUiIndex( r.dualIsoPattern() )
+                  : savedPatternToStartWith( r.dualIsoPixelCheck(), r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern() );
     const int ev = r.dualIsoEvCorrection();
     const int black = r.dualIsoBlackDelta();
     const bool usable = ( ev == 1 || ( ev >= -1200 && ev <= -100 ) ) && black >= -1 && black <= 100;
@@ -227,9 +227,11 @@ int checkAfterPaste( int targetCheck, int sourceCheck )
     return checkAfterUserChoice( targetCheck == Found ? targetCheck : sourceCheck );
 }
 
-void keepFindAfterPaste( ReceiptSettings *target )
+void keepFindAfterPaste( ReceiptSettings *target, int sourceCheck )
 {
-    if( !target || target->dualIsoPixelCheck() != Found || target->dualIsoForced() == DISO_FORCED ) return;
+    if( !target || target->dualIsoPixelCheck() != Found ) return;
+    if( sourceCheck != Found && target->dualIsoPattern() != 5 ) target->setDualIsoPattern( 0 );
+    if( target->dualIsoForced() == DISO_FORCED ) return;
     target->setDualIsoForced( DISO_FORCED );
     target->setDualIsoAutoCorrected( 0 );
     target->setDualIsoPattern( target->dualIsoPattern() == 5 ? 5 : 0 );
@@ -239,9 +241,14 @@ void keepFindAfterPaste( ReceiptSettings *target )
     target->setDualIsoBlack( 0 );
 }
 
-bool thumbnailStillFits(ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now )
+bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now, bool validationOn )
 {
-    if( made.dualIsoPixelCheck() == Found && now.dualIsoPixelCheck() != Found && !now.wasNeverLoaded() ) return false;
+    if( made.dualIsoPixelCheck() == Found && now.dualIsoPixelCheck() != Found )
+    {
+        const bool sameLevels = started.rawLevelsSource() == now.rawLevelsSource() && started.rawBlack() == now.rawBlack()
+                             && started.rawWhite() == now.rawWhite();
+        if( !now.wasNeverLoaded() || !validationOn || !sameLevels ) return false;
+    }
     return ( started.dualIsoPixelCheck() == now.dualIsoPixelCheck() && sameDualIsoPicture( started, now ) )
         || sameDualIsoPicture( made, now );
 }

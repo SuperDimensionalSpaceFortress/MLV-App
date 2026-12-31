@@ -123,11 +123,15 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
 
 /* AUTO-DISO-PIXEL-RESCUE-1: the match that the frames of a forced clip are merged with (dualisopixels::forcedMatchOf), so frames of another
  * match are not continued. Every forced clip has a text. An earlier build wrote none, and its record cannot tell with which match its frames
- * were merged, so such an export starts again once. */
-inline std::string forcedMatchRecord( bool forcedFullMerge, int evSlider, int blackDelta, int pattern )
+ * were merged, so such an export starts again once.
+ * rowsFoundPerFrame false: MLVAPP_DISO_PER_FRAME_PHASE=0 keeps the row pattern that the first frame found. That is another match only when the
+ * pattern is automatic (0). */
+inline std::string forcedMatchRecord( bool forcedFullMerge, int evSlider, int blackDelta, int pattern, bool rowsFoundPerFrame = true )
 {
     if( !forcedFullMerge ) return "";
-    return " match=" + std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
+    std::string record = " match=" + std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
+    if( pattern == 0 && !rowsFoundPerFrame ) record += "/held";
+    return record;
 }
 
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the

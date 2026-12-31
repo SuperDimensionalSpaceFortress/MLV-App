@@ -20737,8 +20737,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         m_pMlvObject->llrawproc->diso_ev_correction = 1;
         m_pMlvObject->llrawproc->diso_black_delta = -1;
     }
-    // AUTO-DISO-PIXEL-RESCUE-1: every clip starts at automatic above. "Auto Detect Every Frame" saved on a found or a Force On clip
-    // goes to the renderer and to the control, as in a batch export.
+    // AUTO-DISO-PIXEL-RESCUE-1: every clip starts at automatic above. The pattern that the user picked on a found clip, and "Auto Detect
+    // Every Frame" of a Force On clip, go to the renderer and to the control, as in a batch export.
     if( savedDualIsoPattern != 0 )
     {
         const QSignalBlocker blocker( ui->DualIsoPatternComboBox );
@@ -20747,27 +20747,6 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     }
     m_pendingDualIsoPattern = -1;   // an edit of the receipt shown before is not one of this receipt
     m_pendingDualIsoMatch = false;
-    // AUTO-DISO-PIXEL-RESCUE-1: a found clip opens with the match that its receipt gives, in the decoder and in the controls, as in a batch
-    // export. The receipt gets it back too: the first frame marks it "auto corrected", and it has to give the same match after that.
-    if( dualisopixels::holdsOwnMatch( *receipt ) )
-    {
-        receipt->setDualIsoEvCorrection( heldDualIsoMatch.evSlider );
-        receipt->setDualIsoBlackDelta( heldDualIsoMatch.blackDelta );
-        m_pMlvObject->llrawproc->diso_ev_correction = heldDualIsoMatch.ev();
-        m_pMlvObject->llrawproc->diso_black_delta = heldDualIsoMatch.blackDelta;
-        const QSignalBlocker evBlocker( ui->horizontalSliderDualIsoEvCorrection );
-        const QSignalBlocker blackBlocker( ui->horizontalSliderDualIsoBlackDelta );
-        if( heldDualIsoMatch.evSlider != 1 )
-        {
-            ui->horizontalSliderDualIsoEvCorrection->setValue( heldDualIsoMatch.evSlider );
-            ui->DualIsoEvCorrectionVal->setText( QString("%1").arg( heldDualIsoMatch.ev(), 0, 'f', 2 ) );
-        }
-        if( heldDualIsoMatch.blackDelta != -1 )
-        {
-            ui->horizontalSliderDualIsoBlackDelta->setValue( heldDualIsoMatch.blackDelta );
-            ui->DualIsoBlackDeltaVal->setText( QString("%1").arg( heldDualIsoMatch.blackDelta ) );
-        }
-    }
 
     if( dualIsoWarmupInstrumentationEnabled() )
     {
@@ -20833,6 +20812,29 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     else
     {
         setToolButtonDarkFrameSubtraction( receipt->darkFrameEnabled() );
+    }
+
+    // AUTO-DISO-PIXEL-RESCUE-1: a found clip opens with the match that its receipt gives, in the decoder and in the controls, as in a batch
+    // export. The receipt gets it back too: the first frame marks it "auto corrected", and it has to give the same match after that. It
+    // stands after the dark frame step, which asks for a new black delta.
+    if( dualisopixels::holdsOwnMatch( *receipt ) )
+    {
+        receipt->setDualIsoEvCorrection( heldDualIsoMatch.evSlider );
+        receipt->setDualIsoBlackDelta( heldDualIsoMatch.blackDelta );
+        m_pMlvObject->llrawproc->diso_ev_correction = heldDualIsoMatch.ev();
+        m_pMlvObject->llrawproc->diso_black_delta = heldDualIsoMatch.blackDelta;
+        const QSignalBlocker evBlocker( ui->horizontalSliderDualIsoEvCorrection );
+        const QSignalBlocker blackBlocker( ui->horizontalSliderDualIsoBlackDelta );
+        if( heldDualIsoMatch.evSlider != 1 )
+        {
+            ui->horizontalSliderDualIsoEvCorrection->setValue( heldDualIsoMatch.evSlider );
+            ui->DualIsoEvCorrectionVal->setText( QString("%1").arg( heldDualIsoMatch.ev(), 0, 'f', 2 ) );
+        }
+        if( heldDualIsoMatch.blackDelta != -1 )
+        {
+            ui->horizontalSliderDualIsoBlackDelta->setValue( heldDualIsoMatch.blackDelta );
+            ui->DualIsoBlackDeltaVal->setText( QString("%1").arg( heldDualIsoMatch.blackDelta ) );
+        }
     }
 
     ui->horizontalSliderTone->setValue( receipt->tone() );
@@ -26344,7 +26346,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoFrBlending( receiptSource->dualIsoFrBlending() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoWhite( receiptSource->dualIsoWhite() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoBlack( receiptSource->dualIsoBlack() );
-    if( paste && cdui->checkBoxDualIso->isChecked() )          dualisopixels::keepFindAfterPaste( receiptTarget );
+    if( paste && cdui->checkBoxDualIso->isChecked() )          dualisopixels::keepFindAfterPaste( receiptTarget, receiptSource->dualIsoPixelCheck() );
     if( paste && cdui->checkBoxRawBlackLevel->isChecked() )    receiptTarget->setRawBlack( receiptSource->rawBlack() );
     if( paste && cdui->checkBoxRawWhiteLevel->isChecked() )    receiptTarget->setRawWhite( receiptSource->rawWhite() );
     if( paste && cdui->checkBoxRawBlackLevel->isChecked() && cdui->checkBoxRawWhiteLevel->isChecked() )
@@ -26860,7 +26862,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     captureDualIsoChoices( &now );
                 // The match of a frame moves the EV, black delta and pattern controls of a Force On clip too, so an edit is noted when it is made.
                 if( m_dualIsoMatchEditedClips.contains( result.clipPtrKey ) ) return;
-                if( !dualisopixels::thumbnailStillFits( started, made, now ) ) return;
+                if( !dualisopixels::thumbnailStillFits( started, made, now, rawLevelsImportPolicy( false ).enabled ) ) return;
                 m_preGradedThumbnailClips.insert( result.clipPtrKey );
                 if( targetReceipt->lookAssistGradeLanded() ) return;
 
@@ -43381,10 +43383,10 @@ void MainWindow::applyPendingDualIsoPattern()
 
 void MainWindow::on_toolButtonDualIsoMatchExposures1_clicked()
 {
+    noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit::MatchAgain, 0 );
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
     drainLookAssistWorkers( "dual_iso_match_exposures_edit" );
-    noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit::MatchAgain, 0 );
     m_pMlvObject->llrawproc->diso_auto_correction = -1;
     m_pMlvObject->llrawproc->diso_ev_correction = 1;
     m_pMlvObject->llrawproc->diso_black_delta = -1;
@@ -43399,10 +43401,10 @@ void MainWindow::on_toolButtonDualIsoMatchExposures1_clicked()
 
 void MainWindow::on_toolButtonDualIsoMatchExposures2_clicked()
 {
+    noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit::MatchAgain, 0 );
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
     drainLookAssistWorkers( "dual_iso_match_exposures_edit" );
-    noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit::MatchAgain, 0 );
     m_pMlvObject->llrawproc->diso_auto_correction = -2;
     m_pMlvObject->llrawproc->diso_ev_correction = 1;
     m_pMlvObject->llrawproc->diso_black_delta = -1;
@@ -43460,6 +43462,8 @@ void MainWindow::toolButtonDarkFrameSubtractionChanged( bool checked )
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
+    // AUTO-DISO-PIXEL-RESCUE-1: a found clip gets the match of its receipt back after the reset above. setSliders does it itself.
+    if( !m_setSliders ) { m_pendingDualIsoMatch = true; applyPendingDualIsoMatch(); }
 }
 
 //Selection of gradation curve

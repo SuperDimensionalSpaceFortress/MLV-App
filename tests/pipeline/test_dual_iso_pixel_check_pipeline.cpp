@@ -275,10 +275,10 @@ TEST(DualIsoPixelCheckPipeline, ThePatternMayMoveByOneRowPerFrame)
     }
 }
 
-TEST(DualIsoPixelCheckPipeline, ASavedFindStillLooksForThePatternOfEveryFrame)
+TEST(DualIsoPixelCheckPipeline, AFoundClipIsMergedWithThePatternOfItsReceipt)
 {
-    // Showing a frame of a found clip makes the receipt "auto corrected" and writes the row pattern of THAT frame into it: 1 for
-    // frame 0 of this clip. A batch export of the saved receipt once took it for a choice and merged every frame with it.
+    // The rows of this clip move by one per frame. Automatic (0) merges every frame. A pattern that the user picked is used for every frame,
+    // right or wrong, exactly as on a Force On clip. No frame writes a pattern into the receipt of a found clip, so none is ignored here.
     const Scene moving = []( uint32_t f, int x, int y ) { return dualRows( x, y, static_cast<int>( f ) ); };
     ReceiptSettings saved;
     {
@@ -303,16 +303,19 @@ TEST(DualIsoPixelCheckPipeline, ASavedFindStillLooksForThePatternOfEveryFrame)
         {
             const int outcome = clip.run( f, frames[f] );
             std::printf( "    receipt pattern %d check %d frame %u outcome=%d\n", pattern, check, f, outcome );
-            if( check == dualisopixels::Found ) ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), outcome );
+            if( pattern == 0 ) ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), outcome );
         }
         return frames;
     };
     const auto automatic = exported( 0, dualisopixels::Found );
-    for( int pattern = 1; pattern <= 4; ++pattern ) ASSERT_TRUE( exported( pattern, dualisopixels::Found ) == automatic );
-    // the control: a forced clip that was not found keeps the pattern of its receipt, and that is another picture here
-    ASSERT_TRUE( exported( 1, dualisopixels::Decided )[1] != automatic[1] );
+    for( int pattern = 1; pattern <= 4; ++pattern )
+    {
+        const auto picked = exported( pattern, dualisopixels::Found );
+        ASSERT_TRUE( picked == exported( pattern, dualisopixels::Decided ) );
+        ASSERT_TRUE( picked != automatic );
+    }
 
-    // "Auto Detect Every Frame" is only ever the user's, and a Dynamic Look Assist sample takes what the controls show
+    // "Auto Detect Every Frame" too, and a Dynamic Look Assist sample takes what the controls show
     MadeUpClip clip( moving, 5 );
     ReceiptSettings everyFrame = saved;
     everyFrame.setDualIsoPattern( 5 );
@@ -326,7 +329,7 @@ TEST(DualIsoPixelCheckPipeline, ASavedFindStillLooksForThePatternOfEveryFrame)
         unshown.setDualIsoPattern( pattern );
         clip.open( unshown );
         ASSERT_EQ( 1, llrpGetDualIsoMode( clip.video() ) );
-        ASSERT_EQ( pattern == 5 ? 5 : 0, clip.video()->llrawproc->diso_pattern );
+        ASSERT_EQ( pattern, clip.video()->llrawproc->diso_pattern );
     }
     ReceiptSettings live = saved;
     live.setDualIsoPattern( 3 );
@@ -372,15 +375,18 @@ TEST(DualIsoPixelCheckPipeline, TheUsersChoiceStays)
     clip.open( receipt );
     ASSERT_EQ( 0, clip.reads() );
     ASSERT_EQ( 0, llrpGetDualIsoMode( clip.video() ) );
-    // and on again, after a frame wrote its pattern into the receipt: batch looks for the pattern of every frame, as after the find
+    // and on again: automatic, and then with a pattern that the user picked
     receipt.setDualIso( 1 );
     receipt.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck() ) );
     receipt.setDualIsoAutoCorrected( 1 );
-    receipt.setDualIsoPattern( 1 );
-    clip.open( receipt );
-    ASSERT_EQ( 0, clip.reads() );
-    ASSERT_EQ( 1, llrpGetDualIsoMode( clip.video() ) );
-    ASSERT_EQ( 0, clip.video()->llrawproc->diso_pattern );
+    for( const int pattern : { 0, 1 } )
+    {
+        receipt.setDualIsoPattern( pattern );
+        clip.open( receipt );
+        ASSERT_EQ( 0, clip.reads() );
+        ASSERT_EQ( 1, llrpGetDualIsoMode( clip.video() ) );
+        ASSERT_EQ( pattern, clip.video()->llrawproc->diso_pattern );
+    }
 
     // the same after a save and a load, and for a receipt from before the tag
     for( const bool withTag : { true, false } )

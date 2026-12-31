@@ -1321,9 +1321,9 @@ TEST(DualIsoPixelDecision, WithoutAnEarlierReadTheClipStaysUnasked)
 /* A session thumbnail that comes back late. `started` is the receipt that the job got, `made` what the job's check put into its copy. */
 TEST(DualIsoPixelDecision, AThumbnailOfOtherSettingsIsThrownAway)
 {
-    const auto fits = []( ReceiptSettings started, ReceiptSettings made, ReceiptSettings now )
+    const auto fits = []( ReceiptSettings started, ReceiptSettings made, ReceiptSettings now, bool validationOn = true )
     {
-        return dualisopixels::thumbnailStillFits( started, made, now );
+        return dualisopixels::thumbnailStillFits( started, made, now, validationOn );
     };
     const ReceiptSettings unasked;
     ReceiptSettings found;
@@ -1350,6 +1350,28 @@ TEST(DualIsoPixelDecision, AThumbnailOfOtherSettingsIsThrownAway)
     opened = found;
     opened.setLoaded();
     ASSERT_TRUE( fits( unasked, found, opened ) );
+    ASSERT_TRUE( fits( unasked, found, opened, false ) );
+    // Not opened yet, but it will open unmerged: the validation was switched off meanwhile, or the RAW levels of the clip were changed. The
+    // editor then asks with other levels than the job did, or does not ask at all. An unmerged picture is right in any case.
+    ASSERT_FALSE( fits( unasked, found, unasked, false ) );
+    ASSERT_TRUE( fits( unasked, ordinary, unasked, false ) );
+    const std::vector<std::function<void( ReceiptSettings & )>> levels = {
+        []( ReceiptSettings &r ) { r.setRawLevelsSource( rawlevels::SourceHeaderPinned ); },
+        []( ReceiptSettings &r ) { r.setRawBlack( kBlack * 10 + 10 ); }, []( ReceiptSettings &r ) { r.setRawWhite( kWhite - 1 ); },
+    };
+    for( size_t i = 0; i < levels.size(); ++i )
+    {
+        ReceiptSettings changed = unasked;
+        levels[i]( changed );
+        if( fits( unasked, found, changed ) ) std::printf( "    change %d of the levels is not seen\n", static_cast<int>( i ) );
+        ASSERT_FALSE( fits( unasked, found, changed ) );
+        ASSERT_TRUE( fits( unasked, ordinary, changed ) );
+        // the job got these levels too, or the clip was found with them
+        ASSERT_TRUE( fits( changed, found, changed ) );
+        ReceiptSettings asked = found;
+        levels[i]( asked );
+        ASSERT_TRUE( fits( unasked, found, asked ) );
+    }
     // Off, Preview, and the other settings of a found clip
     ReceiptSettings now = found;
     now.setDualIso( 0 );
@@ -1413,71 +1435,78 @@ TEST(DualIsoPixelDecision, AThumbnailStaysWhenTheOpenedClipGaveTheSameAnswer)
         ASSERT_EQ( 0, started.dualIsoPixelCheck() );
         ASSERT_EQ( row.check, now.dualIsoPixelCheck() );
         ASSERT_EQ( row.mode, now.dualIso() );
-        ASSERT_TRUE( dualisopixels::thumbnailStillFits( started, made, now ) );
-        // Showing a frame marks the receipt and writes that frame's pattern into it. On a found clip this is no choice, so the picture
-        // still stays; "Auto Detect Every Frame" is one.
-        for( int pattern = 1; row.mode == 1 && pattern <= 5; ++pattern )
+        ASSERT_TRUE( dualisopixels::thumbnailStillFits( started, made, now, true ) );
+        // Showing a frame marks the receipt and writes nothing else into it on a found clip, so the picture still stays. A pattern in it is
+        // the user's choice.
+        for( int pattern = 0; row.mode == 1 && pattern <= 5; ++pattern )
         {
             ReceiptSettings shown = now;
             shown.setDualIsoAutoCorrected( 1 );
             shown.setDualIsoPattern( pattern );
-            ASSERT_EQ( pattern != 5, dualisopixels::thumbnailStillFits( started, made, shown ) );
+            ASSERT_EQ( pattern == 0, dualisopixels::thumbnailStillFits( started, made, shown, true ) );
         }
         // one click on the other mode, and it is another picture
         now.setDualIso( 1 - row.mode );
-        ASSERT_FALSE( dualisopixels::thumbnailStillFits( started, made, now ) );
+        ASSERT_FALSE( dualisopixels::thumbnailStillFits( started, made, now, true ) );
     }
 }
 
 /* The Dual ISO box of any clip, pasted onto a found one, which is then opened again: what counts is the state after the sanitizer. With a
- * pasted DISO_VALID the sanitizer took mode and validity away, and On merged nothing afterwards. */
+ * pasted DISO_VALID the sanitizer took mode and validity away, and On merged nothing afterwards. Only a found clip holds a picked pattern:
+ * in the box of any other clip a pattern of 1 to 4 can be the one of a frame of that clip. */
 TEST(DualIsoPixelDecision, AFindSurvivesThePasteOfAnyDualIsoBox)
 {
-    for( const int forced : { DISO_INVALID, DISO_FORCED, DISO_VALID } )
-        for( int mode = 0; mode <= 2; ++mode )
-            for( const int pattern : { 0, 1, 5 } )
-            {
-                ReceiptSettings target;
-                target.setDualIsoPixelCheck( dualisopixels::Found );
-                target.setDualIsoForced( forced );
-                target.setDualIso( mode );
-                target.setDualIsoAutoCorrected( 1 );
-                target.setDualIsoPattern( pattern );
-                target.setDualIsoEvCorrection( -600 );
-                target.setDualIsoBlackDelta( 3 );
-                dualisopixels::keepFindAfterPaste( &target );
-                FakeVideo video( 5 );
-                receiptSanitizeClipLocalDualIsoState( &target, &video.video );
-                ASSERT_EQ( DISO_FORCED, target.dualIsoForced() );
-                ASSERT_EQ( mode, target.dualIso() );
-                ASSERT_EQ( dualisopixels::Found, target.dualIsoPixelCheck() );
-                // the calibration of a clip with other validity says nothing about this one
-                const bool own = forced == DISO_FORCED;
-                ASSERT_EQ( own ? 1 : 0, target.dualIsoAutoCorrected() );
-                ASSERT_EQ( own ? pattern : pattern == 5 ? 5 : 0, target.dualIsoPattern() );
-                ASSERT_EQ( own ? -600 : 1, target.dualIsoEvCorrection() );
-                ASSERT_EQ( own ? 3 : -1, target.dualIsoBlackDelta() );
-            }
+    for( const int source : { dualisopixels::NotAsked, dualisopixels::Decided, dualisopixels::Found } )
+        for( const int forced : { DISO_INVALID, DISO_FORCED, DISO_VALID } )
+            for( int mode = 0; mode <= 2; ++mode )
+                for( int pattern = 0; pattern <= 5; ++pattern )
+                {
+                    ReceiptSettings target;
+                    target.setDualIsoPixelCheck( dualisopixels::Found );
+                    target.setDualIsoForced( forced );
+                    target.setDualIso( mode );
+                    target.setDualIsoAutoCorrected( 1 );
+                    target.setDualIsoPattern( pattern );
+                    target.setDualIsoEvCorrection( -600 );
+                    target.setDualIsoBlackDelta( 3 );
+                    dualisopixels::keepFindAfterPaste( &target, source );
+                    FakeVideo video( 5 );
+                    receiptSanitizeClipLocalDualIsoState( &target, &video.video );
+                    ASSERT_EQ( DISO_FORCED, target.dualIsoForced() );
+                    ASSERT_EQ( mode, target.dualIso() );
+                    ASSERT_EQ( dualisopixels::Found, target.dualIsoPixelCheck() );
+                    // the calibration of a clip with other validity says nothing about this one
+                    const bool own = forced == DISO_FORCED;
+                    const bool picked = pattern == 5 || ( own && source == dualisopixels::Found );
+                    ASSERT_EQ( own ? 1 : 0, target.dualIsoAutoCorrected() );
+                    ASSERT_EQ( picked ? pattern : 0, target.dualIsoPattern() );
+                    ASSERT_EQ( own ? -600 : 1, target.dualIsoEvCorrection() );
+                    ASSERT_EQ( own ? 3 : -1, target.dualIsoBlackDelta() );
+                }
     // a clip that was not found is left alone
     ReceiptSettings ordinary;
     ordinary.setDualIsoPixelCheck( dualisopixels::Decided );
     ordinary.setDualIsoForced( DISO_VALID );
-    dualisopixels::keepFindAfterPaste( &ordinary );
+    ordinary.setDualIsoPattern( 3 );
+    dualisopixels::keepFindAfterPaste( &ordinary, dualisopixels::Decided );
     ASSERT_EQ( DISO_VALID, ordinary.dualIsoForced() );
-    dualisopixels::keepFindAfterPaste( nullptr );
+    ASSERT_EQ( 3, ordinary.dualIsoPattern() );
+    dualisopixels::keepFindAfterPaste( nullptr, dualisopixels::Found );
 }
 
-/* Kept on a found clip, and on a Force On clip that a merged frame made "auto corrected": the choice in it is the user's. A clip with a
- * Dual ISO header (DISO_VALID) opens as on master. */
-TEST(DualIsoPixelDecision, OnlyAutoDetectEveryFrameIsTakenFromAReceipt)
+/* No frame writes a pattern into the receipt of a found clip, so every pattern there is the user's. On a Force On clip that a merged frame
+ * made "auto corrected" only "Auto Detect Every Frame" is surely one. A clip with a Dual ISO header (DISO_VALID) opens as on master. */
+TEST(DualIsoPixelDecision, OnlyAPatternThatTheUserPickedIsTakenFromAReceipt)
 {
     for( int check = 0; check <= 2; ++check )
         for( const int forced : { DISO_INVALID, DISO_FORCED, DISO_VALID } )
             for( const int corrected : { 0, 1 } )
                 for( int pattern = -1; pattern <= 6; ++pattern )
                 {
+                    const bool held = check == dualisopixels::Found && forced == DISO_FORCED;
                     const bool kept = check == dualisopixels::Found || ( forced == DISO_FORCED && corrected == 1 );
-                    ASSERT_EQ( kept && pattern == 5 ? 5 : 0, dualisopixels::savedPatternToStartWith( check, forced, corrected, pattern ) );
+                    const int want = held && pattern >= 1 && pattern <= 5 ? pattern : kept && pattern == 5 ? 5 : 0;
+                    ASSERT_EQ( want, dualisopixels::savedPatternToStartWith( check, forced, corrected, pattern ) );
                 }
 }
 
@@ -1509,6 +1538,7 @@ struct Editor
     int patternBox = 0;
     double ev = 1.0;
     int black = -1;
+    int pattern = 0;       // 0: found for every frame
     bool pending = false;
 
     explicit Editor( int check ) : receipt( forcedReceipt( check, 0, 1, -1, 0 ) ) { open(); }
@@ -1520,6 +1550,9 @@ struct Editor
         patternBox = receipt.dualIsoAutoCorrected() ? receipt.dualIsoPattern() : 0;
         ev = 1.0;
         black = -1;
+        pattern = dualisopixels::savedPatternToStartWith( receipt.dualIsoPixelCheck(), receipt.dualIsoForced(), receipt.dualIsoAutoCorrected(),
+                                                          receipt.dualIsoPattern() );
+        if( pattern != 0 ) patternBox = pattern;
         pending = false;
         if( !dualisopixels::holdsOwnMatch( receipt ) ) return;
         receipt.setDualIsoEvCorrection( match.evSlider );
@@ -1537,7 +1570,7 @@ struct Editor
         receipt.setDualIsoAutoCorrected( 1 );
         evSlider = static_cast<int>( ev * 200 - 0.5 );
         blackSlider = black;
-        if( patternBox == 5 ) return;
+        if( pattern != 0 ) return;   // a picked pattern is used as it is, and stays on the control
         patternBox = rows;
         if( !dualisopixels::holdsOwnMatch( receipt ) ) receipt.setDualIsoPattern( rows );
     }
@@ -1561,6 +1594,7 @@ struct Editor
         if( what == MatchEdit::Pattern ) patternBox = value;
         if( busy ) return;
         const bool again = what == MatchEdit::Pattern || what == MatchEdit::MatchAgain;
+        if( what == MatchEdit::Pattern ) pattern = value;
         if( again || what == MatchEdit::Ev ) ev = again || value == 1 ? 1.0 : value / 200.0;
         if( again || what == MatchEdit::BlackDelta ) black = again ? -1 : value;
         idle();
@@ -1569,6 +1603,7 @@ struct Editor
     {
         if( !pending ) return;
         pending = false;
+        pattern = dualisopixels::forcedMatchOf( receipt ).pattern;   // the pending edit of the control comes first
         ev = dualisopixels::forcedMatchOf( receipt ).ev();
         black = dualisopixels::forcedMatchOf( receipt ).blackDelta;
     }
@@ -1593,7 +1628,7 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
                         // what no merge can use counts only in an "auto corrected" receipt; the rest is automatic
                         const bool usable = ev != -1201 && ev != -99 && ev != 0 && black != -2 && black != 101;
                         const bool found = check == dualisopixels::Found;
-                        const int rows = pattern == 5 ? ( found || corrected ? 5 : 0 ) : ( !found && corrected ? pattern : 0 );
+                        const int rows = found || corrected ? pattern : 0;
                         const std::array<int, 3> want = { usable || corrected ? ev : 1, usable || corrected ? black : -1, rows };
                         const dualisopixels::ForcedMatch got = dualisopixels::forcedMatchOf( r );
                         const bool equal = want == std::array<int, 3>{ got.evSlider, got.blackDelta, got.pattern };
@@ -1620,12 +1655,26 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
     for( const Attempt &now : attempts ) ASSERT_EQ( 1u, batch_resume::resumeCutInForLevels( 3, 1, levels, now.record ) );
     // nothing changes for a clip that is not forced
     ASSERT_TRUE( batch_resume::forcedMatchRecord( false, -400, 7, 3 ).empty() );
+    ASSERT_TRUE( batch_resume::forcedMatchRecord( false, -400, 7, 0, false ).empty() );
+    // MLVAPP_DISO_PER_FRAME_PHASE=0 keeps the pattern of the first frame. Only an automatic pattern depends on it.
+    for( int pattern = 0; pattern <= 5; ++pattern )
+    {
+        const std::string perFrame = levels + batch_resume::forcedMatchRecord( true, -400, 0, pattern, true );
+        const std::string held = levels + batch_resume::forcedMatchRecord( true, -400, 0, pattern, false );
+        ASSERT_EQ( pattern == 0 ? 1u : 3u, batch_resume::resumeCutInForLevels( 3, 1, held, perFrame ) );
+        ASSERT_EQ( pattern == 0 ? 1u : 3u, batch_resume::resumeCutInForLevels( 3, 1, perFrame, held ) );
+        ASSERT_EQ( 3u, batch_resume::resumeCutInForLevels( 3, 1, held, held ) );
+    }
 
+    // the same test of the switch as in dualiso.c
     const QString batch = repoText( "src/batch/BatchRunner.cpp" ).simplified();
     const qsizetype added = batch.indexOf( QStringLiteral(
         "const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt ); "
         "levelsRecord += batch_resume::forcedMatchRecord( receipt->rawFixesEnabled() && receipt->dualIsoForced() == DISO_FORCED "
-        "&& llrpGetDualIsoMode( mlvObject ) == DISO_20BIT, forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern );" ) );
+        "&& llrpGetDualIsoMode( mlvObject ) == DISO_20BIT, forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern, "
+        "!qgetenv( \"MLVAPP_DISO_PER_FRAME_PHASE\" ).startsWith( '0' ) );" ) );
+    ASSERT_TRUE( repoText( "src/mlv/llrawproc/dualiso.c" ).simplified().contains( QStringLiteral(
+        "getenv(\"MLVAPP_DISO_PER_FRAME_PHASE\"); g_dualiso_phase_verify_enabled_cache = (v && v[0] == '0') ? 0 : 1;" ) ) );
     ASSERT_TRUE( added >= 0 && added < batch.indexOf( QStringLiteral( "std::string priorRecord;" ) ) );
 }
 
@@ -1670,7 +1719,7 @@ TEST(DualIsoPixelDecision, AFoundClipIsSavedWithTheChoiceOfTheUserOnly)
             ASSERT_TRUE( saved( e ) == want );
             // the double click takes the choice back
             e.edit( MatchEdit::BlackDelta, -1 );
-            ASSERT_EQ( -1, saved( e )[1] );
+            ASSERT_TRUE( saved( e )[1] == -1 );   // not ASSERT_EQ: it would keep a reference into a temporary
         }
     // the same for the EV; 0 is a choice too, although nothing merges with it
     for( const int chosen : { -1200, -300, -99, 0 } )
@@ -1694,6 +1743,31 @@ TEST(DualIsoPixelDecision, AFoundClipIsSavedWithTheChoiceOfTheUserOnly)
     ASSERT_TRUE( saved( e ) == ( Match{ -300, -1, 5 } ) );
     e.edit( MatchEdit::MatchAgain, 0 );
     ASSERT_TRUE( saved( e ) == ( Match{ 1, -1, 5 } ) );
+    // A picked pattern is held like the other two, also over frames of another pattern, and the clip opens and exports with it. Automatic
+    // takes it back.
+    for( int picked = 1; picked <= 5; ++picked )
+        for( const bool busy : { false, true } )
+        {
+            e = opened;
+            e.frame( -2.0, 7, 3 );
+            e.edit( MatchEdit::Pattern, picked, busy );
+            ASSERT_TRUE( saved( e ) == ( Match{ 1, -1, picked } ) );
+            e.idle();
+            ASSERT_TRUE( e.pattern == picked && e.ev == 1.0 && e.black == -1 );
+            for( int round = 0; round < 2; ++round )
+            {
+                e.frame( -2.0, 7, 3 );
+                ASSERT_EQ( picked, e.patternBox );
+                e.save();
+                ASSERT_TRUE( matchIn( e.receipt ) == ( Match{ 1, -1, picked } ) );
+                ASSERT_EQ( picked, dualisopixels::forcedMatchOf( e.receipt ).pattern );
+                e.open();
+                ASSERT_TRUE( e.pattern == picked && e.patternBox == picked );
+            }
+            e.edit( MatchEdit::Pattern, 0 );
+            e.frame( -2.0, 7, 3 );
+            ASSERT_TRUE( saved( e ) == automatic );
+        }
     // Two edits while the renderer is busy: both are held, and the decoder gets both when it is idle.
     e = opened;
     e.edit( MatchEdit::Ev, -300, true );
@@ -2028,7 +2102,8 @@ TEST(DualIsoPixelGuiWiring, ALateThumbnailIsComparedBeforeItIsShown)
         "receipt->setDualIsoInterpolation( toolButtonDualIsoInterpolationCurrentIndex() ); "
         "receipt->setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() ); "
         "receipt->setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );" ) ) );
-    const qsizetype compared = body.indexOf( QStringLiteral( "if( !dualisopixels::thumbnailStillFits( started, made, now ) ) return;" ) );
+    const qsizetype compared = body.indexOf( QStringLiteral(
+        "if( !dualisopixels::thumbnailStillFits( started, made, now, rawLevelsImportPolicy( false ).enabled ) ) return;" ) );
     const qsizetype counted = body.indexOf( QStringLiteral( "m_preGradedThumbnailClips.insert( result.clipPtrKey );" ) );
     const qsizetype shown = body.indexOf( QStringLiteral( "QIcon( pic ), Qt::DecorationRole" ) );
     ASSERT_TRUE( started >= 0 && made >= 0 && started < live && made < live && live < compared && compared < counted && counted < shown );
@@ -2055,8 +2130,8 @@ TEST(DualIsoPixelGuiWiring, AnEditOfTheMatchDropsALateThumbnail)
                                  "void MainWindow::on_toolButtonDualIsoMatchExposures2_clicked()" } )
     {
         const QString body = memberBody( source, handler );
-        ASSERT_EQ( 1, static_cast<int>( body.count(
-            QStringLiteral( "noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit::MatchAgain, 0 );" ) ) ) );
+        ASSERT_TRUE( body.startsWith( QLatin1String( handler ) + QStringLiteral(
+            " { noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit::MatchAgain, 0 ); if( !m_fileLoaded || m_frameStillDrawing ) return;" ) ) );
         ASSERT_TRUE( body.endsWith( QStringLiteral( "m_frameChanged = true; applyPendingDualIsoMatch();" ) ) );
     }
     ASSERT_TRUE( memberBody( source, "void MainWindow::noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit edit, int value )" )
@@ -2113,6 +2188,14 @@ TEST(DualIsoPixelGuiWiring, TheReceiptHoldsTheMatchOfAFoundClip)
         "m_pMlvObject->llrawproc->diso_ev_correction = heldDualIsoMatch.ev(); "
         "m_pMlvObject->llrawproc->diso_black_delta = heldDualIsoMatch.blackDelta;" ) );
     ASSERT_TRUE( read >= 0 && put > open.lastIndexOf( QStringLiteral( "m_pMlvObject->llrawproc->diso_black_delta = -1;" ) ) );
+    // The dark frame step asks for a new black delta (dualIsoResetForDarkFrame), so the match is put after its last call. A dark frame that is
+    // changed later puts it again.
+    ASSERT_TRUE( put > open.lastIndexOf( QStringLiteral( "setToolButtonDarkFrameSubtraction(" ) ) );
+    ASSERT_TRUE( put > open.lastIndexOf( QStringLiteral( "on_lineEditDarkFrameFile_textChanged(" ) ) );
+    const QString darkFrame = memberBody( source, "void MainWindow::toolButtonDarkFrameSubtractionChanged( bool checked )" );
+    ASSERT_TRUE( darkFrame.contains( QStringLiteral( "dualIsoResetForDarkFrame(" ) ) );
+    ASSERT_TRUE( darkFrame.endsWith( QStringLiteral(
+        "m_frameChanged = true; if( !m_setSliders ) { m_pendingDualIsoMatch = true; applyPendingDualIsoMatch(); }" ) ) );
     ASSERT_TRUE( memberBody( source, "void MainWindow::drawFrameReady()" ).contains( QStringLiteral(
         "receiptWrites.pattern = receiptWrites.pattern && !dualisopixels::holdsOwnMatch( *ACTIVE_RECEIPT );" ) ) );
 }
@@ -2182,7 +2265,8 @@ TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
         // after the last field of the box
         { "void MainWindow::replaceReceipt(",
           "receiptTarget->setDualIsoBlack( receiptSource->dualIsoBlack() ); "
-          "if( paste && cdui->checkBoxDualIso->isChecked() ) dualisopixels::keepFindAfterPaste( receiptTarget );" },
+          "if( paste && cdui->checkBoxDualIso->isChecked() ) dualisopixels::keepFindAfterPaste( receiptTarget, "
+          "receiptSource->dualIsoPixelCheck() );" },
         // Every save fills the receipt from the controls here. The shared capture itself must not do it: the private look compares its
         // receipt with the sliders.
         { "void MainWindow::setReceipt( ReceiptSettings *receipt )",

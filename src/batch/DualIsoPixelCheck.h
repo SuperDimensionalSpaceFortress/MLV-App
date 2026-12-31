@@ -84,9 +84,8 @@ bool disabledByEnvironment();
  * bytes the RAW levels step just read. A receipt with the levels pinned to the header has no such read; its clip stays NotAsked in the
  * editor (DISO-PIXEL-CHECK-READ-OFF-GUI-THREAD-1 is the card for a read on a worker). The thumbnail worker gives the same, although it
  * may read, so an icon never shows a mode that the editor does not open. Batch reads in any case.
- * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. A pattern of 1 to 4 in
- * the receipt of a found clip can be the one of a frame of another clip (a paste of the Dual ISO box), so none is taken from a receipt:
- * setSliders and applyToMlv both start with savedPatternToStartWith.
+ * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. A pattern in the receipt
+ * of a found clip is one that the user picked; setSliders and applyToMlv both start with savedPatternToStartWith.
  *
  * The answer belongs to the receipt, like every other setting in it: a file replaced at the same path, or a found receipt
  * applied to another clip, is not asked again.
@@ -97,11 +96,11 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
                                   const rawlevels::FrameReader &reader = rawlevels::FrameReader(),
                                   const rawlevels::Clock &clock = rawlevels::Clock(), bool mayReadFirst = true );
 
-/* The pattern (llrawproc's diso_pattern, the same number as in the receipt) that a clip opens with, from its receipt: 5, "Auto
- * Detect Every Frame", because only the user ever sets it. Everything else is 0, automatic. It is kept on a found clip, and on a clip
- * without a Dual ISO header whose receipt is "auto corrected" (Force On by the user), because batch keeps the 5 there too. The editor
- * opens a clip with a Dual ISO header at automatic, as on master. The Preview mode replaces a 5 with the pattern of the first frame it
- * merges, also as on master. */
+/* The pattern (llrawproc's diso_pattern, the same number as in the receipt) that a clip opens with, from its receipt. A found clip opens
+ * with the pattern of its receipt, 1 to 5: no frame writes one there (keepHeldMatch), so the user picked it. A clip without a Dual ISO
+ * header whose receipt is "auto corrected" (Force On by the user) keeps only a 5, "Auto Detect Every Frame": a 1 to 4 can be the pattern of
+ * the frame that was shown, and batch keeps the 5 there too. Everything else is 0, automatic. The editor opens a clip with a Dual ISO
+ * header at automatic, as on master. The Preview mode replaces a 5 with the pattern of the first frame it merges, also as on master. */
 int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern );
 
 /* The match that a forced clip is merged with. evSlider is in slider units (1 = automatic, else EV * 200), blackDelta -1 is automatic, and
@@ -121,7 +120,8 @@ struct ForcedMatch
  *   not auto corrected: EV 1 or -1200..-100 together with black delta -1..100 count as they are; anything else (the 0 and 0 that the
  *                       controls leave behind) is automatic, as on master.
  *   auto corrected:     both values as they are. EV 0 is a value there, and no merge works with it.
- *   pattern:            of a found clip, and of a receipt that is not auto corrected, savedPatternToStartWith; else as it is. */
+ *   pattern:            of a receipt that is not auto corrected, savedPatternToStartWith; else as it is. So a found clip has the pattern of
+ *                       its receipt in both cases. */
 ForcedMatch forcedMatchOf( ReceiptSettings &receipt );
 
 /* A found clip keeps the user's own EV, black delta and pattern in its receipt: they get there when the user makes the choice, and only
@@ -143,8 +143,8 @@ bool holdMatchEdit( ReceiptSettings *receipt, MatchEdit edit, int value, const F
 ForcedMatch matchOfDecoder( double evCorrection, int blackDelta );
 
 /* The field after the user clicked a Dual ISO button. A find stays a find whatever mode is chosen, the mode
- * itself says Off: after Off and On again the receipt still opens in mode 1 before a frame was merged, and the pattern of the frame
- * that was shown is not taken for a choice. Everything else is Decided. The clip is not asked again either way. */
+ * itself says Off: after Off and On again the receipt still opens in mode 1 before a frame was merged, and the match that the user chose
+ * is still held. Everything else is Decided. The clip is not asked again either way. */
 int checkAfterUserChoice( int check );
 
 /* The field of a clip after the Dual ISO box was pasted onto it. A find on the clip itself stays one, as after a click: an Off pasted over
@@ -154,16 +154,18 @@ int checkAfterPaste( int targetCheck, int sourceCheck );
 
 /* After the whole Dual ISO box was pasted. The box of a clip with a Dual ISO header brings DISO_VALID along. On a found clip the sanitizer
  * takes that back to DISO_INVALID and Off, the clip is not asked again, and On would merge nothing. So a found clip stays forced and
- * matches itself; the pasted mode, and a pasted "Auto Detect Every Frame", stay. */
-void keepFindAfterPaste( ReceiptSettings *target );
+ * matches itself; the pasted mode, and a pasted "Auto Detect Every Frame", stay. A pattern of 1 to 4 stays only when the source is a found
+ * clip too (sourceCheck): in the box of any other clip it can be the pattern of the frame that was shown there. */
+void keepFindAfterPaste( ReceiptSettings *target, int sourceCheck );
 
 /* True when the picture of a finished thumbnail job may still be shown. `started` is the receipt that the job got, `made` the one its
  * picture was made with, `now` the receipt that the clip has at this moment. The picture stays when the Dual ISO settings did not
  * change since the start, or when they are the very ones it was made with: opening the clip meanwhile writes the same answer into its
- * receipt, and its first frame the pattern (1 to 4) that it shows. Anything else is a choice that was made meanwhile (a click, a paste),
- * and the picture is thrown away. The raw fix switch counts too, because it decides whether the clip is asked. So is the merged picture of a
- * job that found the clip, when the editor has opened it since and did not: it left the clip unasked, and shows it unmerged. */
-bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now );
+ * receipt. Anything else is a choice that was made meanwhile (a click, a paste), and the picture is thrown away. The raw fix switch counts
+ * too, because it decides whether the clip is asked. So is the merged picture of a job that found the clip, when the editor shows the clip
+ * unmerged: it has opened it since and left it unasked, or it will not ask on the first open, because the RAW levels validation is off now
+ * (validationOn), or the RAW levels of the receipt changed since the start. */
+bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now, bool validationOn );
 
 /* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
  * saved from goes back to a new receipt's, so the next clip is asked for itself. That holds for a template with Dual ISO off

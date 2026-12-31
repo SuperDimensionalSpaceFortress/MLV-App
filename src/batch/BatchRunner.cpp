@@ -3025,7 +3025,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
         levelsRecord += batch_resume::forcedMatchRecord(
             receipt->rawFixesEnabled() && receipt->dualIsoForced() == DISO_FORCED && llrpGetDualIsoMode( mlvObject ) == DISO_20BIT,
-            forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern );
+            forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern,
+            !qgetenv( "MLVAPP_DISO_PER_FRAME_PHASE" ).startsWith( '0' ) );   // as dualiso_phase_verify_enabled() reads it
         if( lookAssistApplied )
         {
             levelsRecord += CdngSequenceExport::lookAssistResumeGrade(

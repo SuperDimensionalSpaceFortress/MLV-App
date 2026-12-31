@@ -811,10 +811,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     else if( receipt->dualIsoForced() == DISO_FORCED )
     {
         /* AUTO-DISO-PIXEL-RESCUE-1: a forced clip is always matched by histogram, because its two ISO values are the same. The method has
-         * no effect while EV and black delta are both explicit. LiveControls keeps the row pattern that the controls show. */
+         * no effect while EV and black delta are both explicit. */
         setForcedMatch( mlvObject->llrawproc, forcedMatch );
-        if( selection == DualIsoSelection::LiveControls )
-            mlvObject->llrawproc->diso_pattern = dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
     }
     else
     {
