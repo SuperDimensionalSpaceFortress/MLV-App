@@ -1562,7 +1562,10 @@ TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAThrowInACallThatTheApplyGoe
     const int asked = search.indexOf( QStringLiteral( "const auto failedCallsBefore = m_lookAssistPump.failedCalls(); if( !m_lookAssistPump.call(" ) );
     const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ) );
     ASSERT_TRUE( asked > 0 && threw > asked );
-    ASSERT_TRUE( search.mid( threw, 500 ).contains( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt ); return true; }" ) ) );
+    const int captured = search.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ), threw );
+    const int answered = search.indexOf( QStringLiteral( "return true; }" ), threw );
+    ASSERT_TRUE( captured > threw && answered > captured );
+    ASSERT_FALSE( search.mid( captured, answered - captured ).contains( QLatin1Char( '}' ) ) );   // the answer of that same branch
     ASSERT_EQ( 3, static_cast<int>( apply.count( QStringLiteral( "tryRetryLookAssistOnBrighterProcessedFrame(" ) ) ) );
     ASSERT_EQ( 2, static_cast<int>( apply.count( QStringLiteral(
         "if( tryRetryLookAssistOnBrighterProcessedFrame( activeReceipt, r.analysisFrame ) ) { return; }" ) ) ) );
@@ -1621,7 +1624,9 @@ bool aSearchThatThrewHasOneRecord( const QString &source )
     const QString branch = source.mid( threw, ends - threw );
     const QString record = QStringLiteral( "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" );
     const int undone = branch.indexOf( QStringLiteral( "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();" ) );
-    if( undone < 0 || branch.indexOf( record ) < undone || branch.count( record ) != 1 ) return false;
+    // The record takes memory, so it comes last: without any, the settings and the diagnostics are back all the same, as in the undo.
+    const int restored = branch.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ) );
+    if( restored < 0 || undone < restored || branch.indexOf( record ) < undone || branch.count( record ) != 1 ) return false;
     // The undo asks for a failed call that is not marked, before anything else. It holds the second record, and the third is for a
     // thread that threw, which queues no landing.
     return source.count( record ) == 3 && source.contains( QStringLiteral(

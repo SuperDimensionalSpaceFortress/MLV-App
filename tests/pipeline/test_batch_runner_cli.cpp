@@ -2740,27 +2740,56 @@ TEST(BatchRunnerCli, AFailedDngClipIsCountedWhenItsRecordFindsNoMemory)
     ASSERT_TRUE(!bad.isEmpty() && !good.isEmpty());
     const LookAssistHookScope hook;
     int escaped = 0;
-    for( const bool second : { false, true } )
-        for( const bool skipErrors : { true, false } )
-        {
-            const RefusingRun run = runWithRefusedLines(second ? "dng-both-records" : "dng-record", dir, QStringList() << bad << good,
-                second ? QStringList{kFailBad, kFailWithoutName} : QStringList{kFailBad}, skipErrors, false);
-            escaped += run.threw;
-            if( run.threw ) continue;
-            ASSERT_EQ(skipErrors ? 1 : 4, run.exitCode);
-            ASSERT_EQ(second ? 0 : 1, run.count(kFailWithoutName));
-            ASSERT_EQ(0, run.count(kFailBad));
-            ASSERT_EQ(skipErrors ? 1 : 0, run.count(QStringLiteral("[BATCH] DONE good ")));
-            ASSERT_EQ(1, run.count(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=%1 failed=1 ").arg(skipErrors ? 1 : 0)));
-        }
+    for( const bool skipErrors : { true, false } )
+    {
+        const RefusingRun run = runWithRefusedLines("dng-record", dir, QStringList() << bad << good, QStringList{kFailBad}, skipErrors, false);
+        escaped += run.threw;
+        if( run.threw ) continue;
+        ASSERT_EQ(skipErrors ? 1 : 4, run.exitCode);
+        /* stderr had the record before the sink refused it, so no second one is written, with or without the name */
+        ASSERT_EQ(0, run.count(kFailBad) + run.count(kFailWithoutName));
+        ASSERT_EQ(skipErrors ? 1 : 0, run.count(QStringLiteral("[BATCH] DONE good ")));
+        ASSERT_EQ(1, run.count(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=%1 failed=1 ").arg(skipErrors ? 1 : 0)));
+    }
     ASSERT_EQ(0, escaped);
+}
 
-    /* The line without the name has no counters either: an exported=0 would settle the clip at a number that nobody counted. */
-    const QList<QJsonObject> events = BatchProgressJson::translateText(kFailWithoutName + QStringLiteral("no memory\n"));
-    ASSERT_EQ(1, (int)events.size());
-    ASSERT_EQ(std::string("fail"), events.first().value(QStringLiteral("event")).toString().toStdString());
-    ASSERT_EQ(std::string("no memory"), events.first().value(QStringLiteral("error")).toString().toStdString());
-    ASSERT_FALSE(events.first().contains(QStringLiteral("exported")));
+/* A record that cannot be built: a fixed line stands for it. Its writer lets nothing out either. */
+TEST(BatchRunnerCli, AFailRecordThatCannotBeBuiltIsAFixedLineWithoutTheName)
+{
+    struct Row { bool built; bool refused; };
+    for( const Row row : { Row{true, false}, Row{true, true}, Row{false, false}, Row{false, true} } )
+    {
+        s_takenLines.clear();
+        s_refusedLines = row.refused ? QStringList{QStringLiteral("[BATCH] FAIL ")} : QStringList();
+        bool threw = false;
+        {
+            BatchCliScope scope{QString()};
+            BatchLogger::setProgressSink(&refuseOrTake, &refuseOrTake);
+            try
+            {
+                BatchRunner::reportFailedClip([&row]() -> QString
+                {
+                    if( !row.built ) throw std::bad_alloc();
+                    return QStringLiteral("[BATCH] FAIL bad error=x\n");
+                });
+            }
+            catch( ... ) { threw = true; }
+        }
+        ASSERT_FALSE(threw);
+        ASSERT_TRUE(s_refusedLines.isEmpty());
+        ASSERT_EQ(row.refused ? 0 : 1, (int)s_takenLines.size());
+        if( row.refused ) continue;
+        ASSERT_TRUE(s_takenLines.first().startsWith(row.built ? kFailBad : kFailWithoutName));
+        if( row.built ) continue;
+        /* No counters: an exported=0 would settle the clip's progress at a number that nobody counted. */
+        const QList<QJsonObject> events = BatchProgressJson::translateText(s_takenLines.first());
+        ASSERT_EQ(1, (int)events.size());
+        ASSERT_EQ(std::string("fail"), events.first().value(QStringLiteral("event")).toString().toStdString());
+        ASSERT_TRUE(events.first().value(QStringLiteral("clip")).toString().isEmpty());
+        ASSERT_FALSE(events.first().value(QStringLiteral("error")).toString().isEmpty());
+        ASSERT_FALSE(events.first().contains(QStringLiteral("exported")));
+    }
 }
 
 /* The rendered route writes more for a failed clip: the error of the analysis, the advisor's line, and the record. */
@@ -2779,8 +2808,7 @@ TEST(BatchRunnerCli, AFailedRenderedClipIsCountedWhenItsLinesFindNoMemory)
         { "rendered-error", { analysis, error } },
         { "rendered-advice", { analysis, advice } },
         { "rendered-record", { analysis, kFailBad } },
-        { "rendered-both-records", { analysis, kFailBad, kFailWithoutName } },
-        { "rendered-every-line", { analysis, error, advice, kFailBad, kFailWithoutName } },
+        { "rendered-every-line", { analysis, error, advice, kFailBad } },
     };
     int escaped = 0;
     for( const auto &c : cases )
@@ -2793,14 +2821,14 @@ TEST(BatchRunnerCli, AFailedRenderedClipIsCountedWhenItsLinesFindNoMemory)
             ASSERT_EQ(c.refused.contains(error) ? 0 : 1, run.count(error));
             ASSERT_EQ(c.refused.contains(advice) ? 0 : 1, run.count(advice));
             ASSERT_EQ(c.refused.contains(kFailBad) ? 0 : 1, run.count(kFailBad));
-            ASSERT_EQ(c.refused.contains(kFailBad) && !c.refused.contains(kFailWithoutName) ? 1 : 0, run.count(kFailWithoutName));
+            ASSERT_EQ(0, run.count(kFailWithoutName)); /* stderr has the named record already */
             ASSERT_EQ(skipErrors ? 1 : 0, run.count(QStringLiteral("[BATCH] FAIL good "))); /* the second clip had its turn */
             ASSERT_EQ(1, run.count(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=0 failed=%1 ").arg(skipErrors ? 2 : 1)));
         }
     /* A run of one rendered clip ends with that clip's code, 4, also with --skip-errors. */
     for( const bool skipErrors : { true, false } )
     {
-        const RefusingRun run = runWithRefusedLines("rendered-one-clip", dir, QStringList() << bad, cases[5].refused, skipErrors, true);
+        const RefusingRun run = runWithRefusedLines("rendered-one-clip", dir, QStringList() << bad, cases[4].refused, skipErrors, true);
         escaped += run.threw;
         if( !run.threw ) ASSERT_EQ(4, run.exitCode);
     }
