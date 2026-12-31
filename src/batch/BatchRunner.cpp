@@ -219,6 +219,26 @@ void failedExitStep( const Step &step )
     catch( ... ) {}
 }
 
+/* LOOK-ASSIST-WORKER-THROW-GUARDS-1 r14 (sol r13 1): the FAIL record of a clip that is counted already, on both routes. No exception
+ * comes out of it, so the next clip has its turn. When the record fails, a fixed line stands for it, which takes no memory to build. It
+ * has no counters: a made-up exported=0 would settle the clip's progress. If that fails as well, the run goes on in silence. */
+template <typename Record>
+void reportFailedClip( const Record &record )
+{
+    try { record(); }
+    catch( ... )
+    {
+        failedExitStep( []() { BatchLogger::out( QStringLiteral("[BATCH] FAIL error=out of memory or internal error while the failed clip was reported\n") ); } );
+    }
+}
+
+/* The error of an analysis that threw, without the clip's name when there is no memory for it. */
+QString lookAssistFailureLine( const QString &baseName )
+{
+    try { return QStringLiteral("[BATCH] ERROR: Look Assist analysis failed (out of memory or internal error). clip=%1\n").arg( baseName ); }
+    catch( ... ) { return QStringLiteral("[BATCH] ERROR: Look Assist analysis failed (out of memory or internal error).\n"); }
+}
+
 /* The same answer for an exit whose encoder never started (the cancel before the spawn, a spawn that failed): this run
  * wrote nothing at the partial path after its stale-partial removal, so a file there now is not this run's and is never
  * deleted (r15, adversary A1 on 828afe38: it may be another accepted export's finished output). It is named in the
@@ -264,10 +284,13 @@ int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExpo
  * It takes the partial's path, never a removal result: the cancelled exits remove it as their line is written, and the
  * failure removes it after its line (r15, adversary A1 on 8ce2e6ee: a removal answered before a blocked failure line
  * named a partial recreated during the block as removed). Only an exit whose encoder ran (encoderRan) removes on a
- * failure; one whose encoder never started deletes nothing (r15, adversary A1 on 828afe38). */
+ * failure; one whose encoder never started deletes nothing (r15, adversary A1 on 828afe38).
+ * LOOK-ASSIST-WORKER-THROW-GUARDS-1 r14 (sol r13 1): before the encoder ran, a line without memory is lost and the exit keeps its code.
+ * After it, the partial may still be there, so the exception goes on as before. */
 int renderedPreEncodeExit(int failureCode, const QString &failureLine, const QString &baseName,
                           uint32_t framesToExport, const QString &partialPath, bool stalePartialRemoved = false,
                           bool encoderRan = false)
+try
 {
     if( BatchRenderCancelScope::cancelled() )
         return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
@@ -276,6 +299,11 @@ int renderedPreEncodeExit(int failureCode, const QString &failureLine, const QSt
         return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
     if( encoderRan ) removeRenderedPartial( partialPath, stalePartialRemoved );
     return failureCode;
+}
+catch( ... )
+{
+    if( encoderRan ) throw;
+    return BatchRenderCancelScope::cancelled() ? 4 : failureCode;
 }
 
 /* -------- Output verification --------------------------------------------
@@ -1052,15 +1080,18 @@ static bool resumeSweepFolderIsShared( const QString &folder )
 
 void BatchRunner::logClipFailure( const QString &clip, const ProcessResult &res )
 {
-    /* adversary 86382f40 A1: the error text can name a path in a form nobody registered (the absolute clip path the
-     * open error prints, an output path built from parts); it is registered whole before it is printed (F5) */
-    knowProgressStrings( QStringList() << res.errorMessage );
-    BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=%2 exported=%3 skipped=%4 elapsed=%5\n")
-               .arg( clip,
-                     res.errorMessage,
-                     QString::number( res.framesExported ),
-                     QString::number( res.framesSkipped ),
-                     QString::number( res.elapsedSeconds, 'f', 1 ) ));
+    reportFailedClip( [&]()
+    {
+        /* adversary 86382f40 A1: the error text can name a path in a form nobody registered (the absolute clip path the
+         * open error prints, an output path built from parts); it is registered whole before it is printed (F5) */
+        knowProgressStrings( QStringList() << res.errorMessage );
+        BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=%2 exported=%3 skipped=%4 elapsed=%5\n")
+                   .arg( clip,
+                         res.errorMessage,
+                         QString::number( res.framesExported ),
+                         QString::number( res.framesSkipped ),
+                         QString::number( res.elapsedSeconds, 'f', 1 ) ));
+    } );
 }
 
 bool BatchRunner::publishRenderedOutput( const QString &partialPath, const QString &finalPath )
@@ -1238,9 +1269,7 @@ int BatchRunner::exportRenderedVideoFile(
          * its cleanup, never an exception out of the runner (r6 adversary A3 on 624f97d7). */
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        return renderedPreEncodeExit( 4,
-            QStringLiteral("[BATCH] ERROR: Look Assist analysis failed (out of memory or internal error). clip=%1\n").arg(baseName),
-            baseName, framesToExport, QString() );
+        return renderedPreEncodeExit( 4, lookAssistFailureLine( baseName ), baseName, framesToExport, QString() );
     }
     if( lookAssistApplied )
     {
@@ -2589,9 +2618,17 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 clipExit = BatchRunner::exportRenderedVideoFile(
                     mlvPath, &clipReceipt, basePlan, renderSettings, &advice );
             }
+            /* LOOK-ASSIST-WORKER-THROW-GUARDS-1 r14 (sol r13 1): counted before its lines, which need memory */
+            if( clipCount == 1 ) singleClipExit = clipExit;
+            if( clipExit != 0 )
+            {
+                failed++;
+                lastFailureExit = clipExit;
+            }
             /* DEBAYER-ADVISOR-1: one record per clip, after its export (r13: applied=1 only once the pick rendered a
              * frame); a clip that never reached the advice keeps the not-reached verdict (not ok) */
-            logAdvice();
+            if( clipExit != 0 ) failedExitStep( logAdvice );
+            else logAdvice();
             if( advice.status == debayeradvisor::Status::Ok )
             {
                 advisorAnalysed++;
@@ -2606,23 +2643,17 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             /* r8b A2: a clip that failed anywhere (job setup, preflight, export) ends with FAIL, the clip set first */
             if( clipExit != 0 && reportEachClip )
             {
-                BatchProgressJson::setCurrentClip( baseName );
-                BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=rendered export exit %2 exported=0 skipped=0 elapsed=%3\n")
-                           .arg( baseName, QString::number( clipExit ),
-                                 QString::number( clipTimer.elapsed() / 1000.0, 'f', 1 ) ));
+                reportFailedClip( [&]()
+                {
+                    BatchProgressJson::setCurrentClip( baseName );
+                    BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=rendered export exit %2 exported=0 skipped=0 elapsed=%3\n")
+                               .arg( baseName, QString::number( clipExit ),
+                                     QString::number( clipTimer.elapsed() / 1000.0, 'f', 1 ) ));
+                } );
             }
 
-            if( clipCount == 1 ) singleClipExit = clipExit;
-            if( clipExit == 0 )
-            {
-                succeeded++;
-            }
-            else
-            {
-                failed++;
-                lastFailureExit = clipExit;
-                if( !BatchContext::skipErrors() ) break;
-            }
+            if( clipExit == 0 ) succeeded++;
+            else if( !BatchContext::skipErrors() ) break;
         }
 
         const double totalElapsedRendered = totalTimer.elapsed() / 1000.0;
@@ -2715,8 +2746,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         }
         else
         {
+            failed++; /* before its record, which needs memory (LOOK-ASSIST-WORKER-THROW-GUARDS-1 r14) */
             BatchRunner::logClipFailure( baseName, res );
-            failed++;
 
             /* Without --skip-errors, abort the entire batch on first failure */
             if( !BatchContext::skipErrors() )

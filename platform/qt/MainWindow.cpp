@@ -33950,7 +33950,9 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                 clearLookAssistProgress();
                 if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;
                 // The probe threw. True for every caller, so nothing lands as a grade. The two queued landings do not come past the
-                // undo, so its work is done here.
+                // undo, so its work is done here, with its record. The undo behind the direct caller then finds nothing left to do.
+                m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();
+                logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
                 m_lastLookAssistDiagnosticsValid = false;
                 restoreLookAssistBaseline( receipt );
                 if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
