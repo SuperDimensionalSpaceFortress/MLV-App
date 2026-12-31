@@ -13,6 +13,7 @@
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QUuid>
 
 #include <iostream>
@@ -43,6 +44,18 @@ std::string readText(const QString & path)
     return file.readAll().toStdString();
 }
 
+// On Windows a folder cannot be renamed while a scanner has a file in it open, so try for up to two seconds.
+bool moveFolder(const QString & from, const QString & to)
+{
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (QDir().rename(from, to)) {
+            return true;
+        }
+        QThread::msleep(100);
+    }
+    return false;
+}
+
 // Sets the user's own /tmp/mlvapp_path aside and installs one script beside this executable. setUp() holds the assertions,
 // because a throwing constructor would not run the destructor that puts everything back.
 class ScriptingFixture
@@ -70,7 +83,7 @@ public:
 
         if (QFileInfo::exists(kAppPath)) {
             const QString aside = kAppPath + QStringLiteral(".set-aside-") + m_id;
-            const bool existing_mlvapp_path_was_renamed_aside = QDir().rename(kAppPath, aside);
+            const bool existing_mlvapp_path_was_renamed_aside = moveFolder(kAppPath, aside);
             ASSERT_TRUE(existing_mlvapp_path_was_renamed_aside);
             m_setAside = aside;
         }
@@ -100,14 +113,14 @@ public:
         std::string problem;
         if (m_ownsAppPath && QFileInfo::exists(kAppPath)) {
             const QString used = kAppPath + QStringLiteral(".used-") + m_id;
-            if (QDir().rename(kAppPath, used)) {
+            if (moveFolder(kAppPath, used)) {
                 m_used = used;
             } else {
                 problem += "cannot move " + kAppPath.toStdString() + " away; ";
             }
         }
         m_ownsAppPath = m_ownsAppPath && QFileInfo::exists(kAppPath);
-        if (!m_setAside.isEmpty() && !m_ownsAppPath && QDir().rename(m_setAside, kAppPath)) {
+        if (!m_setAside.isEmpty() && !m_ownsAppPath && moveFolder(m_setAside, kAppPath)) {
             m_setAside.clear();
         }
         if (!m_setAside.isEmpty()) {
