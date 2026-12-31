@@ -78,20 +78,27 @@ suite. The `perf_tests` workflow specifically is documented separately in
 
 - `--gtest_filter=<filter>` means the same in both programs: names or prefixes
   with one trailing `*`, joined with `:`, then optionally `-` and a list to
-  leave out. A comma does not separate names. A filter that starts with `-` and
-  leaves something out selects every other test.
-- A filter that selects no test ends the run with exit 7 and the line
-  `[ERROR] filter selected no test: <filter>`. So does a filter that names
-  nothing: no value, an empty value, `:`, `-`, `:-Suite.Name`. Exit 6 belongs to
-  `pipeline_tests` children that a test started with a filter of its own: there
-  the two filters share no test.
+  leave out. A comma does not separate names. A filter that starts with one `-`
+  (not `--`) and leaves something out selects every other test.
+- A filter that selects no test of the program ends the run with exit 7 and the
+  line `[ERROR] filter selected no test: <filter>`. So does a filter that names
+  nothing: no value, an empty value, a value that starts with `--` (the next
+  option, taken for a missing filter), `:`, `-`, `:-Suite.Name`.
+- Exit 6 belongs to `pipeline_tests` children that a test started and narrowed
+  to a set of tests: there no test is left to run, because none is both in that
+  set and selected by the child's filter.
+- When more than one of these applies, the first in this order wins: a wrong
+  `<n>` (exit 8, see below), a filter that selects no test of the program (7), a
+  narrowed child with no test left (6), another number of selected tests than
+  `<n>` (8).
 - Of several filters the last one counts, and each has to select a test.
 - A name that does not exist adds nothing beside one that does. Give
   `--expect-selected` to notice it.
 - `--expect-selected=<n>` ends the run with exit 8 when another number of tests
-  is selected, or when `<n>` is not a whole number above 0. The form without `=`
-  is refused with exit 8 too. Use the option for a RED run and for a narrow
-  GREEN run.
+  is selected, or when `<n>` is not a whole number above 0 written with at most
+  nine digits. The form without `=` is refused with exit 8 too. A selected test
+  that skips still counts as selected. Use the option for a RED run and for a
+  narrow GREEN run.
 - Both options are read after the Qt application took its own options out of the
   command line.
 - Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
