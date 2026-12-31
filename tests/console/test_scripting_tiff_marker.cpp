@@ -44,7 +44,8 @@ std::string readText(const QString & path)
     return file.readAll().toStdString();
 }
 
-// On Windows a folder cannot be renamed while a scanner has a file in it open, so try for up to two seconds.
+// On Windows a folder cannot be renamed while a scanner has a file in it open. After each of the first 20 refused tries this
+// waits 100 ms and tries again, so a try follows the last wait too. The time that the tries take comes on top of the waits.
 template <typename Try, typename Wait>
 bool tryWithWaits(Try tryOnce, Wait wait)
 {
@@ -54,7 +55,7 @@ bool tryWithWaits(Try tryOnce, Wait wait)
         }
         wait(100);
     }
-    return false;
+    return tryOnce();
 }
 
 bool moveFolder(const QString & from, const QString & to)
@@ -313,13 +314,17 @@ TEST(ScriptingTiffMarker, TheEarlierFolderComesBackAndNothingForeignIsDeleted)
         ASSERT_TRUE(writeText(QStringLiteral("/tmp/mlvapp_path/output_folder.txt"), "another export"));
 
         const std::string problem = inner.tearDown();
+        // A folder that could not be moved is still the one that every export uses. Then this row fails with the report and
+        // deletes nothing. It also never goes on with an empty path, which would be the current folder.
+        ASSERT_EQ(std::string(), inner.usedFolder().isEmpty() ? "no used folder; " + problem : std::string());
         const std::string earlierContent = readText(earlier);
-        // Never an empty path here: that would be the current folder.
-        const QDir used(inner.usedFolder().isEmpty() ? kAppPath : inner.usedFolder());
-        const bool newFileStayed = !inner.usedFolder().isEmpty() && used.exists(QStringLiteral("new.txt"));
+        const QDir used(inner.usedFolder());
+        const bool newFileStayed = used.exists(QStringLiteral("new.txt"));
         const std::string otherExport = readText(used.filePath(QStringLiteral("output_folder.txt")));
-        // All three were made by this row.
-        QFile::remove(earlier);
+        // All three were made by this row. The first one is in the folder that every export uses.
+        if (earlierContent == "keep") {
+            QFile::remove(earlier);
+        }
         QFile::remove(used.filePath(QStringLiteral("new.txt")));
         QFile::remove(used.filePath(QStringLiteral("output_folder.txt")));
 
