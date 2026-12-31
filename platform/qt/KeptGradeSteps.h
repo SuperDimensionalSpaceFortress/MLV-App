@@ -73,8 +73,9 @@ template<class Install, class Count>
 inline IconDraw iconDrawn( bool kept, int drawn, bool unreadable, Install install, Count count )
 {
     if( kept && ( !drawn || unreadable ) ) return IconDraw::Failed;
-    install();
+    const bool installed = install();
     if( !kept ) return IconDraw::Installed;
+    if( !installed ) return IconDraw::Failed;
     count();
     return IconDraw::Installed;
 }

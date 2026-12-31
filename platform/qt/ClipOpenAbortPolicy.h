@@ -171,6 +171,8 @@ inline ShowFileOpenFailurePlan showFileOpenFailurePlan( int openResult, int row,
     // the restored clip is then reopened later too, or every later edit of it is dropped.
     plan.retryReopenLater = ( plan.detachSliders || slidersAlreadyDetached ) && !plan.reopenOld
                             && clipOpenAbortedForPrep( openResult );
+    plan.oweKeptIcon = ( plan.restoreOldActive || oldIsRowItself ) && !plan.reopenOld
+                       && clipOpenFailureKeptRetainedClip( openResult ) && oldClipStillLoaded;
     return plan;
 }
 
