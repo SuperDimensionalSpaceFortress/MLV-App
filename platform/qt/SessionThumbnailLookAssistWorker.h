@@ -130,7 +130,11 @@ public:
 
     // A delivered result that its clip could not take: Look Assist was off there, or its picture could not be made. At most one per
     // clip, the newest. Only the receiver's thread uses the kept results. cancelAll() and requestStop() free them all.
-    void keepForSwitch(const Result &result) { m_kept.insert(result.clipPtrKey, result); }
+    void keepForSwitch(const Result &result)
+    {
+        try { m_kept.insert(result.clipPtrKey, result); }
+        catch (...) {}   // no memory to keep it: the icon that is there stays
+    }
     void forgetKept(quintptr clipPtrKey) { m_kept.remove(clipPtrKey); }
 
     // The switch of that clip is on again: its kept result goes to the callback once more if it shows the wanted look, and is freed

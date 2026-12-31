@@ -26765,13 +26765,17 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
     const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
     if( previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ) )
         m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) );
-    else
+    else try
     {
         // The icon that is there is of an older look, and the landing has put every older job out of date: a new job makes this one, in
         // the flavor that landed (some landings write it to the receipt only after this).
         m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ), thumbFrame );
         targetReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( targetReceipt, targetReceipt->lookAssistFlavor() ) );
         enqueueSessionThumbnailLookAssist( activeClip );
+    }
+    catch( ... )
+    {
+        // No memory for the debt or its job, and an exception that leaves a slot ends the app. The icon that is there stays.
     }
 }
 
