@@ -38,6 +38,7 @@ extern "C" {
 #include <QList>
 #include <QLockFile>
 #include <QProcess>
+#include <QSize>
 #include <QStringList>
 #include <QTemporaryDir>
 
@@ -2880,8 +2881,10 @@ const int kPlainHeight = 40;
 const int kPlainFrames = 3;
 const int kPlainFrameBytes = kPlainWidth * kPlainHeight * 3 * 2; /* one rgb48 frame as the encoder gets it */
 
-/* emptyFrame: that frame's VIDF has no payload, which the open marks known bad (mlvFrameIsKnownBad). */
-bool writePlainClip(const QString &path, int emptyFrame = -1)
+/* emptyFrame: that frame's VIDF has no payload, which the open marks known bad (mlvFrameIsKnownBad). samplingX and samplingY: over 0
+ * they go into a RAWC block, as one binned pixel plus skipped ones; at 0 the clip has no such block. */
+bool writePlainClip(const QString &path, int emptyFrame = -1, int width = kPlainWidth, int height = kPlainHeight, int samplingX = 0,
+                    int samplingY = 0)
 {
     mlv_file_hdr_t mlvi;
     std::memset(&mlvi, 0, sizeof mlvi);
@@ -2894,24 +2897,24 @@ bool writePlainClip(const QString &path, int emptyFrame = -1)
     mlvi.sourceFpsNom = 25000;
     mlvi.sourceFpsDenom = 1000;
 
-    const int packedBytes = kPlainWidth * kPlainHeight * 14 / 8;
+    const int packedBytes = width * height * 14 / 8;
     mlv_rawi_hdr_t rawi;
     std::memset(&rawi, 0, sizeof rawi);
     std::memcpy(rawi.blockType, "RAWI", 4);
     rawi.blockSize = static_cast<uint32_t>(sizeof rawi);
     rawi.timestamp = 1000;
-    rawi.xRes = kPlainWidth;
-    rawi.yRes = kPlainHeight;
+    rawi.xRes = static_cast<uint16_t>(width);
+    rawi.yRes = static_cast<uint16_t>(height);
     rawi.raw_info.api_version = 1;
-    rawi.raw_info.width = kPlainWidth;
-    rawi.raw_info.height = kPlainHeight;
-    rawi.raw_info.pitch = kPlainWidth * 14 / 8;
+    rawi.raw_info.width = width;
+    rawi.raw_info.height = height;
+    rawi.raw_info.pitch = width * 14 / 8;
     rawi.raw_info.frame_size = packedBytes;
     rawi.raw_info.bits_per_pixel = 14;
     rawi.raw_info.black_level = 512;
     rawi.raw_info.white_level = 15000;
-    rawi.raw_info.active_area.y2 = kPlainHeight;
-    rawi.raw_info.active_area.x2 = kPlainWidth;
+    rawi.raw_info.active_area.y2 = height;
+    rawi.raw_info.active_area.x2 = width;
     rawi.raw_info.cfa_pattern = 0x02010100;
     rawi.raw_info.calibration_illuminant1 = 21;
 
@@ -2928,6 +2931,19 @@ bool writePlainClip(const QString &path, int emptyFrame = -1)
     bytes.append(reinterpret_cast<const char *>(&mlvi), sizeof mlvi);
     bytes.append(reinterpret_cast<const char *>(&rawi), sizeof rawi);
     bytes.append(reinterpret_cast<const char *>(&idnt), sizeof idnt);
+    if( samplingX > 0 && samplingY > 0 )
+    {
+        mlv_rawc_hdr_t rawc;
+        std::memset(&rawc, 0, sizeof rawc);
+        std::memcpy(rawc.blockType, "RAWC", 4);
+        rawc.blockSize = static_cast<uint32_t>(sizeof rawc);
+        rawc.timestamp = 1200;
+        rawc.binning_x = 1;
+        rawc.skipping_x = static_cast<uint8_t>(samplingX - 1);
+        rawc.binning_y = 1;
+        rawc.skipping_y = static_cast<uint8_t>(samplingY - 1);
+        bytes.append(reinterpret_cast<const char *>(&rawc), sizeof rawc);
+    }
     for( int frame = 0; frame < kPlainFrames; ++frame )
     {
         QByteArray payload;
@@ -4209,4 +4225,130 @@ TEST(BatchRunnerCli, RenderFailureAfterAnAppliedForcedHqMerge)
     ASSERT_FALSE(isFlat(second)); /* the black frame did not come back out of the cache */
     ASSERT_EQ(1, firstFlag);
     ASSERT_EQ(0, secondFlag);
+}
+
+/* ---- RAWC-ASPECT-ANOMALY-WARNING-1: the RAWC_ASPECT_ANOMALY line in the log of a whole export, on both routes ------------------- */
+namespace {
+
+struct RawcRun
+{
+    int exitCode = -1;
+    QStringList lines; /* the physical lines of the log that start with the tag */
+};
+
+/* Exports writePlainClip's clip with this raw size and a RAWC block. stretchX and stretchY are the receipt's texts ("1" and "1" leave
+ * the stretch to the clip). encoded: the size the encoder has to be started with, empty for the CinemaDNG route; resize asks for that
+ * size explicitly. outputName: the name a job gives the clip, for a name that Windows cannot give the clip's file. */
+RawcRun runRawcClip(const char *what, const QSize &raw, int samplingX, int samplingY, const QString &stretchX, const QString &stretchY,
+                    const QSize &encoded, bool resize = false, const QString &outputName = QString())
+{
+    RawcRun r;
+    QTemporaryDir dir;
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("plain")); /* a named copy; its bytes are replaced below */
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("plain.marxml"));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    ASSERT_TRUE(!clip.isEmpty() && QDir().mkpath(out));
+    ASSERT_TRUE(writePlainClip(clip, -1, raw.width(), raw.height(), samplingX, samplingY) && writePlainReceipt(receipt));
+    QString text = readText(receipt);
+    const QString neutralX = QStringLiteral("<stretchFactorX>1</stretchFactorX>");
+    const QString neutralY = QStringLiteral("<stretchFactorY>1</stretchFactorY>");
+    ASSERT_TRUE(text.count(neutralX) == 1 && text.count(neutralY) == 1);
+    text.replace(neutralX, QStringLiteral("<stretchFactorX>") + stretchX + QStringLiteral("</stretchFactorX>"));
+    text.replace(neutralY, QStringLiteral("<stretchFactorY>") + stretchY + QStringLiteral("</stretchFactorY>"));
+    {
+        QFile f(receipt);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly) && f.write(text.toUtf8()) > 0);
+    }
+    {
+        BatchCliScope scope(log);
+        EncoderMarkScope standIn(QStringLiteral("%1x%2@25:%3/%4").arg(
+            QString::number(encoded.isEmpty() ? raw.width() : encoded.width()),
+            QString::number(encoded.isEmpty() ? raw.height() : encoded.height()),
+            QString::number(QCoreApplication::applicationPid()), QString::fromLatin1(kNoSuchTest)));
+        BatchContext::setReceiptPath(receipt);
+        if( !encoded.isEmpty() ) useRenderedH264(QCoreApplication::applicationFilePath());
+        if( resize )
+            BatchContext::setRenderedVideoRenderSettings(
+                batchRenderedVideoRenderSettingsFromExplicitResize(true, encoded.width(), encoded.height(), false));
+        if( !outputName.isEmpty() )
+        {
+            BatchJob job = jobOf(QStringList() << clip, out, receipt);
+            job.clips[0].outputName = outputName;
+            BatchContext::setJob(job);
+        }
+        r.exitCode = BatchRunner::run(clip, out);
+    }
+    for( const QString &line : linesStartingWith(readText(log), QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) ) r.lines << line.trimmed();
+    std::printf("[RAWC-ASPECT] %s: exit=%d lines=%d\n", what, r.exitCode, static_cast<int>(r.lines.size()));
+    for( const QString &line : r.lines ) std::printf("[RAWC-ASPECT]   %s\n", line.toUtf8().constData());
+    return r;
+}
+
+/* 48x60 with 3x5 has the header shape 0.48; the clip that was reported, 1808x2268 with 3x5, has 0.478. */
+const char kAnomalyLine[] = "[BATCH] RAWC_ASPECT_ANOMALY plain raw=48x60 sampling=3x5 ratio=1.667 header_shape=0.480"
+                            " (from the clip header; the export size can differ)";
+
+} // namespace
+
+/* Each route has a call of its own. The export itself goes on as before. */
+TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOnceOnEachRoute)
+{
+    const QString one = QStringLiteral("1");
+    const RawcRun dng = runRawcClip("cdng 3x5", QSize(48, 60), 3, 5, one, one, QSize());
+    const RawcRun video = runRawcClip("rendered 3x5", QSize(48, 60), 3, 5, one, one, QSize(48, 100));
+    const RawcRun dngSquare = runRawcClip("cdng 1x1", QSize(48, 60), 1, 1, one, one, QSize());
+    const RawcRun videoSquare = runRawcClip("rendered 1x1", QSize(48, 60), 1, 1, one, one, QSize(48, 60));
+    for( const RawcRun &r : { dng, video, dngSquare, videoSquare } ) ASSERT_EQ(0, r.exitCode);
+    ASSERT_EQ(0, static_cast<int>(dngSquare.lines.size()));
+    ASSERT_EQ(0, static_cast<int>(videoSquare.lines.size()));
+    ASSERT_EQ(1, static_cast<int>(dng.lines.size()));
+    ASSERT_EQ(1, static_cast<int>(video.lines.size()));
+    ASSERT_EQ(std::string(kAnomalyLine), dng.lines.first().toStdString());
+    ASSERT_EQ(std::string(kAnomalyLine), video.lines.first().toStdString());
+}
+
+/* sol r2 blocker 1: a portrait crop of a 3x5 mode, about 9:16 once each raw pixel has its real height. */
+TEST(BatchRunnerCli, RawcAspectAnomalyIsQuietForAHealthyPortraitCrop)
+{
+    const QString one = QStringLiteral("1");
+    const RawcRun dng = runRawcClip("cdng 640x684", QSize(640, 684), 3, 5, one, one, QSize());
+    const RawcRun video = runRawcClip("rendered 640x684", QSize(640, 684), 3, 5, one, one, QSize(640, 1140));
+    ASSERT_EQ(0, dng.exitCode);
+    ASSERT_EQ(0, video.exitCode);
+    ASSERT_EQ(0, static_cast<int>(dng.lines.size()));
+    ASSERT_EQ(0, static_cast<int>(video.lines.size()));
+}
+
+/* sol r2 blockers 2 and 3: the line is about the clip's header. A stretch in the receipt, one far out of range, or an explicit size
+ * neither takes the line away nor changes it, and the export runs. */
+TEST(BatchRunnerCli, RawcAspectAnomalyDoesNotDependOnTheReceiptOrTheSize)
+{
+    const QString one = QStringLiteral("1");
+    const QSize raw(48, 60);
+    const RawcRun runs[] = {
+        runRawcClip("cdng receipt Y=1.5", raw, 3, 5, one, QStringLiteral("1.5"), QSize()),
+        runRawcClip("cdng receipt X=1.4 Y=1.6667", raw, 3, 5, QStringLiteral("1.4"), QStringLiteral("1.6667"), QSize()),
+        runRawcClip("cdng receipt Y=1000000", raw, 3, 5, one, QStringLiteral("1000000"), QSize()),
+        runRawcClip("rendered resize 64x48", raw, 3, 5, one, one, QSize(64, 48), true),
+        runRawcClip("rendered resize 64x48 receipt Y=1000000", raw, 3, 5, one, QStringLiteral("1000000"), QSize(64, 48), true) };
+    for( const RawcRun &r : runs )
+    {
+        ASSERT_EQ(0, r.exitCode);
+        ASSERT_EQ(1, static_cast<int>(r.lines.size()));
+        ASSERT_EQ(std::string(kAnomalyLine), r.lines.first().toStdString());
+    }
+}
+
+/* sol r2 blocker 4: a name that holds a whole record behind a line break stays inside the one line. Where such a folder cannot be made
+ * (Windows) the clip fails after the line, so the exit code is not part of this row. */
+TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
+{
+    const QString one = QStringLiteral("1");
+    const RawcRun r = runRawcClip("name with a line break", QSize(48, 60), 3, 5, one, one, QSize(), false,
+                                  QStringLiteral("take%2\r\n[BATCH] RAWC_ASPECT_ANOMALY second"));
+    ASSERT_EQ(1, static_cast<int>(r.lines.size()));
+    ASSERT_EQ(std::string("[BATCH] RAWC_ASPECT_ANOMALY take%2\\u000d\\u000a[BATCH] RAWC_ASPECT_ANOMALY second raw=48x60 sampling=3x5"
+                          " ratio=1.667 header_shape=0.480 (from the clip header; the export size can differ)"),
+              r.lines.first().toStdString());
 }
