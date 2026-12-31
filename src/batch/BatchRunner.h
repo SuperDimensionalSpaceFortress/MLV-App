@@ -83,6 +83,17 @@ public:
     /* adversary 86382f40 A1: a CDNG clip's FAIL record. Its error text can carry a path in another form than the one
      * registered (the absolute clip path inside an open error), so the text is registered (F5) before it is printed. */
     static void logClipFailure( const QString &clip, const ProcessResult &res );
+    /* LOOK-ASSIST-WORKER-THROW-GUARDS-1 r14 (sol r13 1): writes the FAIL record of a clip that is counted already, on both routes. No
+     * exception comes out of it, so the next clip has its turn. When build throws, a fixed line stands for the record, which takes no
+     * memory. The line is written once: a writer that throws can have put it on stderr before, and a second one would be a second record. */
+    template <typename Build>
+    static void reportFailedClip( const Build &build )
+    {
+        QString line;
+        try { line = build(); }
+        catch( ... ) { line = failRecordWithoutClip(); }
+        writeFailRecord( line );
+    }
     /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
      * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
@@ -147,6 +158,9 @@ public:
 
 private:
     BatchRunner() = delete; /* Pure static */
+
+    static QString failRecordWithoutClip();
+    static void writeFailRecord( const QString &line );
 
     /* Export a single MLV file.  receipt may be default-constructed
      * (no receipt loaded) or populated from .marxml parsing.
