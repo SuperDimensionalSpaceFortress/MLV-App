@@ -954,16 +954,21 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
  *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and the open refused
  *  the grade for it, the receipt must not name the new picture over the old keys: the next open and batch would take them as measured.
  *  A grade that landed keeps its keys, because it was made with the picture on screen or the user kept it. Another file name is the
- *  user's own choice. The digests are compared as bytes, because blanks or capital letters in the text are no other picture. One that is
- *  missing, could not be read or is cut off has another size and decides nothing. */
+ *  user's own choice. White space or capital letters in a digest are no other picture. One that is missing, could not be read or is
+ *  damaged decides nothing. */
 template<class Receipt>
 inline bool curveOfAnotherDarkFrame( Receipt &r, const QString &savedName, const QString &savedDigest )
 {
-    const QByteArray before = QByteArray::fromHex( savedDigest.toLatin1() );
-    const QByteArray now = QByteArray::fromHex( r.darkFrameDigest().toLatin1() );
+    // The 64 hexadecimal digits, or nothing. fromHex() alone skips a strange character and pads an odd number of digits.
+    const auto wholeDigest = []( const QString &text ) {
+        const QByteArray digits = text.simplified().remove( QLatin1Char( ' ' ) ).toLatin1().toLower();
+        return digits.size() == 64 && QByteArray::fromHex( digits ).toHex() == digits ? digits : QByteArray();
+    };
+    const QByteArray before = wholeDigest( savedDigest );
+    const QByteArray now = wholeDigest( r.darkFrameDigest() );
     return r.darkFrameEnabled() == 1 && !r.lookAssistGradeLanded()
         && r.darkFrameFileName() == savedName
-        && before.size() == now.size() && before != now;
+        && !before.isEmpty() && !now.isEmpty() && before != now;
 }
 
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
