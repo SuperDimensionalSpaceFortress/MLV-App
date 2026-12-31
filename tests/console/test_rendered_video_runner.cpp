@@ -464,13 +464,14 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyLineSaysWhatItIsAbout )
 }
 
 /* Every character a name can hold: what comes out has no control character and no line separator but the line feed at the end. The
- * backslash is written like them, because it starts the escape. */
+ * backslash is written like them, because it starts the escape, and so is half a surrogate pair, which the log's UTF-8 cannot hold. */
 TEST( RenderedVideoRunner, RawcAspectAnomalyLineIsOneLineForEveryCharacter )
 {
     const QString plain = CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("ab"), 1808, 2268, 3, 5 );
     for( int c = 0; c <= 0xffff; ++c )
     {
-        const bool escaped = c < 0x20 || ( c >= 0x7f && c <= 0x9f ) || c == 0x2028 || c == 0x2029 || c == '\\';
+        const bool escaped = c < 0x20 || ( c >= 0x7f && c <= 0x9f ) || c == 0x2028 || c == 0x2029 || c == '\\'
+                          || ( c >= 0xd800 && c <= 0xdfff );
         const QString shown = escaped ? QStringLiteral("\\u") + QString::number( c, 16 ).rightJustified( 4, QLatin1Char('0') )
                                       : QString( QChar( static_cast<ushort>( c ) ) );
         const QString line = CdngSequenceExport::rawcAspectAnomalyLine(
@@ -502,21 +503,34 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyLineTellsTwoNamesApart )
     const QString ordinary = QStringLiteral("M16-1327 take%2 \"u000a\"");
     ASSERT_EQ( ( head + ordinary + tail ).toStdString(), lineOf( ordinary ).toStdString() );
 
+    /* Adversary c5cf3770 A3: the log is UTF-8, which turns every lone half of a surrogate pair into the same character. A whole pair
+     * prints as it is. */
+    const QChar high( 0xd83d );
+    const QChar low( 0xde00 );
+    const QString oneHalf = QStringLiteral("take") + high + QLatin1Char('x');
+    const QString otherHalf = QStringLiteral("take") + low + QLatin1Char('x');
+    ASSERT_FALSE( lineOf( oneHalf ).toUtf8() == lineOf( otherHalf ).toUtf8() );
+    const QString pair = QStringLiteral("take") + high + low + QLatin1Char('x');
+    ASSERT_TRUE( lineOf( pair ) == head + pair + tail );
+    ASSERT_TRUE( lineOf( QString( low ) + high ) == head + QStringLiteral("\\ude00\\ud83d") + tail );
+
     /* The reader's side: a backslash is always the start of \uXXXX. Null for anything else. */
     const auto readBack = []( const QString &shown ) {
         QString name;
         for( int i = 0; i < shown.size(); ++i )
         {
             if( shown.at( i ) != QLatin1Char('\\') ) { name += shown.at( i ); continue; }
-            bool ok = false;
-            const ushort code = shown.mid( i + 2, 4 ).toUShort( &ok, 16 );
-            if( !ok || i + 6 > shown.size() || shown.at( i + 1 ) != QLatin1Char('u') ) return QString();
+            const QString digits = shown.mid( i + 2, 4 );
+            const ushort code = digits.toUShort( nullptr, 16 );
+            if( shown.mid( i + 1, 1 ) != QStringLiteral("u")
+             || digits != QString::number( code, 16 ).rightJustified( 4, QLatin1Char('0') ) ) return QString();
             name += QChar( code );
             i += 5;
         }
         return name;
     };
-    const QString alphabet = QStringLiteral("\\\\\\uu005acd%1\n\r") + QChar( 0x85 ) + QChar( 0x2028 ) + QChar( 0x2029 );
+    const QString alphabet = QStringLiteral("\\\\\\uu005acd%1\n\r") + QChar( 0x85 ) + QChar( 0x2028 ) + QChar( 0x2029 )
+                           + high + low;
     uint32_t state = 20261231u;
     const auto next = [&state]( int bound ) {
         state = state * 1664525u + 1013904223u;
@@ -526,7 +540,7 @@ TEST( RenderedVideoRunner, RawcAspectAnomalyLineTellsTwoNamesApart )
     {
         QString name;
         for( int n = next( 12 ) + 1; n > 0; --n ) name += alphabet.at( next( static_cast<int>( alphabet.size() ) ) );
-        const QString line = lineOf( name );
+        const QString line = QString::fromUtf8( lineOf( name ).toUtf8() ); /* as a reader of the log gets it */
         ASSERT_TRUE( line.startsWith( head ) && line.endsWith( tail ) );
         ASSERT_TRUE( readBack( line.mid( head.size(), line.size() - head.size() - tail.size() ) ) == name );
     }
