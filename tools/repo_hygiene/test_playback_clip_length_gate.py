@@ -301,11 +301,14 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
                 proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
                 job = _row_job(proc)
                 out, err = _await_output(proc, lambda: max(0, timeout - (time.monotonic() - begun)), held)
-                if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
+                took = time.monotonic() - begun
+                if took > timeout:   # the wait can hand over a result that it saw only after the limit
                     raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other
                 if job is not None:
                     job.close()
-                return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+                done = subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+                done.took_s, done.limit_s = took, timeout   # for the report of a check that fails (_row_report)
+                return done
             except subprocess.TimeoutExpired as expired:
                 if proc is None:
                     raise
@@ -322,6 +325,38 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
             # Closing it twice does nothing.
             if job is not None:
                 job.close()
+
+
+_REPORT_LINES, _REPORT_LINE_CHARS = 20, 500   # what a failed check shows of each output, from its end
+
+
+def _how_it_ended(code: int) -> str:
+    if code < 0:
+        name = next((known.name for known in signal.Signals if known == -code), "no name here")
+        return f"exit code {code}: ended by signal {-code} ({name})"
+    hexed = f" (0x{code:08X})" if code > 255 else ""
+    caught = f"; a process that catches signal {code - 128} can exit with this too" if 128 < code < 192 else ""
+    return f"exit code {code}{hexed}: no signal ended it{caught}"
+
+
+def _last_lines(text: str | None) -> str:
+    lines = (text or "").splitlines()[-_REPORT_LINES:]
+    return "".join(f"\n    {line[-_REPORT_LINE_CHARS:]}" for line in lines) or "\n    (nothing)"
+
+
+def _row_report(proc: subprocess.CompletedProcess, why: str) -> str:
+    """What a failed check of a child says. The child's outputs can both be empty, as on hosted Ubuntu (r17), so they are
+    never all of it. A _run that ran out of time gives no result to report: it raises _RowTimeout instead."""
+    took = getattr(proc, "took_s", None)   # _run keeps it and the limit; a stand-in's result has neither
+    spent = ("how long it took was not measured" if took is None
+             else f"took {took:.3f} s; its time limit of {proc.limit_s} s did not run out")
+    return (f"{why}: {_how_it_ended(proc.returncode)}; {spent}\n"
+            f"  last lines of stdout:{_last_lines(proc.stdout)}\n  last lines of stderr:{_last_lines(proc.stderr)}")
+
+
+def _require_exit_0(proc: subprocess.CompletedProcess) -> None:
+    if proc.returncode != 0:
+        raise AssertionError(_row_report(proc, "the row's process failed"))
 
 
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -354,7 +389,7 @@ def _gate(path: Path, window: float, start_frame: int = 0) -> dict:
         f"Test-GuiSmokeClipLength -Path {_q(path)} -WindowSeconds {window} -StartFrame {start_frame} "
         "| ConvertTo-Json -Compress"
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    _require_exit_0(proc)
     return json.loads(proc.stdout)
 
 
@@ -1156,17 +1191,18 @@ def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Pat
     # throws loses the verdict (no typed failure, no exit 43). Without it the exception is swallowed and the row looks fine.
     proc = _pwsh(f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; "
                  + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop), timeout=_row_limit(timeout))
-    if proc.returncode != 0:
-        raise AssertionError(proc.stdout + proc.stderr)
-    verdict = _json_once(proc.stdout)
+    _require_exit_0(proc)
+    try:
+        verdict = _json_once(proc.stdout)
+    except (ValueError, AssertionError) as error:
+        raise AssertionError(_row_report(proc, f"the row's output is not a verdict ({error})")) from None
     # sol r3 B3: the fields every caller reads are checked here, so a row without them fails as that row.
     if not (isinstance(verdict, dict) and isinstance(verdict.get("invalid"), bool)
             and isinstance(verdict.get("failures"), list) and all(isinstance(f, str) for f in verdict["failures"])):
-        raise AssertionError(
-            f"the row gave no verdict object (invalid: true/false, failures: a list of text): {proc.stdout!r}")
+        raise AssertionError(_row_report(proc, "the row gave no verdict object (invalid: true/false, failures: a list of text)"))
     # The gate writes invalid = ($failures.Count -gt 0). Only a mutant gate may break that: its own row judges what it wrote.
     if gate == GATE and verdict["invalid"] != bool(verdict["failures"]):
-        raise AssertionError(f"the verdict's invalid is not what its failures say: {proc.stdout!r}")
+        raise AssertionError(_row_report(proc, "the verdict's invalid is not what its failures say"))
     return verdict
 
 
@@ -2218,9 +2254,9 @@ class RuntimeBackstopBehaviourTests(_RowCase):
     def test_a_row_that_ends_silently_says_how_it_ended(self) -> None:
         # A real process: the gate leaves at once, with a code of its own and nothing on either output.
         source = GATE.read_text(encoding="utf-8")
-        needle = "function Get-GuiSmokeLoopVerdict {"
+        needle = "\n    $failures = @()\n    $paceRule = 'native'"   # in the verdict's body, past its param block
         self.assertEqual(source.count(needle), 1)
-        mutated = self.tmp_gate(source.replace(needle, needle + "\n    [Environment]::Exit(7)", 1))
+        mutated = self.tmp_gate(source.replace(needle, "\n    [Environment]::Exit(7)" + needle))
         with self.assertRaises(AssertionError) as caught:
             _loop_verdict(_summary_line(), 24, gate=mutated)
         report = str(caught.exception)
@@ -5979,7 +6015,7 @@ def _run_oracle_table(script_body: str, cases: list[dict]) -> list[dict]:
         table.write_text(json.dumps(cases), encoding="utf-8")
         proc = _pwsh(f"$cases = @(Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json)\n{script_body}\n"
                      "ConvertTo-Json -Compress -Depth 4 -InputObject @($out)")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    _require_exit_0(proc)
     return json.loads(proc.stdout)
 
 
@@ -6282,7 +6318,7 @@ PROFILE_REFUSED = {"profile-playback", "i", "input"}
 
 def _policy(name: str) -> dict:
     proc = _pwsh(f". {_q(GATE)}; ${name} | ConvertTo-Json -Compress")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    _require_exit_0(proc)
     return json.loads(proc.stdout)
 
 
@@ -6291,7 +6327,7 @@ def _pass_through(arguments: list[str], context: str = "gui-smoke") -> dict:
     proc = _pwsh(
         f". {_q(GATE)}; Test-GuiSmokePassThroughArguments -Arguments {array} -Context {context} "
         "| ConvertTo-Json -Compress")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    _require_exit_0(proc)
     return json.loads(proc.stdout)
 
 
