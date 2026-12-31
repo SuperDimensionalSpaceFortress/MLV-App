@@ -1275,6 +1275,43 @@ TEST(ThumbnailStaleResult, JobThatCannotBeQueuedAgainEndsNoThread)
     }
 }
 
+// A grade lands, its icon cannot be made, and there is no memory for the debt or for the job. The first part reads source text: the branch
+// of the landing is caught as a whole, the clip is owed its icon before the second try of the debt needs memory of its own, and a result
+// that finds no memory to be kept is dropped. The second part refuses the real queue: the icon stays owed, and the next job pays it.
+TEST(ThumbnailStaleResult, LandingWithoutMemoryForItsJobKeepsTheIconOwed)
+{
+    ASSERT_TRUE(codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("const int thumbFrame = m_lastLookAssistAnalysisFrame"),
+        QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist(")).endsWith(QStringLiteral(
+        "else try { m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ), thumbFrame ); "
+        "targetReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( targetReceipt, targetReceipt->lookAssistFlavor() ) ); "
+        "enqueueSessionThumbnailLookAssist( activeClip ); } catch( ... ) { } }")));
+    ASSERT_TRUE(codeBetween("platform/qt/LookAssistLifecyclePolicy.h",
+        QStringLiteral("void notRendered("), QStringLiteral("void dropped(")).endsWith(QStringLiteral(
+        "m_counted.remove( clip ); Debt &debt = m_owed[clip]; debt = { frame, nullptr }; "
+        "debt.secondTryUsed = std::make_shared<std::atomic<bool>>( false ); }")));
+    ASSERT_TRUE(codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
+        QStringLiteral("void keepForSwitch("), QStringLiteral("void forgetKept(")).endsWith(QStringLiteral(
+        "{ try { m_kept.insert(result.clipPtrKey, result); } catch (...) {} }")));
+
+    KeptSession kept;
+    const quintptr key = reinterpret_cast<quintptr>(&kept.clip());
+    kept.pool.runJob = [](const Pool::Job &task, const std::function<bool()> &) { return iconResult(task); };
+    bool refused = false;
+    refuseQueueMemory = true;
+    try { kept.landWithFailedRender(); }
+    catch (const std::bad_alloc &) { refused = true; }
+    refuseQueueMemory = false;
+    ASSERT_TRUE(refused);
+    ASSERT_TRUE(kept.session.graded.owed(key));
+    ASSERT_FALSE(kept.session.counts(kept.clip()));
+    kept.queue();
+    ASSERT_TRUE(kept.session.waitForDelivered(1));
+    ASSERT_EQ(1, kept.session.delivered);
+    ASSERT_EQ(2, kept.clip().icon);
+    ASSERT_FALSE(kept.session.graded.owed(key));
+}
+
 // The console suite does not link the raw stage. Its count for this thread is kept here, and the renderers of the row below move it.
 static thread_local uint64_t rawStageRuns = 0;
 uint64_t llrpGetRunGenerationForCurrentThread(void) { return rawStageRuns; }
@@ -1482,12 +1519,9 @@ TEST(ThumbnailStaleResult, LandedGradeMarksTheIconAndTheSmokeAsksTheMarks)
     const char *window = "platform/qt/MainWindow.cpp";
     ASSERT_TRUE(codeBetween(window,
         QStringLiteral("const int thumbFrame = m_lastLookAssistAnalysisFrame"),
-        QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist(")).endsWith(QStringLiteral(
+        QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist(")).contains(QStringLiteral(
         "if( previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ) ) "
-        "m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) ); "
-        "else { m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ), thumbFrame ); "
-        "targetReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( targetReceipt, targetReceipt->lookAssistFlavor() ) ); "
-        "enqueueSessionThumbnailLookAssist( activeClip ); } }")));
+        "m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) ); else ")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("auto countSessionProgress = "), QStringLiteral("auto emitClipReportFromSnap")).contains(
         QStringLiteral("const quintptr key = reinterpret_cast<quintptr>( ci ); "
         "if( ( l && !m_preGradedThumbnailClips.owed( key ) ) || m_preGradedThumbnailClips.counts( key ) ) ++graded;")));
