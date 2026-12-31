@@ -99,8 +99,8 @@ NEW_WRITER = (
     "a line that names a route state is new or changed. Teach tools/testing/check-expected-failures.ps1 the form and "
     "test it here, then add the line to ROUTE_WRITERS"
 )
-# A backslash at the end of a line carries the line over; GCC also takes white space behind the backslash.
-CARRIED_LINE = re.compile(r"\\[ \t\v\f\0]*\n")
+# A backslash (in strict ISO modes also the trigraph ??/) at the end of a line carries it over; GCC allows blanks behind.
+CARRIED_LINE = re.compile(r"(?:\\|\?\?/)[ \t\v\f\0]*\n")
 # A tag counts only with a quote mark before it in its line, so `return costs[count-routes];` is not listed.
 ROUTE_STATE = re.compile(r"(?i)route(?:\d+|%[^=\n]*)\s*=|\".*-routes\]|route.*\bSKIPPED\b|\bSKIPPED\b.*route")
 
@@ -821,10 +821,13 @@ class PytestJobTests(unittest.TestCase):
             'puts("[x] test=k avx2=0 rou\\\v\nte2=SKIPPED");',
             'puts("[x] test=k avx2=0 rou\\\f\nte2=SKIPPED");',
             'puts("[x] test=k avx2=0 rou\\\0\r\nte2=SKIPPED");',
+            # In strict ISO C the trigraph ??/ is a backslash, so it carries a line over too.
+            'puts("[x] test=k avx2=0 rou??/\nte2=SKIPPED");',
+            'puts("[x] test=k avx2=0 rou??/ \r\nte2=OFF");',
         )
         for source in seen:
             with self.subTest(source=source):
-                line = re.sub(r"\\[ \v\f\0]?\r?\n", "", source)
+                line = re.sub(r"(?:\\|\?\?/)[ \v\f\0]?\r?\n", "", source)
                 self.assertEqual(self.writer_rows({"tests/a.cpp": f"int a;\n  {source}\nint b;\n"}), [("tests/a.cpp", line)])
         self.assertEqual(len(self.writer_rows({"tests/a.cpp": "// route3=OFF\n// route3=OFF\n"})), 2)
         for source in ('printf("[x] case=%s route=%d avx2=%d", c, r, a);', "// the frame is SKIPPED", "// SKIPPED\n// a route", "return costs[count-routes];"):
@@ -846,7 +849,7 @@ class PytestJobTests(unittest.TestCase):
                 if writes:
                     oracle.append((name, line.strip()))
                 for at in sorted((rng.randint(0, len(line)) for _ in range(rng.randint(0, 3))), reverse=True):
-                    line = f"{line[:at]}\\{rng.choice(('', ' ', chr(9), chr(11), chr(12), chr(0)))}{end}{line[at:]}"
+                    line = f"{line[:at]}{rng.choice((chr(92), '??/'))}{rng.choice(('', ' ', chr(9), chr(11), chr(12), chr(0)))}{end}{line[at:]}"
                 source += line + end
             files[name] = source
         self.assertEqual(self.writer_rows(files), sorted(oracle))
