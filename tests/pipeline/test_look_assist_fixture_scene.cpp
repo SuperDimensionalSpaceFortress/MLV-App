@@ -523,6 +523,13 @@ TEST(LookAssistFixtureScene, LargeBudgetedReadAsksBetweenPiecesOfAtMostOneMiB)
     ASSERT_EQ(0L, asked.front());
     ASSERT_EQ(long(3 * kOneMiB), asked.back());
     for (size_t i = 1; i < asked.size(); ++i) ASSERT_TRUE(asked[i] - asked[i - 1] <= long(kOneMiB));
+
+    // One byte over the limit is two pieces.
+    rewind(file.get());
+    asked.clear();
+    ASSERT_EQ(kOneMiB + 1, mlvAnalysisRead(buffer.data(), 1, kOneMiB + 1, file.get()));
+    ASSERT_EQ(size_t(2), asked.size());
+    ASSERT_EQ(long(kOneMiB), asked.back());
 }
 
 // A guard, not a proof: it passes on the code before the pieces too. It holds the piecewise read to what fread does.
