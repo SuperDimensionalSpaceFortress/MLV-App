@@ -4512,9 +4512,9 @@ QString balanceAndLook(MlvPipelineFixture &fixture)
  * third from there on, at each of the last four, and at the first question after the whole look was written. The clock is the
  * number of the question. Every solve that ran out of time gives back what it was handed. A solve with time enough then starts
  * from the user's look, not from the look of the solve that failed.
- * This clip's analysis picture is 8x6. The shadows/highlights blur of a picture that small is never written (CRBFilterPlain takes
- * no side below 10), so the solve verifies its balance on what the memory held: it keeps its look, or it gives it up and asks
- * another number of questions. A numbered point that a solve does not reach is no deadline, and is left out. The last point
+ * This clip's analysis picture is 8x6. The shadows/highlights blur of a picture that small is not written unless the thread's
+ * filter served a larger one before (CRBFilterPlain reserves no side below 10). The solve then verifies its balance on what the
+ * memory held: it keeps its look, or it gives it up and asks another number of questions. A numbered point that a solve does not reach is no deadline, and is left out. The last point
  * knows the looks a complete solve has ended on; one that ends on a new look is no deadline either, adds it, and is repeated. */
 void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture picture, int chromaSmooth, const char *keyframes)
 {
@@ -4740,9 +4740,9 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
         ASSERT_TRUE(std::vector<double>(processing->wb_multipliers, processing->wb_multipliers + 3) == multipliers);
         ASSERT_TRUE(freshPlainFrame(fixture) == frame);
     }
-    /* Not skipped but cut short. 6000 K / 0: the solve sets it only after its first pictures, and it lays Film's curve and samples a
-     * dynamic one. Tungsten on the dark clip: the solve is given up, which makes the look Classic, clears a saved dynamic curve and
-     * limits a chroma smoothing outside 0 to 3. */
+    /* Not skipped but cut short. 6000 K / 0: the solve sets it only after its first pictures, and it lays Film's curve. Tungsten on
+     * the dark clip: the solve is given up, which makes the look Classic, clears a saved dynamic curve and limits a chroma smoothing
+     * outside 0 to 3. The receipt is static, so neither case samples a dynamic curve. */
     assertADeadlineGivesBackTheEntry({ 2, 0 }, PlainPicture::Pattern, 0, "");
     assertADeadlineGivesBackTheEntry({ 3, 0 }, PlainPicture::NeutralPatch, 4, "0:380:7200:10;30:370:6900:8");
 }
