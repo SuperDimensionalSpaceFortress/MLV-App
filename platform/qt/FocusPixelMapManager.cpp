@@ -6,6 +6,8 @@
  */
 
 #include "FocusPixelMapManager.h"
+#include "FpmNameValidator.h"
+#include "ProgramFolder.h"
 #include <QByteArray>
 #include <QDir>
 #include <QPointer>
@@ -50,7 +52,7 @@ bool waitForDownload(DownloadManager *manager, const QUrl &url, int timeoutMs)
 //Constructor
 FocusPixelMapManager::FocusPixelMapManager(QObject *parent, QNetworkAccessManager *externalManager, const QString &appDirOverride)
     : QObject(parent)
-    , m_programFolder( appDirOverride.isEmpty() ? QCoreApplication::applicationDirPath() : appDirOverride )
+    , m_programFolder( QDir( appDirOverride.isEmpty() ? QCoreApplication::applicationDirPath() : appDirOverride ).absolutePath() )
 {
     manager = new DownloadManager( externalManager );
     manager->setFolder( m_programFolder );
@@ -74,13 +76,13 @@ bool FocusPixelMapManager::canStoreMaps() const
 
 bool FocusPixelMapManager::mapsAreUsed() const
 {
-    return true;
+    return isWorkingFolder( m_programFolder );
 }
 
 bool FocusPixelMapManager::isDownloaded(mlvObject_t *pMlvObject)
 {
     QString searchName = getMapName( pMlvObject );
-    return QFileInfo( QDir( m_programFolder ).filePath( searchName ) ).exists();
+    return QFileInfo( QDir( m_programFolder ).filePath( searchName ) ).isFile();
 }
 
 //Check for fpm in repos online
@@ -100,7 +102,7 @@ bool FocusPixelMapManager::isMapAvailable(mlvObject_t *pMlvObject)
     }
     foreach( QJsonValue entry, files )
     {
-        if( entry.toObject().value( "name" ).toString() == searchName ) return true;
+        if( entry.toObject().value( "name" ).toString() == searchName && !mapUrl( entry ).isEmpty() ) return true;
     }
     return false;
 }
@@ -122,9 +124,9 @@ bool FocusPixelMapManager::downloadMap(mlvObject_t *pMlvObject)
     }
     foreach( QJsonValue entry, files )
     {
-        if( entry.toObject().value( "name" ).toString() == searchName )
+        const QUrl url = mapUrl( entry );
+        if( entry.toObject().value( "name" ).toString() == searchName && !url.isEmpty() )
         {
-            QUrl url( entry.toObject().value( "download_url" ).toString() );
             return waitForDownload( manager, url, m_downloadTimeoutMs );
         }
     }
@@ -149,9 +151,9 @@ bool FocusPixelMapManager::downloadAllMaps(mlvObject_t *pMlvObject)
     }
     foreach( QJsonValue entry, files )
     {
-        if( entry.toObject().value( "name" ).toString().startsWith( searchName ) )
+        const QUrl url = mapUrl( entry );
+        if( entry.toObject().value( "name" ).toString().startsWith( searchName ) && !url.isEmpty() )
         {
-            QUrl url( entry.toObject().value( "download_url" ).toString() );
             if( waitForDownload( manager, url, m_downloadTimeoutMs ) ) installed = true;
             else return false;
         }
@@ -169,7 +171,7 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
         return 0;
     }
 
-    //No update is offered that could not be saved
+    //No update is offered when nothing can be saved there
     if( !canStoreMaps() )
     {
         return 0;
@@ -183,6 +185,8 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
     }
     foreach( QJsonValue entry, files )
     {
+        const QUrl url = mapUrl( entry );
+        if( url.isEmpty() ) continue;
         QString fileName = entry.toObject().value( "name" ).toString();
         QByteArray shaJson = entry.toObject().value( "sha" ).toString().toUtf8();
         QByteArray shaFile;
@@ -207,7 +211,6 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
                 }
                 else
                 {
-                    QUrl url( entry.toObject().value( "download_url" ).toString() );
                     if( waitForDownload( manager, url, m_downloadTimeoutMs ) ) installed++;
                     else return installed;
                 }
@@ -246,6 +249,13 @@ QJsonArray FocusPixelMapManager::getMapList()
     }
 
     return doc.array();
+}
+
+QUrl FocusPixelMapManager::mapUrl(const QJsonValue &entry)
+{
+    const QString name = entry.toObject().value( "name" ).toString();
+    const QUrl url( entry.toObject().value( "download_url" ).toString() );
+    return isValidFpmName( name ) && allowedDownloadBasenameForUrl( url ) == name ? url : QUrl();
 }
 
 //Get the map name for the current clip

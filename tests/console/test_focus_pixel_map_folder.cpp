@@ -319,7 +319,7 @@ TEST(ProgramFolder, TheWindowEntersItBeforeItsGuiIsSetUp)
 
     const auto constructor = source.indexOf(QStringLiteral("MainWindow::MainWindow(int &argc, char **argv, QWidget *parent)"));
     ASSERT_TRUE(constructor >= 0);
-    const auto enters = source.indexOf(QStringLiteral("enterProgramFolder( QCoreApplication::applicationDirPath() )"), constructor);
+    const auto enters = source.indexOf(QStringLiteral("enterProgramFolder( QCoreApplication::applicationDirPath()"), constructor);
     const auto setup = source.indexOf(QStringLiteral("ui->setupUi(this);"), constructor);
     ASSERT_TRUE(enters > constructor && setup > enters);
     ASSERT_FALSE(source.contains(QRegularExpression(QStringLiteral("\\bchdir\\s*\\("))));

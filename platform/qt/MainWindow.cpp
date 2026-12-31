@@ -2843,7 +2843,15 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui(new Ui::MainWindow)
 {
     //Change working directory for C part
-    const ProgramFolderEntry programFolder = enterProgramFolder( QCoreApplication::applicationDirPath() );
+    const QString carriedMapsKey = QStringLiteral( "PixelMaps/CarriedFromStartFolder" );
+    QStringList carriedMaps = automation_settings::openAppSettings()->value( carriedMapsKey ).toStringList();
+    const ProgramFolderEntry programFolder = enterProgramFolder( QCoreApplication::applicationDirPath(), copyPixelMap, carriedMaps );
+    if( !programFolder.carried.isEmpty() )
+    {
+        carriedMaps += programFolder.carried;
+        carriedMaps.removeDuplicates();
+        automation_settings::openAppSettings()->setValue( carriedMapsKey, carriedMaps );
+    }
     if( !programFolder.entered )
         qWarning().noquote() << "The program folder could not be made the working folder:" << QCoreApplication::applicationDirPath();
     for( const QString &name : programFolder.differing )
@@ -49028,6 +49036,13 @@ void MainWindow::focusPixelCheckAndInstallation()
     {
         FocusPixelMapManager *fpmManager = new FocusPixelMapManager( this );
         const bool installed = fpmManager->isDownloaded( m_pMlvObject );
+        if( !installed && !fpmManager->mapsAreUsed() )
+        {
+            statusBar()->showMessage( tr( "No focus pixel map is installed for this clip, and a new one would not be used: the pixel maps in %1 are in use" )
+                                      .arg( QDir::toNativeSeparators( QDir::currentPath() ) ), 10000 );
+            delete fpmManager;
+            return;
+        }
         if( !installed && !fpmManager->canStoreMaps() )
         {
             statusBar()->showMessage( tr( "No focus pixel map is installed for this clip, and none can be saved in %1" )
