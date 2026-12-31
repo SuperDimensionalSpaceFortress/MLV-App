@@ -49,8 +49,10 @@ extern "C" {
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -2707,6 +2709,226 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
     freeMlvObject(mlvObj);
 }
 
+/* BATCH-SCALE-POOL-HOIST-1 r5 (sol r2 2, fable r2 B1): the rendered export makes a scaled clip's worker pool, vars and
+ * resizer at the first frame it really scales. r2 made them before the frame loop with no handler, so a worker thread that
+ * could not start ended the batch with an uncaught exception, also where the clip was already cancelled or its first frame
+ * was refused. The hook stands for that failure. The encoder is a stand-in that reads its input, writes no file and
+ * reports a failure, so a run whose frames were all written ends there and never starts the stand-in as a decode probe
+ * (which leaves its input open, so it would read for ever). */
+namespace {
+
+enum class BeforeLoop { Nothing, Cancel, FirstFrameBad, CancelAtTheStart /* of the pool, not of the loop */ };
+BeforeLoop s_scaleBeforeLoop = BeforeLoop::Nothing;
+bool s_scaleMakeThrows = false;
+int s_scaleLoops = 0;
+int s_scaleMakes = 0;
+
+struct FakeRemoval; /* below: another program that holds the partial, and the clock of the partial's removal */
+void holdThePartialIn(const QString &folder, FakeRemoval &removal);
+void endTheHold(FakeRemoval &removal);
+FakeRemoval *s_scaleHold = nullptr;
+QString s_scaleOut;
+
+/* r11 (sol r10 1): the problem lines that cannot be made once the pool's start has failed. The logger's record sink stands for the
+ * failed allocation: it throws inside the same call that makes and writes the line, before the line reaches the log. */
+enum class LinesLost { None, StartLine, LaterLines, EveryLine };
+LinesLost s_scaleLinesLost = LinesLost::None;
+int s_scaleLostCount = 0;
+void loseTheLine(const QString &record);
+
+void scalePoolHook(mlvObject_t *mlvObject, int framesWritten)
+{
+    if( framesWritten < 0 ) /* the encoder runs, the frame loop has not started */
+    {
+        ++s_scaleLoops;
+        if( s_scaleBeforeLoop == BeforeLoop::Cancel ) std::raise(SIGINT);
+        if( s_scaleBeforeLoop == BeforeLoop::FirstFrameBad ) mlvMarkFrameBad(mlvObject, 0);
+        return;
+    }
+    ++s_scaleMakes;
+    if( s_scaleBeforeLoop == BeforeLoop::CancelAtTheStart ) std::raise(SIGINT);
+    if( s_scaleHold ) holdThePartialIn(s_scaleOut, *s_scaleHold);
+    if( s_scaleMakeThrows )
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "a scale worker thread cannot start");
+}
+
+/* MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT=1 (evidence mode: a frame that does not decode fails the export), restored on exit */
+struct EvidenceModeScope
+{
+    const bool wasSet = qEnvironmentVariableIsSet("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    const QByteArray before = qgetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    explicit EvidenceModeScope(bool on) { if( on ) qputenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", "1"); }
+    ~EvidenceModeScope()
+    {
+        if( wasSet ) qputenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", before);
+        else qunsetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    }
+};
+
+QString writeStandInEncoder(const QTemporaryDir &dir)
+{
+#ifdef Q_OS_WIN
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("encoder.cmd"));
+    const QByteArray text = "@findstr.exe /c:mlvapp-no-such-line\r\n@exit /b 1\r\n";
+#else
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("encoder.sh"));
+    const QByteArray text = "#!/bin/sh\ncat >/dev/null\nexit 1\n";
+#endif
+    QFile f(path);
+    if( !f.open(QIODevice::WriteOnly) || f.write(text) != text.size() ) return QString();
+    f.close();
+    return f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner) ? path : QString();
+}
+
+struct ScalePoolRun
+{
+    int exitCode = -1;
+    QString log;
+    int filesLeft = -1; /* under the output folder, the reserved partial included */
+};
+
+/* One H.264 job of the two-frame fixture clip; width 0 is an unscaled export. The fixture's pixels are 3:1, so its export is
+ * always stretched; the unscaled job reads a copy whose sensor block says square pixels (binning and skipping 1, 0, 1, 0).
+ * hold: another program opens the partial right before the pool is made. */
+ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThrows, bool evidence = false, FakeRemoval *hold = nullptr,
+                                  LinesLost linesLost = LinesLost::None)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QString clip = tinyClip();
+    if( width == 0 )
+    {
+        QFile source(clip);
+        ASSERT_TRUE(source.open(QIODevice::ReadOnly));
+        QByteArray bytes = source.readAll();
+        const qsizetype rawc = bytes.indexOf("RAWC");
+        ASSERT_TRUE(rawc > 0 && bytes.mid(rawc + 4, 4) == QByteArray("\x20\0\0\0", 4)); /* mlv_rawc_hdr_t: 32 bytes */
+        bytes.replace(rawc + 24, 4, QByteArray("\x01\0\x01\0", 4));
+        clip = QDir(dir.path()).filePath(QFileInfo(clip).fileName());
+        QFile copy(clip);
+        ASSERT_TRUE(copy.open(QIODevice::WriteOnly) && copy.write(bytes) == bytes.size());
+    }
+    const QString encoder = writeStandInEncoder(dir);
+    ASSERT_TRUE(!encoder.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    s_scaleBeforeLoop = beforeLoop;
+    s_scaleMakeThrows = makeThrows;
+    s_scaleLoops = 0;
+    s_scaleMakes = 0;
+    s_scaleHold = hold;
+    s_scaleOut = out;
+    s_scaleLinesLost = linesLost;
+    s_scaleLostCount = 0;
+    ScalePoolRun run;
+    {
+        EvidenceModeScope evidenceMode(evidence);
+        BatchCliScope scope(logPath);
+        ExportLoopMutatorScope hook(&scalePoolHook);
+        if( linesLost != LinesLost::None ) BatchLogger::setProgressSink(nullptr, &loseTheLine); /* the scope takes it off */
+        useRenderedH264(encoder);
+        BatchContext::setReceiptPath(tinyReceipt());
+        if( width > 0 )
+            BatchContext::setRenderedVideoRenderSettings(batchRenderedVideoRenderSettingsFromExplicitResize(true, width, 0, true));
+        run.exitCode = BatchRunner::run(clip, out);
+    }
+    run.log = readText(logPath);
+    run.filesLeft = 0;
+    QDirIterator it(out, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    while( it.hasNext() ) { it.next(); ++run.filesLeft; }
+    s_scaleHold = nullptr;
+    if( hold ) endTheHold(*hold); /* so the folder can be removed */
+    ASSERT_EQ(1, s_scaleLoops); /* the encoder started and the run reached its frame loop */
+    ASSERT_EQ(1, run.log.count(width > 0 ? QStringLiteral(" scaled=true ") : QStringLiteral(" scaled=false ")));
+    return run;
+}
+
+const QString kScalePoolError = QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. ");
+
+void loseTheLine(const QString &record)
+{
+    if( s_scaleMakes == 0 ) return; /* a line from before the failed start */
+    const bool startLine = record.startsWith(kScalePoolError);
+    if( s_scaleLinesLost == LinesLost::StartLine && !startLine ) return;
+    if( s_scaleLinesLost == LinesLost::LaterLines && startLine ) return;
+    ++s_scaleLostCount;
+    throw std::bad_alloc();
+}
+
+QString tinyClipName() { return QFileInfo(tinyClip()).completeBaseName(); }
+
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_ACancelBeforeTheFirstFrameKeepsItsTypedExit)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Cancel, true);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(0, s_scaleMakes);
+    const QStringList cancelled = linesStartingWith(run.log, QStringLiteral("[BATCH] RENDER_CANCELLED ") + tinyClipName()
+                                                             + QStringLiteral(" frames=0/2 partial_removed="));
+    ASSERT_EQ(1, cancelled.size());
+    ASSERT_TRUE(cancelled.first().contains(QStringLiteral("mlvapp-partial"))); /* the partial is named as removed */
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFirstFrameThatDoesNotDecodeKeepsItsTypedExit)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::FirstFrameBad, true, true);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(0, s_scaleMakes);
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] ERROR: Frame decode failed at 0")).size());
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartIsAFailedClipNotAnException)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Nothing, true);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(1, s_scaleMakes); /* no second try on the next frame */
+    const QStringList typed = linesStartingWith(run.log, kScalePoolError);
+    ASSERT_EQ(1, typed.size());
+    ASSERT_TRUE(typed.first().startsWith(kScalePoolError + QStringLiteral("clip=") + tinyClipName() + QStringLiteral(" source=")));
+    ASSERT_TRUE(typed.first().contains(QStringLiteral(" output=64x")));
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=") + tinyClipName()
+                                            + QStringLiteral(" frames=0/2 write_failed=true ")).size());
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+/* r11 (sol r10 1): the handler made its line before it set the failure state, so a second failed allocation left the runner as an
+ * exception: no exit 4, the encoder not ended by the exit, the partial left. Only the line may be missing. */
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWhoseLineCannotBeMadeIsStillAFailedClip)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Nothing, true, false, nullptr, LinesLost::StartLine);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(1, s_scaleMakes);
+    ASSERT_EQ(1, s_scaleLostCount);
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=") + tinyClipName()
+                                            + QStringLiteral(" frames=0/2 write_failed=true ")).size());
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AnUnscaledExportMakesNoPool)
+{
+    const ScalePoolRun run = runWithScalePoolHook(0, BeforeLoop::Nothing, true);
+    ASSERT_EQ(0, s_scaleMakes);
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] RENDER_PROGRESS ") + tinyClipName() + QStringLiteral(" frames=2/2 ")).size());
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_TwoScaledFramesShareOnePool)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Nothing, false);
+    ASSERT_EQ(1, s_scaleMakes);
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] RENDER_PROGRESS ") + tinyClipName() + QStringLiteral(" frames=2/2 ")).size());
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+}
+
 /* ---- RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame whose render failed is reported, never cached, never exported ------
  * The clip's bytes are written here: plain 14-bit RAW, no DISO block, 48x40, 3 frames, varied non-zero pixels. Under 66
  * rows AMaZE is called once per rendered frame, so amazeDemosaicSetAllocationFailureForTesting(k + 1) fails the k-th
@@ -3187,6 +3409,39 @@ struct FakeRemovalScope
     ~FakeRemovalScope() { BatchRunner::setPartialRemovalClockForTests(nullptr); }
 };
 
+void holdThePartialIn(const QString &folder, FakeRemoval &removal)
+{
+    if( removal.releaseAt == 0 ) return; /* it never held it */
+    const QFileInfoList partials = QDir(folder).entryInfoList(QStringList() << QStringLiteral("*mlvapp-partial*"), QDir::Files);
+    if( partials.size() == 1 && removal.block.hold(partials.first().absoluteFilePath()) )
+        removal.heldPath = partials.first().absoluteFilePath();
+}
+
+void endTheHold(FakeRemoval &removal) { removal.block.release(); }
+
+/* A scaled export whose pool cannot start while another program has the partial open. What holds for every such run: the typed
+ * line, exit 4, and a partial that stays is named as kept, once, and one that is gone never. */
+ScalePoolRun failedScalePoolStartWith(FakeRemoval &removal)
+{
+    ScalePoolRun run;
+    {
+        FakeRemovalScope clock(&removal);
+        run = runWithScalePoolHook(64, BeforeLoop::Nothing, true, false, &removal);
+    }
+    const QStringList kept = linesStartingWith(run.log, QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path="));
+    std::printf("[SCALE-POOL] failed start: let go at %lld ms, one try %lld ms, waits end %lld ms late: held=%d exit=%d files_left=%d "
+                "kept_lines=%d waits=%d fake_ms=%lld\n", static_cast<long long>(removal.releaseAt), static_cast<long long>(removal.tryMs),
+                static_cast<long long>(removal.overshootMs), removal.heldPath.isEmpty() ? 0 : 1, run.exitCode, run.filesLeft,
+                static_cast<int>(kept.size()), removal.waits, static_cast<long long>(removal.now));
+    ASSERT_EQ(removal.releaseAt == 0, removal.heldPath.isEmpty());
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(1, static_cast<int>(linesStartingWith(run.log, kScalePoolError).size()));
+    ASSERT_EQ(1, static_cast<int>(linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size()));
+    ASSERT_EQ(run.filesLeft, static_cast<int>(kept.size()));
+    ASSERT_TRUE(kept.isEmpty() || kept.first().contains(QFileInfo(removal.heldPath).fileName()));
+    return run;
+}
+
 struct PlainExport
 {
     int exitCode = -1;
@@ -3461,6 +3716,91 @@ TEST(BatchRunnerCli, RenderFailureNamesAPartialThatStaysHeld)
     ASSERT_EQ(0, static_cast<int>(r.log.count(QStringLiteral("RENDER_VERIFIED"))));
     ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
     ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
+}
+
+/* BATCH-SCALE-POOL-HOIST-1 r7 (sol r6 2): the exit of a scale pool that cannot start tried to remove the partial once and ignored
+ * the answer. It takes the same bounded removal now; without another program at the file nothing waits, as before. */
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartRemovesAPartialThatIsHeldForAMoment)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    FakeRemoval notHeld;
+    ASSERT_EQ(0, failedScalePoolStartWith(notHeld).filesLeft);
+    ASSERT_EQ(0, notHeld.waits);
+    FakeRemoval removal;
+    removal.releaseAt = 300;
+    ASSERT_EQ(0, failedScalePoolStartWith(removal).filesLeft);
+    ASSERT_TRUE(removal.now >= 300 && removal.now <= 350);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartNamesAPartialThatStaysHeld)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    FakeRemoval removal;
+    removal.releaseAt = -1;
+    ASSERT_EQ(1, failedScalePoolStartWith(removal).filesLeft); /* and named once, see there */
+    ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
+}
+
+/* r11 (sol r10 1, the same fault in the exits a failed start can take): problem lines that cannot be made, without and with another
+ * program at the partial. The clip still ends with exit 4 and the partial is removed when it can be. lost, lostHeld: how many lines. */
+static void failedStartThatLosesLines(BeforeLoop cancel, LinesLost linesLost, int lost, int lostHeld)
+{
+    for( const bool held : { false, true } )
+    {
+        FakeRemoval removal;
+        removal.releaseAt = held ? -1 : 0;
+        ScalePoolRun run;
+        {
+            FakeRemovalScope clock(&removal);
+            run = runWithScalePoolHook(64, cancel, true, false, &removal, linesLost);
+        }
+        ASSERT_EQ(held, !removal.heldPath.isEmpty());
+        ASSERT_EQ(4, run.exitCode);
+        ASSERT_EQ(held ? lostHeld : lost, s_scaleLostCount);
+        ASSERT_EQ(linesLost == LinesLost::LaterLines ? 1 : 0, static_cast<int>(linesStartingWith(run.log, kScalePoolError).size()));
+        ASSERT_EQ(1, static_cast<int>(linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size()));
+        ASSERT_EQ(held ? 1 : 0, run.filesLeft);
+    }
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWithNoLineAtAllIsStillAFailedClip)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    failedStartThatLosesLines(BeforeLoop::Nothing, LinesLost::EveryLine, 2, 3); /* the start's, the kept-file warning, the exit's */
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWhoseExitLineCannotBeMadeIsStillAFailedClip)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    failedStartThatLosesLines(BeforeLoop::Nothing, LinesLost::LaterLines, 1, 2);
+}
+
+/* A2 of the pass on 3f21c018: a cancel during the failed start takes the cancel exit. Its removal and its line are one step, so a
+ * kept-file warning that cannot be made takes the line with it. */
+TEST(BatchRunnerCli, ScalePoolStart_ACancelledFailedStartWhoseLineCannotBeMadeKeepsItsExit)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    failedStartThatLosesLines(BeforeLoop::CancelAtTheStart, LinesLost::LaterLines, 1, 1);
+}
+
+/* TIMING_SWEEP of that exit, on both sides of the bound, with quick tries and with a slow one whose wait ends late. The third point
+ * (r8): quick tries, and the last wait ends at 2014 ms, after the file was let go at 2001 ms; only the look at the clock after the
+ * wait keeps that file. Few points, because each is a whole export: the removal alone is swept on a fine grid in
+ * PartialRemovalKeepsItsBound. */
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartKeepsTheRemovalsBound)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    struct Point { qint64 tryMs; qint64 overshootMs; qint64 releaseAt; int left; };
+    for( const Point &p : { Point{ 0, 0, 1999, 0 }, Point{ 0, 0, 2001, 1 }, Point{ 0, 15, 2001, 1 }, Point{ 680, 15, 1255, 0 },
+                            Point{ 680, 15, 2001, 1 } } )
+    {
+        FakeRemoval removal;
+        removal.tryMs = p.tryMs;
+        removal.overshootMs = p.overshootMs;
+        removal.releaseAt = p.releaseAt;
+        ASSERT_EQ(p.left, failedScalePoolStartWith(removal).filesLeft);
+        ASSERT_TRUE(removal.now <= 2000 + qMax(p.tryMs, p.overshootMs));
+    }
 }
 
 /* TIMING_SWEEP: the removal alone, over how long the file is held (0 to 2500 ms and for good), how long one try takes, and how
