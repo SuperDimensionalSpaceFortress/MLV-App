@@ -3033,6 +3033,125 @@ def test_the_attempts_seam_writes_once_after_the_retry_loop_and_never_changes_it
         assert seam == f"[{writes} writes, {writes} rows]", (delay, out.stdout, out.stderr)
 
 
+def test_recording_a_refused_attempt_never_moves_its_retry_decision(tmp_path):
+    # adversary r17 A1: the record was made before the retry rule was asked, so the time it took could end a window. Set-Switch is cut out of the
+    # driver on the simulated clock, with a record that costs time and a jitter at its minimum, and swept over budget x write time x record cost
+    # against the same run with no record. The last line is the finding's own input: held until 13 ms, 8 ms writes, 50 ms budget, 3 ms record.
+    costs, writes, budgets = (0.5, 1, 2, 3, 5, 10, 50), (0, 8, 30), (50, 100, 1000)
+    out = _driver_cut(tmp_path, "\n".join([
+        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost; public void Add(object o) { Sim.Work(Cost); } }"
+        " public class NoJitter { public int Next(int low, int high) { return low; } }'",
+        "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[NoJitter]::new()')",
+        ". ([scriptblock]::Create($fn))",
+        "$SwitchPath = 'unused'; $script:blockSec = 0",
+        "function New-SwitchText { return 'x' }",
+        "function Write-AtomicText([string]$Path, [string]$Text) { [Sim]::Work($script:writeTicks); if ([Sim]::Held()) { throw 'a reader holds the switch' } }",
+        "function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }",
+        "function Test-HeavySlotAbRetryMayStart([DateTime]$Now, [DateTime]$GiveUp, [double]$MaxJitterMs) {",
+        "    $may = HeavySlotAb\\Test-HeavySlotAbRetryMayStart -Now $Now -GiveUp $GiveUp -MaxJitterMs $MaxJitterMs",
+        "    $script:asked.Add(('{0}:{1}' -f [Sim]::True, $may)); return $may",
+        "}",
+        "function Invoke-Case($HeldUntil, $Cost, [bool]$On) {",
+        "    [Sim]::True = 0; [Sim]::HoldFrom = 0; [Sim]::HoldTo = $HeldUntil",
+        "    $list = [CostList]::new(); $list.Cost = [long](10000 * $Cost)",
+        "    $script:switchAttempts = if ($On) { $list } else { $null }",
+        "    $script:asked = New-Object System.Collections.Generic.List[string]",
+        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw' }",
+        "    return $r",
+        "}",
+        "foreach ($budget in " + ", ".join(map(str, budgets)) + ") { foreach ($write in " + ", ".join(map(str, writes)) + ") { foreach ($cost in " + ", ".join(map(str, costs)) + ") {",
+        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write",
+        "    $null = Invoke-Case ([long]::MaxValue) $cost $false; $off = $script:asked[0]",
+        "    $null = Invoke-Case ([long]::MaxValue) $cost $true; $on = $script:asked[0]",
+        "    Write-Output ('{0}|{1}|{2}|{3}|{4}' -f $budget, $write, $cost, $off, $on)",
+        "} } }",
+        "$SwitchRetrySeconds = 0.05; $script:writeTicks = 80000",
+        "Write-Output ('{0}|{1}' -f (Invoke-Case 130000 3 $false), (Invoke-Case 130000 3 $true))",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == len(budgets) * len(writes) * len(costs) + 1, out.stdout + out.stderr
+    assert lines[-1] == "returned|returned", ("the finding's input, with no record|with one", lines[-1])
+    moved = [line for line in lines[:-1] if line.split("|")[3] != line.split("|")[4]]
+    assert not moved, ("budget|write ms|record ms|first decision with no record|with one", moved)
+
+
+# A stand-in for the module's writer: when the attempts file is written it notes which of the window's three holds are still taken.
+_OWNERSHIP_PROBE_WRITER = r"""
+$script:realWriter = ${function:Write-HeavySlotAbFile}
+function Write-HeavySlotAbFile {
+    param([string]$Path, [string]$Text, [switch]$Append, [switch]$New)
+    if ($Path -like '*attempts.jsonl') {
+        $dir = Split-Path -Parent $Path
+        $taken = foreach ($lock in (Join-Path $dir 'switch.json.lock'), (Join-Path $dir 'window\ab-window.lock')) {
+            try { [IO.File]::Open($lock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose(); $false } catch { $true }
+        }
+        $m = $null
+        $seen = @{ switchLock = $taken[0]; windowLock = $taken[1]; mutex = [Threading.Mutex]::TryOpenExisting('@MUTEX@', [ref]$m) }
+        if ($m) { $m.Dispose() }
+        [IO.File]::WriteAllText((Join-Path $dir 'holds.json'), ($seen | ConvertTo-Json -Compress))
+    }
+    $more = @{}; if ($New) { $more['New'] = $true }      # passed on only when asked for, so the probe stands in front of either writer
+    & $script:realWriter -Path $Path -Text $Text -Append:$Append @more
+}
+Export-ModuleMember -Function Write-HeavySlotAbFile
+"""
+
+
+def test_the_attempts_file_is_written_after_the_window_is_let_go(tmp_path, me):
+    # adversary r17 A2: the append came before the mutex and the two locks were released, so a stalled write kept a finished window taken.
+    w = World(tmp_path, "letgo", me)
+    try:
+        standin = w.root / "standin"
+        standin.mkdir()
+        shutil.copyfile(DRIVER, standin / DRIVER.name)
+        probe = _OWNERSHIP_PROBE_WRITER.replace("@MUTEX@", w.mutex)
+        (standin / MODULE.name).write_text(MODULE.read_text(encoding="ascii") + probe, encoding="ascii")
+        attempts_file = w.root / "attempts.jsonl"
+        args = w.args(0.001, 0.01, ["-SwitchAttemptsFile", str(attempts_file)])
+        args = [str(standin / DRIVER.name) if a == str(DRIVER) else a for a in args]
+        out = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
+        assert json.loads((w.root / "holds.json").read_text(encoding="utf-8")) == {"switchLock": False, "windowLock": False, "mutex": False}
+        assert _switch_attempts(attempts_file), "the attempts were not written"
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("target, reason", [
+    (r"\\localhost\no-such-share\attempts.jsonl", "attempts-file-not-local"),    # A2: a stalled share would hold the driver's exit
+    (r"other\ab-stop", "attempts-file-reserved-name"),                           # A3: it would stop another window
+    (r"other\AB-SAMPLES.JSONL", "attempts-file-reserved-name"),
+    (r"other\ab-stop::$DATA", "attempts-file-reserved-name"),
+    (r"other\earlier.jsonl", "attempts-file-exists"),                            # A3: another run's file
+])
+def test_the_attempts_file_is_a_new_local_file_with_a_name_of_its_own(tmp_path, me, target, reason):
+    w = World(tmp_path, "ownfile", me)
+    try:
+        other = w.root / "other"
+        other.mkdir()
+        earlier = other / "earlier.jsonl"
+        earlier.write_bytes(b"{}\n")
+        path = target if target.startswith("\\\\") else str(w.root / target)
+        out = subprocess.run(w.args(0.001, 0.01, ["-SwitchAttemptsFile", path]), capture_output=True, text=True, timeout=120)
+        assert out.returncode == 2 and f"AB_REFUSED reason={reason}" in out.stdout, (out.returncode, out.stdout, out.stderr)
+        assert sorted(p.name for p in other.iterdir()) == ["earlier.jsonl"] and earlier.read_bytes() == b"{}\n", "a refused run wrote something"
+    finally:
+        w.close()
+
+
+def test_a_write_of_a_new_file_never_appends_to_one_that_is_there(tmp_path):
+    # adversary r17 A3: two runs given one name, or a file made after the preflight looked
+    target, fresh = tmp_path / "taken.jsonl", tmp_path / "fresh.jsonl"
+    target.write_bytes(b"first\n")
+    got = _module_call(tmp_path, "\n".join([
+        f"$said = foreach ($p in '{target}', '{fresh}') {{",
+        "    try { Write-HeavySlotAbFile -Path $p -Text 'second' -Append -New; 'wrote' } catch { 'refused' } }",
+        "Write-Output ($said -join '|')",
+    ]))
+    assert got == "refused|wrote" and target.read_bytes() == b"first\n" and fresh.read_bytes() == b"second", (got, target.read_bytes())
+
+
 def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_retry_loop(tmp_path, me):
     w = World(tmp_path, "retrystart", me)
     holder = None

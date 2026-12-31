@@ -83,7 +83,7 @@ param(
     [double]$WindowClaimDelaySeconds = 0,     # test seam: pause between the unused-directory check and the claim, to make the race certain
     [double]$PostSwitchDelaySeconds = 0,      # test seam: pause right after a switch write (a descheduled driver)
     [double]$DiskProbeBytes = -1,             # test seam: C: available bytes (>= 0 replaces the drive query)
-    [string]$SwitchAttemptsFile = ''          # test seam: one json line per switch rewrite attempt, kept in memory, appended once as the driver ends; empty = off
+    [string]$SwitchAttemptsFile = ''          # test seam: one json line per switch rewrite attempt, kept in memory, written once to a NEW local file as the driver ends; empty = off
 )
 
 $ErrorActionPreference = 'Stop'
@@ -314,10 +314,12 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block, $ChoseRead = $null
         }
         catch {
             $lastError = $_
+            # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
+            $mayRetry = Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40
+            # the record comes AFTER that decision, so the time it takes cannot turn a retry into a give-up (adversary r17 A1)
             if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'refused' }) }
         }
-        # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
-        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
+        if (-not $mayRetry) { break }
         Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
         # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
         # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
@@ -331,7 +333,7 @@ function Write-SwitchAttempts {
     # diagnostic I/O can move a stamp, a poll or a verdict. One line per attempt: block, the reading the block was chosen on, the due reading
     # of this attempt, start, end, result. Each reading has two forms of ONE value (null when no block was chosen): *Ticks is exact, in ticks
     # since the window start; *Utc is the reading cut to the millisecond, as windowStartUtc is. So *Utc - windowStartUtc is always less than
-    # 1 ms away from *Ticks. A failed write is swallowed.
+    # 1 ms away from *Ticks. A failed write is swallowed. The file is made new: one that is there by now belongs to someone else.
     if ($null -eq $script:switchAttempts -or $script:switchAttempts.Count -eq 0) { return }
     try {
         $lines = foreach ($a in $script:switchAttempts) {
@@ -344,7 +346,7 @@ function Write-SwitchAttempts {
                 startUtc = (Get-IsoUtc $a.start); endUtc = (Get-IsoUtc $a.end); result = $a.result
             } | ConvertTo-Json -Compress
         }
-        Write-HeavySlotAbFile -Path $SwitchAttemptsFile -Text ((@($lines) -join "`n") + "`n") -Append
+        Write-HeavySlotAbFile -Path $SwitchAttemptsFile -Text ((@($lines) -join "`n") + "`n") -Append -New
     }
     catch { }
 }
@@ -517,6 +519,13 @@ if (-not $createdNew) { Write-Refused 'driver-running' }
 # The files this driver WRITES (the switch and its lock / temp names, the window dir) must never be, or lie under, anything it only READS
 # (adversary r2 A7): a SwitchPath pointed into the HeavySlot dir would overwrite heavy-slot itself.
 $readOnlyInputs = @($HeavySlotDir, $FastSuitesPath, $CoreTempFeed, $MemoryProbeFile, $EventProbeFile, $DiskProbeFile) | Where-Object { $_ }
+# the attempts file is on this machine: a share that stalls would hold the driver's exit. Judged on the name before anything resolves it,
+# so a share is not even asked (adversary r17 A2)
+if ($SwitchAttemptsFile) {
+    $af = [IO.Path]::GetFullPath($SwitchAttemptsFile)
+    if (-not $af.StartsWith('\\')) { $af = Get-FullPathSafe $af }
+    if ($af.StartsWith('\\') -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($af)).DriveType -eq [IO.DriveType]::Network) { Write-Refused "attempts-file-not-local ($SwitchAttemptsFile)" }
+}
 # the two source files this run executes are read-only inputs too: the attempts file is appended to (not in the list above, which the
 # simulated window tests evaluate outside a script file, where $PSScriptRoot is empty)
 foreach ($ro in @($readOnlyInputs) + @($PSCommandPath, (Join-Path $PSScriptRoot 'HeavySlotAb.psm1'))) {
@@ -530,6 +539,11 @@ if ($SwitchAttemptsFile) {
     foreach ($w in @($SwitchPath, ($SwitchPath + '.lock'), ($SwitchPath + '.tmp'), $WindowDir)) {
         if (Test-PathInside $SwitchAttemptsFile $w) { Write-Refused "path-overlap (the attempts file $SwitchAttemptsFile is, or lies under, $w)" }
     }
+    # it is made new, under a name no window uses: it can stop no other window and add to no other run's file (adversary r17 A3). A colon
+    # names a stream of another file (ab-stop::$DATA is ab-stop).
+    $leaf = [IO.Path]::GetFileName([IO.Path]::GetFullPath($SwitchAttemptsFile))
+    if ($leaf.Contains(':') -or $leaf -in 'ab-stop', 'ab-blocks.jsonl', 'ab-samples.jsonl', 'ab-receipt.json', 'ab-receipt.json.tmp', 'ab-window.lock') { Write-Refused "attempts-file-reserved-name ($leaf)" }
+    if ([IO.File]::Exists($SwitchAttemptsFile) -or [IO.Directory]::Exists($SwitchAttemptsFile)) { Write-Refused "attempts-file-exists ($SwitchAttemptsFile)" }
 }
 
 # ONE live driver per SWITCH, whatever -MutexName says: an exclusive lock file beside the switch is held for the life of the process
@@ -818,12 +832,13 @@ finally {
     }
     if ($final -and -not $receiptFailed) { Write-Output ("AB_{0} reason={1}" -f $(if ($final.state -eq 'DONE') { 'DONE' } else { 'ABORT' }), $final.reason) }
     elseif ($final -and $final.state -ne 'DONE') { Write-Output ("AB_ABORT reason={0}" -f $final.reason) }
-    # every way out that made an attempt passes here (an `exit` in the window try runs this finally). Not after a failed revert: the switch
-    # may still say count 2, which the reader honours while this process lives, so a slow append would prolong it. A refusal writes nothing.
-    if (-not $revertFailed -and -not $script:refused) { Write-SwitchAttempts }
     if ($mutex) { try { $mutex.ReleaseMutex() } catch { }; $mutex.Dispose() }
     if ($script:switchLock) { $script:switchLock.Dispose() }
     if ($script:windowLock) { $script:windowLock.Dispose() }
+    # every way out that made an attempt passes here (an `exit` in the window try runs this finally), after the window is let go, so a slow
+    # append keeps no successor out (adversary r17 A2). Not after a failed revert: the switch may still say count 2, which the reader
+    # honours while this process lives, so a slow append would prolong it. A refusal writes nothing.
+    if (-not $revertFailed -and -not $script:refused) { Write-SwitchAttempts }
     if ($revertFailed) { exit 4 }
     if ($receiptFailed) { exit 5 }
 }

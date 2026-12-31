@@ -129,13 +129,15 @@ function Write-HeavySlotAbFile {
     #  - A whole-file write goes to a fresh temp name made with CreateNew (it can never open, follow or truncate a planted name) and is then
     #    MOVED over the target, so the target's NAME is replaced, never its bytes opened in place.
     #  - -Append opens the target for append only (never truncates), after the same alias check; the bytes are written in one call.
+    #  - -Append -New makes the target: a name that is taken is refused (CreateNew), never added to.
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text, [switch]$Append)
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text, [switch]$Append, [switch]$New)
     $why = Test-HeavySlotAbWriteAlias -Path $Path
     if ($why) { throw [IO.IOException]::new("write-alias: $Path is $why and may alias another file; this tool never writes through it") }
     $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($Text)
     if ($Append) {
-        $fs = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        $mode = if ($New) { [IO.FileMode]::CreateNew } else { [IO.FileMode]::Append }
+        $fs = [IO.File]::Open($Path, $mode, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
         try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
         return
     }
