@@ -199,6 +199,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_pixelproc_ev_lut.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_amaze_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
+    $$REPO_ROOT/tests/pipeline/curve_engine_faults.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_engine.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_masks.cpp \
     $$REPO_ROOT/src/batch/DebayerAdvisor.cpp \
@@ -245,6 +246,7 @@ HEADERS += \
     $$REPO_ROOT/tests/pipeline/ojph_decoder_test_stub.h \
     $$REPO_ROOT/tests/pipeline/ojph_real_codec.h \
     $$REPO_ROOT/tests/pipeline/mlv_pipeline_fixture.h \
+    $$REPO_ROOT/tests/pipeline/curve_engine_faults.h \
     $$REPO_ROOT/tests/pipeline/corrupt_clip_fixture.h \
     $$REPO_ROOT/tests/pipeline/dualiso_mesh_metrics.h \
     $$REPO_ROOT/tests/pipeline/dualiso_alias_gauss_saturation_fixture.h \
@@ -273,6 +275,8 @@ win32{
     QMAKE_CXXFLAGS += -fopenmp -std=c++17 -ftree-vectorize
     # test_cache_thread_detach.cpp defines the __wrap_ functions: its seam in add_mlv_cache_thread's own pthread calls.
     QMAKE_LFLAGS += -Wl,--wrap=pthread_create -Wl,--wrap=pthread_attr_init -Wl,--wrap=pthread_attr_setdetachstate
+    # curve_engine_faults.cpp defines these: malloc and operator new can refuse one request, the hue setter is recorded.
+    QMAKE_LFLAGS += -Wl,--wrap=malloc -Wl,--wrap=_Znwy -Wl,--wrap=processingSetHueVsCurves
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
     QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
 }
