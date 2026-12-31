@@ -6290,13 +6290,13 @@ bad_frame_redraw:
         QStringLiteral("picture_rebuilt_by_cuda"),
         ( renderConsumedWorkerRecon && workerRebuiltByCuda )
             || llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw );
-    /* The Bayer that the worker saved keeps the worker's answer, whatever the draw made. */
-    slot.stageTimingTelemetry.insert(
-        QStringLiteral("saved_bayer_rebuilt_by_cuda"), workerRebuiltByCuda );
     if( !renderConsumedWorkerRecon )
     {
         slot.stageTimingTelemetry.remove( QStringLiteral("cpu_dualiso_recon_worker_ms") );
     }
+    /* The Bayer that the worker saved keeps the worker's answer, whatever the draw made. */
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("saved_bayer_rebuilt_by_cuda"), workerRebuiltByCuda );
     {
         const size_t fullResPixelCount =
             static_cast<size_t>( qMax( 0, m_imageWidth ) )
