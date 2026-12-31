@@ -4,7 +4,7 @@
 //
 // The product keeps both sets of levels to itself, so they are computed again here, in the same steps:
 //   interquartile row means  dualiso_phase_probe             (src/mlv/llrawproc/dualiso.c), the dim path of the cheap probe
-//   detector spreads         identify_bright_and_dark_fields (same file), 99.8 % level minus 5 % level per row group
+//   detector spreads         identify_bright_and_dark_fields (same file), the four scores the full detector compares
 // The pattern itself is asked from the product.
 #ifndef MLV_APP_DUAL_ISO_ROW_READERS_H
 #define MLV_APP_DUAL_ISO_ROW_READERS_H
@@ -27,22 +27,35 @@ extern "C" int llrawprocScaleRestrictedRangeForTesting(struct raw_info * raw_inf
 
 namespace dual_iso_row_readers {
 
-// The frame and the levels as the pattern resolver gets them in applyLLRawProcObjectWorker.
+// The frame and the levels as the pattern resolver gets them in the CPU reconstruction (diso_get_full20bit).
 struct ResolverInput
 {
     struct raw_info info;
     std::vector<uint16_t> image;
 };
 
+// The product's buffers for the calls below; one per caller, because filling them anew costs more than a frame.
+struct Scratch
+{
+    Scratch() = default;
+    Scratch(const Scratch &) = delete;
+    Scratch & operator=(const Scratch &) = delete;
+    ~Scratch() { free_dualiso_full20bit_scratch(&own); }
+    dualiso_full20bit_scratch_t own = {};
+};
+
 // decoded: xRes * yRes samples of getMlvRawFrameUint16. Runs the product's raw corrections, then its range scaling for
-// lossless clips with a restricted range. false = the product would not reconstruct this frame either.
+// lossless clips with a restricted range, then drops the first row of a GBRG frame. false = no resolver sees this frame: the
+// raw fixes are off or failed, the range can not be scaled, or the colour order is not a known one.
 inline bool resolverInput(mlvObject_t * video, const uint16_t * decoded, ResolverInput * input)
 {
     const int width = video->RAWI.xRes;
     const int height = video->RAWI.yRes;
     const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     input->image.assign(decoded, decoded + pixels);
+    llrpResetLastPreDualIsoFixTelemetry();
     applyLLRawProcObjectPreDualIsoFixes(video, input->image.data(), pixels * sizeof(uint16_t));
+    if (!llrpGetLastPreDualIsoFixCompleted()) return false;
 
     struct raw_info & info = input->info;
     info = video->RAWI.raw_info;
@@ -60,11 +73,22 @@ inline bool resolverInput(mlvObject_t * video, const uint16_t * decoded, Resolve
     info.active_area.y1 = 0;
     info.active_area.x2 = width;
     info.active_area.y2 = height;
-    if (!(video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) || info.white_level >= 15000) return true;
-    const int iso1 = video->llrawproc->diso1;
-    const int iso2 = video->llrawproc->diso2;
-    return llrawprocScaleRestrictedRangeForTesting(&info, input->image.data(), pixels, std::min(iso1, iso2),
-                                                   std::max(iso1, iso2)) != 0;
+    if ((video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && info.white_level < 15000)
+    {
+        const int iso1 = video->llrawproc->diso1;
+        const int iso2 = video->llrawproc->diso2;
+        if (!llrawprocScaleRestrictedRangeForTesting(&info, input->image.data(), pixels, std::min(iso1, iso2),
+                                                     std::max(iso1, iso2))) return false;
+    }
+    if (info.cfa_pattern == 0x01000201 && height > 1)
+    {
+        input->image.erase(input->image.begin(), input->image.begin() + width);
+        info.active_area.y1++;
+        info.active_area.y2--;
+        info.height--;
+        info.cfa_pattern = 0x02010100;
+    }
+    return info.cfa_pattern == 0 || info.cfa_pattern == 0x02010100;
 }
 
 // Interquartile means of the probe's green samples per y % 4, black subtracted. false = too few samples, as in the probe.
@@ -82,9 +106,10 @@ inline bool interquartileRowMeans(const ResolverInput & input, double mean[4])
         for (int x = (y % 2) ? 0 : 1; x < width; x += 8) samples[y % 4].push_back(row[x] & 16383);
     }
     for (int g = 0; g < 4; ++g)
+        if (samples[g].size() < 64) return false;
+    for (int g = 0; g < 4; ++g)
     {
         const size_t count = samples[g].size();
-        if (count < 64) return false;
         std::sort(samples[g].begin(), samples[g].end());
         double total = 0.0;
         for (size_t i = count / 4; i < count - count / 4; ++i) total += samples[g][i];
@@ -93,7 +118,8 @@ inline bool interquartileRowMeans(const ResolverInput & input, double mean[4])
     return true;
 }
 
-// The levels the full detector compares: per y % 4 the 99.8 % level of all green samples minus their 5 % level.
+// The scores the full detector compares: per y % 4 the 99.8 % level of all green samples minus their 5 % level. On a frame with
+// rows near white the detector takes no 5 % level and stops at the first level over its limit, and so does this.
 inline void detectorSpreads(const ResolverInput & input, int spread[4])
 {
     const int white = 10000;  // the detector's own guess
@@ -125,26 +151,24 @@ inline void detectorSpreads(const ResolverInput & input, int spread[4])
 }
 
 // The product's resolver on this frame, with the pattern a worker would have cached (0 = none: the full detector decides).
-inline dualiso_full20bit_timing_t askResolver(const ResolverInput & input, int cachedPattern)
+inline dualiso_full20bit_timing_t askResolver(const ResolverInput & input, int cachedPattern, Scratch & scratch)
 {
     std::vector<uint16_t> image = input.image;
-    dualiso_full20bit_scratch_t scratch = {};
     dualiso_gpu_recon_state_t state = {};
     int autoCorrection = -1;
     double evCorrection = 1.0;
     int blackDelta = -1;
     diso_prepare_gpu_recon_state(input.info, image.data(), 0, 100, 1600, &cachedPattern, &autoCorrection, &evCorrection,
-                                 &blackDelta, 1, 0, 1, 0, 1, 1, &scratch, &state);
+                                 &blackDelta, 1, 0, 1, 0, 1, 1, &scratch.own, &state);
     dualiso_full20bit_timing_t timing;
     dualiso_debug_get_full20bit_timing(&timing);
-    free_dualiso_full20bit_scratch(&scratch);
     return timing;
 }
 
 // Index of the pattern in iso_patterns order, -1 = the detector names none, -2 = it was not asked (not a frame for it).
-inline int detectorPattern(const ResolverInput & input)
+inline int detectorPattern(const ResolverInput & input, Scratch & scratch)
 {
-    const dualiso_full20bit_timing_t timing = askResolver(input, 0);
+    const dualiso_full20bit_timing_t timing = askResolver(input, 0, scratch);
     if (timing.pattern_source != DUALISO_FULL20_PATTERN_SOURCE_FRESH_AUTO) return -2;
     return timing.pattern_resolved < 0 ? -timing.pattern_resolved - 1 : -1;
 }
@@ -156,23 +180,55 @@ struct Readings
     int detector = -2;
 };
 
-inline Readings read(const ResolverInput & input)
+inline Readings read(const ResolverInput & input, Scratch & scratch)
 {
     Readings readings;
     interquartileRowMeans(input, readings.mean);
     detectorSpreads(input, readings.spread);
-    readings.detector = detectorPattern(input);
+    readings.detector = detectorPattern(input, scratch);
     return readings;
+}
+
+// The readings of a frame that was drawn. taken = false: there is nothing to read, and the readings stay empty.
+// agrees: on this input the probe and the resolver answer as they did while the frame was drawn.
+struct FrameReading
+{
+    Readings readings;
+    bool taken = false;
+    bool agrees = false;
+};
+
+// decodeStatus: what getMlvRawFrameUint16 returned; it leaves the buffer alone when it fails, so the buffer then holds another
+// frame. drawn: the timing of the render of this frame, reset before it: without a resolver in it, no pattern was asked for.
+inline FrameReading readFrame(mlvObject_t * video, int decodeStatus, const uint16_t * decoded,
+                              const dualiso_full20bit_timing_t & drawn, Scratch & scratch)
+{
+    FrameReading frame;
+    ResolverInput input;
+    if (decodeStatus != 0 || drawn.pattern_source == DUALISO_FULL20_PATTERN_SOURCE_NONE) return frame;
+    if (!resolverInput(video, decoded, &input)) return frame;
+    frame.taken = true;
+    frame.readings = read(input, scratch);
+    const dualiso_full20bit_timing_t again = askResolver(input, drawn.pattern_initial, scratch);
+    frame.agrees = again.phase_probe_succeeded == drawn.phase_probe_succeeded
+                && again.phase_implied_pattern == drawn.phase_implied_pattern
+                && again.pattern_resolved == drawn.pattern_resolved;
+    return frame;
 }
 
 inline std::string csvHeader() { return "iq0,iq1,iq2,iq3,spread0,spread1,spread2,spread3,detector"; }
 
 inline std::string csvValues(const Readings & r)
 {
-    char text[256];
-    std::snprintf(text, sizeof(text), "%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d", r.mean[0], r.mean[1], r.mean[2], r.mean[3],
-                  r.spread[0], r.spread[1], r.spread[2], r.spread[3], r.detector);
-    return text;
+    std::string text;
+    char value[400];  // the longest double has 309 digits before the point
+    for (const double mean : r.mean)
+    {
+        std::snprintf(value, sizeof(value), "%.3f,", mean);
+        text += value;
+    }
+    for (const int spread : r.spread) text += std::to_string(spread) + ",";
+    return text + std::to_string(r.detector);
 }
 
 }  // namespace dual_iso_row_readers

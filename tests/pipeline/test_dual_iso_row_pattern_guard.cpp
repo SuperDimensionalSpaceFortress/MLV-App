@@ -306,19 +306,24 @@ TEST(DualIsoRowPattern, Guard4AnUnreadFrameBeforeTheClipMovesDoesNotChangeARepla
     expectDrawnFromCache(clip, 5, flat(3), 3);
 }
 
-// The probe reads frame 16, and then the histogram match refuses it: one level per row group gives it no highlights to fit.
+// The probe reads pattern 3 on frame 16, and then the histogram match refuses it: one level per row group gives it no highlights
+// to fit. The cached pattern stays, the one the frame has as well as another one.
 TEST(DualIsoRowPattern, Guard5AFrameWhoseReconstructionIsRefusedKeepsTheCachedPattern)
 {
-    Clip clip;
-    clip.learnMoving();
-    clip.histogramMode();
-    (void)clip.runPixels(16, flatFrame(3, 5000 - kBlack, 1250 - kBlack));
-    ASSERT_EQ(1, lastTiming().phase_probe_succeeded);
-    ASSERT_EQ(4, lastTiming().phase_implied_pattern);  // pattern 3; the field counts from 1
-    ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED, llrpGetLastDualIsoOutcome());
-    ASSERT_EQ(-4, clip.cached());
-    clip.isoMode();
-    expectDrawnFromCache(clip, 17, flat(3), 3);
+    for (const int cached : {3, 0})
+    {
+        Clip clip;
+        clip.learnMoving();
+        clip.setCached(cached);
+        clip.histogramMode();
+        (void)clip.runPixels(16, flatFrame(3, 5000 - kBlack, 1250 - kBlack));
+        ASSERT_EQ(1, lastTiming().phase_probe_succeeded);
+        ASSERT_EQ(4, lastTiming().phase_implied_pattern);  // pattern 3; the field counts from 1
+        ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED, llrpGetLastDualIsoOutcome());
+        ASSERT_EQ(-(cached + 1), clip.cached());
+        clip.isoMode();
+        expectDrawnFromCache(clip, 17, flat(cached), cached);
+    }
 }
 
 // A reduced frame reads pattern 0 and then fails in its last step, for want of memory. It publishes nothing.
@@ -347,7 +352,8 @@ TEST(DualIsoRowPattern, Guard6AReducedFrameThatFailsInItsLastStepChangesNothing)
     }
 }
 
-// Positions 100 and 102 carry one camera number, and position 101 is damaged: the picture of position 100 is shown for it.
+// Positions 100 and 102 carry one camera number, and position 101 is damaged, so the player shows the picture of position 100 for
+// it. The row hands the worker that picture itself; which picture is shown for a damaged frame is not checked here.
 TEST(DualIsoRowPattern, Guard7ARepeatedCameraNumberAroundADamagedFrameDoesNotChangeALaterFrame)
 {
     Clip clip;
@@ -442,9 +448,8 @@ TEST(DualIsoRowPattern, EveryShrinkKeepsTheRowPatternIndex)
 
 namespace {
 
-readers::ResolverInput inputOf(std::vector<uint16_t> frame)
+readers::ResolverInput inputOf(const Clip & clip, const std::vector<uint16_t> & frame)
 {
-    const Clip clip;
     readers::ResolverInput input;
     ASSERT_TRUE(readers::resolverInput(clip.video, frame.data(), &input));
     ASSERT_TRUE(frame == input.image);  // nothing to correct on this clip
@@ -483,6 +488,8 @@ int patternOfSpreads(const int spread[4])
 // pixels, names another step.
 TEST(DualIsoRowPattern, ReaderInterquartileMeansTurnWithTheProductsDecision)
 {
+    const Clip clip;
+    readers::Scratch scratch;
     int read = 0, unread = 0;
     const struct { int bright, dark; } cases[] = {{20, 4}, {40, 20}};  // on the edge of the gap; on the edge of the ratio
     for (const auto & c : cases)
@@ -499,13 +506,13 @@ TEST(DualIsoRowPattern, ReaderInterquartileMeansTurnWithTheProductsDecision)
                         frame[static_cast<size_t>(y) * kSize + x] = static_cast<uint16_t>(
                             kBlack + (n < 16 ? -200 : n < 32 ? 200 : (bright ? c.bright : c.dark) + (n < 48 + step ? 1 : 0)));
                     }
-                const readers::ResolverInput input = inputOf(frame);
+                const readers::ResolverInput input = inputOf(clip, frame);
                 double mean[4];
                 ASSERT_TRUE(readers::interquartileRowMeans(input, mean));
                 // 16 samples of the upper quarter are the far ones, 16 are raised: the next raised ones count.
                 for (int g = 0; g < 4; ++g)
                     ASSERT_NEAR((g < 2 ? c.bright + brightStep / 64.0 : c.dark + darkStep / 64.0), mean[g], 1e-9);
-                const dualiso_full20bit_timing_t timing = readers::askResolver(input, -1);
+                const dualiso_full20bit_timing_t timing = readers::askResolver(input, -1, scratch);
                 ASSERT_EQ(1, timing.phase_probe_attempted);
                 ASSERT_EQ(dimRuleReads(mean) ? 1 : 0, timing.phase_probe_succeeded);
                 ASSERT_EQ(dimRuleReads(mean) ? 1 : 0, timing.phase_implied_pattern);
@@ -530,8 +537,10 @@ TEST(DualIsoRowPattern, ReaderSpreadsNameThePatternOfTheFullDetector)
                 frame[static_cast<size_t>(g + 4 * k) * kSize + ((g % 2) ? 64 : 65)] = 9000;
         return frame;
     };
-    const auto compare = [](const std::vector<uint16_t> & frame) {
-        const readers::Readings r = readers::read(inputOf(frame));
+    const Clip clip;
+    readers::Scratch scratch;
+    const auto compare = [&](const std::vector<uint16_t> & frame) {
+        const readers::Readings r = readers::read(inputOf(clip, frame), scratch);
         ASSERT_EQ(patternOfSpreads(r.spread), r.detector);
         return r;
     };
@@ -573,6 +582,7 @@ TEST(DualIsoRowPattern, ReaderInputIsTheOneOfTheResolver)
         {14, 1024, 3000, MLV_VIDEO_CLASS_FLAG_LJ92, true},
         {14, 1024, 15000, MLV_VIDEO_CLASS_FLAG_LJ92, false},
     };
+    readers::Scratch scratch;
     for (const auto & c : clips)
     {
         Clip clip;
@@ -587,22 +597,94 @@ TEST(DualIsoRowPattern, ReaderInputIsTheOneOfTheResolver)
         ASSERT_EQ(1, drawn.phase_probe_attempted);
         ASSERT_EQ(c.read ? 1 : 0, drawn.phase_probe_succeeded);
 
-        readers::ResolverInput input;
-        ASSERT_TRUE(readers::resolverInput(clip.video, frame.data(), &input));
-        const dualiso_full20bit_timing_t asked = readers::askResolver(input, -2);
-        ASSERT_EQ(drawn.phase_probe_succeeded, asked.phase_probe_succeeded);
-        ASSERT_EQ(drawn.phase_implied_pattern, asked.phase_implied_pattern);
-        double mean[4];
-        ASSERT_TRUE(readers::interquartileRowMeans(input, mean));
-        ASSERT_EQ(c.read, mean[0] - mean[1] >= 16.0);
+        const readers::FrameReading reading = readers::readFrame(clip.video, 0, frame.data(), drawn, scratch);
+        ASSERT_TRUE(reading.taken);
+        ASSERT_TRUE(reading.agrees);
+        ASSERT_EQ(c.read, reading.readings.mean[0] - reading.readings.mean[1] >= 16.0);
         ASSERT_EQ(-2, clip.cached());
+    }
+}
+
+// The resolver drops the first row of a GBRG frame, so what it calls row 0 is row 1 of the clip.
+TEST(DualIsoRowPattern, ReaderDropsTheFirstRowOfAGbrgFrameAsTheResolverDoes)
+{
+    Clip clip;
+    readers::Scratch scratch;
+    clip.video->RAWI.raw_info.cfa_pattern = 0x01000201;
+    const int signal[4] = {20, 300, 300, 20};
+    std::vector<uint16_t> frame(static_cast<size_t>(kSize) * kSize, kBlack);
+    for (int y = 0; y < kSize; ++y)
+        std::fill_n(frame.begin() + static_cast<ptrdiff_t>(y) * kSize + 16, kSize - 16,
+                    static_cast<uint16_t>(kBlack + signal[y & 3]));
+    ASSERT_EQ(0, clip.runPixels(0, frame));  // rows 1 and 2 of the clip
+    const readers::FrameReading reading = readers::readFrame(clip.video, 0, frame.data(), lastTiming(), scratch);
+    ASSERT_TRUE(reading.taken);
+    ASSERT_TRUE(reading.agrees);
+    ASSERT_EQ(0, reading.readings.detector);
+    const int spread[4] = {300, 300, 20, 20};
+    for (int g = 0; g < 4; ++g)
+    {
+        ASSERT_EQ(spread[g], reading.readings.spread[g]);
+        ASSERT_NEAR(static_cast<double>(spread[g]), reading.readings.mean[g], 1e-9);
+    }
+}
+
+// Three frames without anything to read. None of them counts as a frame on which the readers agree with the render.
+TEST(DualIsoRowPattern, ReaderTakesNothingFromAFrameThatNoResolverSaw)
+{
+    readers::Scratch scratch;
+    const auto expectNothing = [](const readers::FrameReading & reading) {
+        ASSERT_FALSE(reading.taken);
+        ASSERT_FALSE(reading.agrees);
+        ASSERT_EQ(std::string("nan,nan,nan,nan,-1,-1,-1,-1,-2"), readers::csvValues(reading.readings));
+    };
+    {   // a damaged frame: the decoder leaves the buffer as it was, with the frame before it
+        Clip clip;
+        ASSERT_EQ(0, mlvFrameHealthInit(clip.video));
+        struct Health { mlvObject_t * v; ~Health() { mlvFrameHealthFree(v); } } health{clip.video};
+        ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 1));
+        std::vector<uint16_t> buffer = makeFrame(3, Light::Decided);
+        const std::vector<uint16_t> before = buffer;
+        ASSERT_EQ(3, clip.runPixels(0, before));
+        const dualiso_full20bit_timing_t drawn = lastTiming();
+        ASSERT_TRUE(readers::readFrame(clip.video, 0, buffer.data(), drawn, scratch).taken);
+        const int status = getMlvRawFrameUint16(clip.video, 1, buffer.data());
+        ASSERT_NE(0, status);
+        ASSERT_TRUE(before == buffer);
+        expectNothing(readers::readFrame(clip.video, status, buffer.data(), drawn, scratch));
+    }
+    {   // a 12 bit clip with the raw corrections off: nothing scales its samples to the 14 bit levels
+        Clip clip;
+        clip.video->RAWI.raw_info.bits_per_pixel = 12;
+        clip.video->RAWI.raw_info.black_level = 256;
+        clip.video->RAWI.raw_info.white_level = 3750;
+        const std::vector<uint16_t> frame = flatFrame(3, 100, 60, 256);
+        (void)clip.runPixels(0, frame);
+        const dualiso_full20bit_timing_t corrected = lastTiming();
+        ASSERT_TRUE(readers::readFrame(clip.video, 0, frame.data(), corrected, scratch).taken);
+        clip.video->llrawproc->fix_raw = 0;
+        expectNothing(readers::readFrame(clip.video, 0, frame.data(), corrected, scratch));
+    }
+    {   // Dual ISO off: the frame is drawn without the resolver
+        Clip clip;
+        clip.video->llrawproc->dual_iso = 0;
+        const std::vector<uint16_t> frame = makeFrame(3, Light::Decided);
+        dualiso_debug_reset_full20bit_timing();
+        (void)clip.runPixels(0, frame);
+        expectNothing(readers::readFrame(clip.video, 0, frame.data(), lastTiming(), scratch));
     }
 }
 
 TEST(DualIsoRowPattern, ReaderCsvHasOneValuePerColumn)
 {
     const std::string header = readers::csvHeader();
-    const std::string values = readers::csvValues(readers::read(inputOf(flat(3))));
+    const Clip clip;
+    readers::Scratch scratch;
+    const std::string values = readers::csvValues(readers::read(inputOf(clip, flat(3)), scratch));
     ASSERT_EQ(std::string("iq0,iq1,iq2,iq3,spread0,spread1,spread2,spread3,detector"), header);
     ASSERT_EQ(std::string("60.000,100.000,100.000,60.000,0,0,0,0,-1"), values);
+    readers::Readings longest;  // no value is cut off
+    for (double & mean : longest.mean) mean = -1e300;
+    const std::string text = readers::csvValues(longest);
+    ASSERT_EQ(static_cast<ptrdiff_t>(8), std::count(text.begin(), text.end(), ','));
 }

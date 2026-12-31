@@ -31,14 +31,19 @@ static const int kPatterns[4][4] = {{1, 1, 0, 0}, {1, 0, 0, 1}, {0, 0, 1, 1}, {0
 static const char * const kColumnHelp =
     "columns of the clip mode, patterns counted 0..3 unless noted:\n"
     "  truth             the two brightest raw row means. NOT always the true pattern: a black offset between bright\n"
-    "                    and dark rows can invert it on a dim frame. Take the true pattern of a dim frame from the\n"
-    "                    cam_frame law of the clearly read frames on both sides of it.\n"
+    "                    and dark rows can invert it on a dim frame. It counts the greens of an RGGB frame. For a dim\n"
+    "                    frame continue the cam_frame law of the clearly read frames on both sides of it; that holds only\n"
+    "                    if the clip kept moving in between, which no column shows.\n"
     "  initial,resolved  the pattern before and after the frame as the product stores it: -1..-4 = pattern 0..3 cached\n"
     "  iq0..iq3          interquartile mean over black of the cheap probe's samples, per row y % 4\n"
-    "  spread0..spread3  99.8 % level minus 5 % level of the green samples, per row y % 4 (the full detector's input)\n"
+    "  spread0..spread3  99.8 % level minus 5 % level of the green samples, per row y % 4 (the full detector's scores).\n"
+    "                    With rows near white the detector takes no 5 % level and stops early; so do these columns\n"
     "  detector          the pattern the full detector names, -1 = none, -2 = the product did not ask it\n"
     "The last nine columns read the frame as the resolver gets it: after the raw corrections and, on a lossless clip with\n"
-    "a restricted range, after the range scaling. stderr counts the frames on which the probe answers differently there.\n";
+    "a restricted range, after the range scaling; a GBRG frame has lost its first row, as in the\n"
+    "resolver. nan, -1 and -2 in all nine: nothing to read, because the frame was not decoded (its g and truth columns are\n"
+    "then left from another frame) or was drawn without the resolver. stderr counts these frames, and the frames on which\n"
+    "the probe answers differently here than in the render.\n";
 
 // Truth: green-site means per y%4 over the whole frame, black subtracted. Returns the
 // iso_patterns index of the two brightest groups (or -1 when they are not adjacent).
@@ -212,10 +217,11 @@ int main(int argc, char ** argv)
     std::vector<uint16_t> rgb((size_t)w * h * 3);
     fprintf(out, "idx,cam_frame,g0,g1,g2,g3,truth,truth_margin,initial,resolved,source,probe_ok,probe_decisive,implied,redetected,resolved_matches_truth,out_row_alt,out_group_spread,out_mean,out_fnv1a,%s\n",
             dual_iso_row_readers::csvHeader().c_str());
-    unsigned readings = 0, reading_differs = 0;
+    unsigned frames_read = 0, frames_not_read = 0, reading_differs = 0;
+    dual_iso_row_readers::Scratch reader_scratch;
     for (uint64_t i = start; i < start + count && i < frames; i++)
     {
-        getMlvRawFrameUint16(video, i, raw.data());
+        const int decode_status = getMlvRawFrameUint16(video, i, raw.data());
         double g[4];
         double margin = 0.0;
         const int truth = raw_truth(raw.data(), w, h, black, g, &margin);
@@ -233,18 +239,14 @@ int main(int argc, char ** argv)
         for (uint16_t v : rgb) { fnv = (fnv ^ v) * 1099511628211ull; }
 
         /* after the render, whose timing is already copied: the readers run the product's functions again */
-        dual_iso_row_readers::ResolverInput input;
-        dual_iso_row_readers::Readings reader;
-        readings++;
-        if (dual_iso_row_readers::resolverInput(video, raw.data(), &input))
+        const dual_iso_row_readers::FrameReading reader =
+            dual_iso_row_readers::readFrame(video, decode_status, raw.data(), t, reader_scratch);
+        if (!reader.taken) frames_not_read++;
+        else
         {
-            reader = dual_iso_row_readers::read(input);
-            const dualiso_full20bit_timing_t again = dual_iso_row_readers::askResolver(input, t.pattern_initial);
-            reading_differs += (again.phase_probe_succeeded != t.phase_probe_succeeded
-                                || again.phase_implied_pattern != t.phase_implied_pattern
-                                || again.pattern_resolved != t.pattern_resolved);
+            frames_read++;
+            reading_differs += !reader.agrees;
         }
-        else reading_differs++;
         fprintf(out, "%llu,%u,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%016llx,%s\n",
                 (unsigned long long)i, (unsigned)video->video_index[i].frame_number,
                 g[0], g[1], g[2], g[3], truth, margin,
@@ -252,11 +254,11 @@ int main(int argc, char ** argv)
                 t.phase_probe_succeeded, t.phase_probe_decisive, t.phase_implied_pattern - 1,
                 t.phase_probe_redetected, resolved_idx == truth ? 1 : 0,
                 row_alt, spread, mean, (unsigned long long)fnv,
-                dual_iso_row_readers::csvValues(reader).c_str());
+                dual_iso_row_readers::csvValues(reader.readings).c_str());
         fflush(out);
     }
-    fprintf(stderr, "reader input: the probe answers differently on %u of %u frames%s\n", reading_differs, readings,
-            reading_differs ? "; do not use the last nine columns" : "");
+    fprintf(stderr, "reader input: the probe answers differently on %u of %u frames, %u frames not read%s\n", reading_differs,
+            frames_read, frames_not_read, reading_differs ? "; do not use the last nine columns" : "");
     if (out != stdout) fclose(out);
     freeMlvObject(video);
     freeProcessingObject(processing);
