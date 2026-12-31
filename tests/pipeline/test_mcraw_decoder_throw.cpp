@@ -11,7 +11,7 @@
 //
 // The seams are in this program only: pipeline_tests.pro links with --wrap for operator new, for the two functions that make and free a
 // copy, for the seven that render a thumbnail, and for the solve of the white balance. Without a row that arms them, each passes its
-// call on.
+// call on. The wrap of operator new itself is in curve_engine_faults.cpp, which has a seam of its own there.
 #include "../common/minitest.h"
 
 #include <QtGlobal>
@@ -25,6 +25,7 @@
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/mlv/mcraw/mcraw.h"
 #include "../../src/mlv_include.h"
+#include "curve_engine_faults.h"
 #include "mlv_pipeline_fixture.h"
 
 #include <QByteArray>
@@ -43,6 +44,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -52,7 +54,6 @@
 #include <thread>
 #include <vector>
 
-extern "C" void *__real__Znwy( unsigned long long size );
 extern "C" processingObject_t *__real_processingCloneForAnalysis( const processingObject_t *processing );
 extern "C" void __real_processingFreeClone( processingObject_t *processing );
 extern "C" int __real_get_area_average_downscale_thumnail_with_processing(
@@ -371,16 +372,18 @@ struct PictureWithAPatch
 
 } // namespace
 
-extern "C" void *__wrap__Znwy( unsigned long long size )
+// The __wrap__Znwy of curve_engine_faults.cpp calls this before each operator new of the program.
+// It reads the atomic first and touches no thread_local until a row has armed it. After that, the first touch on a thread can take
+// memory, because GCC keeps these variables on the heap here. It takes it with malloc, never with operator new, and the wrapped malloc
+// reads atomics and plain variables only. So nothing on that way comes back into this function.
+void mcrawThrowWhenItsTurnComes()
 {
-    if( g_armed.load( std::memory_order_relaxed ) > 0 && t_allocationsLeft > 0 && --t_allocationsLeft == 0 )
-    {
-        if( t_beforeTheThrow ) ( *t_beforeTheThrow )();
-        if( t_everyOneAfter ) t_allocationsLeft = 1;
-        ++t_throws;
-        throw std::bad_alloc();
-    }
-    return __real__Znwy( size );
+    if( g_armed.load( std::memory_order_relaxed ) <= 0 ) return;
+    if( t_allocationsLeft <= 0 || --t_allocationsLeft != 0 ) return;
+    if( t_beforeTheThrow ) ( *t_beforeTheThrow )();
+    if( t_everyOneAfter ) t_allocationsLeft = 1;
+    ++t_throws;
+    throw std::bad_alloc();
 }
 
 extern "C" processingObject_t *__wrap_processingCloneForAnalysis( const processingObject_t *processing )
@@ -467,6 +470,77 @@ extern "C" int __wrap_findMlvWhiteBalanceAtAnalysisLevels( mlvObject_t *video, u
 {
     const MeasuredRender measured;
     return __real_findMlvWhiteBalanceAtAnalysisLevels( video, frame, x, y, kelvin, tint, mode );
+}
+
+// Two seams share the one wrapped operator new: the one of this file and MemoryRefusal of curve_engine_faults.h. A request that one of
+// them counts or refuses is no request for the other.
+TEST(McrawDecoderThrow, TheTwoSeamsOfOperatorNewDoNotCountForEachOther)
+{
+    using curve_engine_faults::MemoryRefusal;
+    constexpr size_t kBytes = 54321;
+    const auto served = []()
+    {
+        try
+        {
+            void *volatile p = ::operator new( 16 );
+            ::operator delete( p );
+            return true;
+        }
+        catch( const std::bad_alloc & ) { return false; }
+    };
+
+    // The other one is armed. The counters of this file stay, also with a count that would be due at once.
+    const int throwsBefore = t_throws;
+    bool first, second, third;
+    t_allocationsLeft = 1;
+    {
+        const MemoryRefusal other( MemoryRefusal::OperatorNew, 2 );
+        first = served();
+        second = served();
+        third = served();
+    }
+    const int left = t_allocationsLeft;
+    t_allocationsLeft = 0;
+    ASSERT_TRUE( first && !second && third );
+    ASSERT_EQ( 1, left );
+    ASSERT_EQ( throwsBefore, t_throws );
+
+    // This one is armed, while the other waits for a malloc of one size. That malloc is still its first.
+    bool thrown, refusedTooEarly, refused;
+    void *volatile scratch;
+    {
+        const MemoryRefusal other( MemoryRefusal::ScratchBuffer, 1, kBytes );
+        {
+            const FailingAllocation fails( 2 );
+            first = served();
+            second = served();
+            third = served();
+            thrown = fails.thrown();
+        }
+        refusedTooEarly = other.refused();
+        scratch = std::malloc( kBytes );
+        refused = other.refused();
+    }
+    std::free( scratch );
+    ASSERT_TRUE( first && !second && third && thrown );
+    ASSERT_FALSE( refusedTooEarly );
+    ASSERT_TRUE( refused && !scratch );
+
+    // Both are armed for the first operator new. The request that this one refuses does not reach the other, which refuses the next.
+    {
+        const MemoryRefusal other( MemoryRefusal::OperatorNew, 1 );
+        {
+            const FailingAllocation fails( 1 );
+            first = served();
+            refusedTooEarly = other.refused();
+            second = served();
+            thrown = t_throws == 1;
+        }
+        refused = other.refused();
+    }
+    ASSERT_TRUE( !first && !second && thrown );
+    ASSERT_FALSE( refusedTooEarly );
+    ASSERT_TRUE( refused );
 }
 
 // Every allocation of both decoders fails once. The frame is not bad after that, and the next read shows it.
@@ -1221,6 +1295,7 @@ TEST(LookAssistThrowOwnership, ABatchAnalysisThatThrowsFreesItsCopiesOfTheSettin
 
 #else
 
+TEST(McrawDecoderThrow, TheTwoSeamsOfOperatorNewDoNotCountForEachOther) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AFrameWithoutMemoryIsAskedForAgainAndIsNotBad) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, TheAnswerAfterAThrowIsAFailureInEveryWidth) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ControlAFrameThatTheDecoderRefusesIsBad) { SKIP_TEST("the seams are in the Windows build only"); }

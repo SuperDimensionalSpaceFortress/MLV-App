@@ -199,6 +199,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_pixelproc_ev_lut.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_amaze_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
+    $$REPO_ROOT/tests/pipeline/curve_engine_faults.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_engine.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_masks.cpp \
     $$REPO_ROOT/src/batch/DebayerAdvisor.cpp \
@@ -245,6 +246,7 @@ HEADERS += \
     $$REPO_ROOT/tests/pipeline/ojph_decoder_test_stub.h \
     $$REPO_ROOT/tests/pipeline/ojph_real_codec.h \
     $$REPO_ROOT/tests/pipeline/mlv_pipeline_fixture.h \
+    $$REPO_ROOT/tests/pipeline/curve_engine_faults.h \
     $$REPO_ROOT/tests/pipeline/corrupt_clip_fixture.h \
     $$REPO_ROOT/tests/pipeline/dualiso_mesh_metrics.h \
     $$REPO_ROOT/tests/pipeline/dualiso_alias_gauss_saturation_fixture.h \
@@ -273,8 +275,11 @@ win32{
     QMAKE_CXXFLAGS += -fopenmp -std=c++17 -ftree-vectorize
     # test_cache_thread_detach.cpp defines the __wrap_ functions: its seam in add_mlv_cache_thread's own pthread calls.
     QMAKE_LFLAGS += -Wl,--wrap=pthread_create -Wl,--wrap=pthread_attr_init -Wl,--wrap=pthread_attr_setdetachstate
-    # test_mcraw_decoder_throw.cpp defines these: operator new (_Znwy), the copies of the processing settings, the thumbnail renders.
-    QMAKE_LFLAGS += -Wl,--wrap=_Znwy -Wl,--wrap=processingCloneForAnalysis -Wl,--wrap=processingFreeClone \
+    # curve_engine_faults.cpp defines these: malloc and operator new can refuse one request, the hue setter is recorded.
+    # Its operator new (_Znwy) also asks test_mcraw_decoder_throw.cpp, so one program holds one definition.
+    QMAKE_LFLAGS += -Wl,--wrap=malloc -Wl,--wrap=_Znwy -Wl,--wrap=processingSetHueVsCurves
+    # test_mcraw_decoder_throw.cpp defines these: the copies of the processing settings, the thumbnail renders.
+    QMAKE_LFLAGS += -Wl,--wrap=processingCloneForAnalysis -Wl,--wrap=processingFreeClone \
         -Wl,--wrap=get_area_average_downscale_thumnail_with_processing \
         -Wl,--wrap=get_area_average_downscale_thumnail_with_processing_cachefree \
         -Wl,--wrap=prepare_area_average_downscale_thumnail_source_cachefree \
