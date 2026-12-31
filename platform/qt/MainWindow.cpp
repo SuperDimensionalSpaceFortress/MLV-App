@@ -26058,9 +26058,9 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // r3 (adversary 64a60a72 A2): after a prep-refused open the sliders can describe no receipt
     // (reset values, or an export job's settings); nothing is saved from them until setSliders runs.
     if( m_slidersDetachedFromReceipt ) return;
+    const int blackDeltaBefore = receipt->dualIsoBlackDelta();
     captureReceiptControls( receipt );
-    dualisopixels::keepAutomaticCalibration(
-        receipt, m_fileLoaded && m_pMlvObject && m_pMlvObject->llrawproc ? m_pMlvObject->llrawproc->diso_black_delta : -1 );
+    dualisopixels::keepAutomaticCalibration( receipt, blackDeltaBefore, decoderDualIsoBlackDelta() );
     // The flavor APPLIED, not the one merely selected: after a safety fallback the sliders are the baseline's and the
     // receipt must not name Cinematic over them. Untouched ungraded clips with Look Assist off keep an empty flavor so
     // they continue tracking the user's global Default Look Profile until explicitly changed or graded.
@@ -26833,14 +26833,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 ReceiptSettings now = *targetReceipt;
                 // The controls of the clip on screen reach its receipt only when it is left or saved, so a click is looked up there.
                 if( targetRow == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( "thumbnail-dual-iso" ) )
-                {
-                    now.setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() );
-                    now.setDualIso( toolButtonDualIsoCurrentIndex() );
-                    now.setDualIsoPattern( ui->DualIsoPatternComboBox->currentIndex() );
-                    now.setDualIsoInterpolation( toolButtonDualIsoInterpolationCurrentIndex() );
-                    now.setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() );
-                    now.setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
-                }
+                    captureDualIsoChoices( &now );
                 // The match of a frame moves the EV, black delta and pattern controls too, so an edit of those is noted when it is made.
                 if( m_dualIsoMatchEditedClips.contains( result.clipPtrKey ) ) return;
                 if( !dualisopixels::thumbnailStillFits( started, made, now ) ) return;
@@ -26865,11 +26858,23 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.clipPtrKey = reinterpret_cast<quintptr>( clip );
     job.clipPath = clip->getPath();
     job.defaultFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( m_defaultLookAssistFlavor );
+    // AUTO-DISO-PIXEL-RESCUE-1: the receipt of any other clip holds its edits by now. Those of the clip on screen can still be in the
+    // controls only, so the job would be made without them. The match goes along only when it was edited: a frame moves its controls too.
+    if( SESSION_ACTIVE_CLIP_ROW >= 0 && SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT && GET_CLIP( SESSION_ACTIVE_CLIP_ROW ) == clip
+        && !clipReceipt->wasNeverLoaded() && receiptOwnedByLoadedClip( "thumbnail-job" ) )
+    {
+        if( m_dualIsoMatchEditedClips.contains( job.clipPtrKey ) )
+        {
+            const int blackDeltaBefore = clipReceipt->dualIsoBlackDelta();
+            clipReceipt->setDualIsoEvCorrection( ui->horizontalSliderDualIsoEvCorrection->value() );
+            clipReceipt->setDualIsoBlackDelta( ui->horizontalSliderDualIsoBlackDelta->value() );
+            dualisopixels::keepAutomaticCalibration( clipReceipt, blackDeltaBefore, decoderDualIsoBlackDelta() );
+        }
+        captureDualIsoChoices( clipReceipt );
+    }
+    m_dualIsoMatchEditedClips.remove( job.clipPtrKey );
     job.initialReceipt = *clipReceipt;
     job.rawPolicy = rawLevelsImportPolicy( false );
-    // The receipt of any other clip holds its edits by now. Those of the clip on screen may still be in the controls only.
-    if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT || GET_CLIP( SESSION_ACTIVE_CLIP_ROW ) != clip )
-        m_dualIsoMatchEditedClips.remove( job.clipPtrKey );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }
 
@@ -33760,6 +33765,7 @@ void MainWindow::on_actionResetReceipt_triggered()
     m_lookAssistAnalysisCache.invalidateReceipt( ACTIVE_RECEIPT );
     m_lookAssistFlavorOutcome.clear();
     updateLookLabel();
+    ACTIVE_RECEIPT->setDualIsoBlackDelta( receipt->dualIsoBlackDelta() );
     setReceipt( ACTIVE_RECEIPT );
     ACTIVE_RECEIPT->setLookAssistEnabled( resetLookAssistEnabled );
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "disabled_default_reset" );
@@ -48502,6 +48508,23 @@ void MainWindow::noteDualIsoMatchEditedByUser()
 {
     if( !m_fileLoaded || m_setSliders || !receiptOwnedByLoadedClip( "dual_iso.match" ) ) return;
     m_dualIsoMatchEditedClips.insert( reinterpret_cast<quintptr>( GET_CLIP( SESSION_ACTIVE_CLIP_ROW ) ) );
+}
+
+// AUTO-DISO-PIXEL-RESCUE-1: the Dual ISO controls that no frame moves by itself, except for the pattern (see patternOfPicture).
+void MainWindow::captureDualIsoChoices( ReceiptSettings *receipt )
+{
+    receipt->setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() );
+    receipt->setDualIso( toolButtonDualIsoCurrentIndex() );
+    receipt->setDualIsoPattern( ui->DualIsoPatternComboBox->currentIndex() );
+    receipt->setDualIsoInterpolation( toolButtonDualIsoInterpolationCurrentIndex() );
+    receipt->setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() );
+    receipt->setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
+}
+
+// AUTO-DISO-PIXEL-RESCUE-1: the black delta that the open clip is merged with, -1 while it is automatic or no clip is open.
+int MainWindow::decoderDualIsoBlackDelta() const
+{
+    return m_fileLoaded && m_pMlvObject && m_pMlvObject->llrawproc ? m_pMlvObject->llrawproc->diso_black_delta : -1;
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.

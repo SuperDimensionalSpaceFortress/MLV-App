@@ -553,12 +553,36 @@ TEST(DualIsoPixelCheckPipeline, AnAutomaticValueOfAForcedClipMeansTheHistogram)
         ASSERT_EQ( row.method, raw->diso_auto_correction );
         ASSERT_EQ( row.decoderEv, raw->diso_ev_correction );
         ASSERT_EQ( row.decoderBlack, raw->diso_black_delta );
+        // an isolated read starts with the same values
+        const llrawproc_runtime_state_t seed = llrawproc_analysis_seed( raw );
+        ASSERT_EQ( -2, seed.diso_auto_correction );
+        ASSERT_EQ( row.decoderEv, seed.diso_ev_correction );
+        ASSERT_EQ( row.decoderBlack, seed.diso_black_delta );
+        // and without a seed of its own a forced clip is matched by histogram there too
+        clip.fixture.video()->llrawproc->analysis_calibration = {};
         ASSERT_EQ( -2, llrawproc_analysis_seed( raw ).diso_auto_correction );
+        ASSERT_EQ( 1.0, llrawproc_analysis_seed( raw ).diso_ev_correction );
+        ASSERT_EQ( -1, llrawproc_analysis_seed( raw ).diso_black_delta );
     }
-    // two explicit values reach the decoder as they are, as before
-    UnmarkedFixture both( shownFind( -400, 5 ) );
-    ASSERT_EQ( -2.0, both.fixture.video()->llrawproc->diso_ev_correction );
-    ASSERT_EQ( 5, both.fixture.video()->llrawproc->diso_black_delta );
+    // two explicit values reach the decoder as they are, as before, and the seed too
+    for( const int black : { 0, 5 } )
+    {
+        UnmarkedFixture both( shownFind( -400, black ) );
+        const llrawprocObject_t *raw = both.fixture.video()->llrawproc;
+        ASSERT_EQ( -2.0, raw->diso_ev_correction );
+        ASSERT_EQ( black, raw->diso_black_delta );
+        ASSERT_EQ( -2.0, llrawproc_analysis_seed( raw ).diso_ev_correction );
+        ASSERT_EQ( black, llrawproc_analysis_seed( raw ).diso_black_delta );
+        ASSERT_EQ( raw->diso_pattern, llrawproc_analysis_seed( raw ).diso_pattern );
+    }
+    // An EV that no merge works with, and a forced clip with Dual ISO off, give no seed.
+    ReceiptSettings switchedOff = shownFind( -400, 5 );
+    switchedOff.setDualIso( 0 );
+    for( const ReceiptSettings &unusable : { shownFind( 0, 5 ), switchedOff } )
+    {
+        UnmarkedFixture clip( unusable );
+        ASSERT_EQ( 0, clip.fixture.video()->llrawproc->analysis_calibration.diso_auto_correction );
+    }
     // a clip whose header names it is matched by its ISO values, as on master
     MlvPipelineFixture marked;
     QString error;
@@ -568,6 +592,59 @@ TEST(DualIsoPixelCheckPipeline, AnAutomaticValueOfAForcedClipMeansTheHistogram)
     ASSERT_EQ( DISO_VALID, llrpGetDualIsoValidity( marked.video() ) );
     ASSERT_EQ( -1, marked.video()->llrawproc->diso_auto_correction );
     ASSERT_EQ( -1, llrawproc_analysis_seed( marked.video()->llrawproc ).diso_auto_correction );
+    // also with explicit values in its receipt: an isolated read of such a clip matches by itself, as on master
+    MlvPipelineFixture markedExplicit;
+    ASSERT_TRUE( markedExplicit.openTinyDualIso( &error ) );
+    ReceiptSettings explicitReceipt = shownFind( -400, 5 );
+    ReceiptApplier::applyToMlv( &explicitReceipt, markedExplicit.video(), markedExplicit.processing(), nullptr );
+    ASSERT_EQ( 0, markedExplicit.video()->llrawproc->analysis_calibration.diso_auto_correction );
+}
+
+// r17: Look Assist measures with isolated reads. With an EV and a black delta in the receipt of a forced clip the frames were merged with
+// those, and the isolated read matched by itself: on dark rows that sit 60 units higher it found another black delta, so the grade was
+// measured on another picture than the one that is exported.
+TEST(DualIsoPixelCheckPipeline, AnIsolatedReadOfAForcedClipUsesTheMatchOfItsReceipt)
+{
+    const Scene raised = []( uint32_t, int x, int y ) { return dualRows( x, y ) + ( ( y & 3 ) < 2 ? 0.0 : 60.0 ); };
+    struct Merge { int outcome; std::vector<uint16_t> pixels; };
+    const auto merge = [&raised]( ReceiptSettings receipt, bool isolated )
+    {
+        MadeUpClip clip( raised, 5 );
+        ReceiptApplier::applyToMlv( &receipt, clip.video(), clip.video()->processing, nullptr );
+        Merge m{};
+        if( !isolated )
+        {
+            m.outcome = clip.run( 0, m.pixels );
+            return m;
+        }
+        m.pixels = clip.frame( 0 );
+        llrawprocWorkerState_t worker;
+        llrpInitWorkerState( &worker );
+        llrpResetLastRunTimingForCurrentThread();
+        applyLLRawProcObjectWorkerIsolatedAnalysis( clip.video(), m.pixels.data(), m.pixels.size() * sizeof( m.pixels[0] ), &worker, 0 );
+        m.outcome = llrpGetLastDualIsoOutcome();
+        llrpFreeWorkerState( &worker );
+        return m;
+    };
+    int same = 0;
+    int rows = 0;
+    for( const int check : { dualisopixels::Decided, dualisopixels::Found } )
+        for( const int black : { 0, 30 } )
+        {
+            ReceiptSettings receipt = shownFind( -400, black );
+            receipt.setDualIsoPixelCheck( check );
+            const Merge shown = merge( receipt, false );
+            const Merge measured = merge( receipt, true );
+            const bool equal = shown.pixels == measured.pixels;
+            std::printf( "    check %d black %d: outcome %d, isolated %d, %s pixels\n", check, black, shown.outcome, measured.outcome,
+                         equal ? "the same" : "other" );
+            ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), shown.outcome );
+            same += measured.outcome == shown.outcome && equal;
+            ++rows;
+        }
+    ASSERT_EQ( rows, same );
+    // The control: with automatic values the picture is another one, so the row above can tell the two apart.
+    ASSERT_TRUE( merge( shownFind(), false ).pixels != merge( shownFind( -400, 0 ), false ).pixels );
 }
 
 // r15: a forced clip with an explicit EV and an automatic black delta. A CDNG export calls applyToMlv alone, a rendered batch export also

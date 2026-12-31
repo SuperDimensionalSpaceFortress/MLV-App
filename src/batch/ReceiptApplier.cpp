@@ -898,6 +898,14 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         raw->analysis_calibration = { raw->diso_pattern, raw->diso_auto_correction,
                                       raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
     }
+    else if( selection == DualIsoSelection::ImportedReceipt && receipt->dualIsoForced() == DISO_FORCED
+             && receipt->dualIso() == DISO_20BIT && hasLiveDualIsoCalibration( *receipt ) )
+    {
+        /* AUTO-DISO-PIXEL-RESCUE-1: an isolated read starts from this seed and not from the fields above, so without it Look Assist
+         * measured a forced clip with an automatic match while the frames are merged with the EV, black delta and pattern of the receipt. */
+        auto *raw = mlvObject->llrawproc;
+        raw->analysis_calibration = { raw->diso_pattern, -2, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
+    }
     processingSetBlackAndWhiteLevel( mlvObject->processing,
                                      getMlvBlackLevel( mlvObject ),
                                      getMlvWhiteLevel( mlvObject ),

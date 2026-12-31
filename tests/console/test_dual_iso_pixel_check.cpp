@@ -125,6 +125,63 @@ TEST(DualIsoDetect, TilesClippedInBothFieldsDoNotCount)
     ASSERT_ANSWER( NO, ask( partly( 4 ), 1000, 256 ) );        // 0.20
 }
 
+/* The adversary's frame: raw levels of 10000 and 6000 in a file that says white 6000. Both fields are over the white level, so the rows say
+ * nothing about a gain, but every tile voted for the pattern. A column counts only when both of its darker samples are below the clipped
+ * level. */
+TEST(DualIsoDetect, RowsThatDifferOnlyOverTheWhiteLevelDoNotCount)
+{
+    // `dark` and `bright` are raw levels, `phase` moves the pattern by one row; in every 20 columns `lit` of the darker samples are at `dark`
+    // and the others at 9000, which is still a clear step below 14000
+    const auto answer = []( int phase, int bright, int dark, int white, int lit = 20 )
+    {
+        const std::vector<uint16_t> px = frame( 400, 256, [=]( int x, int y ) -> double
+        { return ( ( ( y + phase ) & 3 ) < 2 ? bright : x % 20 < lit ? dark : 9000 ) - kBlack; } );
+        return llrpDetectDualIsoRows( px.data(), 400, 256, 14, kBlack, white );
+    };
+    for( const int phase : { 0, 1, 2, 3 } )
+    {
+        ASSERT_ANSWER( UNKNOWN, answer( phase, 10000, 6000, 6000 ) );
+        ASSERT_ANSWER( YES, answer( phase, 10000, 6000, 15000 ) );   // the same rows under a white level that fits them
+        // both sides of the limit: black 2048 and white 6048 clip from 2048 + 0.9 * 4000 = 5648 on
+        ASSERT_ANSWER( UNKNOWN, answer( phase, 10000, 5648, 6048 ) );
+        ASSERT_ANSWER( YES, answer( phase, 10000, 5647, 6048 ) );
+        // the bright field alone clipped is ordinary Dual ISO
+        ASSERT_ANSWER( YES, answer( phase, 6048, 3000, 6048 ) );
+        // the share of the columns: 15 of 20 with a darker sample that is not clipped are the 0.75
+        ASSERT_ANSWER( YES, answer( phase, 14000, 3000, 6048, 15 ) );
+        ASSERT_ANSWER( UNKNOWN, answer( phase, 14000, 3000, 6048, 14 ) );
+    }
+    // One pair clipped in both fields is enough: the rows y and y + 2 say nothing here, whatever y + 1 and y + 3 say.
+    for( const int clippedPair : { 0, 1 } )
+    {
+        const std::vector<uint16_t> px = frame( 400, 256, [clippedPair]( int, int y ) -> double
+        {
+            const bool bright = ( y & 3 ) < 2;
+            return ( ( y & 1 ) == clippedPair ? ( bright ? 10000 : 6000 ) : ( bright ? 5000 : 3000 ) ) - kBlack;
+        } );
+        ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( px.data(), 400, 256, 14, kBlack, 6000 ) );
+    }
+    // Against an exact count in whole numbers: 400 frames with random levels around the white level.
+    std::mt19937 rng( 17u );
+    const auto pick = [&rng]( int from, int to ) { return std::uniform_int_distribution<int>( from, to )( rng ); };
+    int yes = 0;
+    int refused = 0;
+    for( int i = 0; i < 400; ++i )
+    {
+        const int white = kBlack + 10 * pick( 300, 700 );
+        const int dark = pick( kBlack + 200, std::min( white + 1500, kBlack + 7000 ) );
+        const int bright = pick( 2 * ( dark - kBlack ) + kBlack, 16383 );   // at least one stop, so the rows always step
+        const bool darkClipped = 10 * ( dark - kBlack ) >= 9 * ( white - kBlack );
+        const llrpDualIsoPixelAnswer_t got = answer( i & 3, bright, dark, white );
+        if( ( got == LLRP_DISO_PIXELS_YES ) == darkClipped )
+            std::printf( "    bright %d dark %d white %d: %s\n", bright, dark, white, name( got ) );
+        ASSERT_TRUE( got == ( darkClipped ? LLRP_DISO_PIXELS_UNKNOWN : LLRP_DISO_PIXELS_YES ) );
+        ++( darkClipped ? refused : yes );
+    }
+    std::printf( "    levels around the white level: %d yes, %d refused\n", yes, refused );
+    ASSERT_TRUE( yes > 50 && refused > 50 );
+}
+
 TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
 {
     // ratio 1.5
@@ -1409,55 +1466,104 @@ TEST(DualIsoPixelDecision, OnlyAutoDetectEveryFrameIsTakenFromAReceipt)
 }
 
 /* The sliders end at 0, so a found clip that is saved before a merged frame moved them held EV 0 and black delta 0, and a rendered batch
- * export refused it. The loop is every value that the controls can leave, at the ends and around them. */
+ * export refused it. The loop is every value that the controls can leave, at the ends and around them, with every value that the receipt
+ * and the decoder can hold beside it. */
 TEST(DualIsoPixelDecision, AFindSavedBeforeAMergedFrameKeepsTheAutomaticCalibration)
 {
     FakeVideo video( 5 );
     video.llrawproc.fix_raw = 1;
     video.llrawproc.diso_validity = DISO_FORCED;
     video.llrawproc.dual_iso = DISO_20BIT;
+    const auto saved = []( int check, int ev, int before, int slider, int decoder )
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoPixelCheck( check );
+        receipt.setDualIsoEvCorrection( ev );
+        receipt.setDualIsoBlackDelta( slider );   // captureReceiptControls wrote it over `before`
+        dualisopixels::keepAutomaticCalibration( &receipt, before, decoder );
+        return receipt;
+    };
     for( int check = 0; check <= 2; ++check )
         for( const int ev : { -1200, -400, -100, 0, 1 } )
-            for( const int black : { -1, 0, 1, 100 } )
-            for( const int decoder : { -1, 0, 1, 100 } )
-            {
-                ReceiptSettings receipt;
-                receipt.setDualIsoPixelCheck( check );
-                receipt.setDualIsoEvCorrection( ev );
-                receipt.setDualIsoBlackDelta( black );
-                dualisopixels::keepAutomaticCalibration( &receipt, decoder );
-                const bool automatic = check == dualisopixels::Found && ev == 0;
-                ASSERT_EQ( automatic ? 1 : ev, receipt.dualIsoEvCorrection() );
-                // a black delta of 0 that the decoder has too is the user's: the slider was moved and put back to 0
-                ASSERT_EQ( automatic && black == 0 && decoder == -1 ? -1 : black, receipt.dualIsoBlackDelta() );
-                // what the rendered batch export asks: only the EV 0 of a clip that was not found is still refused, as on master
-                ASSERT_EQ( check == dualisopixels::Found || ev != 0, receiptPrepareForcedHqRender( &receipt, &video.video ) );
-            }
-    dualisopixels::keepAutomaticCalibration( nullptr, -1 );
+            for( const int before : { -1, 0, 5, 100 } )
+                for( const int slider : { 0, 1, 5, 100 } )
+                    for( const int decoder : { -1, 0, 1, 5, 100 } )
+                    {
+                        ReceiptSettings receipt = saved( check, ev, before, slider, decoder );
+                        const bool found = check == dualisopixels::Found;
+                        ASSERT_EQ( found && ev == 0 ? 1 : ev, receipt.dualIsoEvCorrection() );
+                        // Only a 0 can mean "automatic", and only while the decoder is not at 0 too. The receipt said so before, or
+                        // nobody chose the 0: the slider starts there whatever the receipt holds, and the decoder is automatic.
+                        const bool automatic = found && slider == 0 && decoder != 0
+                                            && ( before == -1 || ( before != 0 && decoder == -1 ) );
+                        ASSERT_EQ( automatic ? -1 : slider, receipt.dualIsoBlackDelta() );
+                        // what the rendered batch export asks: only the EV 0 of a clip that was not found is still refused, as on master
+                        ASSERT_EQ( found || ev != 0, receiptPrepareForcedHqRender( &receipt, &video.video ) );
+                    }
+    // The cases one by one, slider EV 0 and EV -400 alike. Found, opened and saved: automatic stays automatic.
+    for( const int ev : { 0, -400 } )
+    {
+        ASSERT_EQ( -1, saved( dualisopixels::Found, ev, -1, 0, -1 ).dualIsoBlackDelta() );
+        // a chosen 0, saved, opened again (the decoder starts at automatic) and saved again before a frame was drawn
+        ASSERT_EQ( 0, saved( dualisopixels::Found, ev, 0, 0, -1 ).dualIsoBlackDelta() );
+        // the slider was moved and put back to 0: the decoder has the 0 too
+        ASSERT_EQ( 0, saved( dualisopixels::Found, ev, -1, 0, 0 ).dualIsoBlackDelta() );
+        // moved to 5, and a frame that was matched with 7
+        ASSERT_EQ( 5, saved( dualisopixels::Found, ev, -1, 5, 5 ).dualIsoBlackDelta() );
+        ASSERT_EQ( 7, saved( dualisopixels::Found, ev, -1, 7, 7 ).dualIsoBlackDelta() );
+    }
+    dualisopixels::keepAutomaticCalibration( nullptr, -1, -1 );
 }
 
-/* A CDNG export that an earlier build began: its frames have black delta 0 (or are not merged) under the same levels and mode. The record of
- * a match by histogram is another one, so --resume starts at the cut-in again. Nothing changes for any other clip. */
+/* Two attempts of one CDNG export of a forced clip. Frames of the first one are continued only when its EV, black delta and pattern are the
+ * same. An earlier build wrote no match at all, and its frames of a receipt with automatic values that a drawn frame made "auto corrected"
+ * have black delta 0 or are not merged, so those are started again too. Nothing changes for a clip that is not forced. */
 TEST(DualIsoPixelDecision, AResumeDoesNotContinueFramesOfAnotherMatch)
 {
     const std::string levels = batch_resume::rawLevelsRecord( 2048, 15000, 0, true, 1, 0, std::string(), false );
-    for( const bool forced : { false, true } )
-        for( const bool corrected : { false, true } )
-            for( const int ev : { -400, 1 } )
-                for( const int black : { -1, 0, 7 } )
-                {
-                    const std::string now = levels + batch_resume::forcedMatchRecord( forced, corrected, ev, black );
-                    const bool matched = forced && corrected && ( ev == 1 || black == -1 );
-                    ASSERT_EQ( matched ? 1u : 3u, batch_resume::resumeCutInForLevels( 3, 1, levels, now ) );
-                    ASSERT_EQ( 3u, batch_resume::resumeCutInForLevels( 3, 1, now, now ) );
-                }
+    struct Match { bool corrected; int ev; int black; int pattern; };
+    std::vector<Match> matches;
+    for( const bool corrected : { false, true } )
+        for( const int ev : { -600, -400, 1 } )
+            for( const int black : { -1, 0, 7 } )
+                for( const int pattern : { 0, 1, 3, 5 } ) matches.push_back( { corrected, ev, black, pattern } );
+    const auto record = [&levels]( bool forced, const Match &m )
+    { return levels + batch_resume::forcedMatchRecord( forced, m.corrected, m.ev, m.black, m.pattern ); };
+    int continued = 0;
+    for( const Match &before : matches )
+        for( const Match &now : matches )
+        {
+            ASSERT_EQ( 3u, batch_resume::resumeCutInForLevels( 3, 1, record( false, before ), record( false, now ) ) );
+            const auto untouched = []( const Match &m ) { return !m.corrected && m.ev == 1 && m.black == -1 && m.pattern == 0; };
+            const bool same = before.ev == now.ev && before.black == now.black && before.pattern == now.pattern
+                           && untouched( before ) == untouched( now );
+            ASSERT_EQ( same ? 3u : 1u, batch_resume::resumeCutInForLevels( 3, 1, record( true, before ), record( true, now ) ) );
+            continued += same;
+        }
+    ASSERT_EQ( 2 * 72 - 2, continued );   // the untouched receipt is its own case, and so is its "auto corrected" twin
+    for( const Match &now : matches )
+    {
+        const bool untouched = !now.corrected && now.ev == 1 && now.black == -1 && now.pattern == 0;
+        ASSERT_EQ( untouched ? 3u : 1u, batch_resume::resumeCutInForLevels( 3, 1, levels, record( true, now ) ) );
+    }
+    // the pattern of the frame that was shown last is no part of the match of a found clip; every other receipt's pattern is
+    for( int check = 0; check <= 2; ++check )
+        for( int pattern = 0; pattern <= 5; ++pattern )
+        {
+            ReceiptSettings receipt;
+            receipt.setDualIsoPixelCheck( check );
+            receipt.setDualIsoForced( DISO_FORCED );
+            receipt.setDualIsoAutoCorrected( 1 );
+            receipt.setDualIsoPattern( pattern );
+            ASSERT_EQ( check == dualisopixels::Found && pattern != 5 ? 0 : pattern, dualisopixels::patternOfPicture( receipt ) );
+        }
     QFile runner( repo_file_path( QStringLiteral( "src/batch/BatchRunner.cpp" ) ) );
     ASSERT_TRUE( runner.open( QIODevice::ReadOnly | QIODevice::Text ) );
     const QString batch = QString::fromUtf8( runner.readAll() ).simplified();
     const qsizetype added = batch.indexOf( QStringLiteral(
         "levelsRecord += batch_resume::forcedMatchRecord( receipt->rawFixesEnabled() && receipt->dualIsoForced() == DISO_FORCED "
         "&& llrpGetDualIsoMode( mlvObject ) == DISO_20BIT, receipt->dualIsoAutoCorrected() != 0, receipt->dualIsoEvCorrection(), "
-        "receipt->dualIsoBlackDelta() );" ) );
+        "receipt->dualIsoBlackDelta(), dualisopixels::patternOfPicture( *receipt ) );" ) );
     ASSERT_TRUE( added >= 0 && added < batch.indexOf( QStringLiteral( "std::string priorRecord;" ) ) );
 }
 
@@ -1733,15 +1839,21 @@ TEST(DualIsoPixelGuiWiring, TheWaitForTheRendererDoesNotBlock)
 
 TEST(DualIsoPixelGuiWiring, ALateThumbnailIsComparedBeforeItIsShown)
 {
-    const QString body = memberBody( mainWindowSource(), "void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )" );
+    const QString source = mainWindowSource();
+    const QString body = memberBody( source, "void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )" );
     const qsizetype started = body.indexOf( QStringLiteral( "ReceiptSettings started = result.initialReceipt;" ) );
     const qsizetype made = body.indexOf( QStringLiteral( "ReceiptSettings made = result.gradedReceipt;" ) );
     // a click on the clip on screen is in the controls, not yet in its receipt
     const qsizetype live = body.indexOf( QStringLiteral(
         "ReceiptSettings now = *targetReceipt; // The controls of the clip on screen reach its receipt only when it is left or saved, so a "
         "click is looked up there. if( targetRow == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( \"thumbnail-dual-iso\" ) ) "
-        "{ now.setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() ); now.setDualIso( toolButtonDualIsoCurrentIndex() ); "
-        "now.setDualIsoPattern( ui->DualIsoPatternComboBox->currentIndex() ); " ) );
+        "captureDualIsoChoices( &now );" ) );
+    ASSERT_TRUE( memberBody( source, "void MainWindow::captureDualIsoChoices( ReceiptSettings *receipt )" ).endsWith( QStringLiteral(
+        "{ receipt->setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() ); receipt->setDualIso( toolButtonDualIsoCurrentIndex() ); "
+        "receipt->setDualIsoPattern( ui->DualIsoPatternComboBox->currentIndex() ); "
+        "receipt->setDualIsoInterpolation( toolButtonDualIsoInterpolationCurrentIndex() ); "
+        "receipt->setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() ); "
+        "receipt->setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );" ) ) );
     const qsizetype compared = body.indexOf( QStringLiteral( "if( !dualisopixels::thumbnailStillFits( started, made, now ) ) return;" ) );
     const qsizetype counted = body.indexOf( QStringLiteral( "m_preGradedThumbnailClips.insert( result.clipPtrKey );" ) );
     const qsizetype shown = body.indexOf( QStringLiteral( "QIcon( pic ), Qt::DecorationRole" ) );
@@ -1768,10 +1880,19 @@ TEST(DualIsoPixelGuiWiring, AnEditOfTheMatchDropsALateThumbnail)
     const qsizetype dropped =
         jobs.indexOf( QStringLiteral( "if( m_dualIsoMatchEditedClips.contains( result.clipPtrKey ) ) return;" ) );
     ASSERT_TRUE( dropped >= 0 && dropped < jobs.indexOf( QStringLiteral( "m_preGradedThumbnailClips.insert( result.clipPtrKey );" ) ) );
-    // a new job is made with the saved receipt, which lacks only what the clip on screen has in its controls
-    const qsizetype forgotten = jobs.indexOf( QStringLiteral(
-        "GET_CLIP( SESSION_ACTIVE_CLIP_ROW ) != clip ) m_dualIsoMatchEditedClips.remove( job.clipPtrKey );" ) );
-    ASSERT_TRUE( forgotten >= 0 && forgotten < jobs.indexOf( QStringLiteral( "m_sessionThumbnailLookAssistWorker.enqueue(" ) ) );
+    // A new job of the clip on screen is made with its controls, and the edited match among them. So the edit is in the job of every clip,
+    // and it is forgotten for every clip: a mark that stayed threw away each later thumbnail of the clip on screen.
+    const qsizetype taken = jobs.indexOf( QStringLiteral(
+        "GET_CLIP( SESSION_ACTIVE_CLIP_ROW ) == clip && !clipReceipt->wasNeverLoaded() && receiptOwnedByLoadedClip( \"thumbnail-job\" ) ) "
+        "{ if( m_dualIsoMatchEditedClips.contains( job.clipPtrKey ) ) "
+        "{ const int blackDeltaBefore = clipReceipt->dualIsoBlackDelta(); "
+        "clipReceipt->setDualIsoEvCorrection( ui->horizontalSliderDualIsoEvCorrection->value() ); "
+        "clipReceipt->setDualIsoBlackDelta( ui->horizontalSliderDualIsoBlackDelta->value() ); "
+        "dualisopixels::keepAutomaticCalibration( clipReceipt, blackDeltaBefore, decoderDualIsoBlackDelta() ); } "
+        "captureDualIsoChoices( clipReceipt ); } "
+        "m_dualIsoMatchEditedClips.remove( job.clipPtrKey ); "
+        "job.initialReceipt = *clipReceipt;" ) );
+    ASSERT_TRUE( taken >= 0 && taken < jobs.indexOf( QStringLiteral( "m_sessionThumbnailLookAssistWorker.enqueue(" ) ) );
     ASSERT_TRUE( memberBody( source, "void MainWindow::deleteSession()" ).contains( QStringLiteral( "m_dualIsoMatchEditedClips.clear();" ) ) );
 }
 
@@ -1844,11 +1965,16 @@ TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
         // Every save fills the receipt from the controls here. The shared capture itself must not do it: the private look compares its
         // receipt with the sliders.
         { "void MainWindow::setReceipt( ReceiptSettings *receipt )",
-          "captureReceiptControls( receipt ); dualisopixels::keepAutomaticCalibration( receipt, m_fileLoaded && m_pMlvObject && "
-          "m_pMlvObject->llrawproc ? m_pMlvObject->llrawproc->diso_black_delta : -1 );" },
+          "const int blackDeltaBefore = receipt->dualIsoBlackDelta(); captureReceiptControls( receipt ); "
+          "dualisopixels::keepAutomaticCalibration( receipt, blackDeltaBefore, decoderDualIsoBlackDelta() );" },
+        { "int MainWindow::decoderDualIsoBlackDelta() const",
+          "return m_fileLoaded && m_pMlvObject && m_pMlvObject->llrawproc ? m_pMlvObject->llrawproc->diso_black_delta : -1;" },
         { "bool MainWindow::addClipToExportQueue(", "receipt->setDualIsoPixelCheck( GET_RECEIPT( row )->dualIsoPixelCheck() );" },
         { "void MainWindow::on_actionResetReceipt_triggered()",
           "ACTIVE_RECEIPT->setDualIsoPixelCheck( receipt->dualIsoPixelCheck() );" },
+        // What the save compares the slider with is the value after the reset, not a 0 that the user chose before it.
+        { "void MainWindow::on_actionResetReceipt_triggered()",
+          "ACTIVE_RECEIPT->setDualIsoBlackDelta( receipt->dualIsoBlackDelta() ); setReceipt( ACTIVE_RECEIPT );" },
         // Both sides of the parity run ask the clip: setSliders for the GUI side, applyToMlv with a policy for the headless one.
         // This row once asked for a call before applyToMlv, which skipped the sanitizer and the RAW levels.
         { "int MainWindow::runReceiptParity(",

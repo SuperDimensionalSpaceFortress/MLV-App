@@ -2978,7 +2978,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             propertiesAtPublish, lookAssistApplied );
         levelsRecord += batch_resume::forcedMatchRecord(
             receipt->rawFixesEnabled() && receipt->dualIsoForced() == DISO_FORCED && llrpGetDualIsoMode( mlvObject ) == DISO_20BIT,
-            receipt->dualIsoAutoCorrected() != 0, receipt->dualIsoEvCorrection(), receipt->dualIsoBlackDelta() );
+            receipt->dualIsoAutoCorrected() != 0, receipt->dualIsoEvCorrection(), receipt->dualIsoBlackDelta(),
+            dualisopixels::patternOfPicture( *receipt ) );
         if( lookAssistApplied )
         {
             levelsRecord += CdngSequenceExport::lookAssistResumeGrade(

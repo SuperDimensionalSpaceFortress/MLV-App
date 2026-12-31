@@ -94,8 +94,10 @@ static inline int llrpDualIsoColumnSteps( double first, double second )
 }
 
 /* Do enough columns of a tile show the pattern that its row means show? `even` and `odd` are the states of the two pairs, 1 or -1. Both
- * steps must be in the same column: a texture that has one step here and the other one there is no Dual ISO. */
-static inline int llrpDualIsoColumnsHold( int even, int odd, const uint16_t * tile, size_t width, int columns, double black, double scale )
+ * steps must be in the same column: a texture that has one step here and the other one there is no Dual ISO. A column whose darker sample is
+ * clipped too shows no gain: both fields are at the top, and what is left between them is only how far each one runs over the white level. */
+static inline int llrpDualIsoColumnsHold( int even, int odd, const uint16_t * tile, size_t width, int columns, double black, double scale,
+                                          double clippedFrom )
 {
     const uint16_t * evenBright = even == 1 ? tile : tile + 2 * width;
     const uint16_t * evenDark = even == 1 ? tile + 2 * width : tile;
@@ -103,7 +105,8 @@ static inline int llrpDualIsoColumnsHold( int even, int odd, const uint16_t * ti
     const uint16_t * oddDark = odd == 1 ? tile + 3 * width : tile + width;
     int holding = 0, x;
     for( x = 0; x < columns; ++x )
-        holding += llrpDualIsoColumnSteps( ( (double)evenBright[x] - black ) * scale, ( (double)evenDark[x] - black ) * scale )
+        holding += (double)evenDark[x] < clippedFrom && (double)oddDark[x] < clippedFrom
+                && llrpDualIsoColumnSteps( ( (double)evenBright[x] - black ) * scale, ( (double)evenDark[x] - black ) * scale )
                 && llrpDualIsoColumnSteps( ( (double)oddBright[x] - black ) * scale, ( (double)oddDark[x] - black ) * scale );
     return (double)holding >= LLRP_DISO_DETECT_COLUMN_SHARE * (double)columns;
 }
@@ -194,7 +197,7 @@ static inline llrpDualIsoPixelAnswer_t llrpCountDualIsoRows( const uint16_t * ra
             if( even != 0 && odd != 0 && ( even == 2 || odd == 2 ) ) continue;
             const int vote = even == 0 || odd == 0 ? 4 : even > 0 ? ( odd > 0 ? 0 : 1 ) : ( odd < 0 ? 2 : 3 );
             if( vote != 4 && !llrpDualIsoColumnsHold( even, odd, raw + (size_t)y * (size_t)width + (size_t)( x0 + band * bandWidth ),
-                                                      (size_t)width, bandWidth, (double)black, scale ) ) continue;
+                                                      (size_t)width, bandWidth, (double)black, scale, clippedFrom ) ) continue;
             ++frame.votes[vote];
             ++bands[band].votes[vote];
             ++strip->votes[vote];

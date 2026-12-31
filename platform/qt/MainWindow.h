@@ -2951,6 +2951,8 @@ private:
     void resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt, bool framesRead );   // AUTO-DISO-PIXEL-RESCUE-1
     void markDualIsoDecidedByUser( void );
     void noteDualIsoMatchEditedByUser( void );
+    void captureDualIsoChoices( ReceiptSettings *receipt );
+    int decoderDualIsoBlackDelta( void ) const;
     void markActiveRawLevelsSource( int source );
     ReceiptSettings *rawLevelsActionOwner( void );
     void markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation );

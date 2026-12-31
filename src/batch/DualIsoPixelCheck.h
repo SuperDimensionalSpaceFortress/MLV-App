@@ -104,6 +104,9 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
  * merges, also as on master. */
 int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern );
 
+/* The pattern of a receipt that counts for the picture: on a found clip 1 to 4 is only the pattern of the frame that was shown last. */
+int patternOfPicture( ReceiptSettings &receipt );
+
 /* The field after the user clicked a Dual ISO button. A find stays a find whatever mode is chosen, the mode
  * itself says Off: after Off and On again the receipt still opens in mode 1 before a frame was merged, and the pattern of the frame
  * that was shown is not taken for a choice. Everything else is Decided. The clip is not asked again either way. */
@@ -128,8 +131,11 @@ bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, Receip
 
 /* A receipt that was just filled from the controls. The sliders end at 0 and cannot show "automatic" (EV 1, black delta -1), so a found
  * clip that is saved before a merged frame moved them would hold EV 0, which a rendered batch export refuses. No merge works with EV 0.
- * Black delta 0 is a real value. decoderBlackDelta is llrawproc's diso_black_delta: -1 while nobody chose one, 0 when the user did. */
-void keepAutomaticCalibration( ReceiptSettings *receipt, int decoderBlackDelta );
+ * Black delta 0 is a real value, also one that the user chose. blackDeltaBefore is what the receipt held before the controls were read into
+ * it, and decoderBlackDelta is llrawproc's diso_black_delta. An edit and a merged frame leave slider and decoder at the same value, and
+ * that value is saved. While they differ, a slider that still stands where blackDeltaBefore put it was not moved, so the receipt keeps
+ * blackDeltaBefore; any other 0 beside an automatic decoder was chosen by nobody. The black delta does not depend on the EV. */
+void keepAutomaticCalibration( ReceiptSettings *receipt, int blackDeltaBefore, int decoderBlackDelta );
 
 /* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
  * saved from goes back to a new receipt's, so the next clip is asked for itself. That holds for a template with Dual ISO off

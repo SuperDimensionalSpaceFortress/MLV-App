@@ -46,13 +46,6 @@ const char *decisionName( Decision decision )
     }
 }
 
-/* The pattern that counts for the picture: on a found clip 1 to 4 is only the pattern of the frame that was shown last. */
-int patternOfPicture( ReceiptSettings &r )
-{
-    return r.dualIsoPixelCheck() != Found ? r.dualIsoPattern()
-         : savedPatternToStartWith( Found, r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern() );
-}
-
 /* Both receipts give the same Dual ISO picture. With the mode off nothing else counts. A clip whose header names it opens at automatic
  * whatever pattern, EV and black delta its receipt holds. */
 bool sameDualIsoPicture( ReceiptSettings &a, ReceiptSettings &b )
@@ -177,6 +170,12 @@ int savedPatternToStartWith( int check, int forced, int autoCorrected, int recei
     return kept && receiptPattern == 5 ? 5 : 0;
 }
 
+int patternOfPicture( ReceiptSettings &r )
+{
+    return r.dualIsoPixelCheck() != Found ? r.dualIsoPattern()
+         : savedPatternToStartWith( Found, r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern() );
+}
+
 int checkAfterUserChoice( int check )
 {
     return check == Found ? Found : Decided;
@@ -205,11 +204,18 @@ bool thumbnailStillFits(ReceiptSettings &started, ReceiptSettings &made, Receipt
         || sameDualIsoPicture( made, now );
 }
 
-void keepAutomaticCalibration( ReceiptSettings *receipt, int decoderBlackDelta )
+void keepAutomaticCalibration( ReceiptSettings *receipt, int blackDeltaBefore, int decoderBlackDelta )
 {
-    if( !receipt || receipt->dualIsoPixelCheck() != Found || receipt->dualIsoEvCorrection() != 0 ) return;
-    receipt->setDualIsoEvCorrection( 1 );
-    if( receipt->dualIsoBlackDelta() == 0 && decoderBlackDelta == -1 ) receipt->setDualIsoBlackDelta( -1 );
+    if( !receipt || receipt->dualIsoPixelCheck() != Found ) return;
+    const int slider = receipt->dualIsoBlackDelta();
+    if( slider != decoderBlackDelta )
+    {
+        /* the slider is where the receipt put it: nobody moved it, and the receipt keeps what it held */
+        if( slider == std::clamp( blackDeltaBefore, 0, 100 ) ) receipt->setDualIsoBlackDelta( blackDeltaBefore );
+        /* a receipt without a merged frame opens with the slider at 0, whatever it holds */
+        else if( slider == 0 && decoderBlackDelta == -1 ) receipt->setDualIsoBlackDelta( -1 );
+    }
+    if( receipt->dualIsoEvCorrection() == 0 ) receipt->setDualIsoEvCorrection( 1 );
 }
 
 void clearForDefaultReceipt( ReceiptSettings *receipt )

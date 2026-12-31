@@ -287,8 +287,10 @@ public:
             || measured.diso_frblending != screen.diso_frblending ) return false;
         if( screen.dual_iso == 2 )
             return llrawproc_analysis_seed( &measured ).diso_pattern == llrawproc_analysis_seed( &screen ).diso_pattern;
+        // The clip of the solve reads with its seed, and the seed of a forced clip can hold the EV, black delta and pattern of its receipt.
+        const auto seed = llrawproc_analysis_seed( &measured );
         return screen.diso_auto_correction < 0 && measured.diso_auto_correction == screen.diso_auto_correction
-            && screen.diso_pattern <= 0;
+            && screen.diso_pattern <= 0 && seed.diso_pattern <= 0 && seed.diso_ev_correction == 1.0 && seed.diso_black_delta == -1;
     }
 
     static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )

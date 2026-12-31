@@ -121,12 +121,14 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
          + " la=" + ( lookAssistApplied ? "1" : "0" );
 }
 
-/* AUTO-DISO-PIXEL-RESCUE-1: an automatic EV or black delta in the "auto corrected" receipt of a forced clip is matched by histogram now.
- * Earlier builds wrote those frames with black delta 0, or unmerged, under the same levels. The record says so, and their frames are not
- * continued. Every other record stays as it was. */
-inline std::string forcedMatchRecord( bool forcedFullMerge, bool autoCorrected, int evSlider, int blackDelta )
+/* AUTO-DISO-PIXEL-RESCUE-1: the match that the frames of a forced clip are merged with: the EV and the black delta of the receipt (1 and -1
+ * are automatic) and the pattern that counts for the picture. Frames of another match are not continued. The empty text is a receipt that
+ * nobody and no drawn frame wrote a match into: an earlier build merged it as this one does. An "auto corrected" receipt always has a
+ * text, because earlier builds wrote its automatic values with black delta 0, or unmerged, under the same levels. */
+inline std::string forcedMatchRecord( bool forcedFullMerge, bool autoCorrected, int evSlider, int blackDelta, int pattern )
 {
-    return forcedFullMerge && autoCorrected && ( evSlider == 1 || blackDelta == -1 ) ? " match=histogram" : "";
+    if( !forcedFullMerge || ( !autoCorrected && evSlider == 1 && blackDelta == -1 && pattern == 0 ) ) return "";
+    return " match=" + std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
 }
 
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the

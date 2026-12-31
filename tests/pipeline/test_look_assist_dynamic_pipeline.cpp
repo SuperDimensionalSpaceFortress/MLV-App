@@ -1103,6 +1103,17 @@ TEST(LookAssistDynamicPipeline, ThePrivateSolveProvesOnlyTheRawStateItMeasured)
     ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.pattern_noise = 1; }));
     ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.deflicker_target = 1; }));
     ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.dark_frame = 1; }));
+    // A forced clip can be read with the EV, black delta or pattern of its receipt. Each of them alone is no automatic match.
+    const auto measuredWith = [&](const llrawproc_runtime_state_t &seed) {
+        llrawprocObject_t pinned = measured;
+        pinned.analysis_calibration = seed;
+        return DynamicLookAssistSampler::measuredAsOnScreen(pinned, screen);
+    };
+    ASSERT_TRUE(measuredWith({0, -1, 1.0, -1, 0, 0, 0}));
+    ASSERT_FALSE(measuredWith({0, -1, -2.0, -1, 0, 0, 0}));
+    ASSERT_FALSE(measuredWith({0, -1, 1.0, 12, 0, 0, 0}));
+    ASSERT_FALSE(measuredWith({2, -1, 1.0, -1, 0, 0, 0}));
+    ASSERT_FALSE(measuredWith({0, -1, -2.9, 12, 0, 0, 0}));
     // The same mode on both clips does not say that both have the same external picture. An internal one belongs to the clip.
     measured.dark_frame = screen.dark_frame = 1;
     ASSERT_FALSE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
