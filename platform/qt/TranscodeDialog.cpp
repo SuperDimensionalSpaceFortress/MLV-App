@@ -179,7 +179,7 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
     if( folderName.length() == 0 ) return;
 
     //Without the list of its files a clip in there could be overwritten. No state is changed yet
-    if( !QDir( folderName ).isReadable() )
+    if( !transcodeFolderCanBeListed( folderName ) )
     {
         QMessageBox::warning( this, tr( "Transcode" ),
                               tr( "The folder cannot be read, so nothing was started:\n%1" ).arg( QDir::toNativeSeparators( folderName ) ) );

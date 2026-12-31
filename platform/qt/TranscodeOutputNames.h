@@ -8,6 +8,12 @@
 #include <QString>
 #include <QStringList>
 
+// Whether the files in the folder can be listed.
+inline bool transcodeFolderCanBeListed( const QString &folder )
+{
+    return QDir( folder ).isReadable();
+}
+
 // ASYNC-TRANSCODE-OUTPUT-IDENTITY-1: the output paths of one transcode batch, one per wanted name and in the same order.
 // A wanted name is a file name without a folder. It is kept when the listing of the folder does not show it and no earlier
 // clip of the batch has it; otherwise it gets -2, -3 and so on. Names are compared without letter case on every system. A

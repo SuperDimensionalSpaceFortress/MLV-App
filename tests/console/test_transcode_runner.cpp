@@ -10,7 +10,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
-#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -1522,11 +1521,98 @@ TEST(TranscodeOutputNames, NewNameOfALongNameStaysWithinTheLimitOfTheFileSystem)
             ASSERT_TRUE(QString::fromUtf8(leaf.toUtf8()) == leaf);
         }
     }
-    // More than 255 bytes is legal where the limit counts UTF-16 units. That name is not cut to 255 bytes.
-    const QString wide = QString::fromUtf8("\xE5\xBD\xB1").repeated(251) + suffix;
-    const QStringList widePaths = transcodeOutputPaths(dir.path(), {wide, wide});
-    ASSERT_EQ(widePaths.size(), 2);
-    ASSERT_EQ(255, static_cast<int>(widePaths.at(1).size() - dir.path().size() - 1));
+    // A wanted name may have more than 255 bytes, where the limit counts UTF-16 units. A new name has not: 255 bytes fit
+    // everywhere.
+    for (int letters : {85, 251}) {
+        const QString wide = QString::fromUtf8("\xE5\xBD\xB1").repeated(letters) + suffix;
+        const QStringList widePaths = transcodeOutputPaths(dir.path(), {wide, wide});
+        ASSERT_EQ(widePaths.size(), 2);
+        ASSERT_TRUE(widePaths.at(0) == dir.path() + "/" + wide);
+        ASSERT_TRUE(widePaths.at(1).mid(dir.path().size() + 1).toUtf8().size() <= 255);
+        ASSERT_TRUE(widePaths.at(1).endsWith(QStringLiteral("-2") + suffix));
+    }
+}
+
+TEST(TranscodeOutputNames, NamesThatDifferOnlyByAFormatCharacterAreOneName)
+{
+    // HFS+ does not look at such characters (here U+200C) when it looks for a file.
+    const QString joiner = QString(QChar(0x200C));
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("a.out")), QByteArray("clip")));
+    ASSERT_TRUE(writeBytes(dir.filePath(QStringLiteral("a") + joiner + QStringLiteral("-2.M00")), QByteArray()));
+    const QStringList paths = transcodeOutputPaths(dir.path(), {QStringLiteral("a.out")});
+    ASSERT_EQ(paths.size(), 1);
+    ASSERT_EQ(std::string("a-3.out"), QFileInfo(paths.at(0)).fileName().toStdString());
+
+    const QStringList pair = transcodeOutputPaths(
+        dir.path(), {QStringLiteral("b.out"), QStringLiteral("b") + joiner + QStringLiteral(".out")});
+    ASSERT_EQ(pair.size(), 2);
+    ASSERT_TRUE(pair.at(0) != QString(pair.at(1)).remove(joiner));
+}
+
+namespace {
+
+// Takes from everybody the right to list the folder, until the end of the scope. Its files can still be opened by name.
+class UnlistedFolder
+{
+public:
+    explicit UnlistedFolder(const QString &folder) : m_folder(folder)
+    {
+#ifdef Q_OS_WIN
+        m_closed = icacls({QStringLiteral("/deny"), QStringLiteral("*S-1-1-0:(RD)")});
+#else
+        m_closed = QFile::setPermissions(m_folder, QFile::WriteOwner | QFile::ExeOwner);
+#endif
+    }
+    ~UnlistedFolder()
+    {
+#ifdef Q_OS_WIN
+        icacls({QStringLiteral("/remove:d"), QStringLiteral("*S-1-1-0")});
+#else
+        QFile::setPermissions(m_folder, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+#endif
+    }
+    bool closed() const { return m_closed; }
+    // An account that may list every folder cannot run the row.
+    bool listedAllTheSame() const { return !QDir(m_folder).entryList(QDir::Files).isEmpty(); }
+
+private:
+#ifdef Q_OS_WIN
+    bool icacls(const QStringList &rule) const
+    {
+        QProcess process;
+        process.setStandardOutputFile(QProcess::nullDevice());
+        process.start(QStringLiteral("icacls.exe"), QStringList{QDir::toNativeSeparators(m_folder)} + rule);
+        return process.waitForFinished(30000) && process.exitCode() == 0;
+    }
+#endif
+    QString m_folder;
+    bool m_closed = false;
+};
+
+} // namespace
+
+TEST(TranscodeOutputNames, FolderThatCannotBeListedIsToldFromOneThatCan)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString folder = dir.filePath(QStringLiteral("drop"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    ASSERT_TRUE(transcodeFolderCanBeListed(folder)); // empty
+    ASSERT_TRUE(transcodeFolderCanBeListed(QDir::rootPath()));
+    ASSERT_FALSE(transcodeFolderCanBeListed(folder + "/" + QStringLiteral("missing")));
+    ASSERT_TRUE(writeBytes(folder + "/" + QStringLiteral("a.out"), QByteArray("clip")));
+    ASSERT_TRUE(transcodeFolderCanBeListed(folder));
+    {
+        const UnlistedFolder unlisted(folder);
+        ASSERT_TRUE(unlisted.closed());
+        if (unlisted.listedAllTheSame()) {
+            SKIP_TEST("this account lists the folder all the same");
+        }
+        ASSERT_FALSE(transcodeFolderCanBeListed(folder));
+    }
+    ASSERT_TRUE(transcodeFolderCanBeListed(folder));
 }
 
 TEST(TranscodeOutputNames, NewNameIsNotAFileThatTheListingDoesNotShow)
@@ -1539,25 +1625,9 @@ TEST(TranscodeOutputNames, NewNameIsNotAFileThatTheListingDoesNotShow)
     const QByteArray known("known bytes of an earlier clip");
     ASSERT_TRUE(writeBytes(hidden, known));
 
-    // A folder whose files can be opened by name but not listed.
-#ifdef Q_OS_WIN
-    const QString native = QDir::toNativeSeparators(folder);
-    const auto icacls = [&native](const QStringList &rule) {
-        QProcess process;
-        process.setStandardOutputFile(QProcess::nullDevice());
-        process.start(QStringLiteral("icacls.exe"), QStringList{native} + rule);
-        return process.waitForFinished(30000) && process.exitCode() == 0;
-    };
-    const bool closed = icacls({QStringLiteral("/deny"), QStringLiteral("*S-1-1-0:(RD)")});
-    const auto reopen = qScopeGuard([&icacls]() { icacls({QStringLiteral("/remove:d"), QStringLiteral("*S-1-1-0")}); });
-#else
-    const bool closed = QFile::setPermissions(folder, QFile::WriteOwner | QFile::ExeOwner);
-    const auto reopen = qScopeGuard([&folder]() {
-        QFile::setPermissions(folder, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-    });
-#endif
-    ASSERT_TRUE(closed);
-    if (!QDir(folder).entryList(QDir::Files).isEmpty()) {
+    const UnlistedFolder unlisted(folder);
+    ASSERT_TRUE(unlisted.closed());
+    if (unlisted.listedAllTheSame()) {
         SKIP_TEST("this account lists the folder all the same");
     }
 
@@ -1591,9 +1661,23 @@ TEST(TranscodeOutputNames, DialogSettlesTheOutputPathsBeforeItStartsTheRunner)
     const int end = source.indexOf(QStringLiteral("\n}\n"), begin);
     ASSERT_TRUE(end > begin);
     const QString body = source.mid(begin, end - begin);
-    const int call = body.indexOf(QStringLiteral("transcodeOutputPaths("));
-    const int start = body.indexOf(QStringLiteral("m_runner.start("));
-    ASSERT_TRUE(call >= 0);
-    ASSERT_TRUE(start >= 0);
-    ASSERT_TRUE(call < start);
+    // Each step is there and comes after the one before: the folder is refused before anything changes, the paths are settled
+    // before the loop, and a task gets its settled path as argument and as output.
+    const QStringList steps = {
+        QStringLiteral("if( !transcodeFolderCanBeListed( folderName ) )"),
+        QStringLiteral("m_lastTargetPath = folderName;"),
+        QStringLiteral("const QStringList outPaths = transcodeOutputPaths( folderName, wantedNames );"),
+        QStringLiteral("QList<TranscodeTask> tasks;"),
+        QStringLiteral("const QString outPath = outPaths.at( i );"),
+        QStringLiteral("args << \"-o\" << outPath;"),
+        QStringLiteral("tasks.append(TranscodeTask{command, args, outPath});"),
+        QStringLiteral("m_runner.start(tasks);")};
+    int before = -1;
+    for (const QString &step : steps) {
+        const int at = body.indexOf(step);
+        if (at <= before) {
+            ::minitest::fail(__FILE__, __LINE__, "the step is missing or out of order", step.toStdString());
+        }
+        before = at;
+    }
 }
