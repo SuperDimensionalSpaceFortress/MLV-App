@@ -3214,13 +3214,18 @@ struct EncoderMarkScope
 };
 
 /* The mark this process gives its children. */
-QString ownMark() { return QStringLiteral("%1x%2@25:%3").arg(QString::number(kPlainWidth), QString::number(kPlainHeight),
-                                                             QString::number(QCoreApplication::applicationPid())); }
+QString ownMark(int height = kPlainHeight)
+{
+    return QStringLiteral("%1x%2@25:%3").arg(QString::number(kPlainWidth), QString::number(height),
+                                             QString::number(QCoreApplication::applicationPid()));
+}
 
 /* The mark names no test: an encoder call the stand-in does not know is a test run, and it must not run this suite again. */
+QString standInMark(int height = kPlainHeight) { return ownMark(height) + QLatin1Char('/') + QString::fromLatin1(kNoSuchTest); }
+
 struct EncoderStandInScope : EncoderMarkScope
 {
-    EncoderStandInScope() : EncoderMarkScope(ownMark() + QLatin1Char('/') + QString::fromLatin1(kNoSuchTest)) {}
+    EncoderStandInScope() : EncoderMarkScope(standInMark()) {}
 };
 
 QList<QStringList> encoderCalls(const QString &input, const QString &output)
@@ -3473,12 +3478,31 @@ std::string sha1Of(const void *data, size_t size)
                                     QCryptographicHash::Sha1).toHex().toStdString();
 }
 
+/* BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1: the failed exits that no failed render leads to. */
+enum class FailedExit { None, Encode, Verification, Publish };
+struct FirstFrameHold { QString folder; FakeRemoval *removal; FailedExit exit; };
+FirstFrameHold *s_firstFrameHold = nullptr;
+
+/* The logger's line sink. It runs on the export's own thread, so at this line one frame is written and no exit has begun: another
+ * program opens the partial now. For the failed verification the mark is set again with half the height: the encoder that runs
+ * keeps its own environment, the probes start later and count six frames in the file instead of three. */
+void holdAtTheFirstFrame(const QString &line)
+{
+    if( !s_firstFrameHold || !line.startsWith(QStringLiteral("[BATCH] RENDER_PROGRESS plain frames=1/3")) ) return;
+    holdThePartialIn(s_firstFrameHold->folder, *s_firstFrameHold->removal);
+    if( s_firstFrameHold->exit == FailedExit::Verification )
+        qputenv(kEncoderStandInVar, standInMark(kPlainHeight / 2).toLatin1());
+}
+
 /* failedCall: 1-based AMaZE call that fails, 0 for none. forcedHqRawFailure: forced dual ISO HQ and every raw read fails.
- * removal: another program opens the partial while the frame fails (the hook runs on the rendering thread), as it says. */
-PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRawFailure = false, FakeRemoval *removal = nullptr)
+ * removal: another program opens the partial while the frame fails (the hook runs on the rendering thread), as it says.
+ * failedExit: no render fails; the other program opens the partial after the first frame instead (holdAtTheFirstFrame). */
+PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRawFailure = false, FakeRemoval *removal = nullptr,
+                            FailedExit failedExit = FailedExit::None)
 {
     struct Holder { QString folder; FakeRemoval *removal; } holder{ QString(), removal };
-    struct HookOff { ~HookOff() { mlvSetFrameRenderFailedHookForTest(nullptr, nullptr); } } hookOff;
+    struct HookOff { ~HookOff() { mlvSetFrameRenderFailedHookForTest(nullptr, nullptr); s_firstFrameHold = nullptr; } } hookOff;
+    FirstFrameHold firstFrame{ QString(), removal, failedExit };
     PlainExport r;
     QTemporaryDir dir;
     const QString clip = fixtureCopyNamed(dir, QStringLiteral("plain")); /* a named copy; its bytes are replaced below */
@@ -3496,7 +3520,14 @@ PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRa
         if( failedCall > 0 ) amazeDemosaicSetAllocationFailureForTesting(failedCall + 1);
         if( forcedHqRawFailure ) mlvCacheSetRawAcquisitionFailureForTesting(1);
         std::unique_ptr<FakeRemovalScope> clock;
-        if( removal )
+        if( removal && failedExit != FailedExit::None )
+        {
+            firstFrame.folder = out;
+            s_firstFrameHold = &firstFrame;
+            clock.reset(new FakeRemovalScope(removal));
+            BatchLogger::setProgressSink(&holdAtTheFirstFrame, &captureRecord); /* the scope takes both off */
+        }
+        else if( removal )
         {
             holder.folder = out;
             clock.reset(new FakeRemovalScope(removal));
@@ -3716,6 +3747,115 @@ TEST(BatchRunnerCli, RenderFailureNamesAPartialThatStaysHeld)
     ASSERT_EQ(0, static_cast<int>(r.log.count(QStringLiteral("RENDER_VERIFIED"))));
     ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
     ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
+}
+
+/* BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1: the exits of a failed encode, verification and publish tried to remove the partial once
+ * and said nothing when that failed. One export through one of them while another program has the partial open as releaseAt says. A row
+ * prints all its points before it asserts, so one run shows every exit. The exit for too few frames has no row: every break of the
+ * frame loop sets a state whose own exit comes first, so nothing reaches it; the console suite pins its source. */
+namespace {
+
+struct FailedExitRun
+{
+    const char *name = "";
+    PlainExport r;
+    QString heldPath;
+    int waits = 0;
+    qint64 fakeMs = 0;
+    int errors = 0;         /* the line of the exit the run is meant for */
+    QStringList kept;       /* the kept-file lines */
+    bool keptFirst = false; /* the kept-file line stands before the exit's line */
+    int keptEvents = 0;     /* the warning events that name a kept file */
+};
+
+FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt)
+{
+    const bool encode = exit == FailedExit::Encode;
+    const bool verification = exit == FailedExit::Verification;
+    const QString errorLine = encode ? QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=plain frames=1/3 ")
+        : verification ? QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=plain ")
+                       : QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=plain ");
+    const QString keptLine = QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=");
+    FakeRemoval removal;
+    removal.releaseAt = releaseAt;
+    FailedExitRun run;
+    run.name = encode ? "encode" : verification ? "verification" : "publish";
+    {
+        EvidenceModeScope evidence(encode); /* an evidence run refuses the frame without a payload, here the second one */
+        run.r = exportPlainClip(0, encode ? 1 : -1, false, &removal, exit);
+    }
+    run.heldPath = removal.heldPath;
+    run.waits = removal.waits;
+    run.fakeMs = removal.now;
+    run.errors = static_cast<int>(linesStartingWith(run.r.log, errorLine).size());
+    run.kept = linesStartingWith(run.r.log, keptLine);
+    run.keptFirst = !run.kept.isEmpty() && run.r.log.indexOf(keptLine) < run.r.log.indexOf(errorLine);
+    for( const QJsonObject &event : s_events )
+        if( event.value(QStringLiteral("event")).toString() == QStringLiteral("warning")
+            && event.value(QStringLiteral("message")).toString().contains(QStringLiteral("RENDER_PARTIAL_KEPT")) ) ++run.keptEvents;
+    std::printf("[FAILED-EXIT] %s let go at %lld ms: held=%d exit=%d finals=%d partials=%d error_lines=%d kept_lines=%d kept_first=%d "
+                "kept_events=%d waits=%d fake_ms=%lld\n", run.name, static_cast<long long>(releaseAt), run.heldPath.isEmpty() ? 0 : 1,
+                run.r.exitCode, run.r.finals, run.r.partials, run.errors, static_cast<int>(run.kept.size()), run.keptFirst ? 1 : 0,
+                run.keptEvents, run.waits, static_cast<long long>(run.fakeMs));
+    return run;
+}
+
+std::vector<FailedExitRun> exportsThatFailAt(std::initializer_list<FailedExit> exits, qint64 releaseAt)
+{
+    std::vector<FailedExitRun> runs;
+    for( const FailedExit exit : exits ) runs.push_back(exportThatFailsAt(exit, releaseAt));
+    return runs;
+}
+
+} // namespace
+
+TEST(BatchRunnerCli, AFailedExitRemovesAPartialThatIsHeldForAMoment)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    for( const FailedExitRun &run : exportsThatFailAt({ FailedExit::Encode, FailedExit::Verification, FailedExit::Publish }, 300) )
+    {
+        ASSERT_FALSE(run.heldPath.isEmpty());
+        ASSERT_EQ(4, run.r.exitCode);
+        ASSERT_EQ(1, run.errors);
+        ASSERT_EQ(0, run.r.finals);
+        ASSERT_EQ(0, run.r.partials);
+        ASSERT_EQ(0, static_cast<int>(run.kept.size()));
+        ASSERT_TRUE(run.fakeMs >= 300 && run.fakeMs <= 350);
+    }
+}
+
+TEST(BatchRunnerCli, AFailedExitNamesAPartialThatStaysHeld)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    for( const FailedExitRun &run : exportsThatFailAt({ FailedExit::Encode, FailedExit::Verification, FailedExit::Publish }, -1) )
+    {
+        ASSERT_FALSE(run.heldPath.isEmpty());
+        ASSERT_EQ(4, run.r.exitCode);
+        ASSERT_EQ(1, run.errors);
+        ASSERT_EQ(0, run.r.finals);
+        ASSERT_EQ(1, run.r.partials);
+        ASSERT_EQ(1, static_cast<int>(run.kept.size()));
+        ASSERT_TRUE(run.kept.first().contains(QFileInfo(run.heldPath).fileName()));
+        ASSERT_TRUE(run.keptFirst);
+        ASSERT_EQ(1, run.keptEvents);
+        ASSERT_TRUE(run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+        ASSERT_EQ(2000, static_cast<int>(run.fakeMs)); /* it tried up to the bound, and no longer */
+    }
+}
+
+/* The ordinary way. The publish fails here only because of the hold, so it has no point. */
+TEST(BatchRunnerCli, AFailedExitWithoutAHolderDoesNotWait)
+{
+    for( const FailedExitRun &run : exportsThatFailAt({ FailedExit::Encode, FailedExit::Verification }, 0) )
+    {
+        ASSERT_TRUE(run.heldPath.isEmpty());
+        ASSERT_EQ(4, run.r.exitCode);
+        ASSERT_EQ(1, run.errors);
+        ASSERT_EQ(0, run.r.finals);
+        ASSERT_EQ(0, run.r.partials);
+        ASSERT_EQ(0, static_cast<int>(run.kept.size()));
+        ASSERT_EQ(0, run.waits);
+    }
 }
 
 /* BATCH-SCALE-POOL-HOIST-1 r7 (sol r6 2): the exit of a scale pool that cannot start tried to remove the partial once and ignored

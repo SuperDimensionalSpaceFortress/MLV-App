@@ -19,6 +19,8 @@
 #include <QString>
 #include <QTextStream>
 
+#include <cstdio>
+
 namespace
 {
 
@@ -650,13 +652,20 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     // No exit helper receives a removal result (8ce2e6ee). Both post-encoder exits that name a removal must
     // sample it immediately before their own receipt line, never before a potentially blocking failure line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
-    // BATCH-SCALE-POOL-HOIST-1 r7: the third call is the exit of a scale pool that cannot start. It names no removal: its
-    // answer is dropped, and a file that stays is named by the helper's own warning. r11: the removal and the exit's line run as
-    // steps of a failed exit, so a line that cannot be made does not keep the clip from exit 4.
-    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
-    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "if(scalePoolFailed)failedExitStep([&](){removeRenderedPartial(partialPath);});elseQFile::remove(partialPath);"
-        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed.")));
+    // BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1: six calls and no plain removal. The cancel and the reconstruction exit name the
+    // answer in their line. The exits of a failed encode (a scale pool that cannot start is one), of too few frames, of a failed
+    // verification and of a failed publish drop it: a file that stays is named by the helper's own warning.
+    // BATCH-SCALE-POOL-HOIST-1 r11: the encode exit's removal and line run as steps of a failed exit, so a line that cannot be
+    // made does not keep the clip from exit 4. The three counts are printed first, so one run shows all of them.
+    const int helperCalls = countOccurrences(collapsed, QStringLiteral("removeRenderedPartial("));
+    const int plainCalls = countOccurrences(renderedBody(), QStringLiteral("QFile::remove( partialPath )"));
+    const int encodeExit = countOccurrences(collapsed, QStringLiteral(
+        "failedExitStep([&](){removeRenderedPartial(partialPath);});"
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed."));
+    std::printf("[FAILED-EXIT-PINS] helper_calls=%d plain_calls=%d encode_exit=%d\n", helperCalls, plainCalls, encodeExit);
+    ASSERT_EQ(6, helperCalls);
+    ASSERT_EQ(0, plainCalls);
+    ASSERT_EQ(1, encodeExit);
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
         "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
