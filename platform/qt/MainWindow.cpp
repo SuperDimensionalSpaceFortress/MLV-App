@@ -33947,15 +33947,22 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                 }
             } ) )
             {
-                clearLookAssistProgress();
-                if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;
+                if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }
                 // The probe threw. True for every caller, so nothing lands as a grade. The two queued landings do not come past the
                 // undo, so its work is done here, with its record. The undo behind the direct caller then finds nothing left to do.
                 m_lastLookAssistDiagnosticsValid = false;
-                restoreLookAssistBaseline( receipt );
-                if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
+                const auto putBack = [&]()
+                {
+                    restoreLookAssistBaseline( receipt );
+                    if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
+                    clearLookAssistProgress();
+                };
+                // The queued callers catch nothing. So no memory on the way back is a second try, and then the app goes on as it is.
+                try { putBack(); }
+                catch( ... ) { try { putBack(); } catch( ... ) {} }
                 m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();
-                logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
+                try { logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") ); }
+                catch( ... ) {}
                 return true;
             }
             if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return false; }

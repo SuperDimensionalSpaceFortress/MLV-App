@@ -1073,7 +1073,7 @@ QString BatchRunner::failRecordWithoutClip()
 
 void BatchRunner::writeFailRecord( const QString &line )
 {
-    failedExitStep( [&line]() { BatchLogger::out( line ); } );
+    BatchLogger::outToEach( line, failRecordWithoutClip() );
 }
 
 void BatchRunner::logClipFailure( const QString &clip, const ProcessResult &res )

@@ -85,7 +85,7 @@ public:
     static void logClipFailure( const QString &clip, const ProcessResult &res );
     /* LOOK-ASSIST-WORKER-THROW-GUARDS-1 r14 (sol r13 1): writes the FAIL record of a clip that is counted already, on both routes. No
      * exception comes out of it, so the next clip has its turn. When build throws, a fixed line stands for the record, which takes no
-     * memory. The line is written once: a writer that throws can have put it on stderr before, and a second one would be a second record. */
+     * memory. The console, the progress events and the log file get one record each: one that throws gets the fixed line instead. */
     template <typename Build>
     static void reportFailedClip( const Build &build )
     {
