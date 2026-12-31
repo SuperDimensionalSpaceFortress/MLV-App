@@ -1457,6 +1457,21 @@ TEST(LookAssistDynamic, SavedKeysStayWhenNothingSaysThatTheirDarkFrameIsGone)
     ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestB, 2).toStdString());
 }
 
+// Blanks around the saved digest and capital letters are no other picture. The next capture writes the digest in the usual form.
+TEST(LookAssistDynamic, SavedKeysStayWhenTheSameDigestIsWrittenInAnotherWay)
+{
+    const std::string kept = kDynamicKeys.toStdString();
+    ReceiptSettings written = refusedReceipt();
+    written.setDarkFrameDigest(QStringLiteral(" %1 ").arg(kDigestA));
+    ASSERT_EQ(kept, keysAfterSave(written, kDigestA).toStdString());
+    ASSERT_EQ(kept, keysAfterSave(written, written.darkFrameDigest()).toStdString());   // a render had the lock
+    ASSERT_TRUE(keysAfterSave(written, kDigestB).isEmpty());
+    written.setDarkFrameDigest(kDigestA.toUpper());
+    ASSERT_EQ(kept, keysAfterSave(written, kDigestA).toStdString());
+    written.setDarkFrameDigest(QStringLiteral("  "));
+    ASSERT_EQ(kept, keysAfterSave(written, kDigestB).toStdString());
+}
+
 // captureReceiptControls() writes the new name and digest over the old ones, and the keys are written from the active curve.
 TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOne)
 {
@@ -1481,7 +1496,8 @@ TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOn
 }
 
 /* A click on Dynamic after a refused open samples with the dark frame on screen. When a render had the lock at every save until then, the
- * receipt still names the one before, and the next save would take the new keys for the old ones. */
+ * receipt still names the one before, and the next save would take the new keys for the old ones. The file name goes in with the digest: a
+ * capture that cannot read the digest keeps the saved one only under the same name. */
 TEST(LookAssistDynamic, ADeliveredCurveBringsItsDarkFrameIntoTheReceipt)
 {
     const QString window = windowSource();
@@ -1490,7 +1506,11 @@ TEST(LookAssistDynamic, ADeliveredCurveBringsItsDarkFrameIntoTheReceipt)
     ASSERT_TRUE(keys > 0 && done > keys);
     ASSERT_TRUE(window.mid(keys, done - keys).contains(QStringLiteral(
         "if( requireDarkFrame && !keptSavedEdit ) "
-        "ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) );")));
+        "{ ACTIVE_RECEIPT->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() ); "
+        "ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) ); }")));
+    ASSERT_TRUE(window.contains(QStringLiteral(
+        "if( external ) { receipt->setDarkFrameFileName( grade.darkFrameFileName() ); "
+        "receipt->setDarkFrameDigest( grade.darkFrameDigest() ); }")));
 
     ReceiptSettings delivered = refusedReceipt();
     delivered.setDarkFrameDigest(kDigestB);

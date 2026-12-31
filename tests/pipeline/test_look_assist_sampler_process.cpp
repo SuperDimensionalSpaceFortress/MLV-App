@@ -1919,7 +1919,7 @@ TEST(LookAssistSamplerProcess, ASaveAfterARefusedOpenLeavesNoCurveOfTheOldDarkFr
     if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QString dark = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("dark"))));
+    const QString dark = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("dark & frame"))));
     QByteArray name = dark.toLatin1();
     const auto loadDark = [&name](mlvObject_t *clip) {
         llrpSetFixRawMode(clip, 1);
