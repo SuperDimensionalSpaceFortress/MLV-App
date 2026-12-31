@@ -1433,6 +1433,7 @@ private:
     bool m_lookToggleRenderIdle = false;   // only during the regrade of a click on Dynamic, which has waited for the render already
     const void *m_dynamicRegradeReceipt = nullptr;   // whose grade the last such regrade asked for; compared only
     const void *m_keptEditedGradeReceipt = nullptr;   // whose edited grade this visit took over without a new analysis; compared only
+    bool m_keptIconAskedAgain = false;   // its icon is owed, and a timer asks for it again
     bool activeLookIsDynamic() const;
     QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;

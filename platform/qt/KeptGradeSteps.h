@@ -56,18 +56,21 @@ inline bool gradeOnFrame( lookassist::LookAssistAppliedMarker &applied, Active a
 }
 
 // The first icon of a clip whose session is opened. The ordinary icon has no saved curve, so a kept grade is owed its icon until the
-// clip is shown.
+// clip is shown and idle.
 template<class MayBeDrawn, class Draw>
 inline void firstIcon( bool takeThumbnail, bool kept, MayBeDrawn mayBeDrawn, Draw draw )
 {
     if( takeThumbnail && ( !kept || mayBeDrawn() ) ) draw( kept );
 }
 
-// No grade lands for a kept receipt, so nothing else draws its icon with the edit.
-template<class MayBeDrawn, class Draw>
-inline void owedIcon( bool keptIsShown, MayBeDrawn mayBeDrawn, Draw draw )
+// No grade lands for a kept receipt, so nothing else draws its icon with the edit. While the clip is busy the icon stays owed: askAgain
+// has this step run once more later, so the icon comes without another action of the user.
+template<class MayBeDrawn, class Draw, class AskAgain>
+inline void owedIcon( bool keptIsShown, MayBeDrawn mayBeDrawn, Draw draw, AskAgain askAgain )
 {
-    if( keptIsShown && mayBeDrawn() ) draw();
+    if( !keptIsShown ) return;
+    if( mayBeDrawn() ) draw();
+    else askAgain();
 }
 
 // Whether neither the preparation of a frame nor the renderer works on the clip. It waits for nothing. The preparation is asked first,

@@ -22,6 +22,7 @@
 #include <QXmlStreamReader>
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <vector>
 
@@ -246,11 +247,19 @@ TEST(KeptGradeSteps, ABusySessionOpenOwesTheGradedIconAndItArrivesAfterwards)
     ASSERT_TRUE( shown != ordinary );
     ASSERT_TRUE( shown.empty() );
 
-    // The clip is shown while the renderer still works: the icon stays owed.
-    kept_grade::owedIcon( true, mayBeDrawn, [&]() { draw( true ); } );
+    // The clip is shown while the renderer still works: the icon stays owed, and the step asks to be run again. later is what the
+    // window's timer runs.
+    std::function<void()> later;
+    std::function<void()> showClip;
+    showClip = [&]() { kept_grade::owedIcon( true, mayBeDrawn, [&]() { draw( true ); }, [&]() { later = showClip; } ); };
+    showClip();
     ASSERT_TRUE( shown.empty() );
 
+    // Nobody shows the clip again once the renderer is idle: the timer alone brings the icon.
     renderer.working = false;
-    kept_grade::owedIcon( true, mayBeDrawn, [&]() { draw( true ); } );
+    const std::function<void()> asked = later;
+    later = nullptr;
+    if( asked ) asked();
     ASSERT_TRUE( shown == graded );
+    ASSERT_TRUE( !later );
 }

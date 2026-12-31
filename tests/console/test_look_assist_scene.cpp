@@ -14999,7 +14999,14 @@ TEST(LookAssistScene, ABusySessionOpenLeavesTheIconOfAKeptGradeOwed)
             icon = "none";
             kept_grade::firstIcon( true, keptGrade, mayBeDrawn, [&]( bool withGrade ) { icon = withGrade ? "graded" : "ordinary"; } );
         };
-        const auto showClip = [&]() { kept_grade::owedIcon( kept, mayBeDrawn, [&]() { icon = "graded"; } ); };
+        std::function<void()> later;                    // what the window's timer runs
+        std::function<void()> showClip;
+        showClip = [&]() { kept_grade::owedIcon( kept, mayBeDrawn, [&]() { icon = "graded"; }, [&]() { later = showClip; } ); };
+        const auto timer = [&]() {
+            const std::function<void()> asked = later;
+            later = nullptr;
+            if( asked ) asked();
+        };
         first( kept );
         ASSERT_EQ( std::string("graded"), icon );       // nothing works on the clip
 
@@ -15012,13 +15019,15 @@ TEST(LookAssistScene, ABusySessionOpenLeavesTheIconOfAKeptGradeOwed)
         first( kept );
         ASSERT_EQ( std::string("none"), icon );
         showClip();
+        timer();
         ASSERT_EQ( std::string("none"), icon );         // still busy: still owed
 
         if( busy == Preparing ) prep.endLocked();
         if( busy == RendererHeld ) rendererMutex.unlock();
         prepPending = working = false;
-        showClip();
+        timer();                                        // nobody shows the clip again
         ASSERT_EQ( std::string("graded"), icon );
+        ASSERT_TRUE( !later );
     }
 
     // In the window the last clip is shown once the session is read, and showing a clip draws the icon that it is owed.
@@ -15398,8 +15407,9 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     // No grade lands for a kept receipt, so nothing else draws its icon with the edit.
     const QString icon = body( "void MainWindow::refreshKeptGradeThumbnail()", "void MainWindow::enqueueSessionThumbnailLookAssist(" );
     rule( "the icon of a kept grade is drawn on an idle core, or not at all", icon.contains( QStringLiteral(
-        "{ kept_grade::owedIcon( keptGradeIsActive(), [this]() { return keptIconMayBeDrawn(); }, "
-        "[this]() { refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); } ); }") ) );
+        "{ kept_grade::owedIcon( keptGradeIsActive(), [this]() { return !ui->actionPlay->isChecked() && keptIconMayBeDrawn(); }, "
+        "[this]() { refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); }, [this]() { if( m_keptIconAskedAgain ) return; m_keptIconAskedAgain = true; "
+        "QTimer::singleShot( 250, this, [this]() { m_keptIconAskedAgain = false; if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) refreshKeptGradeThumbnail(); } ); } ); }") ) );
     const QString idle = body( "bool MainWindow::keptIconMayBeDrawn()", "void MainWindow::refreshKeptGradeThumbnail()" );
     rule( "it asks for the time of an automated start, the workers, the preparation and the renderer", inOrder( idle, {
         "if( !automatedLookBudgetAvailable() || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0 ) return false;",
@@ -15440,7 +15450,7 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         && src.contains( QStringLiteral("if( !clipOpenAbortedForPrep( reopenResult ) ) { setSliders( ACTIVE_RECEIPT, false ); refreshKeptGradeThumbnail(); }") )
         && src.contains( QStringLiteral("setSliders( GET_RECEIPT(row), true ); refreshKeptGradeThumbnail();") )
         && src.contains( QStringLiteral("SET_ACTIVE_CLIP_IDX( m_lastClipBeforeExport ); if( !reopenResult ) refreshKeptGradeThumbnail();") )
-        && src.count( QStringLiteral("refreshKeptGradeThumbnail();") ) == 4 );
+        && src.count( QStringLiteral("refreshKeptGradeThumbnail();") ) == 5 );   // the fifth is its own timer
     const QString reset = body( "void MainWindow::on_actionResetReceipt_triggered()", "void MainWindow::on_actionCopyRecept_triggered()" );
     rule( "Reset Receipt clears the mark", inOrder( reset, {
         "ACTIVE_RECEIPT->setLookAssistManualEdit( 0 );", "setSliders( ACTIVE_RECEIPT, false );" } ) );

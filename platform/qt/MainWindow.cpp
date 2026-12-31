@@ -26859,8 +26859,19 @@ bool MainWindow::keptIconMayBeDrawn()
 
 void MainWindow::refreshKeptGradeThumbnail()
 {
-    kept_grade::owedIcon( keptGradeIsActive(), [this]() { return keptIconMayBeDrawn(); },
-                          [this]() { refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); } );
+    // Not between two frames of a playback either. An open that runs meanwhile asks itself once it has ended.
+    kept_grade::owedIcon( keptGradeIsActive(), [this]() { return !ui->actionPlay->isChecked() && keptIconMayBeDrawn(); },
+                          [this]() { refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); },
+                          [this]()
+    {
+        if( m_keptIconAskedAgain ) return;
+        m_keptIconAskedAgain = true;
+        QTimer::singleShot( 250, this, [this]()
+        {
+            m_keptIconAskedAgain = false;
+            if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) refreshKeptGradeThumbnail();
+        } );
+    } );
 }
 
 void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
