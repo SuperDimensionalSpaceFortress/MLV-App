@@ -1666,12 +1666,12 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
         ASSERT_EQ( 3u, batch_resume::resumeCutInForLevels( 3, 1, held, held ) );
     }
 
-    // the same test of the switch as in dualiso.c
+    // On and Preview both merge with the pattern of the receipt. The switch is read as in dualiso.c.
     const QString batch = repoText( "src/batch/BatchRunner.cpp" ).simplified();
     const qsizetype added = batch.indexOf( QStringLiteral(
         "const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt ); "
         "levelsRecord += batch_resume::forcedMatchRecord( receipt->rawFixesEnabled() && receipt->dualIsoForced() == DISO_FORCED "
-        "&& llrpGetDualIsoMode( mlvObject ) == DISO_20BIT, forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern, "
+        "&& llrpGetDualIsoMode( mlvObject ) != DISO_OFF, forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern, "
         "!qgetenv( \"MLVAPP_DISO_PER_FRAME_PHASE\" ).startsWith( '0' ) );" ) );
     ASSERT_TRUE( repoText( "src/mlv/llrawproc/dualiso.c" ).simplified().contains( QStringLiteral(
         "getenv(\"MLVAPP_DISO_PER_FRAME_PHASE\"); g_dualiso_phase_verify_enabled_cache = (v && v[0] == '0') ? 0 : 1;" ) ) );

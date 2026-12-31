@@ -122,7 +122,7 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
 }
 
 /* AUTO-DISO-PIXEL-RESCUE-1: the match that the frames of a forced clip are merged with (dualisopixels::forcedMatchOf), so frames of another
- * match are not continued. Every forced clip has a text. An earlier build wrote none, and its record cannot tell with which match its frames
+ * match are not continued. Every forced clip that is merged has a text, in Preview too: that merge uses the row pattern. An earlier build wrote none, and its record cannot tell with which match its frames
  * were merged, so such an export starts again once.
  * rowsFoundPerFrame false: MLVAPP_DISO_PER_FRAME_PHASE=0 keeps the row pattern that the first frame found. That is another match only when the
  * pattern is automatic (0). */
