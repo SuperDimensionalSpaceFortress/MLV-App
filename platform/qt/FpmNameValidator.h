@@ -13,9 +13,9 @@ inline bool isValidFpmName(const QString &name)
     return pattern.match(name).hasMatch();
 }
 
-// The two fixed, hardcoded basenames that the app's own metadata-cache
-// downloads write under applicationDirPath() (FocusPixelMapManager's map
-// catalog and Updater's release list). Exact-match only: this is not a
+// The two fixed, hardcoded basenames of the app's own metadata lists:
+// FocusPixelMapManager's map catalog, and the release list, which the
+// Updater now keeps in memory only. Exact-match only: this is not a
 // prefix/extension allowance, so lookalikes such as "releases.exe" or
 // "pixel_maps/evil" (whose basename per QFileInfo is "evil") are rejected,
 // and any trailing traversal/ADS/newline/NUL content breaks the equality

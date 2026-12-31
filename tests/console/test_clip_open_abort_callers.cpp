@@ -861,6 +861,31 @@ TEST(ClipOpenAbortR5Wiring, DrawFrameReadyWritesDualIsoIntoTheReceiptOnlyWhenItO
     ASSERT_EQ(body.count(QStringLiteral("ACTIVE_RECEIPT->set")), 2);
 }
 
+// Count calls, including multiple statements on one line. For Cut In both
+// writes must be the first two operations inside the ownership check.
+static bool cutWritesAreOwned(QString body)
+{
+    body.remove(QRegularExpression(QStringLiteral(R"(/\*[\s\S]*?\*/|//[^\n]*)")));
+    body.remove(QRegularExpression(QStringLiteral("\\s+")));
+    const QRegularExpression setter(QStringLiteral(R"((?:ACTIVE_RECEIPT|activeReceipt)->set\w+\()"));
+    auto calls = setter.globalMatch(body);
+    int count = 0;
+    while (calls.hasNext()) { calls.next(); ++count; }
+    return count == 2 && body.contains(QStringLiteral(
+        "&&receiptOwnedByLoadedClip(\"look-assist-cut-in\")){"
+        "ACTIVE_RECEIPT->setCutIn(uint32_t(ui->spinBoxCutIn->value()));"
+        "ACTIVE_RECEIPT->setCutOut(uint32_t(ui->spinBoxCutOut->value()));"));
+}
+
+TEST(ClipOpenAbortR5Wiring, CutWritesCannotEscapeTheOwnershipBlock)
+{
+    const auto body = bodyBetween(mainWindowSource(), QStringLiteral("void MainWindow::on_spinBoxCutIn_valueChanged("),
+                                  QStringLiteral("void MainWindow::on_spinBoxCutOut_valueChanged("));
+    ASSERT_TRUE(cutWritesAreOwned(body));
+    ASSERT_FALSE(cutWritesAreOwned(body + QStringLiteral("\nACTIVE_RECEIPT->setCutIn(7);")));
+    ASSERT_FALSE(cutWritesAreOwned(body + QStringLiteral("\nactiveReceipt -> setCutOut (8);")));
+}
+
 // (c) class sweep: every direct ACTIVE_RECEIPT / activeReceipt setter sits in a function that consults the one
 // predicate before it (or is a listed exemption that writes no loaded-clip data). A new site fails here until it
 // is guarded and listed in the run's direct-receipt-writes.md.
@@ -871,6 +896,7 @@ TEST(ClipOpenAbortR5Wiring, EveryDirectActiveReceiptWriteConsultsTheOwnershipPre
     struct Site { const char *function; const char *guard; };
     const Site guarded[] = {
         {"drawFrameReady", "receiptOwnedByLoadedClip( \"draw-frame-dual-iso\" )"},
+        {"on_spinBoxCutIn_valueChanged", "receiptOwnedByLoadedClip( \"look-assist-cut-in\" )"},
         {"normalizePlaybackCutRangeForLoadedClip", "receiptOwnedByLoadedClip( \"play-cut-range-repair\" )"},
         {"applyLookAssistToReceipt", "receiptOwnedByLoadedClip( \"look-assist-async-apply\" )"},
         {"on_actionResetReceipt_triggered", "receiptOwnedByLoadedClip( \"reset-receipt\" )"},

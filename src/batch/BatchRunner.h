@@ -86,6 +86,12 @@ public:
     /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
      * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
+    /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: the clock of the partial's removal (removeRenderedPartial), and a way to call
+     * that removal alone, for tests. nowMs is read once before the first try, once after every failed try and once after
+     * every wait. A null clock is the real one again; the caller keeps the clock alive while it is set. */
+    struct PartialRemovalClock { qint64 (*nowMs)(); void (*sleepMs)( int ms ); };
+    static void setPartialRemovalClockForTests( const PartialRemovalClock *clock );
+    static QString removeRenderedPartialForTests( const QString &partialPath );
 
     /* r17b (adversary 9d33bd0c A1-A3): folder lock path, properties-file digest, and stale-record withdrawal helpers. */
     static QString clipFolderLockPath(const QString &outputRoot, const QString &baseName);
@@ -97,7 +103,9 @@ public:
                                          const QStringList &rangeFramePaths,
                                          QString *errorOut);
 
-    /* r19 (Codex K6 delta): fail-closed post-export DNG level check & deterministic export-loop hooks for tests. */
+    /* r19 (Codex K6 delta): fail-closed post-export DNG level check & deterministic export-loop hooks for tests.
+     * BATCH-SCALE-POOL-HOIST-1 r5: the rendered export calls the mutator with -1 right before its frame loop, and with the
+     * frames written so far right before it makes a scaled clip's pool, vars and resizer; a throw there is a failed start. */
     using ExportLoopMlvMutatorForTests = void (*)(mlvObject_t *mlvObject, int framesDone);
     static void setExportLoopMlvMutatorForTests(ExportLoopMlvMutatorForTests fn);
     static void setExporterCaptureOverrideForTests(bool enabled, int frozenBlack = -1, int frozenWhite = -1);

@@ -26,6 +26,13 @@ CUpdaterDialog::CUpdaterDialog(QWidget *parent, const QString& githubRepoAddress
 
 	connect(ui->buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
 	connect(ui->buttonBox, &QDialogButtonBox::accepted, this, &CUpdaterDialog::applyUpdate);
+	connect(this, &QDialog::rejected, this, [this]() {
+        _cancelled = true;
+        _updater.cancel();
+    });
+	connect(&_updater, &Updater::checkFinished, this, [this](bool available, bool success) {
+		onUpdateCheckFinished(available, success);
+	});
     ui->buttonBox->button(QDialogButtonBox::Ok)->setText("Download");
 
 	ui->stackedWidget->setCurrentIndex(0);
@@ -38,12 +45,33 @@ CUpdaterDialog::CUpdaterDialog(QWidget *parent, const QString& githubRepoAddress
 
 CUpdaterDialog::~CUpdaterDialog()
 {
+    _cancelled = true;
+    _updater.cancel();
     delete ui;
+}
+
+void CUpdaterDialog::setFinishedResult( const Updater::ChangeLog &found, const QString &downloadUrl )
+{
+    _updater.setFinishedResult( found, downloadUrl );
 }
 
 void CUpdaterDialog::checkUpdate( void )
 {
-    if( !_updater.isUpdateAvailable() )
+    if( _cancelled ) return;
+    _updater.checkForUpdatesAsync();
+}
+
+void CUpdaterDialog::onUpdateCheckFinished( bool available, bool success )
+{
+    if( _cancelled ) return;
+    if( !success )
+    {
+        reject();
+        if (!_silent)
+            QMessageBox::warning(this, tr("Update check failed"), tr("Could not check for updates. Please try again later."));
+        return;
+    }
+    if( !available )
     {
         accept();
         if (!_silent)

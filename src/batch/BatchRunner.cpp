@@ -16,6 +16,7 @@
 #include "BatchRenderStageTiming.h"
 
 #include <QAtomicInt>
+#include <QUuid>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -37,6 +38,7 @@
 #include <QLockFile>
 #include <QStandardPaths>
 
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -158,23 +160,63 @@ private:
     void (*m_previousTerm)(int) = SIG_ERR;
 };
 
+qint64 partialRemovalNowMs()
+{
+    QElapsedTimer timer;
+    timer.start();
+    return timer.msecsSinceReference();
+}
+
+void partialRemovalSleepMs( int ms ) { QThread::msleep( static_cast<unsigned long>( ms ) ); }
+
+const BatchRunner::PartialRemovalClock kPartialRemovalClock = { &partialRemovalNowMs, &partialRemovalSleepMs };
+const BatchRunner::PartialRemovalClock *s_partialRemovalClock = &kPartialRemovalClock;
+const qint64 kPartialRemovalBoundMs = 2000;
+const qint64 kPartialRemovalStepMs = 50;
+
 /* Removes the partial output and answers the path when it is gone, an empty string when it was not removed, so a
  * RENDER_CANCELLED receipt never names a file it left behind (r3, r2 adversary A9 on 40efaff7). A partial that is
  * still there (held open elsewhere) is named in a WARNING line instead. When nothing is left to remove and this run
  * already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
  * encoder created no replacement, so the receipt must not say none (r8 adversary A2 on 9221e0ac). Its answer describes
- * the moment it ran, so it is called right where the receipt line is written, never earlier (r15). */
+ * the moment it ran, so it is called right where the receipt line is written, never earlier (r15).
+ * RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (sol r4): on Windows a program that has the file open without delete sharing (a virus
+ * scanner) makes the removal fail for as long as it does, usually a moment. So a failed removal is tried again every 50 ms.
+ * The first try does not wait and has no condition. The clock is read after every failed try and again after every wait, and
+ * once a reading says that 2 s have passed since the first try, no further removal is tried (sol r5: a wait can end late). A try
+ * that follows an earlier reading may begin later than that, by the time the machine needs between the two statements (sol r7).
+ * The clock is read in whole milliseconds, rounded down, so the difference of two readings is less than 1 ms off, and the loop
+ * stops at the bound itself (sol r6). The last try is aimed at 1 ms before it. Accepted limit: a file that is let go in the last
+ * step before the bound can stay behind, and is then named in the RENDER_PARTIAL_KEPT line. A removal or an existence check that
+ * is already running cannot be interrupted and finishes. The path is looked at once more before the warning, also after the
+ * bound: the program that held the file may have removed it during the last wait. Accepted limit: a file that another program
+ * puts at this path between two tries, after it moved this run's own partial away, is removed like the partial. */
 QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false)
 {
     if( partialPath.isEmpty() ) return QString();
-    if( QFile::remove( partialPath ) ) return partialPath;
-    if( QFileInfo::exists( partialPath ) )
+    const qint64 start = s_partialRemovalClock->nowMs();
+    for( ;; )
     {
-        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
-            .arg(partialPath));
-        return QString();
+        if( QFile::remove( partialPath ) ) return partialPath;
+        if( !QFileInfo::exists( partialPath ) ) return stalePartialRemoved ? partialPath : QString();
+        const qint64 left = kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start );
+        if( left <= 0 ) break;
+        s_partialRemovalClock->sleepMs( static_cast<int>( qBound( qint64( 1 ), left - 1, kPartialRemovalStepMs ) ) );
+        if( s_partialRemovalClock->nowMs() - start >= kPartialRemovalBoundMs ) break;
     }
-    return stalePartialRemoved ? partialPath : QString();
+    if( !QFileInfo::exists( partialPath ) ) return stalePartialRemoved ? partialPath : QString();
+    BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
+        .arg(partialPath));
+    return QString();
+}
+
+/* BATCH-SCALE-POOL-HOIST-1 r11 (sol r10 1): one step of a failed clip's exit that needs memory, a line above all. When it throws,
+ * the step is lost and the exit goes on to its code. The caller has set the failure state before it. */
+template <typename Step>
+void failedExitStep( const Step &step )
+{
+    try { step(); }
+    catch( ... ) {}
 }
 
 /* The same answer for an exit whose encoder never started (the cancel before the spawn, a spawn that failed): this run
@@ -919,6 +961,16 @@ int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
     return static_cast<int>( outcome );
 }
 
+void BatchRunner::setPartialRemovalClockForTests( const PartialRemovalClock *clock )
+{
+    s_partialRemovalClock = clock ? clock : &kPartialRemovalClock;
+}
+
+QString BatchRunner::removeRenderedPartialForTests( const QString &partialPath )
+{
+    return removeRenderedPartial( partialPath );
+}
+
 static BatchRunner::ExportLoopMlvMutatorForTests s_exportLoopMlvMutatorForTests = nullptr;
 static bool s_overrideExporterCaptureForTests = false;
 static int s_overrideExporterBlackForTests = -1;
@@ -1139,6 +1191,13 @@ int BatchRunner::exportRenderedVideoFile(
         llrpSetDualIsoValidity( mlvObject, 1 );
     }
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
+    if( !ReceiptApplier::matchesDarkFrame( *receipt, mlvObject ) )
+    {
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        BatchLogger::err( QStringLiteral("[BATCH] ERROR: external dark frame changed or unavailable.\n") );
+        return 4;
+    }
     if( requireForcedHq && !receiptPrepareForcedHqRender( receipt, mlvObject ) )
     {
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_INVALID clip=%1 forced HQ requires raw fixes and valid or automatic calibration.\n").arg(baseName));
@@ -1156,12 +1215,15 @@ int BatchRunner::exportRenderedVideoFile(
      * first, so Ctrl+C during the analysis is the typed cancellation below, not a kill
      * (adversary A9 on 16d54744). */
     BatchRenderCancelScope cancelScope;
+    // One process can render the same input with multiple receipts.
+    const bool evidenceMode = mlvLookAssistEvidenceEnabled();
+    const QString evidenceId = evidenceMode ? QUuid::createUuid().toString( QUuid::Id128 ) : QString();
     bool lookAssistApplied = false;
     try
     {
         lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
             receipt, mlvObject, processingObject,
-            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ) );
+            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ), false, nullptr, evidenceId );
     }
     catch( ... )
     {
@@ -1175,7 +1237,14 @@ int BatchRunner::exportRenderedVideoFile(
     }
     if( lookAssistApplied )
     {
-        ReceiptApplier::applyLookAssistGradeToProcessing( receipt, processingObject );
+        if( !ReceiptApplier::applyLookAssistGradeToProcessing( receipt, processingObject ) )
+        {
+            freeMlvObject( mlvObject );
+            freeProcessingObject( processingObject );
+            return renderedPreEncodeExit( 4,
+                QStringLiteral("[BATCH] ERROR: Look Assist curve installation failed. clip=%1\n").arg(baseName),
+                baseName, framesToExport, QString() );
+        }
         resetMlvCache( mlvObject );
         resetMlvCachedFrame( mlvObject );
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_LOOK applied=true exposure=%1 contrast=%2\n")
@@ -1238,6 +1307,9 @@ int BatchRunner::exportRenderedVideoFile(
 
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
     BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
+    const QString evidenceGrade = evidenceMode ? ReceiptGradeApplier::gradeFingerprint( processingObject ).trimmed() : QString();
+    QJsonArray decodedRaw, decodedRgb;
+    const QString gradationDigest = evidenceMode ? ReceiptApplier::gradationDigest( processingObject ) : QString();
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
     double stretchX = STRETCH_H_100;
@@ -1328,7 +1400,7 @@ int BatchRunner::exportRenderedVideoFile(
     const bool scaled   = plan.ffmpegFramePlan.scaled;
 
     knowProgressStrings( QStringList() << finalPath << partialPath ); /* F5 */
-    BatchLogger::out(QStringLiteral("[BATCH] RENDER_START %1 codec=%2 container=%3 source=%4x%5 output=%6x%7 scaled=%8 fps=%9 frames=%10 cutIn=%11 cutOut=%12 out=%13\n")
+    const QString startRecord = QStringLiteral("[BATCH] RENDER_START %1 codec=%2 container=%3 source=%4x%5 output=%6x%7 scaled=%8 fps=%9 frames=%10 cutIn=%11 cutOut=%12 out=%13\n")
         .arg(baseName,
              plan.outputVerificationPlan.expectedCodec,
              plan.outputVerificationPlan.expectedContainer,
@@ -1337,7 +1409,8 @@ int BatchRunner::exportRenderedVideoFile(
              scaled ? QStringLiteral("true") : QStringLiteral("false"),
              plan.ffmpegFramePlan.frameRateArgument,
              QString::number(framesToExport), QString::number(cutIn), QString::number(cutOut),
-             finalPath));
+             evidenceMode ? QFileInfo( finalPath ).absoluteFilePath() : finalPath);
+    BatchLogger::out( startRecord );
     if( BatchContext::isVerbose() )
     {
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_COMMAND %1 %2\n")
@@ -1403,6 +1476,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
     bool writeFailed = false;
+    bool scalePoolFailed = false;
     bool reconstructionFailed = false;
     uint32_t framesWritten = 0;
     /* EXPORT-RENDER-PIPE-TIMING-1: under MLVAPP_STAGE_TIMING only (the flag read once, here), export_scale and
@@ -1417,6 +1491,14 @@ int BatchRunner::exportRenderedVideoFile(
         ReceiptApplier::resolveBatchDynamicLookAssistCurve(
             lookAssistApplied, receipt, &renderedDynamicCurve );
     ReceiptApplier::DynamicLookAssistFrameState renderedDynamicState;
+
+    /* BATCH-SCALE-POOL-HOIST-1: one AVIR worker pool, vars object and resizer serve every scaled frame of the clip. The
+     * holders live here, so the pool's threads join once, when this function returns; the first frame that is really
+     * scaled fills them (r5), so every exit a frame takes before its scale step is taken with no pool made. */
+    std::unique_ptr<avir_scale_thread_pool> scalingPool;
+    std::unique_ptr<avir::CImageResizerVars> scalingVars;
+    std::unique_ptr<avir::CImageResizer<>> scalingResizer;
+    if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, -1 );
 
     for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )
     {
@@ -1435,6 +1517,9 @@ int BatchRunner::exportRenderedVideoFile(
             /* A prior Look Assist sample or cached result cannot attest to this frame. */
             if( requireForcedHq ) llrpResetLastRunTimingForCurrentThread();
             getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
+            /* Read once and before mlvFrameIsKnownBad (adversary 17af709f A2): a decoder thread may still mark the frame
+             * unreadable, and a second read could then contradict the first. */
+            const bool renderFailed = mlvLastFrameRenderFailed() != 0;
             if( requireForcedHq )
             {
                 const int dualIsoOutcome = llrpGetLastDualIsoOutcome();
@@ -1447,30 +1532,85 @@ int BatchRunner::exportRenderedVideoFile(
                 }
                 else if( action == FORCED_HQ_FRAME_STOP )
                 {
-                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
-                        .arg(baseName, QString::number(frameIndex)));
-                    reconstructionFailed = true;
-                    break;
+                    if( !renderFailed ) /* a failed raw read never got to the merge: named just below */
+                    {
+                        BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
+                            .arg(baseName, QString::number(frameIndex)));
+                        reconstructionFailed = true;
+                        break;
+                    }
                 }
             }
+            /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame whose render failed (no memory for the debayer or a buffer)
+             * is black, not a picture: it refuses the clip the way a missing reconstruction does. Asked before the evidence
+             * check below, which such a frame fails too: one failure gives one report. */
+            if( renderFailed )
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_FRAME_FAILED clip=%1 frame=%2\n")
+                    .arg(baseName, QString::number(frameIndex)));
+                reconstructionFailed = true;
+                break;
+            }
+            if( receiptRejectDecodeEvidence( evidenceMode, mlvLastRenderDecodeFailed(), warnUnreadableFrame ) )
+            {
+                BatchLogger::err( QStringLiteral("[BATCH] ERROR: Frame decode failed at %1\n").arg( frameIndex ) );
+                writeFailed = true;
+                break;
+            }
+        }
+
+        // Recon publishes Dual ISO calibration during the decode. Look Assist may
+        // already have warmed the batch pipeline, unlike a fresh GUI receipt.
+        if( evidenceMode )
+        {
+            const QString rawHash = ReceiptApplier::rawFingerprint( mlvObject );
+            const QString frameHash = ReceiptApplier::frameDigest( frameBuffer, sourcePixels );
+            if( frameHash.size() != 64 || rawHash.isEmpty() )
+            {
+                BatchLogger::err( QStringLiteral("[BATCH] Missing frame evidence at %1\n").arg( frameIndex ) );
+                writeFailed = true;
+                break;
+            }
+            decodedRaw.append( rawHash );
+            decodedRgb.append( frameHash );
         }
 
         if( scaled )
         {
-            const double scaleStart = stageTiming.start();
-            /* The resizer's own scope: its worker pool joins in the destructor
-             * (ThreadPool.h), so the note after the closing brace times that join too. */
+            if( !scalingResizer )
             {
-                avir_scale_thread_pool scaling_pool;
-                avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
-                avir::CImageResizerParamsUltra roptions;
-                avir::CImageResizer<> image_resizer( 16, 0, roptions );
-                image_resizer.resizeImage( frameBuffer,
-                                           srcWidth, srcHeight, 0,
-                                           scaledBuffer,
-                                           outWidth, outHeight,
-                                           3, 0, &vars );
+                /* A thread that cannot start or a failed allocation is a failed frame of this clip: the failure state first,
+                 * then the typed line if it can be made (r11), then the loop's failure exit (encoder ended, the bounded removal
+                 * of the partial, exit 4). */
+                try
+                {
+                    if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, static_cast<int>( framesWritten ) );
+                    scalingPool = std::make_unique<avir_scale_thread_pool>();
+                    scalingVars = std::make_unique<avir::CImageResizerVars>();
+                    scalingVars->ThreadPool = scalingPool.get();
+                    avir::CImageResizerParamsUltra roptions;
+                    scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );
+                }
+                catch( ... )
+                {
+                    scalePoolFailed = true;
+                    writeFailed = true;
+                    failedExitStep( [&]() {
+                        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. clip=%1 source=%2x%3 output=%4x%5.\n")
+                            .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
+                                 QString::number(outWidth), QString::number(outHeight)));
+                    } );
+                    break;
+                }
             }
+            const double scaleStart = stageTiming.start();
+            scalingResizer->resizeImage( frameBuffer,
+                                         srcWidth, srcHeight, 0,
+                                         scaledBuffer,
+                                         outWidth, outHeight,
+                                         3, 0, scalingVars.get() );
+            /* export_scale holds the resize call only. The pool's threads start before the first frame's clock and join when
+             * this function returns, so its figures cannot be compared with a build that made a pool per frame. */
             stageTiming.note( MLV_STAGE_EXPORT_SCALE, frameIndex, scaleStart );
         }
 
@@ -1511,7 +1651,7 @@ int BatchRunner::exportRenderedVideoFile(
     const bool cancelled = BatchRenderCancelScope::cancelled();
     bool encoded = false;
     if( cancelled || writeFailed || reconstructionFailed )
-        pipeline.cancel();
+        failedExitStep( [&]() { pipeline.cancel(); } );
     else
     {
         const double drainStart = stageTiming.start();
@@ -1519,21 +1659,25 @@ int BatchRunner::exportRenderedVideoFile(
         stageTiming.note( MLV_STAGE_EXPORT_PIPE_DRAIN, cutOut - 1, drainStart );
     }
 
-    const QString diagnostics = pipeline.diagnostics().trimmed();
+    QString diagnostics;
+    failedExitStep( [&]() { diagnostics = pipeline.diagnostics().trimmed(); } );
+    const QString sourceDigest = evidenceMode && !cancelled && !scalePoolFailed ? ReceiptApplier::sourceDigest( mlvObject ) : QString();
 
     free( frameBuffer );
     free( scaledBuffer );
     freeMlvObject( mlvObject );
     freeProcessingObject( processingObject );
 
-    if( cancelled )
-    {
-        const QString partialRemoved = removeRenderedPartial( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+    auto cancelAfterEncode = [&]() {
+        failedExitStep( [&]() {
+            const QString partialRemoved = removeRenderedPartial( partialPath );
+            BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+        } );
         return 4;
-    }
+    };
+    if( cancelled || BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
 
     if( reconstructionFailed )
     {
@@ -1546,11 +1690,15 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( writeFailed || !encoded )
     {
-        QFile::remove( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
-                 diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
+        /* A pool that could not start removes the partial as the cancel and the reconstruction exit do (sol r6 2). */
+        if( scalePoolFailed ) failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
+        else QFile::remove( partialPath );
+        failedExitStep( [&]() {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
+                     diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
+        } );
         return 4;
     }
 
@@ -1583,6 +1731,23 @@ int BatchRunner::exportRenderedVideoFile(
     const qint64 outputBytes = QFileInfo( partialPath ).size();
     if( outputBytes < static_cast<qint64>( plan.outputVerificationPlan.nonEmptyMinimumBytes ) )
         failures << QStringLiteral("output-bytes=%1").arg(outputBytes);
+
+    bool sizeChanged = false;
+    auto verifiedDigest = [&]( const QString &path ) -> QString {
+        sizeChanged = false;
+        QFile file( path );
+        QCryptographicHash digest( QCryptographicHash::Sha256 );
+        if( !file.open( QIODevice::ReadOnly ) ) return {};
+        const auto differentSize = [&]() {
+            const qint64 size = file.size();
+            sizeChanged = size >= 0 && size != outputBytes;
+            return size != outputBytes;
+        };
+        if( differentSize() || !digest.addData( &file ) || file.error() != QFileDevice::NoError
+            || differentSize() || file.pos() != outputBytes ) return {};
+        return QString::fromLatin1( digest.result().toHex() );
+    };
+    const QString beforeDecodeDigest = evidenceMode && failures.isEmpty() ? verifiedDigest( partialPath ) : QString();
 
     /* (a) Playability, frame count and duration, read back by decoding the file. */
     const DecodeProbeFacts decoded = decodeProbe( ffmpegExecutable, partialPath );
@@ -1705,6 +1870,17 @@ int BatchRunner::exportRenderedVideoFile(
                 .arg(facts.sampleAspectRatio);
         }
     }
+    // A replacement of the same length after the last probe is still a
+    // different output. Match the digest from before decoding as well.
+    const QString exportDigest = evidenceMode && failures.isEmpty() ? verifiedDigest( partialPath ) : QString();
+    if( evidenceMode && failures.isEmpty() )
+    {
+        if( exportDigest.isEmpty() || exportDigest != beforeDecodeDigest
+            || sourceDigest.isEmpty() || gradationDigest.isEmpty()
+            || decodedRgb.size() != framesToExport || decodedRaw.size() != framesToExport )
+            failures << QStringLiteral("verification evidence missing or output changed during decode");
+    }
+
     stageTiming.note( MLV_STAGE_EXPORT_VERIFY, cutOut - 1, verifyStart );
 
     if( !failures.isEmpty() )
@@ -1719,6 +1895,8 @@ int BatchRunner::exportRenderedVideoFile(
         return 4;
     }
 
+    /* A cancel can arrive during the source digest, decode or container probe. */
+    if( BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
@@ -1728,8 +1906,27 @@ int BatchRunner::exportRenderedVideoFile(
         return 4;
     }
 
+    // Only report verified bytes under the published name. If another
+    // writer intervened, do not retry publication or remove their file.
+    if( evidenceMode )
+    {
+        const QString publishedDigest = verifiedDigest( finalPath );
+        if( publishedDigest.isEmpty() && !sizeChanged )
+        {
+            BatchLogger::err( QStringLiteral("[BATCH] ERROR: published=true verification=inconclusive. Could not read back the expected output. clip=%1 path=%2\n")
+                .arg( baseName, finalPath ) );
+            return 4;
+        }
+        if( publishedDigest != exportDigest )
+        {
+            BatchLogger::err( QStringLiteral("[BATCH] ERROR: published=true verification=mismatch. Published output differs from verified bytes. clip=%1 path=%2\n")
+                .arg( baseName, finalPath ) );
+            return 4;
+        }
+    }
+
     knowProgressStrings( QStringList() << probeExecutable << finalPath ); /* F5: container_probe */
-    BatchLogger::out(QStringLiteral("[BATCH] RENDER_VERIFIED %1 decoded_frames=%2 decoded_duration=%3 decoded_frame_bytes=%4 dimensions=%5x%6 bytes=%7 container_probe=%8 probe_source=%13 codec=%9 container=%10 sar=%11 dar=%12\n")
+    const QString verifiedRecord = QStringLiteral("[BATCH] RENDER_VERIFIED %1 decoded_frames=%2 decoded_duration=%3 decoded_frame_bytes=%4 dimensions=%5x%6 bytes=%7 container_probe=%8 probe_source=%13 codec=%9 container=%10 sar=%11 dar=%12\n")
         .arg(baseName,
              QString::number(decoded.frameCount),
              QString::number(decoded.durationSeconds, 'f', 3),
@@ -1745,7 +1942,39 @@ int BatchRunner::exportRenderedVideoFile(
              facts.parsed
                 ? ( facts.displayAspectRatio.isEmpty() ? QStringLiteral("unset") : facts.displayAspectRatio )
                 : QStringLiteral("unchecked"),
-             facts.parsed ? facts.source : QStringLiteral("none")));
+             facts.parsed ? facts.source : QStringLiteral("none"));
+    BatchLogger::out( verifiedRecord );
+
+    if( evidenceMode )
+    {
+        // Bind the original log lines to this run without changing the
+        // grammar consumed by venue scripts and JSON progress readers.
+        const QJsonObject evidence{
+            { "ffmpeg_executable", preflightPlan.ffmpegBinaryPlan.resolvedExecutable },
+            { "stretch_x", metadata.stretchFactorX }, { "stretch_y", metadata.stretchFactorY },
+            { "resize_width", renderSettings.resizeEnabled ? renderSettings.resizeWidth : 0 },
+            { "resize_height", renderSettings.resizeEnabled && !renderSettings.resizeHeightLocked
+                               ? renderSettings.resizeHeight : 0 },
+            { "start_record", startRecord.chopped( 1 ) },
+            { "verified_record", verifiedRecord.chopped( 1 ) },
+            { "source_sha256", sourceDigest },
+            { "gradation_sha256", gradationDigest },
+            { "grade", evidenceGrade }, { "raw_frames", decodedRaw },
+            { "rgb_sha256", decodedRgb },
+            { "dynamic_active", renderedDynamicActive },
+            { "run_id", evidenceId },
+            { "open_path", mlvPath },
+            { "working_directory", QDir::currentPath() },
+            { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
+            { "output", QFileInfo( finalPath ).absoluteFilePath() },
+            { "sha256", exportDigest },
+            { "first_frame", static_cast<qint64>( cutIn - 1 ) },
+            { "last_frame", static_cast<qint64>( cutOut - 1 ) },
+            { "decoded_frames", static_cast<qint64>( decoded.frameCount ) }
+        };
+        BatchLogger::out( QStringLiteral("[BATCH] LOOK_ASSIST render ")
+            + QString::fromUtf8( QJsonDocument( evidence ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n') );
+    }
 
     BatchLogger::out(QStringLiteral("[BATCH] DONE %1 exported=%2 skipped=0 elapsed=%3\n")
         .arg(baseName, QString::number(framesWritten),
@@ -2737,6 +2966,15 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
 
+    if( !ReceiptApplier::matchesDarkFrame( *receipt, mlvObject ) )
+    {
+        result.success = false;
+        result.errorMessage = QStringLiteral("External dark frame changed or unavailable.");
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return result;
+    }
+
     /* Analyze the ORIGINAL cut-in frame, NOT effectiveCutIn: --resume advances
      * effectiveCutIn past already-exported frames, and Look Assist defaults are
      * clip-wide, so a resumed run must analyze the same anchor as the first run
@@ -2781,6 +3019,11 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
             receipt->rawLevelsSource(), receipt->rawFixesEnabled(), llrpGetDualIsoMode( mlvObject ), cdngCodecProfile,
             propertiesAtPublish, lookAssistApplied );
+        if( lookAssistApplied )
+        {
+            levelsRecord += CdngSequenceExport::lookAssistResumeGrade(
+                receipt->exposure(), mlvObject->processing->wb_multipliers ).toStdString();
+        }
         if( cdngDynamicActive )
         {
             levelsRecord += " dyn=" + lookassist::lookAssistDynamicCurveDigest( cdngDynamicCurve ).toStdString();

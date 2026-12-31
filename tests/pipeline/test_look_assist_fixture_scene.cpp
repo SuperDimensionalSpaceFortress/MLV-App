@@ -10,6 +10,8 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 #include "mlv_pipeline_fixture.h"
+#include "../../src/dng/dng_reader.h"
+#include "../../src/mlv/mcraw/mcraw.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/BatchLogger.h"
@@ -125,6 +127,369 @@ std::vector<uint8_t> renderWith( MlvPipelineFixture &fixture, int frame, int tem
 }
 
 } // namespace
+
+TEST(LookAssistFixtureScene, ExpirationDuringColorPreparationNeverStartsAnotherProbe)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+    ASSERT_TRUE( fixture.applyReceipt( &error ) );
+    auto *video = fixture.video();
+    const int width = getMlvWidth(video) / 8, height = getMlvHeight(video) / 8;
+    std::vector<unsigned char> pixels( size_t(width) * height * 3, 73 );
+    for( bool isolated : { false, true } )
+    {
+        int checks = 0;
+        const auto expired = [&]() { return ++checks >= 2; };
+        auto render = ReceiptApplier::lookAssistBalanceRenderer( video, 0, 8, width, height, 1, isolated, true, expired );
+        LookAssistRenderedPicture picture;
+        ASSERT_FALSE( render( 0.0, 6000, 0, &picture ) );
+        ASSERT_TRUE( checks >= 2 && picture.width == 0 );
+        ASSERT_FALSE( ReceiptApplier::processedThumbnailAtBalance(
+            video, 0, 8, 1, 0.0, 6000, 0, isolated, pixels.data(), true, expired ) );
+    }
+    ASSERT_FALSE( ReceiptApplier::processedThumbnailAtExposure(
+        video, 0, 8, 1, 0.0, pixels.data(), []() { return true; } ) );
+    ASSERT_TRUE( std::all_of( pixels.begin(), pixels.end(), []( unsigned char v ) { return v == 73; } ) );
+}
+
+#include <QTemporaryDir>
+#include <memory>
+
+TEST(LookAssistFixtureScene, SingleDngExportKeepsLookAssistSourceIdentity)
+{
+    QTemporaryDir output;
+    ASSERT_TRUE(output.isValid());
+    std::unique_ptr<processingObject_t, decltype(&freeProcessingObject)> proc(initProcessingObject(), freeProcessingObject);
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+    disableMlvCaching(video.get());
+    auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    char error[1024] = {};
+    ASSERT_EQ(MLV_ERR_NONE, openMlvClip(video.get(), path.data(), MLV_OPEN_SCAN, error));
+    setMlvProcessing(video.get(), proc.get());
+    video->RAWI.raw_info.active_area.y2 = video->RAWI.yRes + 4;
+    video->LENS.aperture = 0;
+    video->llrawproc->diso_validity = DISO_VALID;
+    ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+    const QByteArray sourcePath(video->path);
+    const auto before = ReceiptApplier::lookAssistMetadataDigest(video.get());
+    int32_t aspect[4] = {1, 1, 1, 1};
+    std::unique_ptr<dngObject_t, decltype(&freeDngObject)> dng(
+        initDngObject(video.get(), 0, 1, aspect), freeDngObject);
+    ASSERT_TRUE(bool(dng));
+    auto target = QFile::encodeName(output.filePath(QStringLiteral("frame.dng")));
+    auto props = QFile::encodeName(output.filePath(QStringLiteral("props.txt")));
+    ASSERT_EQ(0, saveDngFrame(video.get(), dng.get(), 0, target.data(), props.constData()));
+    ASSERT_TRUE(sourcePath == QByteArray(video->path));
+    ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+    ASSERT_EQ(int(video->RAWI.yRes) + 4, int(video->RAWI.raw_info.active_area.y2));
+    ASSERT_TRUE(before == ReceiptApplier::lookAssistMetadataDigest(video.get()));
+
+    // Reopen the real export. Expire on the header return, then at each
+    // boundary through strip unpack. No cancelled call can write pixels.
+    auto folder = QFile::encodeName(output.path());
+    dng_sequence_t seq{};
+    ASSERT_EQ(0, dng_sequence_open(folder.constData(), &seq));
+    std::unique_ptr<dng_sequence_t, decltype(&dng_sequence_free)> cleanup(&seq, dng_sequence_free);
+    std::vector<uint16_t> pixels(size_t(seq.info.width) * seq.info.height, 0xffff);
+    int headerChecks = 0;
+    {
+        ReceiptApplier::AnalysisIoScope count([&] { ++headerChecks; return false; });
+        dng_frame_info_t info{};
+        ASSERT_EQ(0, dng_reader_parse_file(target.constData(), &info));
+    }
+    ASSERT_TRUE(headerChecks >= 3);
+    {
+        int checks = 0;
+        ReceiptApplier::AnalysisIoScope stop([&] { return ++checks >= headerChecks; });
+        dng_frame_info_t info{};
+        ASSERT_TRUE(dng_reader_parse_file(target.constData(), &info) != 0);
+    }
+    int boundaries = 0;
+    {
+        ReceiptApplier::AnalysisIoScope count([&] { ++boundaries; return false; });
+        ASSERT_EQ(0, dng_sequence_get_bayer16(&seq, 0, pixels.data()));
+    }
+    ASSERT_TRUE(boundaries >= headerChecks + 3);
+    std::fill(pixels.begin(), pixels.end(), 0xffff);
+    for (int limit = headerChecks; limit <= boundaries; ++limit)
+    {
+        int checks = 0;
+        ReceiptApplier::AnalysisIoScope stop([&] { return ++checks >= limit; });
+        ASSERT_TRUE(dng_sequence_get_bayer16(&seq, 0, pixels.data()) != 0);
+        ASSERT_TRUE(std::all_of(pixels.begin(), pixels.end(), [](uint16_t v) { return v == 0xffff; }));
+    }
+    ASSERT_EQ(0, dng_sequence_get_bayer16(&seq, 0, pixels.data()));
+}
+
+TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioIndex)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const auto dispose = [](mr_ctx_t *ctx) { mr_decoder_close(ctx); mr_decoder_free(ctx); };
+    enum Case { ShortAudio, MissingFirst, MissingSecond, MissingByte, ShortHeader,
+                BadMetadata, Intact, NoAudio, BrokenFooter };
+    for (Case variant : {MissingFirst, MissingSecond, MissingByte, ShortHeader,
+                         ShortAudio, BadMetadata, Intact, NoAudio, BrokenFooter})
+    {
+        const bool shortAudio = variant == ShortAudio || variant == MissingFirst
+            || variant == MissingSecond || variant == MissingByte || variant == ShortHeader;
+        const bool badMetadata = variant == BadMetadata;
+        const bool hasAudio = !shortAudio && variant != NoAudio;
+        const bool writeEntry = hasAudio || variant == MissingSecond || variant == MissingByte;
+        QByteArray bytes;
+        const auto append = [&](const auto &value) {
+            bytes.append(reinterpret_cast<const char *>(&value), int(sizeof(value)));
+        };
+        const auto item = [&](mr_item_type type, const QByteArray &payload) {
+            append(mr_item_t{type, uint32_t(payload.size())});
+            bytes.append(payload);
+        };
+        mr_hdr_t header{};
+        memcpy(header.ident, MCRAW_CONTAINER_ID, 7);
+        header.version = MCRAW_CONTAINER_VERSION;
+        append(header);
+        item(METADATA, R"({"whiteLevel":4095,"blackLevel":64,"sensorArrangement":"rggb","extraData":{"audioChannels":2,"audioSampleRate":48000}})");
+        mr_buffer_offset_t frames[2]{};
+        for (int i = 0; i < 2; ++i)
+        {
+            frames[i] = {int64_t(bytes.size()), int64_t(i) * 40000000};
+            item(BUFFER, QByteArray(32 * 16 * 2, char(1 + i)));
+            item(METADATA, badMetadata && !i ? "[" : R"({"width":32,"height":16,"pixelFormat":"raw16"})");
+        }
+        const auto audioOffset = bytes.size();
+        if (writeEntry) item(AUDIO_DATA, "pcm0");
+        if (variant != NoAudio)
+        {
+            append(mr_item_t{AUDIO_INDEX, sizeof(mr_audio_index_t)});
+            append(mr_audio_index_t{variant == ShortAudio ? 4 : variant == MissingSecond ? 2 : 1, 0});
+            if (variant == ShortHeader) bytes.chop(1);
+        }
+        // The first video offset looks just like an audio entry to fread.
+        // Even a single missing byte must discard the entire optional table.
+        const auto audioStart = bytes.size();
+        if (writeEntry) append(mr_buffer_offset_t{int64_t(audioOffset), 0});
+        if (variant == MissingByte) bytes.chop(1);
+        const auto indexStart = bytes.size();
+        append(frames);
+        append(mr_item_t{BUFFER_INDEX, sizeof(mr_buffer_index_t)});
+        append(mr_buffer_index_t{variant == BrokenFooter ? 0 : int32_t(MCRAW_INDEX_MAGIC_NUMBER),
+                                 2, int64_t(indexStart)});
+        QFile file(tmp.filePath(QString::number(variant) + ".mcraw"));
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        ASSERT_EQ(qint64(bytes.size()), file.write(bytes));
+        file.close();
+        const auto path = QFile::encodeName(file.fileName());
+        std::unique_ptr<mr_ctx_t, decltype(dispose)> ctx(mr_decoder_new(0), dispose);
+        ASSERT_TRUE(bool(ctx));
+        ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+        if (variant == BrokenFooter)
+        {
+            ASSERT_TRUE(mr_decoder_parse(ctx.get()) != 0);
+            continue;
+        }
+        ASSERT_EQ(0, mr_decoder_parse(ctx.get()));
+        ASSERT_EQ(2u, mr_get_frame_count(ctx.get()));
+        for (int i = 0; i < 2; ++i)
+        {
+            mr_packet_t packet{};
+            const auto read = mr_read_video_frame(mr_get_file_handle(ctx.get()), mr_get_index(ctx.get())[i].offset, &packet);
+            const bool matches = read == 0 && packet.size == 1024 && packet.data
+                && memcmp(packet.data, QByteArray(1024, char(1 + i)).constData(), 1024) == 0;
+            mr_packet_free(&packet);
+            ASSERT_TRUE(matches);
+        }
+        if (hasAudio)
+        {
+            ASSERT_TRUE(bool(mr_get_audio_index(ctx.get())));
+            ASSERT_EQ(int64_t(audioOffset), mr_get_audio_index(ctx.get())[0].offset);
+        }
+        ASSERT_EQ(hasAudio ? 1u : 0u, mr_get_audio_packet_count(ctx.get()));
+        if (!badMetadata) ASSERT_EQ(32, mr_get_width(ctx.get()));
+        if (shortAudio) ASSERT_TRUE(!mr_get_audio_index(ctx.get()));
+        // Run the same parse with a live budget, then expire it at every
+        // callback. No seek or read can advance past the stopping position.
+        ctx.reset(mr_decoder_new(0));
+        ASSERT_TRUE(bool(ctx));
+        ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+        int boundaries = 0;
+        {
+            ReceiptApplier::AnalysisIoScope count([&] { ++boundaries; return false; });
+            ASSERT_EQ(0, mr_decoder_parse(ctx.get()));
+        }
+        ASSERT_TRUE(boundaries > 10);
+        ASSERT_EQ(hasAudio ? 1u : 0u, mr_get_audio_packet_count(ctx.get()));
+        for (int limit = 1; limit <= boundaries; ++limit)
+        {
+            ctx.reset(mr_decoder_new(0));
+            ASSERT_TRUE(bool(ctx));
+            ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+            FILE *input = mr_get_file_handle(ctx.get());
+            long stoppedAt = -1;
+            int calls = 0;
+            ReceiptApplier::AnalysisIoScope stop([&] {
+                if (++calls == limit) stoppedAt = ftell(input);
+                return calls >= limit;
+            });
+            ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
+            ASSERT_TRUE(stoppedAt >= 0);
+            ASSERT_EQ(stoppedAt, ftell(input));
+        }
+        if (variant == Intact)
+        {
+            // Expire as the complete table read returns, before publication.
+            ctx.reset(mr_decoder_new(0));
+            ASSERT_TRUE(bool(ctx));
+            ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+            FILE *stream = mr_get_file_handle(ctx.get());
+            bool readingAudio = false;
+            ReceiptApplier::AnalysisIoScope stop([&] {
+                if (ftell(stream) == audioStart) readingAudio = true;
+                return readingAudio && ftell(stream) > audioStart;
+            });
+            ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
+            ASSERT_TRUE(readingAudio);
+            ASSERT_EQ(0u, mr_get_audio_packet_count(ctx.get()));
+            ASSERT_TRUE(!mr_get_audio_index(ctx.get()));
+        }
+        if (!shortAudio) continue;
+        auto name = path;
+        char error[1024] = {};
+        std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+        disableMlvCaching(video.get());
+        ASSERT_EQ(MLV_ERR_NONE, openMcrawClip(video.get(), name.data(), MLV_OPEN_FULL, error));
+        ASSERT_EQ(2u, getMlvFrames(video.get()));
+        ASSERT_EQ(32, int(getMlvWidth(video.get())));
+        ASSERT_EQ(0, int(video->audios));
+    }
+}
+
+TEST(LookAssistFixtureScene, MotionCamDeadlineAfterHeaderLeavesMetadataUnread)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    QFile file(tmp.filePath(QStringLiteral("header.mcraw")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    mr_hdr_t header{};
+    memcpy(header.ident, MCRAW_CONTAINER_ID, 7);
+    header.version = MCRAW_CONTAINER_VERSION;
+    ASSERT_EQ(qint64(sizeof(header)), file.write(reinterpret_cast<const char *>(&header), sizeof(header)));
+    ASSERT_EQ(qint64(32), file.write(QByteArray(32, 0)));
+    file.close();
+    const auto dispose = [](mr_ctx_t *ctx) { mr_decoder_close(ctx); mr_decoder_free(ctx); };
+    std::unique_ptr<mr_ctx_t, decltype(dispose)> ctx(mr_decoder_new(0), dispose);
+    ASSERT_TRUE(bool(ctx));
+    ASSERT_EQ(0, mr_decoder_open(ctx.get(), QFile::encodeName(file.fileName()).constData()));
+    auto *stream = mr_get_file_handle(ctx.get());
+    ReceiptApplier::AnalysisIoScope stop([&] { return ftell(stream) >= long(sizeof(header)); });
+    ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
+    ASSERT_EQ(long(sizeof(header)), ftell(stream));
+}
+
+TEST(LookAssistFixtureScene, ScanDeadlineBetweenMlvHeadersStopsBeforeFullRead)
+{
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+    disableMlvCaching(video.get());
+    auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    char error[1024] = {};
+    bool expired = false;
+    {
+        // Expire just as the initial generic header comes back, before the
+        // seek and the larger MLVI read. No wall-clock assumptions.
+        ReceiptApplier::AnalysisIoScope budget([&] {
+            if (video->file && video->file[0] && ftell(video->file[0]) == long(sizeof(mlv_hdr_t)))
+                expired = true;
+            return expired;
+        });
+        ReceiptApplier::AnalysisIoScope nested([] { return false; });
+        ASSERT_EQ(MLV_ERR_IO, openMlvClip(video.get(), path.data(), MLV_OPEN_SCAN, error));
+        ASSERT_TRUE(expired);
+        ASSERT_EQ(1, video->filenum);
+        ASSERT_EQ(0, int(video->MLVI.blockSize));
+        ASSERT_EQ(long(sizeof(mlv_hdr_t)), ftell(video->file[0]));
+        unsigned char pixel = 0;
+        ASSERT_EQ(size_t(0), mlvAnalysisRead(&pixel, 1, 1, video->file[0]));
+    }
+    ASSERT_FALSE(mlvAnalysisStopped());
+    unsigned char byte = 0;
+    ASSERT_EQ(size_t(1), mlvAnalysisRead(&byte, 1, 1, video->file[0]));
+}
+
+TEST(LookAssistFixtureScene, PayloadReturningLateCannotStartDecodeOrPoisonFrame)
+{
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+    disableMlvCaching(video.get());
+    auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    char error[1024] = {};
+    ASSERT_EQ(MLV_ERR_NONE, openMlvClip(video.get(), path.data(), MLV_OPEN_SCAN, error));
+    const auto &index = video->video_index[0];
+    FILE *file = video->file[index.chunk_num];
+    ASSERT_EQ(0, fseek(file, 0, SEEK_SET));
+    const auto end = long(index.frame_offset + index.frame_size);
+    std::vector<uint16_t> pixels(size_t(video->RAWI.xRes) * video->RAWI.yRes, 0xffff);
+    bool expired = false;
+    {
+        ReceiptApplier::AnalysisIoScope budget([&] {
+            expired = expired || ftell(file) == end;
+            return expired;
+        });
+        ASSERT_TRUE(getMlvRawFrameUint16Uncached(video.get(), 0, pixels.data()) != 0);
+        ASSERT_TRUE(expired);
+        ASSERT_FALSE(mlvFrameIsKnownBad(video.get(), 0));
+    }
+    ASSERT_EQ(0, getMlvRawFrameUint16Uncached(video.get(), 0, pixels.data()));
+}
+
+TEST(LookAssistFixtureScene, CreatingAMapPreservesTheCurveOnPrivateReopen)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const auto name = tmp.filePath(QStringLiteral("curved.MLV"));
+    ASSERT_TRUE(QFile::copy(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")), name));
+    QFile file(name);
+    ASSERT_TRUE(file.open(QIODevice::Append));
+    mlv_curv_hdr_t header{};
+    memcpy(header.blockType, "CURV", 4);
+    const QByteArray table(MLV_LINEARISE_LUT_ENTRIES * sizeof(uint16_t), char(1));
+    header.blockSize = sizeof(header) + table.size();
+    ASSERT_EQ(qint64(sizeof(header)), file.write(reinterpret_cast<const char *>(&header), sizeof(header)));
+    ASSERT_EQ(table.size(), file.write(table));
+    file.close();
+    auto path = QFile::encodeName(name);
+    QString digest;
+    for (int mode : {MLV_OPEN_MAPP, MLV_OPEN_FULL})
+    {
+        std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+        disableMlvCaching(video.get());
+        char error[1024] = {};
+        ASSERT_EQ(MLV_ERR_NONE, openMlvClip(video.get(), path.data(), mode, error));
+        ASSERT_TRUE(video->linearise_lut != nullptr);
+        ASSERT_EQ(257, int(video->linearise_lut[1023]));
+        if (mode == MLV_OPEN_MAPP) digest = ReceiptApplier::lookAssistMetadataDigest(video.get());
+        else ASSERT_TRUE(!digest.isEmpty() && digest == ReceiptApplier::lookAssistMetadataDigest(video.get()));
+    }
+}
+
+TEST(LookAssistFixtureScene, OrdinaryUnreadableFrameRetainsLogTransfer)
+{
+    ASSERT_FALSE( mlvLookAssistEvidenceEnabled() );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+    ASSERT_TRUE( fixture.applyReceipt( &error ) );
+    auto *video = fixture.video();
+    disableMlvCaching( video );
+    processingSetImageProfile( fixture.processing(), PROFILE_ALEXA_LOG );
+    processingDisableAgX( fixture.processing() );
+    ASSERT_TRUE( mlvMarkFrameBad( video, 0 ) );
+    resetMlvCachedFrame( video );
+    std::vector<uint16_t> rgb( size_t(getMlvWidth(video)) * getMlvHeight(video) * 3 );
+    getMlvProcessedFrame16( video, 0, rgb.data(), 1 );
+    ASSERT_TRUE( mlvLastRenderDecodeFailed() );
+    // Alexa Log-C encodes zero as 0.092809. A literal zero bypassed the transfer.
+    ASSERT_TRUE( rgb.front() >= 6080 && rgb.front() <= 6084 );
+    ASSERT_TRUE( std::all_of( rgb.begin(), rgb.end(), [&]( uint16_t v ) { return v == rgb.front(); } ) );
+}
 
 TEST(LookAssistFixtureScene, EveryTrackedFixtureClipReadsAsDaylightNotNight)
 {
@@ -436,6 +801,35 @@ struct ScopedEnv
 };
 
 } // namespace
+
+TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
+{
+    QString viewer;
+    for (int initial : {4300, -1})
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE(fixture.openClipFile(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")), &error));
+        ASSERT_TRUE(fixture.applyReceipt(&error));
+        auto *video = fixture.video();
+        video->LENS.aperture = 0;
+        video->llrawproc->diso_validity = DISO_VALID;
+        video->WBAL.wb_mode = 9;
+        video->WBAL.kelvin = 4300;
+        ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(video));
+        auto &grade = fixture.receipt();
+        grade.setLookAssistEnabled(true);
+        grade.setLookAssistBaselineValid(false);
+        grade.setTemperature(initial);
+        grade.setTint(initial == -1 ? 42 : 0);
+        ASSERT_TRUE(ReceiptApplier::applyHeadlessLookAssist(&grade, video, fixture.processing(), 0));
+        ASSERT_TRUE(grade.lookAssistBaselineValid());
+        ASSERT_EQ(4300, grade.lookAssistBaselineTemperature());
+        ASSERT_EQ(0, grade.lookAssistBaselineTint());
+        if (initial == 4300) viewer = receiptLine(grade);
+        else ASSERT_TRUE(!viewer.isEmpty() && viewer == receiptLine(grade));
+    }
+}
 
 TEST(LookAssistFixtureScene, HeadlessWithTheRefinementOffIsMastersAnalysisOnTheFixtureStates)
 {
