@@ -5845,13 +5845,39 @@ def test_codex_pin_promoter_refuses_a_resolver_run_that_a_lane_refuses(tmp_path,
     assert pin.exists() is taken and (code == 0) is taken and (taken or code == 18), log
 
 
+def test_codex_pin_promoter_refuses_a_resolver_whose_error_text_cannot_be_read(tmp_path):
+    # r36 (second adversary pass, A2): a read of stderr that failed reached the gate as '', the same as a blank stream.
+    text = PROMOTER.read_text(encoding="utf-8"); read = "$e = $p.StandardError.ReadToEndAsync()"; assert text.count(read) == 1
+    lost = ("$e = if ($Step -like 'model-*') { [System.Threading.Tasks.Task]::FromException[string]([System.IO.IOException]::new('error-text-was-lost')) } "
+            "else { $p.StandardError.ReadToEndAsync() }")
+    copy_dir = tmp_path / "promoter"; copy_dir.mkdir()
+    (copy_dir / "Promote-CodexPin.ps1").write_text(text.replace(read, lost), encoding="utf-8")
+    (copy_dir / "resolve-codex-tier.py").write_text("print(%r)\n" % '{"ok": true, "tier": "sol", "resolvedModel": "gpt-6.2-sol"}', encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, promoter=copy_dir / "Promote-CodexPin.ps1", extra_args=["-Tiers", "sol"])
+    assert code == 18 and "could not be read" in ev["result"] and not pin.exists(), log
+
+
+@pytest.mark.parametrize("unseen", ["\u00ad", "\u200b", "\x00"])
+def test_codex_pin_promoter_compares_the_pin_it_replaces_character_by_character(tmp_path, unseen):
+    # r36 (second adversary pass, A8): -cne takes a soft hyphen for nothing, so a pin saved in between was replaced all the same.
+    first = json.dumps({"version": "7.7.7", "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]})
+    second = first.replace("7.7.7", "7.7.7" + unseen)
+    (tmp_path / "codex-pin.json").write_text(first, encoding="utf-8"); (tmp_path / "other.json").write_text(second, encoding="utf-8")
+    text = PROMOTER.read_text(encoding="utf-8"); anchor = "try {\n    $tmp = "; assert text.count(anchor) == 1
+    copy = tmp_path / "Promote-CodexPin.ps1"
+    copy.write_text(text.replace(anchor, "[IO.File]::Copy((Join-Path $PSScriptRoot 'other.json'), $PinFile, $true)\n" + anchor), encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy)
+    assert code == 16 and "changed during this promotion" in ev["result"], log
+    assert pin.read_text(encoding="utf-8") == second, "the other save stays"
+
+
 def test_codex_pin_promoter_checks_and_moves_under_one_lock(tmp_path):
     # r36 (adversary A1): two promoters could both pass the last check, and the second one's `previous` then named a pin it did not replace.
     # The copy asks, just before the check and just before the move, whether a second promoter could take the lock.
     text = PROMOTER.read_text(encoding="utf-8")
     probe = ("try { [IO.File]::Open(\"$PinFile.lock\", 'OpenOrCreate', 'ReadWrite', 'None').Dispose(); $state = 'free' } catch { $state = 'held' }\n"
              "    [IO.File]::AppendAllText((Join-Path $EvidenceDir 'lock.txt'), \"$state \")\n    ")
-    for anchor in ("if ((Read-PinText) -cne $replacedText)", "Move-Item -LiteralPath $tmp"):
+    for anchor in ("if (-not [string]::Equals((Read-PinText), $replacedText,", "Move-Item -LiteralPath $tmp"):
         assert text.count(anchor) == 1
         text = text.replace(anchor, probe + anchor)
     copy = tmp_path / "Promote-CodexPin.ps1"; copy.write_text(text, encoding="utf-8")

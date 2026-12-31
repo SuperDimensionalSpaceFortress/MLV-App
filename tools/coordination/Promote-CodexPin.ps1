@@ -193,6 +193,7 @@ function Invoke-Bounded {
         exit = if ($timedOut -or -not $exited) { $null } else { $p.ExitCode }; timedOut = $timedOut
         out = if ($o.IsCompletedSuccessfully) { $o.Result } else { '' }
         err = if ($e.IsCompletedSuccessfully) { $e.Result } else { '' }
+        errRead = $e.IsCompletedSuccessfully   # a read that failed leaves err '', which is not a blank stream
         seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); argv = @($ArgList)
         killError = $killError; cleanupFailure = $failure
     }
@@ -403,9 +404,9 @@ if ($Model) {
         $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
         try { $mj = ConvertFrom-CodexTierResult -Text $mr.out -Tier $tierName } catch { $mj = $null }
         # A lane refuses a resolver that ran out of time, ended with another code than 0, or wrote more than white space to stderr.
-        if ($null -eq $mj -or -not $mj.Ok -or $mr.timedOut -or $mr.exit -ne 0 -or $mr.err -match '[^ \t\r\n]') {
+        if ($null -eq $mj -or -not $mj.Ok -or $mr.timedOut -or $mr.exit -ne 0 -or -not $mr.errRead -or $mr.err -match '[^ \t\r\n]') {
             $why = if ($null -eq $mj) { 'unparseable or malformed resolver output' } elseif ($mj.Error) { $mj.Error } elseif ($mr.timedOut) { 'the resolver ran out of time' }
-                elseif ($mr.exit -ne 0) { "the resolver ended with exit code $($mr.exit)" } elseif (-not $mj.Ok) { 'unknown' } else { 'the resolver wrote to its error stream' }
+                elseif ($mr.exit -ne 0) { "the resolver ended with exit code $($mr.exit)" } elseif (-not $mj.Ok) { 'unknown' } elseif (-not $mr.errRead) { 'the error stream of the resolver could not be read' } else { 'the resolver wrote to its error stream' }
             Add-Step "model-$tierName" "FAILED: $why" $mr
             Stop-Promotion 18 "tier '$tierName' did not resolve: $why"
         }
@@ -521,7 +522,8 @@ try {
     # `previous` names the pin read above, so that pin must still be the one this move replaces. One promoter at a time checks and
     # moves: the second one cannot open the lock, or finds the pin changed. The lock file goes when it is closed.
     $lock = [System.IO.FileStream]::new("$PinFile.lock", [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1, [System.IO.FileOptions]::DeleteOnClose)
-    if ((Read-PinText) -cne $replacedText) { throw 'the pin changed during this promotion; promote again' }
+    # Ordinal: -cne takes a soft hyphen and other unseen characters for nothing.
+    if (-not [string]::Equals((Read-PinText), $replacedText, [System.StringComparison]::Ordinal)) { throw 'the pin changed during this promotion; promote again' }
     Move-Item -LiteralPath $tmp -Destination $PinFile -Force
 } catch {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
