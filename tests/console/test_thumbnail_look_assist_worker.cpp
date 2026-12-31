@@ -1275,6 +1275,22 @@ TEST(ThumbnailStaleResult, JobThatCannotBeQueuedAgainEndsNoThread)
     }
 }
 
+// The console suite does not link the raw stage. Its count for this thread is kept here, and the renderers of the row below move it.
+static thread_local uint64_t rawStageRuns = 0;
+uint64_t llrpGetRunGenerationForCurrentThread(void) { return rawStageRuns; }
+
+// Renderers that a test puts in, and no clip: one that reports success without a frame, one that reads a frame, one that reads several,
+// and one whose frame was read by another thread. That the real count moves once for each run is held by the pipeline tests.
+TEST(ThumbnailStaleResult, RendererThatReadsNoFrameIsSeen)
+{
+    int calls = 0;
+    ASSERT_FALSE(Pool::readsAFrame([&]() { ++calls; }));
+    ASSERT_TRUE(Pool::readsAFrame([&]() { ++calls; ++rawStageRuns; }));
+    ASSERT_TRUE(Pool::readsAFrame([&]() { ++calls; rawStageRuns += 3; }));
+    ASSERT_FALSE(Pool::readsAFrame([&]() { ++calls; std::thread([]() { ++rawStageRuns; }).join(); }));
+    ASSERT_EQ(4, calls);
+}
+
 // A source row, no live run: the renderer reports success also over the black picture of a frame that it could not read. The raw stage
 // counts its runs, and it runs on this thread behind every frame that was read and behind no other one. So a job for an owed icon has
 // no success when that count did not move. The jobs of ungraded clips are as before.
@@ -1309,7 +1325,7 @@ TEST(ThumbnailStaleResult, OwedIconShowsTheLandedReceiptWithoutANewGrade)
         "result.analysisFrame = analysisFrame; if (job.plainLook) { "
         "if (!ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc)) return result; "
         "processingSetWhiteBalance(proc, result.gradedReceipt.temperature(), result.gradedReceipt.tint() / 10.0); "
-        "if (!isCancelled()) renderIcon(mlv, proc, cores, result); return result; }"));
+        "if (!isCancelled() && !readsAFrame([&]() { renderIcon(mlv, proc, cores, result); })) result.success = false; return result; }"));
     ASSERT_TRUE(plain >= 0);
     ASSERT_TRUE(plain < job.indexOf(QStringLiteral("get_area_average_downscale_raw_thumnail(")));
     ASSERT_EQ(2, job.count(QStringLiteral("renderIcon(mlv, proc, cores, result);")));
@@ -1360,7 +1376,7 @@ TEST(ThumbnailStaleResult, JobThatThrowsIsCaughtInTheThread)
 {
     ASSERT_TRUE(codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
         QStringLiteral("void workerLoop(Worker &worker)"), QStringLiteral("static void renderIcon(")).contains(QStringLiteral(
-        "try { if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused); } catch (...) { }")));
+        "try { if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused); } catch (...) { failed = true; }")));
 
     KeptSession kept;
     QSemaphore thrown;

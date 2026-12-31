@@ -254,6 +254,15 @@ public:
         return obj;
     }
 
+    // Whether `render` read a frame. The renderer also reports success over the black picture of a frame that it could not read. The
+    // raw stage counts its runs, and it runs on this thread behind every frame that was read and behind no other one.
+    template <class Render> static bool readsAFrame(const Render &render)
+    {
+        const uint64_t before = llrpGetRunGenerationForCurrentThread();
+        render();
+        return llrpGetRunGenerationForCurrentThread() != before;
+    }
+
 private:
     static constexpr int kWorkerThreads = 2;
     struct Worker
@@ -341,28 +350,23 @@ private:
         (void)worker;
 #endif
         while (true)
+        try
         {
-            Job job;
-            QObject *rawReceiver = nullptr;
-            QPointer<QObject> receiverGuard;
-            std::shared_ptr<std::atomic<bool>> receiverAlive;
-            CompletionCallback onComplete;
-
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this]()
             {
-                std::unique_lock<std::mutex> lock(m_mutex);
-                m_cv.wait(lock, [this]()
-                {
-                    if (m_stopped->load(std::memory_order_acquire)) return true;
-                    return !m_paused && !m_queue.empty();
-                });
-                if (m_stopped->load(std::memory_order_acquire)) break;
-                job = std::move(m_queue.front());
-                m_queue.pop_front();
-                rawReceiver = m_rawReceiver;
-                receiverGuard = m_receiverGuard;
-                receiverAlive = m_receiverAlive;
-                onComplete = m_onComplete;
-            }
+                if (m_stopped->load(std::memory_order_acquire)) return true;
+                return !m_paused && !m_queue.empty();
+            });
+            // Nothing in front of this line needs memory, so a thread without any still sees the stop.
+            if (m_stopped->load(std::memory_order_acquire)) break;
+            Job job = std::move(m_queue.front());
+            m_queue.pop_front();
+            QObject *rawReceiver = m_rawReceiver;
+            QPointer<QObject> receiverGuard = m_receiverGuard;
+            std::shared_ptr<std::atomic<bool>> receiverAlive = m_receiverAlive;
+            CompletionCallback onComplete = m_onComplete;
+            lock.unlock();
 
             const uint64_t expectedGen = job.sessionGeneration;
             auto isHardCancelled = [this, expectedGen, &receiverAlive]() -> bool
@@ -379,6 +383,7 @@ private:
             };
             if (isHardCancelled()) continue;
             Result result;
+            bool failed = false;
             try
             {
                 if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
@@ -386,33 +391,21 @@ private:
             catch (...)
             {
                 // Out of memory, for example. An exception that leaves the thread ends the app; so this job just has no result.
+                failed = true;
             }
             if (isHardCancelled()) continue;
-            if (!result.success && isCancelledOrPaused())
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!isHardCancelled())
-                {
-                    m_queue.push_front(std::move(job));
-                    m_cv.notify_one();
-                }
-                continue;
-            }
             if (!result.success)
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (job.secondTryUsed && !isHardCancelled() && !job.secondTryUsed->exchange(true))
-                {
-                    try
-                    {
-                        m_queue.push_back(std::move(job));
-                        m_cv.notify_one();
-                    }
-                    catch (...)
-                    {
-                        // No memory for the queue either: the icon stays owed.
-                    }
-                }
+                lock.lock();
+                if (isHardCancelled()) continue;
+                // A job that ended without seeing a pause has failed too. The failure uses the second try up before the pause of now is
+                // looked at, so a pause gives no further one. A pause that stopped the job uses up nothing.
+                failed = failed || !pausedDuringJob;
+                if (failed && job.secondTryUsed && job.secondTryUsed->exchange(true)) continue;
+                if (isCancelledOrPaused()) m_queue.push_front(std::move(job));
+                else if (job.secondTryUsed) m_queue.push_back(std::move(job));
+                else continue;
+                m_cv.notify_one();
                 continue;
             }
 
@@ -431,6 +424,10 @@ private:
                     },
                     Qt::QueuedConnection);
             }
+        }
+        catch (...)
+        {
+            // No memory for the callback, the result, the queue or the delivery. The job is gone, an owed icon stays owed, the thread goes on.
         }
     }
 
@@ -497,7 +494,7 @@ private:
         {
             if (!ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc)) return result;
             processingSetWhiteBalance(proc, result.gradedReceipt.temperature(), result.gradedReceipt.tint() / 10.0);
-            if (!isCancelled()) renderIcon(mlv, proc, cores, result);
+            if (!isCancelled() && !readsAFrame([&]() { renderIcon(mlv, proc, cores, result); })) result.success = false;
             return result;
         }
 
