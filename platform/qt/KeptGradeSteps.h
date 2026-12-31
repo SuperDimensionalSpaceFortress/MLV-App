@@ -86,25 +86,28 @@ struct OwedIcon
 };
 
 // No grade lands for a kept receipt, so nothing else draws its icon with the edit. shown: the visit whose kept grade is on screen, or none.
-// While the clip is busy the icon stays owed: askAgain has this step run once more later, so the icon comes without another action of
-// the user.
+// Only an installed icon pays the debt. While the clip is busy, and after a draw that failed (no memory, for one), askAgain has this step
+// run once more later, so the icon comes without another action of the user. It is given up after mostDraws draws that failed, and at
+// once for a frame that is known to be unreadable. A debt of another visit is dropped.
 template<class MayBeDrawn, class Draw, class Unreadable, class AskAgain>
 inline void owedIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, MayBeDrawn mayBeDrawn, Draw draw,
                       Unreadable unreadable, AskAgain askAgain )
 {
-    (void)owed;
-    (void)unreadable;
-    if( !shown.receipt ) return;
-    if( mayBeDrawn() ) draw();
+    if( !owed.visit.sameVisit( shown ) ) return;
+    const IconDraw result = mayBeDrawn() ? draw() : IconDraw::Deferred;
+    if( result == IconDraw::Failed ) ++owed.failed;
+    if( result == IconDraw::Installed
+     || ( result == IconDraw::Failed && ( owed.failed >= OwedIcon::mostDraws || unreadable() ) ) )
+        owed = OwedIcon();
     else askAgain();
 }
 
-// Whether an icon may be drawn now. It is worth no wait. idle is asked last.
+// Whether an icon may be drawn now. It is worth no wait, and it reads a frame, which can take longer than the time that is left to start
+// the next clip. So it comes after that start is decided, whatever the decision is. idle is asked last.
 template<class Idle>
 inline bool iconMayBeDrawn( const look_assist_lifecycle::NextClipAdmission &next, bool timeLeft, int workers, Idle idle )
 {
-    (void)next;
-    return timeLeft && workers <= 0 && idle();
+    return !next.pending() && timeLeft && workers <= 0 && idle();
 }
 
 // Whether neither the preparation of a frame nor the renderer works on the clip. It waits for nothing. The preparation is asked first,
