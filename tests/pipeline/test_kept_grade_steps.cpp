@@ -3,6 +3,7 @@
 //  (a) A look with the RAW mask is pasted onto it: once the frame is ready, the new analysis runs and its grade is on the picture.
 //  (b) The renderer is busy while the session is opened: no ordinary icon takes the place of the graded one, and the graded one
 //      arrives when the busy state has ended.
+//  (c) The clip is idle, but the first draw of the owed icon fails: the graded one arrives without another action, and is counted once.
 // The steps are the ones that MainWindow.cpp calls (KeptGradeSteps.h), over the real receipt reader, marker, analysis, processing and
 // thumbnail code. The window itself cannot be linked here. In its place this file has the reader of the mark, the mark that
 // keepEditedLookGrade sets, the headless analysis instead of the window's own, and the moment at which the clip is shown.
@@ -125,15 +126,52 @@ struct Renderer
 
 const int kDownscale = 4;
 
-// previewPicture without the window: an empty icon is one that nobody has drawn.
-std::vector<uint8_t> icon( MlvPipelineFixture &fixture, bool kept )
+// previewPicture without the window: an empty icon is one that nobody has drawn. The thumbnail code refuses a scale of 0.
+std::vector<uint8_t> icon( MlvPipelineFixture &fixture, bool kept, int scale = kDownscale )
 {
     mlvObject_t *const video = fixture.video();
     if( !kept ) video->llrawproc->fix_raw = 0;
     std::vector<uint8_t> picture( static_cast<size_t>( video->RAWI.xRes / kDownscale ) * ( video->RAWI.yRes / kDownscale ) * 3u );
     const ReceiptSettings *const receipt = kept ? &fixture.receipt() : nullptr;
-    if( !kept_grade::drawIcon( video, receipt, kept, 0, kDownscale, 1, picture.data() ) ) picture.clear();
+    if( !kept_grade::drawIcon( video, receipt, kept, 0, scale, 1, picture.data() ) ) picture.clear();
     return picture;
+}
+
+// An edited Dynamic grade out of a session file. The slider is at 0 and the saved curve has 100 at the first frame, so an icon that
+// leaves the curve out looks different.
+ReceiptSettings openedDynamicEdit()
+{
+    ReceiptSettings edited;
+    edited.setLookAssistEnabled( true );
+    edited.setLookAssistFlavor( QStringLiteral("cinematic") );
+    edited.setLookAssistDynamic( true );
+    look_assist_lifecycle::baselineCaptured( edited );
+    edited.setLookAssistGradeLanded( true );
+    edited.setExposure( 0 );
+    edited.setTemperature( 5400 );
+    edited.setTint( 0 );
+    edited.setLookAssistKeyframes( QStringLiteral("0:100:5400:0;40:60:5400:0") );
+    edited.setLookAssistManualEdit( 1 );
+    ReceiptSettings opened;
+    ASSERT_TRUE( openedAgain( edited, &opened ) );
+    ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( opened ) );
+    return opened;
+}
+
+// Its graded icon, made without a curve: the slider itself stands at the value of the first frame.
+std::vector<uint8_t> gradedIconOf( const ReceiptSettings &opened )
+{
+    MlvPipelineFixture gradedClip;
+    ReceiptSettings fixedValue = opened;
+    fixedValue.setLookAssistDynamic( false );
+    fixedValue.setLookAssistKeyframes( QString() );
+    fixedValue.setExposure( 100 );
+    ASSERT_TRUE( openTiny( gradedClip, fixedValue ) );
+    shownFrame( gradedClip );
+    processingSetWhiteBalance( gradedClip.processing(), 5400, 0.0 );
+    const std::vector<uint8_t> graded = icon( gradedClip, true );
+    ASSERT_FALSE( graded.empty() );
+    return graded;
 }
 
 } // namespace
@@ -198,37 +236,12 @@ TEST(KeptGradeSteps, ALookPastedOntoAReopenedKeptEditIsAnalysedAndApplied)
 // (b)
 TEST(KeptGradeSteps, ABusySessionOpenOwesTheGradedIconAndItArrivesAfterwards)
 {
-    // The slider is at 0 and the saved curve has 100 at the first frame, so the two icons differ.
-    ReceiptSettings edited;
-    edited.setLookAssistEnabled( true );
-    edited.setLookAssistFlavor( QStringLiteral("cinematic") );
-    edited.setLookAssistDynamic( true );
-    look_assist_lifecycle::baselineCaptured( edited );
-    edited.setLookAssistGradeLanded( true );
-    edited.setExposure( 0 );
-    edited.setTemperature( 5400 );
-    edited.setTint( 0 );
-    edited.setLookAssistKeyframes( QStringLiteral("0:100:5400:0;40:60:5400:0") );
-    edited.setLookAssistManualEdit( 1 );
-    ReceiptSettings opened;
-    ASSERT_TRUE( openedAgain( edited, &opened ) );
-    ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( opened ) );
-
-    // The ordinary picture, and the graded one made without a curve: the slider itself stands at the value of the first frame.
+    const ReceiptSettings opened = openedDynamicEdit();
     MlvPipelineFixture ordinaryClip;
     ASSERT_TRUE( openTiny( ordinaryClip, opened ) );
     shownFrame( ordinaryClip );
     const std::vector<uint8_t> ordinary = icon( ordinaryClip, false );
-    MlvPipelineFixture gradedClip;
-    ReceiptSettings fixedValue = opened;
-    fixedValue.setLookAssistDynamic( false );
-    fixedValue.setLookAssistKeyframes( QString() );
-    fixedValue.setExposure( 100 );
-    ASSERT_TRUE( openTiny( gradedClip, fixedValue ) );
-    shownFrame( gradedClip );
-    processingSetWhiteBalance( gradedClip.processing(), 5400, 0.0 );
-    const std::vector<uint8_t> graded = icon( gradedClip, true );
-    ASSERT_FALSE( graded.empty() );
+    const std::vector<uint8_t> graded = gradedIconOf( opened );
     ASSERT_TRUE( ordinary != graded );
 
     MlvPipelineFixture clip;
@@ -250,9 +263,15 @@ TEST(KeptGradeSteps, ABusySessionOpenOwesTheGradedIconAndItArrivesAfterwards)
     // The clip is shown while the renderer still works: the icon stays owed, and the step asks to be run again. later is what the
     // window's timer runs.
     std::function<void()> later;
-    std::function<void()> showClip;
-    showClip = [&]() { kept_grade::owedIcon( true, mayBeDrawn, [&]() { draw( true ); }, [&]() { later = showClip; } ); };
-    showClip();
+    std::function<void()> drawOwed;
+    kept_grade::OwedIcon owed;
+    owed.visit = { 1, &clip.receipt(), true, true };
+    const look_assist_lifecycle::LookTarget visit = owed.visit;
+    drawOwed = [&]() {
+        kept_grade::owedIcon( owed, visit, mayBeDrawn, [&]() { draw( true ); return kept_grade::iconDrawn( true, !shown.empty(), false, []() {} ); },
+                              []() { return false; }, [&]() { later = drawOwed; } );
+    };
+    drawOwed();
     ASSERT_TRUE( shown.empty() );
 
     // Nobody shows the clip again once the renderer is idle: the timer alone brings the icon.
@@ -262,4 +281,46 @@ TEST(KeptGradeSteps, ABusySessionOpenOwesTheGradedIconAndItArrivesAfterwards)
     if( asked ) asked();
     ASSERT_TRUE( shown == graded );
     ASSERT_TRUE( !later );
+}
+
+// (c)
+TEST(KeptGradeSteps, AFailedDrawOfTheOwedIconIsTriedAgainAndTheGradedIconArrives)
+{
+    const ReceiptSettings opened = openedDynamicEdit();
+    const std::vector<uint8_t> graded = gradedIconOf( opened );
+    MlvPipelineFixture clip;
+    ASSERT_TRUE( openTiny( clip, opened ) );
+    shownFrame( clip );
+
+    const look_assist_lifecycle::LookTarget visit{ 1, &clip.receipt(), true, true };
+    kept_grade::OwedIcon owed;
+    owed.visit = visit;
+    std::vector<uint8_t> shown;
+    int scale = 0, draws = 0, counted = 0;
+    bool asked = false;
+    const auto unreadable = [&]() { return mlvFrameIsKnownBad( clip.video(), 0 ) != 0; };
+    const auto drawOwed = [&]() {
+        kept_grade::owedIcon( owed, visit, []() { return true; }, [&]() {
+            ++draws;
+            const std::vector<uint8_t> picture = icon( clip, true, scale );
+            const kept_grade::IconDraw result = kept_grade::iconDrawn( true, !picture.empty(), unreadable(), [&]() { ++counted; } );
+            if( result == kept_grade::IconDraw::Installed ) shown = picture;
+            return result;
+        }, unreadable, [&]() { asked = true; } );
+    };
+    drawOwed();
+    ASSERT_EQ( 1, draws );
+    ASSERT_TRUE( shown.empty() );
+    ASSERT_EQ( 0, counted );
+
+    scale = kDownscale;
+    for( int turn = 0; turn < 10 && asked; ++turn )   // the timer; nobody shows the clip again
+    {
+        asked = false;
+        drawOwed();
+    }
+    ASSERT_TRUE( shown == graded );
+    ASSERT_EQ( 2, draws );
+    ASSERT_EQ( 1, counted );
+    ASSERT_FALSE( asked );
 }

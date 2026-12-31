@@ -63,14 +63,48 @@ inline void firstIcon( bool takeThumbnail, bool kept, MayBeDrawn mayBeDrawn, Dra
     if( takeThumbnail && ( !kept || mayBeDrawn() ) ) draw( kept );
 }
 
-// No grade lands for a kept receipt, so nothing else draws its icon with the edit. While the clip is busy the icon stays owed: askAgain
-// has this step run once more later, so the icon comes without another action of the user.
-template<class MayBeDrawn, class Draw, class AskAgain>
-inline void owedIcon( bool keptIsShown, MayBeDrawn mayBeDrawn, Draw draw, AskAgain askAgain )
+// What came of one attempt to draw an icon.
+enum class IconDraw { Installed, Failed, Deferred };
+
+// The end of a draw. For a kept grade only a picture of that grade is shown and counted: when nothing was drawn the buffer holds another
+// picture, and a frame that is known to be unreadable comes back black and as a success.
+template<class Count>
+inline IconDraw iconDrawn( bool kept, int drawn, bool unreadable, Count count )
 {
-    if( !keptIsShown ) return;
+    if( !kept ) return IconDraw::Installed;
+    if( !drawn || unreadable ) return IconDraw::Failed;
+    count();
+    return IconDraw::Installed;
+}
+
+// The icon that is owed to one visit of a clip with its receipt, and how many draws of it have failed.
+struct OwedIcon
+{
+    static constexpr int mostDraws = 5;   // the first draw and four more
+    look_assist_lifecycle::LookTarget visit;
+    int failed = 0;
+};
+
+// No grade lands for a kept receipt, so nothing else draws its icon with the edit. shown: the visit whose kept grade is on screen, or none.
+// While the clip is busy the icon stays owed: askAgain has this step run once more later, so the icon comes without another action of
+// the user.
+template<class MayBeDrawn, class Draw, class Unreadable, class AskAgain>
+inline void owedIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, MayBeDrawn mayBeDrawn, Draw draw,
+                      Unreadable unreadable, AskAgain askAgain )
+{
+    (void)owed;
+    (void)unreadable;
+    if( !shown.receipt ) return;
     if( mayBeDrawn() ) draw();
     else askAgain();
+}
+
+// Whether an icon may be drawn now. It is worth no wait. idle is asked last.
+template<class Idle>
+inline bool iconMayBeDrawn( const look_assist_lifecycle::NextClipAdmission &next, bool timeLeft, int workers, Idle idle )
+{
+    (void)next;
+    return timeLeft && workers <= 0 && idle();
 }
 
 // Whether neither the preparation of a frame nor the renderer works on the clip. It waits for nothing. The preparation is asked first,

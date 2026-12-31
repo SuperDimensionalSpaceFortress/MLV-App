@@ -26752,7 +26752,7 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 }
 
 //Handles preview pictures - make sure that right clip for row is loaded before!
-void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
+kept_grade::IconDraw MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
     const ReceiptSettings *const kept = keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row )
         && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;
@@ -26796,15 +26796,13 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     const int drawn = kept_grade::drawIcon( m_pMlvObject, kept, keepRawFix, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
-    if( kept )
+    const kept_grade::IconDraw result = kept_grade::iconDrawn(
+        kept != nullptr, drawn, mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( safeFrame ) ) != 0,
+        [this, row]() { m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) ); } );
+    if( result != kept_grade::IconDraw::Installed )
     {
-        // The buffer holds another picture, or none: a frame that could not be decoded comes back black and as a success.
-        if( !drawn || mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( safeFrame ) ) )
-        {
-            setPreviewMode();
-            return;
-        }
-        m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) );
+        setPreviewMode();
+        return result;
     }
 
     QImage img( m_pRawImage,
@@ -26834,34 +26832,54 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
 
     setPreviewMode();
+    return result;
 }
 
-void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
+// The frame that the icon of the open clip shows.
+int MainWindow::activeIconFrame() const
 {
-    if( !targetReceipt || !m_fileLoaded || !m_pMlvObject ) return;
-    if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return;
+    return m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
+}
+
+kept_grade::IconDraw MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
+{
+    using kept_grade::IconDraw;
+    if( !targetReceipt || !m_fileLoaded || !m_pMlvObject ) return IconDraw::Failed;
+    if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return IconDraw::Failed;
     ClipInformation *activeClip = GET_CLIP( SESSION_ACTIVE_CLIP_ROW );
-    if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
-    const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
-    previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
+    if( !activeClip || activeClip->getReceipt() != targetReceipt ) return IconDraw::Failed;
+    return previewPicture( SESSION_ACTIVE_CLIP_ROW, activeIconFrame(), true );
 }
 
 // An icon is worth no wait: it is drawn if nothing works on the clip now, and left as it is otherwise.
 bool MainWindow::keptIconMayBeDrawn()
 {
-    if( !automatedLookBudgetAvailable() || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0 ) return false;
-    return kept_grade::clipIsIdle( m_playbackPrepMutex, m_playbackPrepInFlight, m_playbackPrepPendingValid, [this]()
+    return kept_grade::iconMayBeDrawn( m_nextClipAdmission, automatedLookBudgetAvailable(),
+                                       m_lookAssistWorkersInFlight.load( std::memory_order_acquire ), [this]()
     {
-        bool warmQueued = false;
-        return !m_pRenderThread || ( m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued );
+        return kept_grade::clipIsIdle( m_playbackPrepMutex, m_playbackPrepInFlight, m_playbackPrepPendingValid, [this]()
+        {
+            bool warmQueued = false;
+            return !m_pRenderThread || ( m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued );
+        } );
     } );
 }
 
+// The clip was shown, or its receipt changed: its icon is owed from now on.
 void MainWindow::refreshKeptGradeThumbnail()
 {
+    m_owedKeptIcon = kept_grade::OwedIcon();
+    if( keptGradeIsActive() ) m_owedKeptIcon.visit = automatedLookTarget();
+    drawOwedKeptIcon();
+}
+
+void MainWindow::drawOwedKeptIcon()
+{
     // Not between two frames of a playback either. An open that runs meanwhile asks itself once it has ended.
-    kept_grade::owedIcon( keptGradeIsActive(), [this]() { return !ui->actionPlay->isChecked() && keptIconMayBeDrawn(); },
-                          [this]() { refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); },
+    kept_grade::owedIcon( m_owedKeptIcon, keptGradeIsActive() ? automatedLookTarget() : look_assist_lifecycle::LookTarget(),
+                          [this]() { return !ui->actionPlay->isChecked() && keptIconMayBeDrawn(); },
+                          [this]() { return refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); },
+                          [this]() { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( activeIconFrame() ) ) != 0; },
                           [this]()
     {
         if( m_keptIconAskedAgain ) return;
@@ -26869,7 +26887,7 @@ void MainWindow::refreshKeptGradeThumbnail()
         QTimer::singleShot( 250, this, [this]()
         {
             m_keptIconAskedAgain = false;
-            if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) refreshKeptGradeThumbnail();
+            if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon();
         } );
     } );
 }
