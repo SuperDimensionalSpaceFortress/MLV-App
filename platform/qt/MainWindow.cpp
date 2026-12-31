@@ -22688,7 +22688,11 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             m_lastLookAssistBalanceB = decision.balance.balanceB;
             m_lastLookAssistBalanceSamples = decision.balance.balanceSamples;
             m_lastLookAssistBalanceSource = decision.processed ? QStringLiteral("processed") : QStringLiteral("raw");
-            if( external ) receipt->setDarkFrameDigest( grade.darkFrameDigest() );
+            if( external )
+            {
+                receipt->setDarkFrameFileName( grade.darkFrameFileName() );
+                receipt->setDarkFrameDigest( grade.darkFrameDigest() );
+            }
             if( !m_exportInProgress && !external ) m_lookAssistAnalysisCache.insert( entry );
             applyLookAssistEntry( receipt, requestedFrame, entry );
             return;
@@ -28778,8 +28782,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
             // The keys and the dark frame that they were measured with go into the receipt together. While it still named the one before, the
             // next setReceipt() would take these keys for the old ones. The check above has compared this digest with the clip on screen.
+            // The file name goes in too: a capture that cannot read the digest drops the saved one under another name.
             if( requireDarkFrame && !keptSavedEdit )
+            {
+                ACTIVE_RECEIPT->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() );
                 ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) );
+            }
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;

@@ -1967,7 +1967,7 @@ TEST(LookAssistSamplerProcess, ASaveAfterARefusedOpenLeavesNoCurveOfTheOldDarkFr
 
     const QString saved = dir.filePath(QStringLiteral("saved.marxml"));
     ASSERT_TRUE(writeFile(saved, QByteArray("<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><darkFrameFileName>")
-                                     + dark.toUtf8() + "</darkFrameFileName><darkFrameDigest>" + receipt.darkFrameDigest().toLatin1()
+                                     + dark.toHtmlEscaped().toUtf8() + "</darkFrameFileName><darkFrameDigest>" + receipt.darkFrameDigest().toLatin1()
                                      + "</darkFrameDigest><darkFrameEnabled>1</darkFrameEnabled><lookAssistEnabled>1</lookAssistEnabled>"
                                        "<lookAssistDynamic>1</lookAssistDynamic><lookAssistKeyframes>" + keys.toLatin1()
                                      + "</lookAssistKeyframes></receipt>", QIODevice::Truncate));
