@@ -3456,6 +3456,8 @@ LATE_READ_SCENARIOS = {
     # the 2 s launch bound itself: the birth's age at enumeration 1, then the helper's own time between enumeration 1 and its first sight
     **{f"birth-age-{ms}": {"procs": [{**_APP, "startBeforeFirstPollMs": ms}]} for ms in (*BIRTH_AGES_IN_BOUND_MS, *BIRTH_AGES_PAST_BOUND_MS)},
     **{f"helper-stall-{ms}": {"helperStallMs": ms, "procs": [_APP]} for ms in (*HELPER_STALLS_IN_BOUND_MS, *HELPER_STALLS_PAST_BOUND_MS)},
+    # adversary A1 on 815060ee: the load worker ends 1500 ms after its stop flag, and the helper waits for it before it stamps the app gone
+    "load-join-held": {"threads": 1, "joinHoldMs": 1500, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]},
 }
 _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
@@ -3468,6 +3470,10 @@ $hb = $hb.Replace($cat, '$cpFakeCat')
 # counted clock does not count is refused by B1_DRIVER's pin of the helper text.
 $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
 if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
+# joinHoldMs: the load worker ends that long after it leaves its loop at the stop flag
+$lt = 'Interlocked.Add(ref total, (long)b.Length * 8); }'
+if (-not $hb.Contains($lt)) { throw 'the helper no longer has the load worker loop (the join-hold anchor)' }
+$hb = $hb.Replace($lt, $lt + ' System.Threading.Thread.Sleep(int.Parse(System.Environment.GetEnvironmentVariable("CP_LATE_JOIN_HOLD")));')
 $prelude = @'
 $cpFakeCat = [pscustomobject]@{}; $cpFakeCat | Add-Member -MemberType ScriptMethod -Name ReadCategory -Value { if ($global:cpSpec.catThrow) { throw [InvalidOperationException]::new('Category does not exist.') }; @{} }
 $global:cpPoll = 0
@@ -3542,6 +3548,7 @@ for ($b = 0; $b -lt $names.Count; $b += 4) {
         $psi = [Diagnostics.ProcessStartInfo]::new("$env:ProgramFiles\PowerShell\7\pwsh.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$hp`"")
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $psi.Environment['CP_SPEC'] = ($spec | ConvertTo-Json -Compress -Depth 6); $psi.Environment['CP_LAUNCH_TICKS'] = [string]$launch; $psi.Environment['CP_POLLS'] = Join-Path $dir 'polls'
+        $psi.Environment['CP_LATE_JOIN_HOLD'] = [string][int]$spec.joinHoldMs
         $psi.Environment['MLV_CP_EXE'] = Join-Path $dir $(if ($spec.appExe) { [string]$spec.appExe } else { 'mlvfake.exe' })
         $psi.Environment['MLV_CP_STOP'] = Join-Path $dir 'stop'
         $psi.Environment['MLV_CP_READY'] = Join-Path $dir 'ready'
@@ -3970,6 +3977,14 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
             with self.subTest(mode=mode):
                 case = self.late_read(mode)
                 self.assertEqual([case["app"], case["instances"], case["unidentified"], case["vwhy"]], [5000, [5000], [], why], case)
+
+    def test_the_helpers_wait_for_its_load_worker_is_still_in_the_endpoint_gap(self) -> None:
+        """Adversary A1 on 815060ee: the helper joins its load worker before it stamps the app gone, so a worker that takes 1500 ms to end is 1500 ms of the
+        helper's own time in the gap from the last alive poll, over the job's 1000 ms, and is refused. The counted clock counts that wait too."""
+        case = self.late_read("load-join-held")
+        rec = case["by"]["5000"]
+        self.assertGreaterEqual(rec["goneMs"] - rec["aliveMs"], 1500, f"the join is not in the endpoint gap: {case}")
+        self.assertEqual([case["app"], case["unidentified"], case["vwhy"]], [5000, [], "coverage-endpoint-gap"], case)
 
     def test_handover_a_late_classed_process_keeps_its_real_first_sight(self) -> None:
         """The job orders start, first sight and exit from these. The first sight is the enumeration that first listed the process, which is before the
