@@ -94,6 +94,16 @@ class MeasuredGrade(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "the delivered grade is not of the sampling that was asked for"):
                             check(rows, **options)
 
+    def test_the_help_says_that_only_the_measured_modes_compare_the_digests(self):
+        # Hardening asked for on 2bf6af92. The default mode returns no digest and compares none.
+        from tools.profiling import playback_preparation
+        rows = trace()
+        rows[0] += " inputs_sha256=" + "1" * 64
+        rows[1] += " inputs_sha256=" + "2" * 64
+        self.assertEqual(check(rows), check(trace()))
+        self.assertIn("With --require-measured or --require-play-scale the sampling's request and its delivery must name one inputs_sha256. "
+                      "The default mode does not compare them.", " ".join(playback_preparation.__doc__.split()))
+
     def test_no_measurement_credit_for_precheck_alone(self):
         with self.assertRaises(ValueError):
             check(trace(), require_measured=True)

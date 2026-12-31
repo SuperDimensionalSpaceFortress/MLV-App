@@ -1096,13 +1096,17 @@ class AHandOverTimeSaysWhichMomentItIs(unittest.TestCase):
                       " ".join(header.replace("//", " ").split()))
 
 
-def replay(start, shown, sliders, end, counted, stop, trace=False, corrections=(0, 0), claim=None, noted=None, cut_in=1):
+def replay(start, shown, sliders, end, counted, stop, trace=False, corrections=(0, 0), claim=None, noted=None, cut_in=1,
+           heavy=(), left=None, way=None, began=None, during=()):
     """A paced CPU Play from slider position `start`, with every total the app derives from it. Frame shown[i] is counted at counted[i] ms,
     with the slider on sliders[i], and handed over 3 ms earlier. The slider is on `end` when Play stops, and the session closes 1 ms later.
     The Play clock starts at 87 ms. With trace the log also holds the timing trace, which names the slider position of every count.
     corrections says how far the app itself put the slider back into the cut, up to the first count and after it: it takes that out of
     every travel it writes. claim is another catch-up than that of this Play, and noted the same distance as slip_summary writes it, which
-    is left out by default. cut_in counts from 1."""
+    is left out by default. cut_in counts from 1.
+    The rest is what other records say of the slider, each left out by default. heavy: its place at each count, in the frame records of a
+    HEAVY arm; None leaves that record out. left: timeline_frames_after_first, and way: timeline_advance_by_path, both of slip_summary.
+    began: source_start_frame of the summary. trace can also be a list of its places. during: messages the app writes during Play."""
     def fields(text, tag, **values):
         head, line, rest = re.split(rf"(playback_smoke\.{tag} [^\r]*)", text)
         for name, value in values.items():
@@ -1121,6 +1125,13 @@ def replay(start, shown, sliders, end, counted, stop, trace=False, corrections=(
     text = text.replace("cut_in=1 ", f"cut_in={cut_in} ")
     if noted is not None:
         text = text.replace("slip_summary session=1 ", f"slip_summary session=1 timeline_delta_at_first_present={noted} ")
+    if left is not None:
+        text = text.replace("slip_summary session=1 ", f"slip_summary session=1 timeline_frames_after_first={left} ")
+    if way is not None:
+        text = text.replace("slip_summary session=1 ", "slip_summary session=1 timeline_advance_by_path="
+                            f"drop_tick:{way}/whole_frame:0/loop_wrap:0/other:0 ")
+    if began is not None:
+        text = text.replace(" total_frames=", f" source_start_frame={began} total_frames=")
     for i, frame in enumerate(shown):
         text = text.replace(f"{14 + i},{i},{i},{i},1808", f"{14 + i},{frame},{frame},{frame},1808")
     text = fields(text, "start", position=start)
@@ -1131,10 +1142,17 @@ def replay(start, shown, sliders, end, counted, stop, trace=False, corrections=(
     text = fields(text, "pace_summary", first_present_ms=f"{first}.000", paced_elapsed_ms=f"{span}.000", first_present_catchup_frames=catchup,
                   timeline_fps_after_first_present=rate(max(0, abs(travel) - catchup), span),
                   presented_fps_after_first_present=rate(n - 1, span))
+    prefix = text.split("playback_smoke.", 1)[0]
+    lines = [f"playback_smoke.frame session=1 index={i + 1} display_frame={shown[i]} position={at} serial={14 + i} scale_request=1 scale_active=1"
+             for i, at in enumerate(heavy) if at is not None]
+    mark = prefix + "playback_smoke.measured_session id=1\r\n"
+    assert text.count(mark) == 1
+    text = text.replace(mark, mark + "".join(f"{prefix}{line}\r\n" for line in [*lines, *during]))
     if trace:
+        places = sliders if trace is True else trace
         tags = [f"present_trace_header session=1 rows={n} cols={TRACE_COLUMNS}"]
-        tags += [f"present_trace session=1 row={i},{shown[i]},{sliders[i]},{counted[i] - 87}.000" + ",0" * 18 for i in range(n)]
-        text += "".join(text.split("playback_smoke.", 1)[0] + f"playback_smoke.{tag}\r\n" for tag in tags)
+        tags += [f"present_trace session=1 row={i},{shown[i]},{places[i]},{counted[i] - 87}.000" + ",0" * 18 for i in range(n)]
+        text += "".join(f"{prefix}playback_smoke.{tag}\r\n" for tag in tags)
     return text
 
 
@@ -1154,7 +1172,9 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
         result = inspect(replay(*play, **options), pipeline="cpu", presenter="none", require_stop_clock=True)
         self.assertEqual(result["issue_counts"], {})
         app = result["presentation_window"]
-        return app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")
+        why = app.get("unknown_timeline_travel")
+        # These two go on with the record and the two values. EveryRecordOfTheSliderCounts reads that part.
+        return app["timeline_fps_after_first_present"], next((kind for kind in (self.BEFORE, self.CLOSED) if why and why.startswith(kind + ": ")), why)
 
     def test_the_inputs_of_the_reviews(self):
         # Play starts on 100 and is put back to 50 during the first wait. The app itself prints 0.000 and 0.242 for these two.
@@ -1320,8 +1340,10 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
             self.CORRECTED: [with_(" current_position=2", " current_position=3")],
             self.TWO + ": the catch-up says 1, the timing trace says 0": [replay(0, [0, 1], [0, 2], 2, [100, 141], 160, trace=True, claim=1)],
             self.TWO + ": the catch-up says 1, timeline_delta_at_first_present says 4": [replay(0, [0, 1], [1, 2], 2, [100, 141], 160, noted=4)],
-            self.CLOSED: [replay(5, [5, 6], [6, 7], 4, [100, 141], 160)],
-            self.BEFORE: [replay(5, [4, 6], [6, 7], 7, [100, 141], 160)],
+            self.CLOSED + ": the summary says 4, Play started on 5": [replay(5, [5, 6], [6, 7], 4, [100, 141], 160)],
+            self.BEFORE + ": the display number of row 1 says 4, Play started on 5": [replay(5, [4, 6], [6, 7], 7, [100, 141], 160)],
+            EveryRecordOfTheSliderCounts.TWICE + ": at count 2 the frame record says 1, the timing trace says 2": [
+                replay(0, [0, 1], [1, 2], 2, [100, 141], 160, trace=True, heavy=[1, 1])],
             self.BACK: [replay(5, [5, 6], [9, 7], 7, [100, 141], 160)],
             "a frame was handed over in the microsecond of the stop or the next one": [
                 with_("stop_qpc_ms=160.000", "stop_qpc_ms=138.000"), with_("stop_qpc_ms=160.000", "stop_qpc_ms=137.999")],
@@ -1371,6 +1393,197 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
         for part in ("unknown_timeline_travel", "The app moves the slider forward only from before cut-in",
                      "It is the net travel between the two moments", "render_input of a row is not a place of the slider",
                      "Without that trace the figure rests on the catch-up alone"):
+            self.assertIn(part, text)
+
+
+class EveryRecordOfTheSliderCounts(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r34, sol's blocker on 2bf6af92. The frame record of a HEAVY arm said that the slider was before the
+    start, and the figure was given all the same. Every record that states a place of the slider counts."""
+
+    TWICE = "the log holds two values for one place or way of the slider"
+    BEFORE = TravelIsSignedOrUnknown.BEFORE
+    # Start 10, first display 10, catch-up 2 and none of it repaid, close 13, 59 ms from the first count to the stop.
+    PLAY = (10, [10, 12], [12, 13], 13, [100, 139], 159)
+
+    def travel(self, *play, **said):
+        result = inspect(replay(*play, **said), pipeline="cpu", presenter="none", require_stop_clock=True)
+        self.assertEqual(result["issue_counts"], {})
+        app = result["presentation_window"]
+        return app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")
+
+    def test_the_three_inputs_of_the_review_and_the_run_that_went_forward(self):
+        before = self.BEFORE + ": the {} says 8, Play started on 10"
+        for name, trace, why in (("no trace", False, before.format("frame record of count 1")),
+                                 ("the trace says 12", [12, 13], self.TWICE + ": at count 1 the frame record says 8, the timing trace says 12"),
+                                 ("the trace says 8", [8, 13], before.format("timing trace at count 1"))):
+            with self.subTest(name=name):
+                self.assertEqual(self.travel(*self.PLAY, trace=trace, heavy=[8, 13]), (None, why))
+        for trace in (False, True):
+            for heavy in ((), [12, 13], [12, None], [None, 13]):
+                with self.subTest(trace=trace, heavy=heavy):
+                    self.assertEqual(self.travel(*self.PLAY, trace=trace, heavy=heavy), (16.949, None))
+
+    def test_every_record_that_can_contradict_the_figure_does(self):
+        # Each holds the value of this Play first, which leaves the figure, and then another one.
+        event = "interaction_trace event="
+        good = dict(heavy=[12, 13], trace=[12, 13], noted=2, left=1, way=3, began=10,
+                    during=[event + "play.toggled.end checked=1 position=10", event + "play.triggered.begin checked=1 position=10",
+                            event + "play.triggered.end checked=1 position=10", event + "play.toggled.begin checked=0 position=13"])
+        self.assertEqual(self.travel(*self.PLAY, **good), (16.949, None))
+        way = TravelIsSignedOrUnknown.TWO
+        for said, why in (
+                (dict(heavy=[12, 9]), self.BEFORE + ": the frame record of count 2 says 9, Play started on 10"),
+                (dict(heavy=[11, 13]), way + ": the catch-up says 2, the frame record says 1"),
+                (dict(left=0), self.TWICE + ": after the first count the catch-up leaves 1, timeline_frames_after_first says 0"),
+                (dict(left=2), self.TWICE + ": after the first count the catch-up leaves 1, timeline_frames_after_first says 2"),
+                (dict(way=4), self.TWICE + ": from the start to the close the positions say 3, timeline_advance_by_path says 4"),
+                (dict(way=-3), self.TWICE + ": from the start to the close the positions say 3, timeline_advance_by_path says -3"),
+                (dict(began=9), self.TWICE + ": at the start of Play start_position says 10, source_start_frame says 9"),
+                (dict(began=11), self.TWICE + ": at the start of Play start_position says 10, source_start_frame says 11"),
+                *((dict(during=[f"{event}{name} checked=1 position={at}"]), f"{self.TWICE}: at the start of Play start_position says 10, {name} says {at}")
+                  for name in ("play.toggled.end", "play.triggered.begin", "play.triggered.end") for at in (9, 11)),
+                *((dict(during=[f"{event}play.toggled.begin checked=0 position={at}"]),
+                   f"{self.TWICE}: at the close current_position says 13, play.toggled.begin says {at}") for at in (9, 12, 14))):
+            with self.subTest(said=said):
+                self.assertEqual(self.travel(*self.PLAY, **said), (None, why))
+        both = self.travel(*self.PLAY, heavy=[12, 14], trace=True)
+        self.assertEqual(both, (None, self.TWICE + ": at count 2 the frame record says 14, the timing trace says 13"))
+
+    def test_the_line_that_switches_play_on_names_the_start(self):
+        # The app writes it before the start record, in one unbroken call. Only the last one is of this Play.
+        text = replay(*self.PLAY)
+        line = text.split("playback_smoke.", 1)[0] + "interaction_trace event=play.toggled.begin checked={} position={}\r\n"
+        for lines, why in (([(1, 10)], None), ([(1, 9)], 9), ([(1, 11)], 11), ([(1, 9), (0, 9), (1, 10)], None), ([(0, 9)], None)):
+            app = inspect("".join(line.format(*said) for said in lines) + text, pipeline="cpu", presenter="none")["presentation_window"]
+            with self.subTest(lines=lines):
+                self.assertEqual((app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")), (16.949, None) if why is None else (
+                    None, f"{self.TWICE}: at the start of Play start_position says 10, play.toggled.begin says {why}"))
+
+    def test_the_frame_that_was_asked_for_is_a_place_too(self):
+        # A row holds the number shown and the number asked for. The second is where the app stood when it asked.
+        text = replay(*self.PLAY)
+        self.assertEqual(text.count("14,10,10,10,"), 1)
+        app = inspect(text.replace("14,10,10,10,", "14,10,8,10,"), pipeline="cpu", presenter="none")["presentation_window"]
+        self.assertIsNone(app["timeline_fps_after_first_present"])
+        self.assertEqual(app["unknown_timeline_travel"], self.BEFORE + ": the request of row 1 says 8, Play started on 10")
+
+    def test_only_a_place_during_play_counts_and_only_outside_quotes(self):
+        early, late = "interaction_trace event=timer_frame.idle position=8", "interaction_trace event=play.toggled.end checked=0 position=0"
+        text = replay(*self.PLAY)
+        prefix = text.split("playback_smoke.", 1)[0]
+        for name, other in (("before Play", f"{prefix}{early}\r\n{text}"), ("after the close", f"{text}{prefix}{late}\r\n"),
+                            ("in quotes", replay(*self.PLAY, during=['interaction_trace event=x.y path="a position=8 b" position=12'])),
+                            ("in another word", replay(*self.PLAY, during=["interaction_trace event=x.y xposition=8 position=8x size=8"]))):
+            app = inspect(other, pipeline="cpu", presenter="none")["presentation_window"]
+            with self.subTest(name=name):
+                self.assertEqual((app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")), (16.949, None))
+        self.assertEqual(self.travel(*self.PLAY, during=[early]),
+                         (None, self.BEFORE + ": position of timer_frame.idle says 8, Play started on 10"))
+
+    def test_a_record_that_holds_no_place_is_refused(self):
+        text = replay(*self.PLAY, heavy=[12, 13], way=3, left=1)
+        for old, new in ((" position=12 ", " position=x "), (" position=12 ", " position=-1 "), (" position=12 ", " position= "),
+                         ("drop_tick:3/", "drop_tick:x/"), ("/other:0", ""), ("timeline_frames_after_first=1", "timeline_frames_after_first=-1")):
+            self.assertEqual(text.count(old), 1)
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                inspect(text.replace(old, new), pipeline="cpu", presenter="none")
+
+    def test_each_record_shifted_dropped_or_doubled(self):
+        # The oracle knows the Play and what each record says, by moment, as the log was made from it. Its rule: a place before the start, or
+        # one moment with two values, leaves no figure. It uses no code of the reader.
+        from fractions import Fraction
+        import random
+        rng = random.Random(1185)
+        seen = dict.fromkeys(("figure", "before", "twice", "refused", "other"), 0)
+        event = "interaction_trace event="
+        for _ in range(2000):
+            start, n = rng.randint(5, 300), rng.randint(2, 6)
+            at, shown, sliders, counted, time = start, [start], [], [], rng.randint(90, 900)
+            for i in range(n):
+                if i:
+                    shown.append(sliders[-1])
+                at += rng.randint(1, 9) if rng.random() < .97 else -rng.randint(1, 9)
+                sliders.append(at)
+                counted.append(time)
+                time += rng.randint(20, 90)
+            end, stop = at, counted[-1] + rng.randint(4, 40)
+            size = abs(sliders[0] - start)
+            # What each record says of this Play. None: the log does not hold it.
+            said = dict(heavy=list(sliders), trace=list(sliders), noted=size, left=max(0, abs(end - start) - size), way=end - start, began=start,
+                        opened=start, closing=end, passing=rng.choice(sliders))
+            for name in said:
+                if rng.random() < .4:
+                    said[name] = None
+            name, how = rng.choice(list(said)), rng.choice(("as it was", "shifted", "shifted", "dropped", "doubled"))
+            if said[name] is not None and how == "shifted":
+                by = rng.choice((-1, 1)) * rng.randint(1, 12)
+                if isinstance(said[name], list):
+                    said[name][rng.randrange(n)] += by
+                else:
+                    said[name] += by
+            elif how == "dropped" and name == "heavy" and said[name]:
+                said[name][rng.randrange(n)] = None
+            elif how == "dropped":
+                said[name] = None
+            values = [value for key, one in said.items() if key != "way" for value in (one if isinstance(one, list) else [one])]
+            if any(value is not None and value < 0 for value in values):
+                continue        # only the way has a sign in the log
+            during = [event + f"{name} checked={on} position={said[key]}" for key, name, on in (
+                ("opened", "play.toggled.end", 1), ("closing", "play.toggled.begin", 0), ("passing", "timer_frame.draw", 1)) if said[key] is not None]
+            text = replay(start, shown, sliders, end, counted, stop, claim=size, trace=said["trace"] or False, heavy=said["heavy"] or (),
+                          during=during, **{key: said[key] for key in ("noted", "left", "way", "began")})
+            refused = False
+            if how == "doubled":
+                record = {"heavy": "playback_smoke.frame ", "noted": "slip_summary ", "left": "slip_summary ", "way": "slip_summary ",
+                          "began": "playback_smoke.summary ", "trace": "present_trace session", "opened": "play.toggled.end ",
+                          "closing": "play.toggled.begin ", "passing": "timer_frame.draw "}[name]
+                lines = text.splitlines(keepends=True)
+                found = [i for i, line in enumerate(lines) if record in line]
+                if found:
+                    lines.insert(found[0], lines[found[0]])
+                    text, refused = "".join(lines), name not in ("opened", "closing", "passing")
+
+            stated = [("start", start), ("close", end)]
+            stated += [(moment, said[key]) for key, moment in (("began", "start"), ("opened", "start"), ("closing", "close"))]
+            stated += [(("count", i), value) for key in ("heavy", "trace") for i, value in enumerate(said[key] or ())]
+            stated += [("way to count 0", size), ("way to count 0", said["noted"]), ("way", end - start), ("way", said["way"])]
+            stated += [("way to count 0", abs(value - start)) for moment, value in stated if moment == ("count", 0) and value is not None]
+            stated += [("way left", max(0, abs(end - start) - size)), ("way left", said["left"])]
+            by_moment = {}
+            for moment, value in stated:
+                if value is not None:
+                    by_moment.setdefault(moment, set()).add(value)
+            twice = any(len(both) > 1 for both in by_moment.values())
+            places = [value for moment, value in stated if value is not None and "way" not in moment]
+            before = min([*places, *shown, start if said["passing"] is None else said["passing"]]) < start
+            with self.subTest(play=(start, shown, sliders, end, counted, stop), said=said, how=how, name=name):
+                if refused:
+                    seen["refused"] += 1
+                    with self.assertRaises(ValueError):
+                        inspect(text, pipeline="cpu", presenter="none")
+                    continue
+                app = inspect(text, pipeline="cpu", presenter="none")["presentation_window"]
+                travel, why = app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")
+                self.assertEqual(travel is None, bool(why))
+                if before or twice:
+                    seen["before" if before else "twice"] += 1
+                    self.assertIsNone(travel)
+                    if not twice:
+                        self.assertIn(" says ", why)
+                        self.assertIn(f", Play started on {start}", why)
+                elif end - start < size or end < shown[-1]:
+                    seen["other"] += 1
+                    self.assertIsNone(travel)
+                else:
+                    seen["figure"] += 1
+                    self.assertEqual((travel, why), (round(float(Fraction(1000 * (end - start - size), stop - counted[0])), 3), None))
+        self.assertTrue(all(count > 20 for count in seen.values()), seen)
+
+    def test_the_help_names_the_records(self):
+        from tools.profiling import playback_handoffs
+        text = " ".join(playback_handoffs.__doc__.split())
+        for part in (self.TWICE, "the frame records of a HEAVY arm", "source_start_frame", "timeline_advance_by_path", "timeline_frames_after_first",
+                     "This reader does not choose between them"):
             self.assertIn(part, text)
 
 

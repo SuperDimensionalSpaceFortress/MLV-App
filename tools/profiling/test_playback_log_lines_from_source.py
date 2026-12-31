@@ -11,6 +11,7 @@ import unittest
 
 from tools.profiling import playback_handoffs as handoffs
 from tools.profiling import playback_preparation as preparation
+from tools.profiling.test_playback_handoffs import inspect, replay
 
 
 QT = Path(__file__).resolve().parents[2] / "platform" / "qt"
@@ -78,6 +79,13 @@ def with_fields(line, **values):
     return line
 
 
+def slips(position):
+    """The slip summary of a Play from 0 to `position` that was on 1 at the first count."""
+    line = smoke_joined("slip_summary", startup_catchup_after_first=0, timeline_delta_at_first_present=1,
+                        timeline_frames_after_first=max(0, position - 1))
+    return with_fields(line, timeline_advance_by_path=f"drop_tick:{position}/whole_frame:0/loop_wrap:0/other:0")
+
+
 def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, failed=()):
     """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it. Frame i is counted
     at 100 + 41 i ms on the Play clock and handed over then too, or on the texture route half a millisecond earlier, when its swap
@@ -103,7 +111,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, fa
     out += [smoke("pace_summary", first_present_ms="13.000", paced_elapsed_ms=f"{span}.000", pace_fps="23.976",
                   timeline_fps_after_first_present=fps, presented_fps_after_first_present=fps, first_present_catchup_frames=1),
             smoke("gpu_summary", **{p + "_frames": n for p, n in tag.items()}),
-            smoke_joined("slip_summary", startup_catchup_after_first=0, timeline_delta_at_first_present=1)]
+            slips(rows)]
     columns = re.search(r'columns\(\)\s*\{\s*return "([^"]+)"', source("PlaybackFrameHandoff.h"))[1]
     out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000", closed_qpc_ms=f"{100 + span}.000", closed_cut_in=1))
     texture = pipeline == handoffs.PIPELINES[4]
@@ -409,6 +417,7 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
                              ("timeline_fps_after_first_present=24.390", f"timeline_fps_after_first_present={1000 * max(0, position - 1) / span:.3f}")):
                 self.assertEqual(sum(line.count(" " + old) for line in lines), 1, old)
                 lines = [line.replace(" " + old, " " + new) for line in lines]
+            lines = [slips(position) if "playback_smoke.slip_summary " in line else line for line in lines]
         return lines
 
     def test_only_what_was_handed_over_before_the_stop_counts_up_to_the_stop(self):
@@ -632,7 +641,9 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
 
     def frame(self, **changes):
         values = dict(index=2, serial=15, display_frame=1, scale_request=1, scale_active=1, elapsed_ms="54.000")
-        return smoke("frame", **{**values, **changes})
+        values.update(changes)
+        # The slider stands one past the frame that is counted, as in run().
+        return smoke("frame", **{"position": values["index"], **values})
 
     def identity(self, **changes):
         values = dict(session=1, native_fps="23.976", render_size_last="1808x2268")
@@ -679,6 +690,100 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         # A reduced frame is one at a scale above 1, in both summaries. A change there must fail here first.
         self.assertIn("if( reconScale > 1", MAIN)
         self.assertIn("if( m_gpuReducedReconSessionLatched && m_gpuReducedReconSessionScale > 1 )", MAIN)
+
+
+class EveryPlaceOfTheSliderIsReadOrHasItsReason(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r34, the hub's ruling 2: every field of every record that states a place of the slider or a frame is
+    read by the hand-off reader, or the reason why it says nothing about the travel stands here. A new field of the app fails here first."""
+
+    SLIDER = re.compile(r"\.arg\( (?:ui->horizontalSliderPosition(?: \? ui->horizontalSliderPosition)?->value\(\)|m_newPosDropMode|dropModeBefore"
+                        r"|static_cast<double>\( m_newPosDropMode \)|requestedFrame|activePlaybackTarget)[ ,]")
+    # Lines that the app fills from the slider and that the reader takes from elsewhere, or not at all.
+    AUDITED = {("playback_smoke.start", "position"), ("playback_smoke.summary", "start_position"), ("playback_smoke.summary", "current_position"),
+               ("playback_smoke.frame", "position")}
+    PROFILE = "the render-prep lines go to the trace file of a profile run, not to the log"
+    # The other fields of the smoke records of a Play, by name. READ: a test below or in test_playback_handoffs.py changes it.
+    READ = "read"
+    SHOWN = "the number of a frame that was shown, which its row holds"
+    MODE = "a setting or a count, no place"
+    CUT = "where the cut stood, not the slider"
+    LENGTH = "a distance without a place, and made of counts that only go forward"
+    FIELDS = {
+        "position": READ, "start_position": READ, "current_position": READ, "source_start_frame": READ, "timeline_delta": READ,
+        "timeline_delta_abs": READ, "timeline_delta_at_first_present": READ, "timeline_frames_after_first": READ,
+        "timeline_advance_by_path": READ, "first_present_catchup_frames": READ, "startup_catchup_after_first": READ,
+        "first_presented_frame": READ, "last_presented_frame": READ, "cut_in": READ, "cut_out": READ, "closed_cut_in": READ, "cut_in_moved": READ,
+        "timeline_fps": READ, "timeline_fps_after_first_present": READ,
+        "display_frame": SHOWN, "first_frame": SHOWN, "last_frame": SHOWN, "frame": SHOWN, "max_interval_frame": SHOWN,
+        "max_present_interval_frame": SHOWN, "max_gui_busy_frame": SHOWN, "present_setup_max_frame": SHOWN, "present_setup_max_steady_frame": SHOWN,
+        "source_frame": SHOWN, "prev_probe_frame": SHOWN, "start_frame": "the frame on the screen before Play",
+        "sync_frame": READ, "seek_frame": READ,
+        "engine_target": "source_start_frame and source_advanced once more: the furthest place, never the lowest",
+        "source_advanced": LENGTH, "timeline_advanced": LENGTH, "max_jump": LENGTH, "startup_catchup_frames": LENGTH,
+        "pending_advance": MODE, "drop_frame": MODE, "advance_early": MODE, "advance_request": MODE, "jump_to_first_count": MODE,
+        "timeline_after_first": "a rate made of timeline_frames_after_first", "timeline_after_first_raw": "a rate made of the two distances that are read",
+    }
+    NAMES = re.compile(r"position|timeline_|cut_in|cut_out|_frame$|^frame$|seek|engine_target|_advance|advance_|catchup|jump")
+    NO_PLACE = re.compile(r"_(?:ms|fps|env|sha256|count|frames_env)$")
+
+    def sites(self):
+        """(record, field, format string, number of its %N) of every logged field that the app fills from the slider."""
+        formats = [(m.start(), m.end(), joined(m[1])) for m in re.finditer(LITERAL, MAIN)]
+        for site in self.SLIDER.finditer(MAIN):
+            start, end, text = [f for f in formats if f[1] <= site.start() and "%" in f[2]][-1]
+            between = MAIN[end:site.start()]
+            number = between.count(".arg(") + 1 + between.count("QString::fromLatin1( site ), reason, QString::fromLatin1(") * 2
+            name = re.match(r"((?:playback_smoke|gui_smoke)\.\w+)", text)
+            name = name[1] if name else [f[2] for f in formats if f[1] <= start and re.fullmatch(r"[a-z]\w*(?:\.\w+)+", f[2])][-1]
+            yield name, re.search(rf'(\w+)="?%{number}(?!\d)', text)[1], text, number
+
+    def test_each_line_with_the_slider_that_shows_a_place_before_the_start_leaves_no_figure(self):
+        play = (10, [10, 12], [12, 13], 13, [100, 139], 159)
+        options = dict(pipeline="cpu", presenter="none")
+        clean = inspect(replay(*play), **options)
+        self.assertEqual(clean["presentation_window"]["timeline_fps_after_first_present"], 16.949)
+        sites, profile, checked = list(self.sites()), 0, set()
+        self.assertTrue(self.AUDITED <= {site[:2] for site in sites})
+        for name, field, text, number in sites:
+            if text.startswith("render-"):
+                profile += 1
+                continue
+            if (name, field) in self.AUDITED:
+                continue
+            for place in ("8", "8.900") if field in ("timeline", "drop_pos_before") else ("8",):
+                def line(value):
+                    filled = re.sub(r"%\d+", "11", re.sub(rf"%{number}(?!\d)", value, text))
+                    return filled if text.startswith(name) else f"interaction_trace event={name} {filled}"
+                with self.subTest(name=name, field=field, place=place):
+                    self.assertEqual(inspect(replay(*play, during=[line("11")]), **options), clean)
+                    app = inspect(replay(*play, during=[line(place)]), **options)["presentation_window"]
+                    self.assertIsNone(app["timeline_fps_after_first_present"])
+                    self.assertEqual(app["unknown_timeline_travel"].partition(": ")[2],
+                                     f"{field} of {name} says 8, Play started on 10")
+            checked.add((name, field))
+        self.assertEqual(profile, 3, self.PROFILE)
+        self.assertGreater(len(checked), 35)
+
+    def test_the_place_of_a_legacy_audio_sync_counts(self):
+        # Such a sync starts the sound where the engine stands. The app writes that after the close. The other modes name frames that were shown.
+        self.assertIn("m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );", MAIN)
+        text = replay(10, [10, 12], [12, 13], 13, [100, 139], 159)
+        for mode, sync, seek, why in (("legacy", 10, 12, None), ("legacy", 10, 8, "seek_frame"), ("legacy", 8, 12, "sync_frame"),
+                                      ("prepared", 10, 8, None), ("none", -1, -1, None)):
+            line = smoke("audio_start", mode=mode, sync_frame=sync, seek_frame=seek)
+            app = inspect(text + line + "\r\n", pipeline="cpu", presenter="none")["presentation_window"]
+            with self.subTest(mode=mode, sync=sync, seek=seek):
+                self.assertEqual((app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")), (16.949, None) if why is None else (
+                    None, "the slider or a display number was before the start position of Play: "
+                          f"{why} of playback_smoke.audio_start says 8, Play started on 10"))
+
+    def test_every_field_of_the_smoke_records_that_names_a_place_or_a_way_has_its_answer(self):
+        found = set()
+        for text in {*SMOKE_FORMATS, *(joined(m[1]) for m in re.finditer(r"<< " + LITERAL, MAIN[MAIN.index("playback_smoke.slip_summary session=%1"):][:9000]))}:
+            found |= {name for name in re.findall(r"(?:^| )(\w+)=(?:%\d|drop_tick:)", text) if self.NAMES.search(name) and not self.NO_PLACE.search(name)}
+        self.assertEqual(found - set(self.FIELDS), set(), "a field of the app without an answer")
+        self.assertEqual({name for name, answer in self.FIELDS.items() if not answer}, set())
+        self.assertGreater(len(found), 30)
 
 
 class PreparationLinesOfTheCurrentSource(unittest.TestCase):
