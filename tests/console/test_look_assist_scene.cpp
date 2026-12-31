@@ -23,6 +23,9 @@
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../platform/qt/ExportReceiptClone.h"
+#include "../../platform/qt/KeptGradeSteps.h"
+#include "../../platform/qt/PlaybackPrepInFlightGate.h"
+#include "../../platform/qt/ResizeStillDrawingWait.h"
 #include "../../platform/qt/LookAssistAnalysisCache.h"
 #include "../../platform/qt/DualIsoPatternMapping.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
@@ -30,6 +33,7 @@
 #include "../../platform/qt/VisualCaptureSourceGuard.h"
 
 #include <QFile>
+#include <QMutex>
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
@@ -44,6 +48,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 using namespace lookassist;
@@ -10307,7 +10312,9 @@ TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
     ASSERT_EQ( 2, applyFromReadyBody.count( QStringLiteral("prepareBaselineBeforeApply( receipt );") ) );
     ASSERT_TRUE( applyFromReadyBody.mid( workerAbort, workerPrep - workerAbort ).contains( QStringLiteral("m_lookAssistPump.endSession()") ) );
     ASSERT_TRUE( applyFromReadyBody.mid( workerAbort, workerPrep - workerAbort ).contains( QStringLiteral("m_lastLookAssistFrameReadyAborted = true;") ) );
-    ASSERT_EQ( 3, window.count( QStringLiteral("if( m_lastLookAssistFrameReadyAborted ) return;") ) );
+    // Three callers stop on an aborted analysis; the one of setSliders says so to kept_grade::gradeOnFrame.
+    ASSERT_EQ( 2, window.count( QStringLiteral("if( m_lastLookAssistFrameReadyAborted ) return;") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("return !m_lastLookAssistFrameReadyAborted;") ) );
 
     // P0-6: Toggle ON/OFF runs non-pumping drainRenderAndPrepBoundedNoPump BEFORE mutating setLookAssistEnabled(checked)
     // and reverts ui->checkBoxLookAssistEnable under QSignalBlocker on timeout (zero partial state).
@@ -14906,7 +14913,7 @@ TEST(LookAssistScene, APasteOfSingleValuesLeavesTheLookUnderAKeptGrade)
         r.lookAssistGradeLanded(), false, false, !look_assist_lifecycle::keepsEditedGrade( r ), blackOnly ) );
     // The rule is the window's: it asks the target after the look of another receipt has cleared the mark, for both facts under a grade.
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
-    const int cleared = window.indexOf( QStringLiteral("if( receiptTarget != receiptSource ) receiptTarget->setLookAssistManualEdit( 0 );") );
+    const int cleared = window.indexOf( QStringLiteral("kept_grade::takePastedLook( receiptTarget, receiptSource, m_lookAssistApplied );") );
     const int asked = window.indexOf( QStringLiteral("const bool pasteUnderGrade = paste && !look_assist_lifecycle::keepsEditedGrade( *receiptTarget );") );
     ASSERT_TRUE( cleared > 0 && asked > cleared );
     ASSERT_TRUE( window.indexOf( QStringLiteral("receiptTarget == receiptSource, pasteUnderGrade, lookAssistPasteMask ) );"), asked ) > asked );
@@ -14914,19 +14921,10 @@ TEST(LookAssistScene, APasteOfSingleValuesLeavesTheLookUnderAKeptGrade)
 }
 
 // Opening a kept grade marks its receipt as analysed, so that no frame starts an analysis. A pasted look asks for one: with the mark
-// left, the clip had its baseline and neither the look nor the edit. The receipt, its file, the marker and the rules are the real
-// ones. The window cannot run here, so whether its paste forgets the analysis is read from its source.
+// left, the clip had its baseline and neither the look nor the edit. The steps are the window's (KeptGradeSteps.h). The analysis is
+// counted here; the pipeline test KeptGradeSteps runs the real one.
 TEST(LookAssistScene, AnEnabledLookPastedOntoAKeptGradeIsAnalysed)
 {
-    QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
-    window.remove( QRegularExpression( QStringLiteral("//[^\\n]*") ) );
-    window = window.simplified();
-    const int lookAt = window.indexOf( QStringLiteral("if( paste && cdui->checkBoxRawCorrectEnable->isChecked() ) { receiptTarget->setLookAssistEnabled(") );
-    const int lookEnd = window.indexOf( QStringLiteral("if( paste ) export_receipt::moveKeptCurveWithPaste( receiptTarget, beforePaste );"), lookAt );
-    ASSERT_TRUE( lookAt > 0 && lookEnd > lookAt );
-    const bool pasteForgets = window.mid( lookAt, lookEnd - lookAt ).contains( QStringLiteral("m_lookAssistApplied.clearIf( receiptTarget );") );
-    ASSERT_TRUE( window.contains( QStringLiteral("if( m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) || m_lookAssistPump.sessionOpen() )") ) );
-
     int otherClip = 0;
     for( const bool landed : { false, true } )
     {
@@ -14936,62 +14934,97 @@ TEST(LookAssistScene, AnEnabledLookPastedOntoAKeptGradeIsAnalysed)
         const QString file = sessionClipXml( r );
         ASSERT_TRUE( file.contains( QStringLiteral("<lookAssistManualEdit>%1</lookAssistManualEdit>").arg( landed ? 1 : 2 ) ) );
         ReceiptSettings clip = openedFromSession( file );
-        lookassist::LookAssistAppliedMarker analysed;
-        ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( clip ) );
-        analysed.markApplied( &clip );                  // keepEditedLookGrade
-        const auto frameReadyAnalyses = [&]() {
-            return export_receipt::shouldRunLookAssistInSetSliders( true, &clip )
-                && !look_assist_lifecycle::keepsEditedGrade( clip ) && !analysed.isApplied( &clip );
+        lookassist::LookAssistAppliedMarker applied;
+        int analyses = 0, landings = 0;
+        bool finishes = true;
+        const auto show = [&]() {   // setSliders, then the frame that it may wait for
+            const kept_grade::SliderLook look = kept_grade::sliderLook( true, &clip, &clip );
+            if( look.keep ) applied.markApplied( &clip );   // keepEditedLookGrade
+            if( look.onFrame )
+                kept_grade::gradeOnFrame( applied, [&]() { return &clip; }, [&]() { ++analyses; return finishes; }, [&]() { ++landings; } );
         };
-        ASSERT_FALSE( frameReadyAnalyses() );           // the reopen keeps the edit
+        ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( clip ) );
+        show();                                         // the reopen keeps the edit
         clip.setContrast( 40 );
-        ASSERT_FALSE( frameReadyAnalyses() );           // so does a paste of single values
-        clip.setLookAssistEnabled( true );              // the pasted look
-        clip.setLookAssistManualEdit( 0 );
-        if( pasteForgets ) analysed.clearIf( &clip );
-        ASSERT_TRUE( frameReadyAnalyses() );
-        analysed.markApplied( &otherClip );             // a paste onto a clip that is not open leaves the open one alone
-        if( pasteForgets ) analysed.clearIf( &clip );
-        ASSERT_TRUE( analysed.isApplied( &otherClip ) );
+        show();                                         // so does a paste of single values
+        ASSERT_EQ( 0, analyses );
+
+        ReceiptSettings copied = receiptWithBaseline( true, true );
+        copied.setLookAssistFlavor( QStringLiteral("film") );
+        kept_grade::takePastedLook( &clip, &copied, applied );
+        ASSERT_EQ( std::string("film"), clip.lookAssistFlavor().toStdString() );
+        ASSERT_TRUE( clip.lookAssistDynamic() && !look_assist_lifecycle::keepsEditedGrade( clip ) );
+        finishes = false;
+        show();                                         // an analysis that was stopped leaves the clip owed
+        ASSERT_EQ( 1, analyses );
+        ASSERT_EQ( 0, landings );
+        finishes = true;
+        show();
+        ASSERT_EQ( 2, analyses );
+        ASSERT_EQ( 1, landings );
+        show();                                         // a grade that landed is not made again
+        ASSERT_EQ( 2, analyses );
+
+        applied.markApplied( &otherClip );              // a paste onto a clip that is not open leaves the open one alone
+        kept_grade::takePastedLook( &clip, &copied, applied );
+        ASSERT_TRUE( applied.isApplied( &otherClip ) );
     }
 }
 
-// A session is opened while the renderer is busy. The ordinary icon has the slider values and not the saved curve, so a kept grade gets
-// none then: its icon comes when the clip is shown. Read from the window's source, which cannot run here.
+// A session is opened while something works on the clip. The ordinary icon has the slider values and not the saved curve, so a kept
+// grade gets none then: its icon comes when the clip is shown. The steps are the window's (KeptGradeSteps.h), the picture is only named
+// here; the pipeline test KeptGradeSteps draws the real one.
 TEST(LookAssistScene, ABusySessionOpenLeavesTheIconOfAKeptGradeOwed)
 {
+    ReceiptSettings r = receiptWithBaseline( true, true );
+    r.setLookAssistManualEdit( 1 );
+    ReceiptSettings clip = openedFromSession( sessionClipXml( r ) );
+    const bool kept = look_assist_lifecycle::keepsEditedGrade( clip );
+    ASSERT_TRUE( kept );
+
+    enum Busy { Preparing, PreparationQueued, RendererHeld, RendererWorking };
+    for( const Busy busy : { Preparing, PreparationQueued, RendererHeld, RendererWorking } )
+    {
+        std::mutex prepMutex;
+        PlaybackPrepInFlightGate prep;
+        bool prepPending = false, working = false;
+        QMutex rendererMutex;
+        const auto mayBeDrawn = [&]() {
+            return kept_grade::clipIsIdle( prepMutex, prep, prepPending, [&]() {
+                return resize_still_drawing_wait::probeIdleWithoutWaiting( rendererMutex, [&]() { return !working; } );
+            } );
+        };
+        std::string icon = "none";
+        const auto first = [&]( bool keptGrade ) {
+            icon = "none";
+            kept_grade::firstIcon( true, keptGrade, mayBeDrawn, [&]( bool withGrade ) { icon = withGrade ? "graded" : "ordinary"; } );
+        };
+        const auto showClip = [&]() { kept_grade::owedIcon( kept, mayBeDrawn, [&]() { icon = "graded"; } ); };
+        first( kept );
+        ASSERT_EQ( std::string("graded"), icon );       // nothing works on the clip
+
+        if( busy == Preparing ) prep.beginLocked( 1 );
+        if( busy == PreparationQueued ) prepPending = true;
+        if( busy == RendererHeld ) rendererMutex.lock();
+        if( busy == RendererWorking ) working = true;
+        first( false );
+        ASSERT_EQ( std::string("ordinary"), icon );     // a clip that keeps nothing waits for nothing
+        first( kept );
+        ASSERT_EQ( std::string("none"), icon );
+        showClip();
+        ASSERT_EQ( std::string("none"), icon );         // still busy: still owed
+
+        if( busy == Preparing ) prep.endLocked();
+        if( busy == RendererHeld ) rendererMutex.unlock();
+        prepPending = working = false;
+        showClip();
+        ASSERT_EQ( std::string("graded"), icon );
+    }
+
+    // In the window the last clip is shown once the session is read, and showing a clip draws the icon that it is owed.
     QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     window.remove( QRegularExpression( QStringLiteral("//[^\\n]*") ) );
     window = window.simplified();
-    const int openAt = window.indexOf( QStringLiteral("void MainWindow::openSession(QString fileNameSession)") );
-    const int openEnd = window.indexOf( QStringLiteral("void MainWindow::saveSession(QString fileName)"), openAt );
-    ASSERT_TRUE( openAt > 0 && openEnd > openAt );
-    const QString open = window.mid( openAt, openEnd - openAt );
-    ASSERT_EQ( 1, open.count( QStringLiteral("previewPicture(") ) );
-    const bool staysOwed = open.contains( QStringLiteral(
-        "const bool keptGrade = look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ); "
-        "if( plan.takeThumbnail && ( !keptGrade || keptIconMayBeDrawn() ) ) previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade );") );
-
-    // The slider at 0 and a key of 100 at the first frame, as in the review of r10.
-    ReceiptSettings r = receiptWithBaseline( true, true );
-    r.setExposure( 0 );
-    r.setLookAssistKeyframes( QStringLiteral("0:100:5400:0;40:60:5400:0") );
-    r.setLookAssistManualEdit( 1 );
-    ReceiptSettings clip = openedFromSession( sessionClipXml( r ) );
-    clip.setLookAssistKeyframes( r.lookAssistKeyframes() );
-    const bool kept = look_assist_lifecycle::keepsEditedGrade( clip );
-    ASSERT_TRUE( kept );
-    LookAssistKeyframeCurve own;
-    ASSERT_TRUE( LookAssistKeyframeCurve::parse( clip.lookAssistKeyframes(), &own ) && own.isDynamic() );
-    const int none = -1000;
-    const auto iconExposure = [&]( bool idle ) {
-        if( staysOwed && kept && !idle ) return none;
-        return kept && idle ? static_cast<int>( own.evaluate( 0 ).exposure ) : static_cast<int>( clip.exposure() );
-    };
-    ASSERT_EQ( 100, iconExposure( true ) );
-    ASSERT_EQ( none, iconExposure( false ) );
-
-    // It comes later: the last clip is shown once the session is read, and showing a clip draws the icon that it is owed.
     ASSERT_TRUE( window.contains( QStringLiteral("openSession( fileName ); showFileInEditor( SESSION_CLIP_COUNT - 1 );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("setSliders( GET_RECEIPT( row ), false ); refreshKeptGradeThumbnail();") ) );
 }
@@ -15232,6 +15265,10 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         const int end = src.indexOf( QString::fromLatin1( to ), begin + 1 );
         return begin > 0 && end > begin ? src.mid( begin, end - begin ) : QString();
     };
+    // The steps that the window calls. The rows above and the pipeline test KeptGradeSteps run them.
+    QString steps = readRepoFile( QStringLiteral("platform/qt/KeptGradeSteps.h") );
+    steps.remove( QRegularExpression( QStringLiteral("//[^\\n]*") ) );
+    steps = steps.simplified();
     QStringList missing;
     const auto rule = [&]( const char *name, bool holds ) { if( !holds ) missing << QString::fromLatin1( name ); };
     // Every text is there, each after the one before it.
@@ -15248,11 +15285,16 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
 
     const QString set = body( "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)", "void MainWindow::captureLookAssistBaseline(" );
     rule( "setSliders asks before the defer and before the restore", inOrder( set, {
-        "const bool keepEdited = export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt ) && look_assist_lifecycle::keepsEditedGrade( *receipt );",
-        "const bool deferLookAssistUntilBaselineFrame = !keepEdited && ",
+        "= kept_grade::sliderLook( m_fileLoaded, receipt, activeReceiptAtLoad );", "const bool keepEdited = sliderLook.keep;",
+        "const bool deferLookAssistUntilBaselineFrame = sliderLook.onFrame;",
         "if( keepEdited ) keepEditedLookGrade( receipt ); else if( export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt ) ) { if( receipt->lookAssistBaselineValid() ) { restoreLookAssistBaseline( receipt ); }" } ) );
     rule( "setSliders forgets the kept receipt once it is not skipped", inOrder( set, {
         "if( m_slidersDetachedFromReceipt )", "return;", "m_setSliders = true; m_keptEditedGradeReceipt = nullptr;", "keepEditedLookGrade( receipt );" } ) );
+
+    rule( "the frame that a grade waited for asks the marker, and only a finished analysis is landed", inOrder( set, {
+        "kept_grade::gradeOnFrame( m_lookAssistApplied, [this]() { return ACTIVE_RECEIPT; },",
+        "applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame ); return !m_lastLookAssistFrameReadyAborted; }",
+        "syncLookAssistDerivedUiToReceipt( ACTIVE_RECEIPT ); setReceipt( ACTIVE_RECEIPT ); requestFrameRefresh( true, \"look-assist-baseline-frame-ready\" ); } );" } ) );
 
     const QString open = body( "void MainWindow::openSession(QString fileNameSession)", "void MainWindow::saveSession(QString fileName)" );
     rule( "openSession resolves between the read and the sliders", inOrder( open, {
@@ -15264,19 +15306,22 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         !src.contains( QStringLiteral("SafetyFallbackReceipts") ) && src.count( QStringLiteral("->setLookAssistFellBack( true );") ) == 3
         && !readRepoFile( QStringLiteral("platform/qt/MainWindow.h") ).contains( QStringLiteral("SafetyFallbackReceipts") ) );
     rule( "openSession draws the first icon of a kept grade with its RAW fixes", open.contains( QStringLiteral(
-        "const bool keptGrade = look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ); "
-        "if( plan.takeThumbnail && ( !keptGrade || keptIconMayBeDrawn() ) ) previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade );") ) );
+        "kept_grade::firstIcon( plan.takeThumbnail, look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ), "
+        "[this]() { return keptIconMayBeDrawn(); }, "
+        "[this]( bool keptGrade ) { previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade ); } );") )
+        && open.count( QStringLiteral("previewPicture(") ) == 1 );
     const QString picture = body( "void MainWindow::previewPicture(", "void MainWindow::refreshActiveClipLookAssistThumbnail(" );
     rule( "the icon of a kept Dynamic grade has the values of its frame", inOrder( picture, {
         "keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;",
-        "processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );",
+        "= kept_grade::drawIcon( m_pMlvObject, kept, keepRawFix, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );" } )
+        && inOrder( steps, {
+        "inline int drawIcon(", "keepRawFix ? processingCloneForAnalysis( video->processing ) : nullptr;", "if( !clone ) { if( kept ) return 0;",
         "if( kept && kept->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv() && lookassist::LookAssistKeyframeCurve::parse( kept->lookAssistKeyframes(), &own ) && own.isDynamic() )",
-        "own.evaluate( safeFrame );", "processingSetExposureStops( thumbClone, receipt_grade::exposureStops( key.exposure ) );",
-        "processingSetWhiteBalance( thumbClone, key.temperature, receipt_grade::tint( key.tint ) );",
-        "get_area_average_downscale_thumnail_with_processing(" } ) );
+        "own.evaluate( frame );", "processingSetExposureStops( clone, receipt_grade::exposureStops( key.exposure ) );",
+        "processingSetWhiteBalance( clone, key.temperature, receipt_grade::tint( key.tint ) );",
+        "const int drawn = get_area_average_downscale_thumnail_with_processing(", "return drawn;" } ) );
     rule( "a kept icon of a frame that could not be decoded is not shown and does not count as graded", inOrder( picture, {
-        "int drawn = 1;", "drawn = get_area_average_downscale_thumnail_with_processing(",
-        "else if( kept ) drawn = 0;", "m_pMlvObject->processing->gradient_enable = gren;",
+        "const int drawn = kept_grade::drawIcon(", "m_pMlvObject->processing->gradient_enable = gren;",
         "if( kept ) { if( !drawn || mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( safeFrame ) ) ) { setPreviewMode(); return; } m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) ); }",
         "QImage img( m_pRawImage," } ) && picture.count( QStringLiteral("m_preGradedThumbnailClips") ) == 1 );
     rule( "no other reader resolves",src.count( QStringLiteral("resolveSessionManualEdit(") ) == 1 );
@@ -15316,9 +15361,11 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     const QString paste = body( "void MainWindow::replaceReceipt(", "int MainWindow::showFileInEditor(" );
     rule( "the look of another receipt clears the mark", inOrder( paste, {
         "if( paste && cdui->checkBoxRawCorrectEnable->isChecked() ) { receiptTarget->setLookAssistEnabled(",
-        "if( receiptTarget != receiptSource ) receiptTarget->setLookAssistManualEdit( 0 );", "m_lookAssistApplied.clearIf( receiptTarget );",
-        "receiptTarget->setLookAssistFlavor(" } )
-        && paste.count( QStringLiteral("anualEdit(") ) == 1 );
+        "kept_grade::takePastedLook( receiptTarget, receiptSource, m_lookAssistApplied );",
+        "if( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard ) ) {" } )
+        && inOrder( steps, { "inline void takePastedLook(", "if( target != source ) target->setLookAssistManualEdit( 0 );", "applied.clearIf( target );",
+                             "target->setLookAssistFlavor(" } )
+        && paste.count( QStringLiteral("anualEdit(") ) == 0 && steps.count( QStringLiteral("anualEdit(") ) == 1 );
     // Keeping marks the receipt as analysed, so whatever asks for another grade on it takes that mark back first.
     rule( "every other grade that the user asks for forgets the analysis of the kept one",
         inOrder( body( "void MainWindow::on_actionResetReceipt_triggered()", "void MainWindow::on_actionCopyRecept_triggered()" ),
@@ -15332,7 +15379,7 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         && inOrder( body( "void MainWindow::on_spinBoxCutIn_valueChanged(", "void MainWindow::on_spinBoxCutOut_valueChanged(" ),
                     { "m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );", "on_checkBoxLookAssistEnable_clicked( true );" } ) );
     rule( "a paste of single values leaves the look under a kept grade", inOrder( paste, {
-        "receiptTarget->setLookAssistManualEdit( 0 );",
+        "kept_grade::takePastedLook( receiptTarget,",
         "const bool pasteUnderGrade = paste && !look_assist_lifecycle::keepsEditedGrade( *receiptTarget );",
         "receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste( receiptTarget->lookAssistGradeLanded(), "
         "receiptSource->lookAssistGradeLanded(), receiptTarget == receiptSource, pasteUnderGrade, lookAssistPasteMask ) );",
@@ -15340,7 +15387,7 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         && paste.count( QStringLiteral("FellBack") ) == 1 );
     rule( "a pasted exposure or white balance moves the saved curve of a kept grade", inOrder( paste, {
         "ReceiptSettings beforePaste = *receiptTarget;", "receiptTarget->setExposure( receiptSource->exposure() );",
-        "receiptTarget->setLookAssistManualEdit( 0 );", "if( paste ) export_receipt::moveKeptCurveWithPaste( receiptTarget, beforePaste );",
+        "kept_grade::takePastedLook( receiptTarget,", "if( paste ) export_receipt::moveKeptCurveWithPaste( receiptTarget, beforePaste );",
         "const bool pasteUnderGrade = " } ) );
     // The eyedropper calls both handlers itself, also when it found no neutral patch and nothing changed.
     const QString temperature = body( "void MainWindow::on_horizontalSliderTemperature_valueChanged(int position)", "void MainWindow::on_horizontalSliderTint_valueChanged(" );
@@ -15351,14 +15398,16 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     // No grade lands for a kept receipt, so nothing else draws its icon with the edit.
     const QString icon = body( "void MainWindow::refreshKeptGradeThumbnail()", "void MainWindow::enqueueSessionThumbnailLookAssist(" );
     rule( "the icon of a kept grade is drawn on an idle core, or not at all", icon.contains( QStringLiteral(
-        "{ if( keptGradeIsActive() && keptIconMayBeDrawn() ) refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); }") ) );
+        "{ kept_grade::owedIcon( keptGradeIsActive(), [this]() { return keptIconMayBeDrawn(); }, "
+        "[this]() { refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); } ); }") ) );
     const QString idle = body( "bool MainWindow::keptIconMayBeDrawn()", "void MainWindow::refreshKeptGradeThumbnail()" );
     rule( "it asks for the time of an automated start, the workers, the preparation and the renderer", inOrder( idle, {
         "if( !automatedLookBudgetAvailable() || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0 ) return false;",
-        "std::unique_lock<std::mutex> lk( m_playbackPrepMutex, std::try_to_lock );",
-        "if( !lk.owns_lock() || m_playbackPrepInFlight.inFlightLocked() || m_playbackPrepPendingValid ) return false;",
-        "m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued" } ) );
-    for( const QString &text : { icon, idle } )
+        "return kept_grade::clipIsIdle( m_playbackPrepMutex, m_playbackPrepInFlight, m_playbackPrepPendingValid, [this]()",
+        "m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued" } )
+        && inOrder( steps, { "inline bool clipIsIdle(", "std::unique_lock<std::mutex> lk( prepMutex, std::try_to_lock );",
+        "if( !lk.owns_lock() || prep.inFlightLocked() || prepPending ) return false;", "return rendererIdle();" } ) );
+    for( const QString &text : { icon, idle, steps } )
         for( const char *waits : { "drain", "waitFor", "msleep", "->lock()", "lock_guard", "processEvents" } )
             rule( "it waits for nothing", !text.isEmpty() && !text.contains( QString::fromLatin1( waits ) ) );
     // A kept grade has no diagnostics, because nothing was analysed. Automation that asks for them must not grade it again.

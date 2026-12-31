@@ -2371,13 +2371,15 @@ TEST(LookAssistFlavors, DefaultLookProfilePastingLegacyGradedClassicDoesNotFallB
                look_assist_lifecycle::flavorForReceiptCopy( QStringLiteral("classic"), false, false ).toStdString() );
     ASSERT_TRUE( look_assist_lifecycle::flavorForReceiptCopy( QString(), false, false ).isEmpty() );
 
-    // Wiring pin: replaceReceipt resolves source flavor through flavorForReceiptCopy.
+    // Wiring pin: replaceReceipt resolves source flavor through flavorForReceiptCopy, in the step that takes the pasted look.
     const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
     const int replaceAt = window.indexOf( QStringLiteral("void MainWindow::replaceReceipt(") );
     const int replaceEnd = window.indexOf( QStringLiteral("bool MainWindow::addClipToExportQueue("), replaceAt );
     ASSERT_TRUE( replaceAt > 0 && replaceEnd > replaceAt );
     const QString replaceBody = window.mid( replaceAt, replaceEnd - replaceAt );
-    ASSERT_TRUE( replaceBody.contains( QStringLiteral("look_assist_lifecycle::flavorForReceiptCopy(") ) );
+    ASSERT_TRUE( replaceBody.contains( QStringLiteral("kept_grade::takePastedLook( receiptTarget, receiptSource, m_lookAssistApplied );") ) );
+    ASSERT_TRUE( readSource( QStringLiteral("platform/qt/KeptGradeSteps.h") ).contains(
+        QStringLiteral("target->setLookAssistFlavor( look_assist_lifecycle::flavorForReceiptCopy(") ) );
 }
 
 TEST(LookAssistFlavors, DefaultLookProfileSyncsComboImmediatelyForUntouchedOpenClip)

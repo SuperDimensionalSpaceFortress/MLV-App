@@ -19,6 +19,7 @@
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
 #include "ExportReceiptClone.h"
+#include "KeptGradeSteps.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
 #include <QScopeGuard>
@@ -19253,10 +19254,9 @@ void MainWindow::openSession(QString fileNameSession)
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
                         if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );
-                        // The ordinary icon has no saved curve, so a kept grade is owed its icon until the clip is shown.
-                        const bool keptGrade = look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP );
-                        if( plan.takeThumbnail && ( !keptGrade || keptIconMayBeDrawn() ) )
-                            previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade );
+                        kept_grade::firstIcon( plan.takeThumbnail, look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ),
+                            [this]() { return keptIconMayBeDrawn(); },
+                            [this]( bool keptGrade ) { previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade ); } );
                         if( plan.takeThumbnail ) enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         if( plan.activateClip )
@@ -21072,14 +21072,9 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     {
         activeReceiptAtLoad = ACTIVE_RECEIPT;
     }
-    // A grade that the user edited stays as it is: no baseline, no analysis, no wait.
-    const bool keepEdited = export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt )
-        && look_assist_lifecycle::keepsEditedGrade( *receipt );
-    const bool deferLookAssistUntilBaselineFrame =
-        !keepEdited
-        && export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt )
-        && activeReceiptAtLoad
-        && receipt == activeReceiptAtLoad;
+    const kept_grade::SliderLook sliderLook = kept_grade::sliderLook( m_fileLoaded, receipt, activeReceiptAtLoad );
+    const bool keepEdited = sliderLook.keep;
+    const bool deferLookAssistUntilBaselineFrame = sliderLook.onFrame;
 
     m_lastLookAssistDiagnosticsValid = false;
     // LOOK-FULLSCREEN-PARITY-1 r11 (adversary r10 A1 on 0b840efd): the baseline goes back below, so the screen shows the
@@ -21336,12 +21331,20 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                             m_playbackQualityAutoDecisionSampleCount ) ) );
 
                 if( !baselineAllowed() ) return;
-                applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame );
-                if( m_lastLookAssistFrameReadyAborted ) return;
-                m_lookAssistApplied.markApplied( ACTIVE_RECEIPT );
-                syncLookAssistDerivedUiToReceipt( ACTIVE_RECEIPT );
-                setReceipt( ACTIVE_RECEIPT );
-                requestFrameRefresh( true, "look-assist-baseline-frame-ready" );
+                kept_grade::gradeOnFrame(
+                    m_lookAssistApplied,
+                    [this]() { return ACTIVE_RECEIPT; },
+                    [this, analysisFrame]()
+                    {
+                        applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame );
+                        return !m_lastLookAssistFrameReadyAborted;
+                    },
+                    [this]()
+                    {
+                        syncLookAssistDerivedUiToReceipt( ACTIVE_RECEIPT );
+                        setReceipt( ACTIVE_RECEIPT );
+                        requestFrameRefresh( true, "look-assist-baseline-frame-ready" );
+                    } );
             } );
         };
 
@@ -26394,15 +26397,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     {
         receiptTarget->setLookAssistEnabled( receiptSource->lookAssistEnabled() );
         invalidateLookAssistAsyncOnDisable( receiptTarget, "disabled_paste" );   // r15 (sol r14 B1): no-op unless pasted off
-        if( receiptTarget != receiptSource ) receiptTarget->setLookAssistManualEdit( 0 );   // the look of another receipt: grade for it
-        m_lookAssistApplied.clearIf( receiptTarget );   // a kept grade counts as analysed; the pasted look is not
-        receiptTarget->setLookAssistFlavor(
-            look_assist_lifecycle::flavorForReceiptCopy(
-                receiptSource->lookAssistFlavor(),
-                receiptSource->lookAssistBaselineValid(),
-                receiptSource->lookAssistGradeLanded() ) );
-        receiptTarget->setLookAssistDynamic( receiptSource->lookAssistDynamic() );
-        receiptTarget->setLookAssistKeyframes( QString() );
+        kept_grade::takePastedLook( receiptTarget, receiptSource, m_lookAssistApplied );
         if( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard ) )
         {
             receiptTarget->setLookAssistKeyframes( receiptSource->lookAssistKeyframes() );
@@ -26759,8 +26754,6 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 //Handles preview pictures - make sure that right clip for row is loaded before!
 void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
-    // An edited grade gets no graded picture from anywhere else, so this one has all of it and counts as graded once it is drawn.
-    int drawn = 1;
     const ReceiptSettings *const kept = keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row )
         && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;
 
@@ -26799,38 +26792,8 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     auto gren = m_pMlvObject->processing->gradient_enable;
     m_pMlvObject->processing->vignette_strength = 0;
     m_pMlvObject->processing->gradient_enable = 0;
-    if( keepRawFix )
-    {
-        processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );
-        if( thumbClone )
-        {
-            // The sliders hold one value for all frames; the editor shows this frame with the value of the curve.
-            lookassist::LookAssistKeyframeCurve own;
-            if( kept && kept->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv()
-             && lookassist::LookAssistKeyframeCurve::parse( kept->lookAssistKeyframes(), &own ) && own.isDynamic() )
-            {
-                const lookassist::LookAssistKeyframe key = own.evaluate( safeFrame );
-                processingSetExposureStops( thumbClone, receipt_grade::exposureStops( key.exposure ) );
-                processingSetWhiteBalance( thumbClone, key.temperature, receipt_grade::tint( key.tint ) );
-            }
-            mlv_processed_thumbnail_settings_t thumbSettings;
-            memset( &thumbSettings, 0, sizeof( thumbSettings ) );
-            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-            drawn = get_area_average_downscale_thumnail_with_processing(
-                m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(),
-                thumbClone, &thumbSettings, m_pRawImage );
-            processingFreeClone( thumbClone );
-        }
-        else if( kept ) drawn = 0;
-        else
-        {
-            get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
-        }
-    }
-    else
-    {
-        get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
-    }
+    // An edited grade gets no graded picture from anywhere else, so this one has all of it and counts as graded once it is drawn.
+    const int drawn = kept_grade::drawIcon( m_pMlvObject, kept, keepRawFix, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
     if( kept )
@@ -26883,23 +26846,21 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
     previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
 }
 
-// An icon is worth no wait: it is drawn if nothing works on the clip now, and left as it is otherwise. The preparation is asked
-// first, because one that ends can still hand the renderer something.
+// An icon is worth no wait: it is drawn if nothing works on the clip now, and left as it is otherwise.
 bool MainWindow::keptIconMayBeDrawn()
 {
     if( !automatedLookBudgetAvailable() || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0 ) return false;
+    return kept_grade::clipIsIdle( m_playbackPrepMutex, m_playbackPrepInFlight, m_playbackPrepPendingValid, [this]()
     {
-        std::unique_lock<std::mutex> lk( m_playbackPrepMutex, std::try_to_lock );
-        if( !lk.owns_lock() || m_playbackPrepInFlight.inFlightLocked() || m_playbackPrepPendingValid ) return false;
-    }
-    bool warmQueued = false;
-    return !m_pRenderThread || ( m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued );
+        bool warmQueued = false;
+        return !m_pRenderThread || ( m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued );
+    } );
 }
 
-// No grade lands for a kept receipt, so nothing else draws its icon with the edit.
 void MainWindow::refreshKeptGradeThumbnail()
 {
-    if( keptGradeIsActive() && keptIconMayBeDrawn() ) refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT );
+    kept_grade::owedIcon( keptGradeIsActive(), [this]() { return keptIconMayBeDrawn(); },
+                          [this]() { refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); } );
 }
 
 void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
