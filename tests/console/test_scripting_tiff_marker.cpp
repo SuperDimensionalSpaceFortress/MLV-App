@@ -24,6 +24,9 @@ const QString kTmp = QStringLiteral("/tmp");
 const QString kAppPath = QStringLiteral("/tmp/mlvapp_path");
 const QString kMarker = QStringLiteral("/tmp/mlvapp_path/tif_creation");
 
+// Scripting only writes these lines out, so any two strings do.
+const QStringList kNames = QStringList() << QStringLiteral("line one") << QStringLiteral("line two");
+
 // The lock lies beside the folder that it protects. Under QDir::tempPath() two test runs with different TMPDIR or TEMP values
 // would each hold their own lock and work on the same folder.
 QString lockPath()
@@ -45,7 +48,8 @@ std::string readText(const QString & path)
 class ScriptingFixture
 {
 public:
-    ScriptingFixture() : m_lock(lockPath()) {}
+    // A second fixture inside a row works under the lock of the first one.
+    explicit ScriptingFixture(bool lockIsHeld = false) : m_lock(lockPath()), m_lockIsHeld(lockIsHeld) {}
 
     ~ScriptingFixture()
     {
@@ -61,12 +65,11 @@ public:
 
     void setUp()
     {
-        const bool this_run_alone_uses_mlvapp_path = lock();
+        const bool this_run_alone_uses_mlvapp_path = m_lockIsHeld || lock();
         ASSERT_TRUE(this_run_alone_uses_mlvapp_path);
 
-        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         if (QFileInfo::exists(kAppPath)) {
-            const QString aside = kAppPath + QStringLiteral(".set-aside-") + id;
+            const QString aside = kAppPath + QStringLiteral(".set-aside-") + m_id;
             const bool existing_mlvapp_path_was_renamed_aside = QDir().rename(kAppPath, aside);
             ASSERT_TRUE(existing_mlvapp_path_was_renamed_aside);
             m_setAside = aside;
@@ -75,7 +78,7 @@ public:
         m_ownsAppPath = true;
 
         ASSERT_TRUE(m_folder.isValid());
-        const QString name = QStringLiteral("mlvapp-test-") + id + QStringLiteral(".command");
+        const QString name = QStringLiteral("mlvapp-test-") + m_id + QStringLiteral(".command");
         QFile script(m_folder.filePath(name));
         ASSERT_TRUE(script.open(QIODevice::WriteOnly));
         ASSERT_EQ(qint64(6), script.write("exit 0"));
@@ -90,35 +93,49 @@ public:
     }
 
     // Puts everything back and returns what it could not put back, or nothing. It can be called again after a problem.
-    // It removes only the files that Scripting writes, never a file that someone else put there.
+    // The earlier folder comes first: the folder of the test is moved out of the way as a whole and emptied afterwards. Only a
+    // file with the content that this fixture made Scripting write is removed. Everything else stays and is reported.
     std::string tearDown()
     {
-        if (!m_installedScript.isEmpty()) {
-            if (QFileInfo::exists(m_installedScript) && !QFile::remove(m_installedScript)) {
-                return "cannot remove " + m_installedScript.toStdString();
+        std::string problem;
+        if (m_ownsAppPath && QFileInfo::exists(kAppPath)) {
+            const QString used = kAppPath + QStringLiteral(".used-") + m_id;
+            if (QDir().rename(kAppPath, used)) {
+                m_used = used;
+            } else {
+                problem += "cannot move " + kAppPath.toStdString() + " away; ";
             }
-            m_installedScript.clear();
         }
-        if (m_ownsAppPath) {
-            const QStringList written = QStringList()
-                << QStringLiteral("app_path.txt") << QStringLiteral("output_folder.txt")
-                << QStringLiteral("file_names.txt") << QStringLiteral("tif_creation");
-            for (const QString & name : written) {
-                QFile::remove(QDir(kAppPath).filePath(name));
-            }
-            if (QFileInfo::exists(kAppPath) && !QDir().rmdir(kAppPath)) {
-                return "cannot remove " + kAppPath.toStdString() + setAsideNote();
-            }
-            m_ownsAppPath = false;
-        }
-        if (!m_setAside.isEmpty()) {
-            if (!QDir().rename(m_setAside, kAppPath)) {
-                return "cannot put the earlier folder back" + setAsideNote();
-            }
+        m_ownsAppPath = m_ownsAppPath && QFileInfo::exists(kAppPath);
+        if (!m_setAside.isEmpty() && !m_ownsAppPath && QDir().rename(m_setAside, kAppPath)) {
             m_setAside.clear();
         }
-        return std::string();
+        if (!m_setAside.isEmpty()) {
+            problem += "the earlier folder is still " + m_setAside.toStdString() + "; ";
+        }
+        if (!m_used.isEmpty()) {
+            removeIfWritten("app_path.txt", QCoreApplication::applicationDirPath());
+            removeIfWritten("output_folder.txt", outputFolder());
+            removeIfWritten("file_names.txt", kNames.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+            removeIfWritten("tif_creation", QString());
+            if (QDir().rmdir(m_used)) {
+                m_used.clear();
+            } else {
+                problem += "files that are not from this test are in " + m_used.toStdString() + "; ";
+            }
+        }
+        if (!m_installedScript.isEmpty()) {
+            if (!QFileInfo::exists(m_installedScript) || QFile::remove(m_installedScript)) {
+                m_installedScript.clear();
+            } else {
+                problem += "cannot remove " + m_installedScript.toStdString() + "; ";
+            }
+        }
+        return problem;
     }
+
+    // Where the folder of the test is after a tearDown() that could not empty it.
+    QString usedFolder() const { return m_used; }
 
     QString outputFolder() const { return m_folder.path(); }
 
@@ -142,13 +159,21 @@ private:
         return false;
     }
 
-    std::string setAsideNote() const
+    // A row either sets the value or leaves it empty.
+    void removeIfWritten(const char * name, const QString & value)
     {
-        return m_setAside.isEmpty() ? std::string() : "; the earlier folder is " + m_setAside.toStdString();
+        const QString path = QDir(m_used).filePath(QString::fromLatin1(name));
+        const std::string content = readText(path);
+        if (content.empty() || content == value.toStdString()) {
+            QFile::remove(path);
+        }
     }
 
     QLockFile m_lock;
+    const bool m_lockIsHeld;
+    const QString m_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     QTemporaryDir m_folder;
+    QString m_used;
     QString m_installedScript;
     QString m_setAside;
     bool m_ownsAppPath = false;
@@ -183,10 +208,8 @@ TEST(ScriptingTiffMarker, APlainExportDoesNotSeeTheMarkerOfAnEarlierImageSequenc
 TEST(ScriptingTiffMarker, AnImageSequenceAfterAPlainExportHasItsMarkerAndFiles)
 {
     withFixture([](ScriptingFixture & fixture) {
-        // Scripting only writes these lines out, so any two strings do.
-        const QStringList names = QStringList() << QStringLiteral("line one") << QStringLiteral("line two");
         fixture.scripting.setExportDir(fixture.outputFolder());
-        fixture.scripting.setMlvFileNames(names);
+        fixture.scripting.setMlvFileNames(kNames);
 
         fixture.scripting.executePostExportScript();
         ASSERT_FALSE(QFileInfo::exists(kMarker));
@@ -225,20 +248,42 @@ TEST(ScriptingTiffMarker, ASecondTestRunWithAnotherTemporaryFolderIsLockedOut)
     });
 }
 
-// A file that the test did not make stays, and the row does not pass in silence while the earlier folder is still set aside.
-TEST(ScriptingTiffMarker, AFolderThatCannotBePutBackIsReportedAndNothingForeignIsDeleted)
+bool writeText(const QString & path, const char * text)
 {
-    withFixture([](ScriptingFixture & fixture) {
-        fixture.scripting.executePostExportScript();
-        const QString foreign = QStringLiteral("/tmp/mlvapp_path/not-from-the-test.txt");
-        {
-            QFile file(foreign);
-            ASSERT_TRUE(file.open(QIODevice::WriteOnly));
-        }
-        const std::string problem = fixture.tearDown();
-        const bool foreignIsStillThere = QFileInfo::exists(foreign);
-        QFile::remove(foreign); // made by this row
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(text) == qint64(qstrlen(text));
+}
+
+// The earlier folder comes back also when the folder of the test cannot be emptied. A new file, and a file of Scripting that
+// another export has written again, stay where the report says.
+TEST(ScriptingTiffMarker, TheEarlierFolderComesBackAndNothingForeignIsDeleted)
+{
+    withFixture([](ScriptingFixture &) {
+        const QString earlier = QStringLiteral("/tmp/mlvapp_path/earlier.txt");
+        ASSERT_TRUE(QDir().mkdir(kAppPath));
+        ASSERT_TRUE(writeText(earlier, "keep"));
+
+        ScriptingFixture inner(true);
+        inner.setUp();
+        inner.scripting.executePostExportScript();
+        ASSERT_TRUE(writeText(QStringLiteral("/tmp/mlvapp_path/new.txt"), ""));
+        ASSERT_TRUE(writeText(QStringLiteral("/tmp/mlvapp_path/output_folder.txt"), "another export"));
+
+        const std::string problem = inner.tearDown();
+        const std::string earlierContent = readText(earlier);
+        // Never an empty path here: that would be the current folder.
+        const QDir used(inner.usedFolder().isEmpty() ? kAppPath : inner.usedFolder());
+        const bool newFileStayed = !inner.usedFolder().isEmpty() && used.exists(QStringLiteral("new.txt"));
+        const std::string otherExport = readText(used.filePath(QStringLiteral("output_folder.txt")));
+        // All three were made by this row.
+        QFile::remove(earlier);
+        QFile::remove(used.filePath(QStringLiteral("new.txt")));
+        QFile::remove(used.filePath(QStringLiteral("output_folder.txt")));
+
+        ASSERT_EQ(std::string("keep"), earlierContent);
+        ASSERT_TRUE(newFileStayed);
+        ASSERT_EQ(std::string("another export"), otherExport);
         ASSERT_NE(std::string(), problem);
-        ASSERT_TRUE(foreignIsStillThere);
+        ASSERT_EQ(std::string(), inner.tearDown());
     });
 }
