@@ -2213,6 +2213,69 @@ class RuntimeBackstopBehaviourTests(_RowCase):
         with self.assertRaises(AssertionError):
             _table_verdicts(mutated)
 
+    # r17: a row on hosted Ubuntu failed with AssertionError(''). Its process exited non-zero with nothing on either
+    # output, and the check reported those outputs and nothing else. A failed check now says how the process ended.
+    def test_a_row_that_ends_silently_says_how_it_ended(self) -> None:
+        # A real process: the gate leaves at once, with a code of its own and nothing on either output.
+        source = GATE.read_text(encoding="utf-8")
+        needle = "function Get-GuiSmokeLoopVerdict {"
+        self.assertEqual(source.count(needle), 1)
+        mutated = self.tmp_gate(source.replace(needle, needle + "\n    [Environment]::Exit(7)", 1))
+        with self.assertRaises(AssertionError) as caught:
+            _loop_verdict(_summary_line(), 24, gate=mutated)
+        report = str(caught.exception)
+        for part in ("the row's process failed", "exit code 7: no signal", "its time limit of 120 s did not run out",
+                     "last lines of stdout:\n    (nothing)", "last lines of stderr:\n    (nothing)"):
+            self.assertIn(part, report)
+        self.assertRegex(report, r"took \d+\.\d{3} s")
+
+    def test_every_way_a_row_fails_its_check_says_how_its_process_ended(self) -> None:
+        many = "".join(f"line {number}.\n" for number in range(200))
+        cases = {   # name: (exit code, stdout, stderr, what the report says)
+            "silent exit": (1, "", "", ("the row's process failed", "exit code 1: no signal")),
+            "silent signal": (-11, "", "", ("exit code -11: ended by signal 11 (SIGSEGV)",)),
+            "silent caught signal": (143, "", "", ("exit code 143", "catches signal 15")),
+            "a large exit code": (3221225477, "", "", ("exit code 3221225477 (0xC0000005)",)),
+            "long outputs": (1, many, many + "the last word", ("line 199.", "the last word")),
+            "no output on success": (0, "", "a warning", ("is not a verdict", "exit code 0", "a warning")),
+            "not a verdict object": (0, "null", "", ("no verdict object", "exit code 0", "    null")),
+            "invalid against its failures": (0, '{"invalid": true, "failures": []}', "",
+                                             ("is not what its failures say", "exit code 0")),
+        }
+        for name, (code, out, err, parts) in cases.items():
+            def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+                return subprocess.CompletedProcess([], code, out, err)
+            with self.subTest(name), mock.patch(f"{__name__}._pwsh", stand_in):
+                with self.assertRaises(AssertionError) as caught:
+                    _loop_verdict("", 24)
+                report = str(caught.exception)
+                for part in (*parts, "how long it took was not measured", "last lines of stdout:", "last lines of stderr:"):
+                    self.assertIn(part, report)
+                self.assertNotIn("line 100.", report)   # the last lines, not all of them
+
+    def test_every_exit_check_of_a_child_says_how_it_ended(self) -> None:
+        # The other checks of the same shape in this file: each was a bare assert on the two outputs alone.
+        def silent(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess([], -15, "", "")
+
+        checks = {"_gate": lambda: _gate(Path("x"), 24), "_policy": lambda: _policy("x"),
+                  "_pass_through": lambda: _pass_through([]), "_run_oracle_table": lambda: _run_oracle_table("", [])}
+        for name, check in checks.items():
+            with self.subTest(name), mock.patch(f"{__name__}._pwsh", silent):
+                with self.assertRaises(AssertionError) as caught:
+                    check()
+                self.assertIn("exit code -15: ended by signal 15 (SIGTERM)", str(caught.exception))
+
+    def test_a_finished_row_keeps_how_long_it_took_and_its_limit(self) -> None:
+        proc = _run([sys.executable, "-c", "raise SystemExit(3)"], timeout=60)
+        self.assertEqual((proc.returncode, proc.limit_s), (3, 60))
+        self.assertTrue(0 < proc.took_s <= 60, proc.took_s)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no signal to end a process by")
+    def test_a_row_ended_by_a_real_signal_names_it(self) -> None:
+        proc = _run([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"], timeout=60)
+        self.assertIn("exit code -9: ended by signal 9 (SIGKILL)", _row_report(proc, "a row"))
+
     def test_a_row_interrupted_while_it_is_set_up_is_still_ended(self) -> None:
         # adversary A3 on d9f8c283: the job was made before the clean-up's `try`, so an interrupt there left the row running.
         class Popen:
