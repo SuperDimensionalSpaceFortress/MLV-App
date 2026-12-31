@@ -323,6 +323,119 @@ void writeMlvAudioToWave(mlvObject_t * video, char * path)
     fclose(wave_file);
 }
 
+/* The last index entry that is not later than `time`; the first entry when all are later. */
+static uint32_t mlv_audio_entry_at(const mlvObject_t * video, uint64_t time)
+{
+    uint32_t low = 0;
+    uint32_t high = video->frames;
+    while (high - low > 1u)
+    {
+        const uint32_t middle = low + (high - low) / 2u;
+        if (video->video_index[middle].frame_time <= time) low = middle; else high = middle;
+    }
+    return low;
+}
+
+/* Several entries can share one time. *first and *last are the first and the last frame that is still there among the entries
+ * with the time of `entry`; placeholders of lost frames count only when there are no others. 1 = both kinds share the time. */
+static int mlv_audio_frames_at(const mlvObject_t * video, uint32_t entry, uint32_t * first, uint32_t * last)
+{
+    const frame_index_t * frames = video->video_index;
+    uint32_t from = entry;
+    uint32_t to = entry;
+    while (from > 0 && frames[from - 1u].frame_time == frames[entry].frame_time) --from;
+    while (to + 1u < video->frames && frames[to + 1u].frame_time == frames[entry].frame_time) ++to;
+    uint32_t there = 0;
+    *first = from;
+    *last = to;
+    for (uint32_t f = from; f <= to; ++f)
+    {
+        if (frames[f].frame_type == MLV_WALK_PLACEHOLDER) continue;
+        if (!there++) *first = f;
+        *last = f;
+    }
+    return there > 0 && there <= to - from;
+}
+
+/* The sample at which `time` belongs, counted from the first entry. Playback, the size limit and the export cut count frames
+ * at the nominal rate, so a time between two frames gets the place between their places, however uneven the times are. */
+static double mlv_audio_nominal_sample(const mlvObject_t * video, uint64_t time)
+{
+    const frame_index_t * frames = video->video_index;
+    const double rate = (double)getMlvSampleRate(video);
+    const double fps = getMlvFramerateOrig(video);
+    const uint32_t entry = mlv_audio_entry_at(video, time);
+    uint32_t first = 0;
+    uint32_t last = 0;
+    if (time <= frames[0].frame_time)
+    {
+        mlv_audio_frames_at(video, 0, &first, &last);
+        return (double)first * rate / fps - (double)(frames[0].frame_time - time) * rate / 1000000.0;
+    }
+    mlv_audio_frames_at(video, entry, &first, &last);
+    const uint32_t place = last;
+    const double since = (double)(time - frames[entry].frame_time);
+    if (entry + 1u == video->frames) return ((double)place + MIN(since * fps / 1000000.0, (double)(video->frames - place))) * rate / fps;
+    mlv_audio_frames_at(video, entry + 1u, &first, &last);
+    const double part = since / (double)(frames[entry + 1u].frame_time - frames[entry].frame_time);
+    return ((double)place + part * (double)(first - place)) * rate / fps;
+}
+
+/* 1 when an empty companion file lies between the files `one` and `other`, in either order: frames need not be in order on disk. */
+static int mlv_audio_empty_file_between(const mlvObject_t * video, uint32_t one, uint32_t other)
+{
+    const uint32_t after = one < other ? other : one;
+    for (uint32_t file = MIN(one, other) + 1u; file < after && file < 128u; ++file)
+    {
+        if ((video->index_empty_chunk_bits[file / 64u] >> (file % 64u)) & 1u) return 1;
+    }
+    return 0;
+}
+
+/* Where the first audio block starts: `positive` bytes after the first video frame, or `negative` bytes before it. By the two
+ * times; by frames, like the silence, when an empty file lies before the block, or when the block has exactly the time that a
+ * frame shares with a placeholder: the times do not tell the two apart. 0 = further away than any buffer holds. */
+static int mlv_audio_sync_offsets(const mlvObject_t * video, uint64_t audio_sample_size, uint64_t * negative, uint64_t * positive)
+{
+    double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
+                    * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
+    const uint32_t entry = mlv_audio_entry_at(video, video->audio_index[0].frame_time);
+    uint32_t first = 0;
+    uint32_t last = 0;
+    if (video->index_empty_chunks > 0
+        && (mlv_audio_empty_file_between(video, 0, video->audio_index[0].chunk_num)
+            || (video->video_index[entry].frame_time == video->audio_index[0].frame_time
+                && mlv_audio_frames_at(video, entry, &first, &last))))
+    {
+        raw_sync = -floor(mlv_audio_nominal_sample(video, video->audio_index[0].frame_time) + 0.5) * (double)audio_sample_size;
+    }
+    /* Bound magnitude strictly below 2^53 (exact in IEEE-754 double, well below INT64_MAX and 64-bit SIZE_MAX)
+     * and below SIZE_MAX before converting to unsigned uint64_t so +/-2^63 can never invoke UB or INT64_MIN negation. */
+    const double max_sync_mag = 9007199254740992.0; /* 2^53 */
+    const double raw_mag = fabs(raw_sync);
+    if (!isfinite(raw_sync) || raw_mag >= max_sync_mag || raw_mag >= (double)SIZE_MAX) return 0;
+    const uint64_t sync_mag = (uint64_t)raw_mag;
+    const uint64_t aligned_mag = sync_mag - (sync_mag % audio_sample_size);
+    *negative = raw_sync >= 0.0 ? aligned_mag : 0;
+    *positive = raw_sync >= 0.0 ? 0 : aligned_mag;
+    return 1;
+}
+
+/* The bytes of silence that belong before audio block i when `placed` bytes lie before it: the sound that a skipped empty
+ * companion file took, or 0. Without it all later sound would play too early. UINT64_MAX = more than any buffer holds. */
+static uint64_t mlv_audio_silence_before(const mlvObject_t * video, uint32_t i, uint64_t audio_sample_size, uint64_t placed)
+{
+    if (i == 0 || !mlv_audio_empty_file_between(video, video->audio_index[i - 1u].chunk_num, video->audio_index[i].chunk_num)) return 0;
+    uint64_t negative = 0;
+    uint64_t positive = 0;
+    if (!mlv_audio_sync_offsets(video, audio_sample_size, &negative, &positive)) return UINT64_MAX;
+    const double samples = mlv_audio_nominal_sample(video, video->audio_index[i].frame_time);
+    if (!(samples > 0.0)) return 0;
+    if (samples >= 9007199254740992.0 / (double)audio_sample_size) return UINT64_MAX;   /* 2^53: exact in a double */
+    const uint64_t place = (uint64_t)(samples + 0.5) * audio_sample_size + negative;   /* counted from the first block */
+    return place > positive && place - positive > placed ? place - positive - placed : 0;
+}
+
 void readMlvAudioData(mlvObject_t * video)
 {
     if (!video) return;
@@ -341,6 +454,24 @@ void readMlvAudioData(mlvObject_t * video)
     int fread_err = 1;
     uint64_t mlv_audio_buffer_offset = 0;
     uint64_t allocated_size = initMlvAudioSize(video);
+    const int silence_byte = getMlvAudioBitsPerSample(video) == 8 ? 0x80 : 0;   /* 8 bit PCM is unsigned */
+    if (video->index_empty_chunks > 0)
+    {
+        allocated_size = 0;
+        for (uint32_t i = 0; i < video->audios; ++i)
+        {
+            const uint64_t silence = mlv_audio_silence_before(video, i, audio_sample_size, allocated_size);
+            const uint64_t block_size = video->audio_index[i].frame_size;
+            if (silence >= SIZE_MAX - allocated_size || block_size > SIZE_MAX - allocated_size - silence)
+            {
+                video->audio_data = NULL;
+                video->audio_size = 0;
+                video->audio_buffer_size = 0;
+                return;
+            }
+            allocated_size += silence + block_size;
+        }
+    }
     if (allocated_size > SIZE_MAX) return;
     uint8_t * mlv_audio_buffer = allocated_size ? malloc(allocated_size) : NULL;
     uint64_t mlv_audio_size = allocated_size;
@@ -433,6 +564,10 @@ void readMlvAudioData(mlvObject_t * video)
         for (uint32_t i = 0; i < video->audios; ++i)
         {
             if (mlvAnalysisStopped()) { fread_err = 0; break; }
+            const uint64_t silence = mlv_audio_buffer
+                ? mlv_audio_silence_before(video, i, audio_sample_size, mlv_audio_buffer_offset) : 0;
+            if (silence) memset(mlv_audio_buffer + mlv_audio_buffer_offset, silence_byte, (size_t)silence);
+            mlv_audio_buffer_offset += silence;
             pthread_mutex_lock(video->main_file_mutex + video->audio_index[i].chunk_num);
             /* Go to audio block position */
             file_set_pos(video->file[video->audio_index[i].chunk_num], video->audio_index[i].frame_offset, SEEK_SET);
@@ -459,13 +594,7 @@ void readMlvAudioData(mlvObject_t * video)
     /* Get time difference of first video and audio frames and calculate the sync offset */
     uint64_t negative_offset = 0;
     uint64_t positive_offset = 0;
-    const double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
-                          * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
-    /* Bound magnitude strictly below 2^53 (exact in IEEE-754 double, well below INT64_MAX and 64-bit SIZE_MAX)
-     * and below SIZE_MAX before converting to unsigned uint64_t so +/-2^63 can never invoke UB or INT64_MIN negation. */
-    const double max_sync_mag = 9007199254740992.0; /* 2^53 */
-    const double raw_mag = fabs(raw_sync);
-    if (!isfinite(raw_sync) || raw_mag >= max_sync_mag || raw_mag >= (double)SIZE_MAX)
+    if (!mlv_audio_sync_offsets(video, audio_sample_size, &negative_offset, &positive_offset))
     {
         free(mlv_audio_buffer);
         video->audio_data = NULL;
@@ -473,10 +602,6 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_buffer_size = 0;
         return;
     }
-    const uint64_t sync_mag = (uint64_t)raw_mag;
-    const uint64_t aligned_mag = sync_mag - (sync_mag % audio_sample_size);
-    if (raw_sync >= 0.0) negative_offset = aligned_mag;
-    else positive_offset = aligned_mag;
 
     if (negative_offset >= mlv_audio_size || positive_offset > (uint64_t)SIZE_MAX - mlv_audio_size)
     {
@@ -511,6 +636,13 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_size = 0;
         video->audio_buffer_size = 0;
         return;
+    }
+
+    if (silence_byte && video->index_empty_chunks > 0)
+    {
+        /* The lead before the first block stays 0, as in a clip without an empty file, unless one lies before that block. */
+        const uint64_t lead = mlv_audio_empty_file_between(video, 0, video->audio_index[0].chunk_num) ? 0 : positive_offset;
+        memset(video->audio_data + lead, silence_byte, (size_t)(synced_audio_size_aligned - lead));
     }
 
     /* Copy cut/shifted audio data to the synced audio buffer */

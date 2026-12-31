@@ -6395,21 +6395,22 @@ $script:ExportCdngStageWindowTable = @(
     # eviction bound, sol r10 B1/B2), all above the worker, moved every window below by +36; each value re-derived with derive_export_timer_windows on beac2610)
     # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r14 forced companion, adversary 09272715:A1: the pre-r11 DLL create sites in the probe split's identity check, above the
     # worker, moved every window below by +12; each value re-derived with derive_export_timer_windows on f4a51c7d)
-    # Look Assist calibration in b4c606d9b moved the timer sites. Re-derived export windows from the worker and its callees.
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:7022-7044', 'llrawproc.c:7238-7246') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:7143-7153', 'llrawproc.c:7251-7258') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7174-7194', 'llrawproc.c:7263-7274', 'llrawproc.c:8032-8043') }
+    # (CLIP-RECOVERY-ZERO-BYTE-AND-DUALISO-1 forced companion: the bit depth hand-back at the stop before the Dual ISO merge and the lift of the dark frame moved the windows; the Look Assist
+    # calibration in b4c606d9b moved them too; each value re-derived with derive_export_timer_windows on the tree that joins both, never by hand-shifting)
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:7045-7068', 'llrawproc.c:7262-7271') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:7167-7177', 'llrawproc.c:7276-7283') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7198-7218', 'llrawproc.c:7288-7299', 'llrawproc.c:8063-8074') }
     # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :6540-6548, only from inside its windows)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7199-7225', 'llrawproc.c:7279-7294', 'llrawproc.c:8053-8068', 'llrawproc.c:6540-6548') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:7299-7312') }
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:7420-7446', 'llrawproc.c:7451-7910', 'llrawproc.c:8102-8115') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:8154-8167') }
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7223-7249', 'llrawproc.c:7304-7319', 'llrawproc.c:8084-8099', 'llrawproc.c:6540-6548') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:7324-7337') }
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:7451-7477', 'llrawproc.c:7482-7941', 'llrawproc.c:8133-8146') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:8185-8198') }
     # The lock times. shared_lock: the first lock, the stripes publish lock and relock, the reset lock, AND the refine and publish lock times added to it.
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6996-7141', 'llrawproc.c:7155-7229', 'llrawproc.c:6540-6548',
-        'llrawproc.c:7955-8022', 'llrawproc.c:8184-8188'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7955-8022') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:8184-8188') }
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7018-7165', 'llrawproc.c:7179-7253', 'llrawproc.c:6540-6548',
+        'llrawproc.c:7986-8053', 'llrawproc.c:8216-8220'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7986-8053') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:8216-8220') }
     # pre_dualiso_fix: the worker resets it (:6299) and writes it only inside `if (stop_before_dual_iso)` (:6725-6729), which export's literal 0 never enters, so on export it accrues
     # NOWHERE and has no window (r17 key3 B1: the row carried the scaled llrawproc_apply_with_dims_internal call, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.

@@ -3364,6 +3364,13 @@ static int mlv_compare_frame_numbers(const void * a, const void * b)
     return (x > y) - (x < y);
 }
 
+static int mlv_compare_place_keys(const void * a, const void * b)
+{
+    const uint64_t x = *(const uint64_t *)a;
+    const uint64_t y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: grows the walk's frame index to hold `needed` entries (1 = ok). */
 static int mlv_walk_index_reserve(frame_index_t ** index, uint64_t * capacity, uint64_t needed)
 {
@@ -3781,26 +3788,312 @@ static void close_all_chunks(FILE ** files, int entries)
     if(files) free(files);
 }
 
-static void frame_index_sort(frame_index_t *frame_index, uint32_t entries)
-{
-    if (!entries) return;
+static MLV_THREAD_LOCAL uint64_t g_frame_index_sort_steps = 0;   /* test hook: comparisons made by this thread */
+static MLV_THREAD_LOCAL int g_frame_index_sort_fails = 0;        /* test hook: this thread's next sort gets no memory */
 
-    uint32_t n = entries;
-    do
+/* Sorts by time and keeps the order of equal times. A merge sort: at most n * (log2(n) + 1) comparisons, so one damaged
+ * frame cannot make it slow. Returns 0 when there is no memory for it. */
+static int frame_index_sort(frame_index_t *frame_index, uint32_t entries)
+{
+    uint32_t in_order = 1;
+    while (in_order < entries)
     {
-        uint32_t new_n = 1;
-        for (uint32_t i = 0; i < n-1; ++i)
+        ++g_frame_index_sort_steps;
+        if (frame_index[in_order].frame_time < frame_index[in_order - 1u].frame_time) break;
+        ++in_order;
+    }
+    if (in_order >= entries) return 1;
+
+    frame_index_t * buffer = g_frame_index_sort_fails ? NULL : (frame_index_t *)malloc((size_t)entries * sizeof(frame_index_t));
+    g_frame_index_sort_fails = 0;
+    if (!buffer) return 0;
+    frame_index_t * from = frame_index;
+    frame_index_t * to = buffer;
+    for (uint64_t width = 1; width < entries; width *= 2)
+    {
+        for (uint64_t start = 0; start < entries; start += 2 * width)
         {
-            if (frame_index[i].frame_time > frame_index[i+1].frame_time)
+            const uint64_t middle = MIN(start + width, entries);
+            const uint64_t end = MIN(start + 2 * width, entries);
+            uint64_t a = start;
+            uint64_t b = middle;
+            for (uint64_t k = start; k < end; ++k)
             {
-                frame_index_t tmp = frame_index[i+1];
-                frame_index[i+1] = frame_index[i];
-                frame_index[i] = tmp;
-                new_n = i + 1;
+                int take_b = (a == middle);
+                if (a < middle && b < end)
+                {
+                    ++g_frame_index_sort_steps;
+                    take_b = from[b].frame_time < from[a].frame_time;
+                }
+                to[k] = take_b ? from[b++] : from[a++];
             }
         }
-        n = new_n;
-    } while (n > 1);
+        frame_index_t * const sorted = to;
+        to = from;
+        from = sorted;
+    }
+    if (from != frame_index) memcpy(frame_index, from, (size_t)entries * sizeof(frame_index_t));
+    free(buffer);
+    return 1;
+}
+
+uint64_t mlvTakeFrameIndexSortStepsForTesting(void)
+{
+    const uint64_t steps = g_frame_index_sort_steps;
+    g_frame_index_sort_steps = 0;
+    return steps;
+}
+
+void mlvFailNextFrameIndexSortForTesting(void)
+{
+    g_frame_index_sort_fails = 1;
+}
+
+void mlvFrameIndexSortForTesting(frame_index_t * frame_index, uint32_t entries)
+{
+    frame_index_sort(frame_index, entries);
+}
+
+static MLV_THREAD_LOCAL uint64_t g_placeholders_made = 0;   /* test hook: every placeholder that this thread wrote */
+
+uint64_t mlvTakePlaceholdersMadeForTesting(void)
+{
+    const uint64_t made = g_placeholders_made;
+    g_placeholders_made = 0;
+    return made;
+}
+
+/* In a clip with an empty companion file the walk makes no placeholders. It notes each run of them as one index entry, and
+ * mlv_index_place_lost_frames makes them: `frame_number` is the first lost frame, `frame_size` the number of them, `frame_time`
+ * the time of the frame that ends the run. The places in the file are those of `source`. The caller reserved the entry. */
+static void mlv_walk_note_run(mlvObject_t * video, uint64_t * frames, const frame_index_t * source, uint32_t first, uint32_t lost,
+                              uint64_t end_time)
+{
+    frame_index_t * run = &video->video_index[(*frames)++];
+    *run = *source;
+    run->frame_type = MLV_WALK_PLACEHOLDER;
+    run->frame_number = first;
+    run->frame_size = lost;
+    run->frame_time = end_time;
+}
+
+/* The time that a noted run gives the lost frame `number`. The entry before the run is the frame before it. */
+static uint64_t mlv_walk_run_time(const mlvObject_t * video, uint64_t entries, const frame_index_t * run, uint32_t number)
+{
+    if (run == video->video_index)   /* the start of the clip is lost: back from the first frame, one period each */
+    {
+        const double back = 1000000.0 * (double)video->MLVI.sourceFpsDenom / (double)video->MLVI.sourceFpsNom
+                            * (double)(run->frame_size - number);
+        return (double)run->frame_time > back ? (uint64_t)((double)run->frame_time - back) : (uint64_t)number;
+    }
+    /* A run at the end of the clip ends with a retagged frame, which is lost itself. */
+    const uint64_t parts = (uint64_t)run->frame_size + (run + 1 < video->video_index + entries ? 1u : 0u);
+    const uint64_t part = (uint64_t)number - run->frame_number + 1u;
+    const uint64_t before = (run - 1)->frame_time;
+    if (part == parts) return run->frame_time;
+    return before + (uint64_t)(((double)(run->frame_time - before) * (double)part) / (double)parts);
+}
+
+/* How many numbers from `low` up to, but not including, `high` the noted runs cover, each once. `keys` are the runs that start
+ * in this hole, by their first number. *reached is the end of the run that reaches furthest of all that started so far. */
+static uint64_t mlv_walk_count_lost(const mlvObject_t * video, const uint64_t * keys, uint64_t key_count, uint64_t low,
+                                    uint64_t high, uint64_t * reached)
+{
+    uint64_t covered = 0;
+    for (uint64_t k = 0; k <= key_count; ++k)
+    {
+        const frame_index_t * next = k < key_count ? &video->video_index[keys[k] & INT32_MAX] : NULL;
+        const uint64_t stop = next ? MIN((uint64_t)next->frame_number, high) : high;
+        const uint64_t end = MIN(*reached, stop);
+        if (end > low) covered += end - low;
+        if (!next) break;
+        low = MAX(low, stop);
+        const uint64_t next_end = (uint64_t)next->frame_number + next->frame_size;
+        *reached = MAX(*reached, next_end);
+    }
+    return covered;
+}
+
+/* The noted runs that started, by their entry in the walk's index. A heap: the one that the walk noted first is runs[0]. */
+typedef struct
+{
+    uint64_t * runs;
+    uint64_t count;
+} mlv_walk_runs_t;
+
+static void mlv_walk_runs_add(mlv_walk_runs_t * started, uint64_t run)
+{
+    uint64_t at = started->count++;
+    for (; at > 0 && started->runs[(at - 1u) / 2u] > run; at = (at - 1u) / 2u) started->runs[at] = started->runs[(at - 1u) / 2u];
+    started->runs[at] = run;
+}
+
+static void mlv_walk_runs_drop_first(mlv_walk_runs_t * started)
+{
+    const uint64_t last = started->runs[--started->count];
+    uint64_t at = 0;
+    for (uint64_t child = 1; child < started->count; child = 2u * at + 1u)
+    {
+        if (child + 1u < started->count && started->runs[child + 1u] < started->runs[child]) ++child;
+        if (started->runs[child] >= last) break;
+        started->runs[at] = started->runs[child];
+        at = child;
+    }
+    started->runs[at] = last;
+}
+
+/* Makes the `noted` placeholders that mlv_walk_count_lost counted from `low` up, each from the first run of the walk that covers
+ * its number. In a hole whose frames around it are in rising time order (`in_order`), no time is before `earliest`, behind
+ * `latest`, or before that of the placeholder before it: the index is sorted by time, and it stays in frame order. */
+static void mlv_walk_make_lost(const mlvObject_t * video, uint64_t entries, const uint64_t * keys, uint64_t key_count,
+                               mlv_walk_runs_t * started, uint64_t low, uint64_t noted, int in_order, uint64_t earliest,
+                               uint64_t latest, frame_index_t * out)
+{
+    uint64_t k = 0;
+    uint64_t number = low;
+    for (uint64_t made = 0; made < noted;)
+    {
+        for (; k < key_count && video->video_index[keys[k] & INT32_MAX].frame_number <= number; ++k)
+            mlv_walk_runs_add(started, keys[k] & INT32_MAX);
+        while (started->count
+               && (uint64_t)video->video_index[started->runs[0]].frame_number + video->video_index[started->runs[0]].frame_size <= number)
+            mlv_walk_runs_drop_first(started);
+        if (!started->count)
+        {
+            if (k == key_count) break;   /* never: a run is left for every number that was counted */
+            number = video->video_index[keys[k] & INT32_MAX].frame_number;
+            continue;
+        }
+        const frame_index_t * run = &video->video_index[started->runs[0]];
+        uint64_t time = mlv_walk_run_time(video, entries, run, (uint32_t)number);
+        if (in_order)
+        {
+            time = MIN(MAX(time, earliest), latest);
+            earliest = time;
+        }
+        frame_index_t * ph = &out[made++];
+        ++g_placeholders_made;
+        *ph = *run;           /* keeps MLV_WALK_PLACEHOLDER until the sound is read */
+        ph->frame_number = (uint32_t)number++;
+        ph->frame_size = 0;   /* no data: decodes as a DATA failure (BAD) */
+        ph->frame_time = time;
+    }
+    for (; k < key_count; ++k) mlv_walk_runs_add(started, keys[k] & INT32_MAX);   /* they can reach into later holes */
+}
+
+/* The places of the frames that empty companion files took. One decision after the walk, because frames need not be in order
+ * on disk: every number that no file holds, between the lowest frame (0 when no frame lies before the first empty file) and
+ * the highest frame after that file, gets one placeholder with a time between its neighbours. In the other holes the runs that
+ * the walk noted get theirs (mlv_walk_make_lost). Every entry that came from a file stays. The new index is in frame order.
+ * 0 = out of memory. All placeholders of the clip are made here, at most MLV_WALK_MAX_PLACEHOLDER_GAP: hole by hole from the
+ * lowest frame up, and those of a hole that no longer fit are left out whole, before one of them is made. */
+static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, int first_empty)
+{
+    const uint64_t count = *frames;
+    uint64_t * keys = (uint64_t *)malloc((size_t)count * 2u * sizeof(uint64_t));
+    if (!keys) return 0;
+    mlv_walk_runs_t started = { keys + count, 0 };
+    int any_before = 0;
+    int any_after = 0;
+    uint32_t top = 0;   /* the highest frame after the first empty file */
+    for (uint64_t f = 0; f < count; ++f)
+    {
+        const frame_index_t * entry = &video->video_index[f];
+        const uint64_t placeholder = entry->frame_type == MLV_WALK_PLACEHOLDER;   /* a noted run of them */
+        /* by number, the entries of the files first, then in walk order (below 2^31: the index is in memory) */
+        keys[f] = ((uint64_t)entry->frame_number << 32) | (placeholder << 31) | f;
+        if (placeholder) continue;
+        if (entry->chunk_num < first_empty) any_before = 1;
+        else
+        {
+            any_after = 1;
+            if (entry->frame_number > top) top = entry->frame_number;
+        }
+    }
+    qsort(keys, (size_t)count, sizeof(uint64_t), mlv_compare_place_keys);
+
+    frame_index_t * out = NULL;
+    uint64_t capacity = 0;
+    uint64_t out_count = 0;
+    uint64_t budget = MLV_WALK_MAX_PLACEHOLDER_GAP;   /* one damaged number must not fill the memory */
+    int have_prev = 0;
+    uint64_t runs = 0;           /* the noted runs that lie directly before keys[k] */
+    uint64_t reached = 0;
+    frame_index_t prev;
+    memset(&prev, 0, sizeof(prev));
+    for (uint64_t k = 0; k <= count; ++k)   /* the last round is the hole behind the highest frame */
+    {
+        const int at_end = k == count;
+        const frame_index_t entry = at_end ? prev : video->video_index[keys[k] & INT32_MAX];
+        if (!at_end && entry.frame_type == MLV_WALK_PLACEHOLDER)
+        {
+            ++runs;
+            continue;
+        }
+        uint64_t lost = 0;       /* the numbers missing before this entry of a file */
+        double step = 0.0;       /* the time from one lost frame to the next */
+        if (!at_end && any_after && entry.frame_number <= top)
+        {
+            if (have_prev)
+            {
+                if (entry.frame_number > prev.frame_number && entry.frame_time > prev.frame_time)
+                {
+                    lost = (uint64_t)entry.frame_number - prev.frame_number - 1u;
+                    step = (double)(entry.frame_time - prev.frame_time) / (double)(lost + 1u);
+                }
+            }
+            else if (!any_before && entry.frame_number > 0
+                     && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
+            {
+                lost = entry.frame_number;
+                step = MIN(1000000.0 * (double)video->MLVI.sourceFpsDenom / (double)video->MLVI.sourceFpsNom,
+                           (double)entry.frame_time / (double)lost);
+            }
+            if (lost > budget) lost = 0;
+        }
+        const uint64_t low = have_prev ? (uint64_t)prev.frame_number + 1u : 0;
+        const uint64_t high = at_end ? UINT64_MAX : entry.frame_number;
+        uint64_t noted = mlv_walk_count_lost(video, keys + k - runs, runs, low, high, &reached);
+        if (lost || noted > budget) noted = 0;   /* the whole hole is filled below, or the runs do not fit */
+        budget -= lost + noted;
+        if (!mlv_walk_index_reserve(&out, &capacity, out_count + lost + noted + 1u))
+        {
+            free(out);
+            free(keys);
+            return 0;
+        }
+        if (lost)
+        {
+            const frame_index_t * from = have_prev ? &prev : &entry;
+            for (uint64_t g = 1; g <= lost; ++g)
+            {
+                const uint64_t to_entry = lost + 1u - g;
+                frame_index_t * ph = &out[out_count++];
+                ++g_placeholders_made;
+                *ph = *from;
+                ph->frame_type = MLV_WALK_PLACEHOLDER;   /* until the sound is read */
+                ph->frame_number = entry.frame_number - (uint32_t)to_entry;
+                ph->frame_size = 0;   /* no data: decodes as a DATA failure (BAD) */
+                ph->frame_time = have_prev ? prev.frame_time + (uint64_t)(step * (double)g)
+                    : entry.frame_time - MIN((uint64_t)(step * (double)to_entry), entry.frame_time);
+            }
+        }
+        const int in_order = at_end || !have_prev || entry.frame_time > prev.frame_time;
+        mlv_walk_make_lost(video, count, keys + k - runs, runs, &started, low, noted, in_order, have_prev ? prev.frame_time : 0,
+                           at_end ? UINT64_MAX : entry.frame_time, &out[out_count]);
+        out_count += noted;
+        runs = 0;
+        if (at_end) break;
+        out[out_count++] = entry;
+        prev = entry;
+        have_prev = 1;
+    }
+    free(keys);
+    free(video->video_index);
+    video->video_index = out;
+    video->index_placeholder_frames = (uint32_t)(MLV_WALK_MAX_PLACEHOLDER_GAP - budget);
+    *frames = out_count;
+    return 1;
 }
 
 /* PLAYBACK-SOURCE-FRAME-IDENTITY-1 r6 (adversary r5 pass 3 A1): getMlvRawFrameUint16Direct mallocs raw_frame at
@@ -10483,8 +10776,8 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
     }
     if (fixes && video->RAWI.raw_info.bits_per_pixel < 14)
     {
-        /* The full-res fix pass leaves the buffer lifted to 14 bit; the scaled
-         * subset would lift it again. */
+        /* The fix pass gives the frame back in the clip's own bit depth, but this
+         * plan stays closed to clips below 14 bit. */
         plan->reason = "full-res raw fixes on a clip below 14 bit";
         return 0;
     }
@@ -13026,12 +13319,10 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
     video->RTCI.tm_sec           = tm.tm_sec;
 
     /* Sort video and audio frames by time stamp */
-    if (video->frames) {
-        frame_index_sort(video->video_index, video->frames);
-    }
-
-    if (video->audios) {
-        frame_index_sort(video->audio_index, video->audios);
+    if (!frame_index_sort(video->video_index, video->frames) || !frame_index_sort(video->audio_index, video->audios))
+    {
+        snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
+        return MLV_ERR_IO;
     }
 
     /* Reads MLV audio into buffer (video->audio_data) and sync it,
@@ -13527,6 +13818,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     int fread_err = 1;
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient-walk state */
     int walk_damage_since_vidf = 0;      /* a damaged region since the last indexed VIDF */
+    int walk_first_empty = 0;            /* the first empty companion file (0 = none) */
     int walk_last_vidf_valid = 0;
     uint64_t walk_last_vidf_entry = 0;   /* video_index entry of the last indexed VIDF (walk order) */
     uint64_t walk_last_vidf_next_block = 0;
@@ -13540,6 +13832,17 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     int walk_io_failed = 0;   /* r8 (sol A1 on 9272f19b): a validator read failed (mlv_walk_read) */
     video->index_damage_regions = 0;
     video->index_placeholder_frames = 0;
+    video->index_empty_chunks = 0;
+    memset(video->index_empty_chunk_bits, 0, sizeof(video->index_empty_chunk_bits));
+    /* Known before the walk starts, because the walk makes no placeholders itself in a clip with an empty companion file. A
+     * preview never notes a run: it stops at the first frame. */
+    uint32_t walk_empty_files = 0;
+    for (int i = 1; i < video->filenum && open_mode != MLV_OPEN_PREVIEW; i++)
+    {
+        if (mlvAnalysisStopped()) return MLV_ERR_IO;
+        file_set_pos(video->file[i], 0, SEEK_END);
+        if (!file_get_pos(video->file[i])) ++walk_empty_files;
+    }
 
     /* RAW-LEVELS-AUTO-DETECT-1: RAWI trace starts empty for every open */
     video->rawi_block_count = 0;
@@ -13554,6 +13857,17 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         uint64_t file_size = file_get_pos(video->file[i]);
         if ( !file_size )
         {
+            if ( i > 0 )
+            {
+                /* An empty companion file (a copy that stopped) does not stop the open. Its frames are lost: after the
+                 * walk, mlv_index_place_lost_frames gives them their places. The file keeps its place in the list,
+                 * because later readers name files by their position. */
+                DEBUG( printf("\nSkipping empty companion file %d of %s\n", i, video->path); )
+                if (!walk_first_empty) walk_first_empty = i;
+                ++video->index_empty_chunks;
+                if (i < 128) video->index_empty_chunk_bits[i / 64] |= UINT64_C(1) << (i % 64);
+                continue;
+            }
             sprintf(error_message, "Zero byte size file:  %s", video->path);
             DEBUG( printf("\n%s\n", error_message); )
             if (!mlvAnalysisStopped()) --video->filenum;
@@ -13759,17 +14073,21 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                         const double actual = (double)(video->VIDF.timestamp - prev.frame_time);
                         if (actual >= expected * 0.75 && actual <= expected * 1.25)
                         {
-                            if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + number_gap + 2u))
+                            const uint64_t made = walk_empty_files ? 0 : number_gap;
+                            if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + made + 2u))
                             {
                                 if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
                                 if (!mlvAnalysisStopped()) --video->filenum;
                                 return MLV_ERR_IO;
                             }
-                            for (uint64_t g = 1; g <= number_gap; ++g)
+                            if (walk_empty_files)
+                                mlv_walk_note_run(video, &video_frames, &prev, prev.frame_number + 1u, (uint32_t)number_gap,
+                                                  video->VIDF.timestamp);
+                            for (uint64_t g = 1; g <= made; ++g)
                             {
                                 frame_index_t * ph = &video->video_index[video_frames];
                                 memset(ph, 0, sizeof(*ph));
-                                ph->frame_type = 1;
+                                ph->frame_type = MLV_WALK_PLACEHOLDER;
                                 ph->chunk_num = prev.chunk_num;
                                 ph->frame_number = prev.frame_number + (uint32_t)g;
                                 ph->frame_size = 0;   /* placeholder: no data, decodes as a DATA failure (BAD) */
@@ -13778,12 +14096,14 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                                 ph->frame_time = prev.frame_time
                                     + (uint64_t)((actual * (double)g) / (double)(number_gap + 1u));
                                 ++video_frames;
+                                ++g_placeholders_made;
                                 ++video->index_placeholder_frames;
                             }
                         }
                     }
                 }
                 else if (walk_damage_since_vidf && !walk_last_vidf_valid && video_frames == 0
+                         && !(open_mode == MLV_OPEN_PREVIEW && walk_first_empty)   /* this preview needs a picture */
                          && video->VIDF.frameNumber >= 1 && video->VIDF.frameNumber <= 256
                          && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
                 {
@@ -13799,11 +14119,20 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                         if (!mlvAnalysisStopped()) --video->filenum;
                         return MLV_ERR_IO;
                     }
-                    for (uint32_t g = 0; g < lost; ++g)
+                    if (walk_empty_files)
+                    {
+                        frame_index_t source;
+                        memset(&source, 0, sizeof(source));
+                        source.chunk_num = i;
+                        source.frame_offset = file_get_pos(video->file[i]) + video->VIDF.frameSpace;
+                        source.block_offset = block_start;
+                        mlv_walk_note_run(video, &video_frames, &source, 0, lost, video->VIDF.timestamp);
+                    }
+                    for (uint32_t g = 0; g < lost && !walk_empty_files; ++g)
                     {
                         frame_index_t * ph = &video->video_index[video_frames];
                         memset(ph, 0, sizeof(*ph));
-                        ph->frame_type = 1;
+                        ph->frame_type = open_mode == MLV_OPEN_PREVIEW ? 1u : MLV_WALK_PLACEHOLDER;
                         ph->chunk_num = i;
                         ph->frame_number = g;
                         ph->frame_size = 0;   /* placeholder: no data, BAD */
@@ -13813,6 +14142,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                         ph->frame_time = (double)video->VIDF.timestamp > back
                             ? (uint64_t)((double)video->VIDF.timestamp - back) : (uint64_t)g;
                         ++video_frames;
+                        ++g_placeholders_made;
                         ++video->index_placeholder_frames;
                     }
                 }
@@ -13845,7 +14175,10 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 {
                     video->frames = video_frames;
                     video->audios = audio_frames;
-                    goto preview_out;
+                    /* After an empty companion file the preview goes on to the first frame that has a picture. */
+                    if (!walk_first_empty || video->video_index[video_frames - 1u].frame_size != 0) goto preview_out;
+                    video_frames = 0;
+                    walk_last_vidf_valid = 0;
                 }
             }
             else if ( memcmp(block_header.blockType, "AUDF", 4) == 0 )
@@ -14094,12 +14427,21 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         }
     }
 
+    /* A preview that found frames after an empty companion file, but none with a picture, shows the last one. */
+    if (open_mode == MLV_OPEN_PREVIEW && video_index_max) goto preview_out;
+
     /* r6 (luna A1 on 83f90f4f): a retagged VIDF that no later VIDF placed (the clip's last frames) is still a lost
      * frame. When it continues the recording from the last indexed VIDF (frame number and timestamp, the same test
      * that recognised it), every frame from that VIDF to it becomes a BAD placeholder at its own frame number, so the
      * clip opens at its full length instead of one frame short. A retagged VIDF a later VIDF already placed, or one
      * numbered at or before the last indexed VIDF, fails that test and adds nothing. */
     if (mlvAnalysisStopped()) return MLV_ERR_IO;
+    if (open_mode != MLV_OPEN_PREVIEW && walk_empty_files != video->index_empty_chunks)
+    {
+        /* A companion file got its first bytes, or lost them all, since the count before the walk: the index is not whole. */
+        if (error_message) snprintf(error_message, 256, "A file changed while the clip was opened:  %.200s", video->path);
+        return MLV_ERR_IO;   /* every file is still open: filenum keeps counting them for freeMlvObject */
+    }
     if (walk_retag_seen && walk_last_vidf_valid && open_mode != MLV_OPEN_PREVIEW
         && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
     {
@@ -14115,17 +14457,20 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             /* At most MLV_WALK_MAX_PLACEHOLDER_GAP + 1 frames (the continue test bounds the number gap). */
             const uint64_t lost = (uint64_t)walk_retag_hdr.frameNumber - prev.frame_number;
             const double actual = (double)(walk_retag_hdr.timestamp - prev.frame_time);
-            if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + lost + 2u))
+            const uint64_t made = walk_empty_files ? 0 : lost;
+            if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + made + 2u))
             {
                 if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
                 if (!mlvAnalysisStopped()) --video->filenum;
                 return MLV_ERR_IO;
             }
-            for (uint64_t g = 1; g <= lost; ++g)
+            if (walk_empty_files)
+                mlv_walk_note_run(video, &video_frames, &prev, prev.frame_number + 1u, (uint32_t)lost, walk_retag_hdr.timestamp);
+            for (uint64_t g = 1; g <= made; ++g)
             {
                 frame_index_t * ph = &video->video_index[video_frames];
                 memset(ph, 0, sizeof(*ph));
-                ph->frame_type = 1;
+                ph->frame_type = MLV_WALK_PLACEHOLDER;
                 ph->chunk_num = prev.chunk_num;
                 ph->frame_number = prev.frame_number + (uint32_t)g;
                 ph->frame_size = 0;   /* placeholder: no data, decodes as a DATA failure (BAD) */
@@ -14134,6 +14479,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 ph->frame_time = (g == lost) ? walk_retag_hdr.timestamp
                     : prev.frame_time + (uint64_t)((actual * (double)g) / (double)lost);
                 ++video_frames;
+                ++g_placeholders_made;
                 ++video->index_placeholder_frames;
             }
         }
@@ -14143,8 +14489,16 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
      * placement measures from the walk's LAST VIDF, but a recording's VIDFs need not be in frame order on disk
      * (0..12,14,13,...), so a gap measured from frame 13 also "filled" frame 14, which is indexed. A placeholder
      * (frame_size 0) whose frame number an indexed frame with data holds is dropped, wherever it was placed, so the
-     * placeholders that stay are frames that were lost. */
-    if (video->index_placeholder_frames > 0 && video_frames > 0)
+     * placeholders that stay are frames that were lost. A clip with an empty companion file has its own rule. */
+    if (walk_first_empty && video_frames > 0)
+    {
+        if (!mlv_index_place_lost_frames(video, &video_frames, walk_first_empty))
+        {
+            if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
+            return MLV_ERR_IO;   /* every file is still open: filenum keeps counting them for freeMlvObject */
+        }
+    }
+    else if (video->index_placeholder_frames > 0 && video_frames > 0)
     {
         uint32_t * held = (uint32_t *)malloc((size_t)video_frames * sizeof(uint32_t));
         if (!held)
@@ -14169,7 +14523,8 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if (video->index_placeholder_frames > 0) --video->index_placeholder_frames;
                 continue;
             }
-            video->video_index[kept++] = entry;
+            video->video_index[kept] = entry;
+            video->video_index[kept++].frame_type = 1;
         }
         free(held);
         video_frames = kept;
@@ -14197,8 +14552,11 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     video->block_num = block_num;
 
     /* Sort video and audio frames by time stamp */
-    if(video_frames) frame_index_sort(video->video_index, video_frames);
-    if(audio_frames) frame_index_sort(video->audio_index, audio_frames);
+    if (!frame_index_sort(video->video_index, video_frames) || !frame_index_sort(video->audio_index, audio_frames))
+    {
+        if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
+        return MLV_ERR_IO;   /* every file is still open: filenum keeps counting them for freeMlvObject */
+    }
 
     /* Set frame count in video object */
     video->frames = video_frames;
@@ -14211,9 +14569,11 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
      * set full audio buffer size (video->audio_buffer_size) and
      * aligned usable audio data size (video->audio_size) */
     readMlvAudioData(video);
+    for (uint64_t f = 0; walk_first_empty && f < video_frames; ++f) video->video_index[f].frame_type = 1;
 
-    /* Save mapp file if this feature is on */
-    if(open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled()) save_mapp(video);
+    /* Save mapp file if this feature is on. Not for a clip with an empty companion file: when the user finishes the copy
+     * later, a saved short index would keep the clip short. */
+    if(open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled() && video->index_empty_chunks == 0) save_mapp(video);
 
 short_cut:
     if (mlvAnalysisStopped()) return MLV_ERR_IO;

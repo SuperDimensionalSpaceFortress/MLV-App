@@ -36,10 +36,14 @@ int df_validate(mlvObject_t * video, char * df_filename, char * error_message);
 int df_init(mlvObject_t * video);
 void df_free(mlvObject_t * video);
 
+/* The left shift that brings a dark frame below 14 bit to a frame lifted to 14 bit. `clip_bits` is the clip's own bit
+ * depth: from 14 bit on the frame is not lifted, and the dark frame stays as it is. */
+int df_lift_for_clip(uint32_t clip_bits, uint32_t dark_bits);
 void df_subtract(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size);
 void df_subtract_snapshot(const uint16_t * dark_frame_data,
                           uint32_t dark_frame_size,
                           uint32_t dark_frame_black_level,
+                          int dark_frame_lift,
                           uint32_t raw_bits_per_pixel,
                           uint16_t * raw_image_buff,
                           size_t raw_image_size);

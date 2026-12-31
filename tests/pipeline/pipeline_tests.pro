@@ -272,6 +272,8 @@ win32{
     QMAKE_CXXFLAGS += -fopenmp -std=c++17 -ftree-vectorize
     # test_cache_thread_detach.cpp defines the __wrap_ functions: its seam in add_mlv_cache_thread's own pthread calls.
     QMAKE_LFLAGS += -Wl,--wrap=pthread_create -Wl,--wrap=pthread_attr_init -Wl,--wrap=pthread_attr_setdetachstate
+    # test_upstream_sync_hardening.cpp defines __wrap_initProcessingObject: it changes nothing unless a row there asks for copies.
+    QMAKE_LFLAGS += -Wl,--wrap=initProcessingObject
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
     QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
 }

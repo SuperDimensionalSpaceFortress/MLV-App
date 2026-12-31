@@ -46139,13 +46139,15 @@ void MainWindow::refreshBadFrameIndicators( bool force )
         m_badFrameLogDedup.reset();
         m_badFrameIndicatorCount = -1;
         force = true;
-        if( m_pMlvObject->index_damage_regions > 0 || m_pMlvObject->index_placeholder_frames > 0 )
+        if( m_pMlvObject->index_damage_regions > 0 || m_pMlvObject->index_placeholder_frames > 0
+            || m_pMlvObject->index_empty_chunks > 0 )
         {
             logInteractionEvent( QStringLiteral( "clip.index_damage" ),
-                                 QStringLiteral( "regions=%1 placeholders=%2 frames=%3" )
+                                 QStringLiteral( "regions=%1 placeholders=%2 frames=%3 empty_chunks=%4" )
                                      .arg( m_pMlvObject->index_damage_regions )
                                      .arg( m_pMlvObject->index_placeholder_frames )
-                                     .arg( static_cast<qulonglong>( getMlvFrames( m_pMlvObject ) ) ) );
+                                     .arg( static_cast<qulonglong>( getMlvFrames( m_pMlvObject ) ) )
+                                     .arg( m_pMlvObject->index_empty_chunks ) );
         }
     }
     const int64_t badCount = mlvBadFrameCount( m_pMlvObject );   // atomic read

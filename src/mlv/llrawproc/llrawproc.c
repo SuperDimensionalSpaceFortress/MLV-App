@@ -6614,14 +6614,14 @@ int llrawprocChecked14BitFrameSizeForTesting(int width,
 }
 
 /* convert uncompressed 10/12bit raw data to 14bit for subsequent processing */
-static int make_14bit(uint16_t * raw_image_buff, size_t raw_image_size, struct raw_info * raw_info)
+static int make_14bit(uint16_t * raw_image_buff, size_t raw_image_size, struct raw_info * raw_info, int frame_width, int frame_height)
 {
     size_t expected_pixel_count = 0;
     uint32_t frame_size = 0;
     if (!raw_image_buff || !raw_info
         || raw_info->bits_per_pixel <= 0 || raw_info->bits_per_pixel >= 14
-        || !llrawproc_checked_14bit_frame_extents(raw_info->width,
-                                                  raw_info->height,
+        || !llrawproc_checked_14bit_frame_extents(frame_width,
+                                                  frame_height,
                                                   &expected_pixel_count,
                                                   &frame_size)
         || expected_pixel_count > SIZE_MAX / sizeof(uint16_t)
@@ -6659,12 +6659,33 @@ static void undo_14bit(uint16_t * raw_image_buff, size_t raw_image_size, uint32_
     int bits_shift = 14 - bpp;
     /* calculate rounding number to be added to the raw value before shifting right to minimize rounding error */
     uint32_t rounding_number = (uint32_t)pow(2, bits_shift - 1);
+    /* a fix can end above the lifted maximum, and white rounds up: no sample may pass the clip's own bit depth */
+    const uint32_t sample_max = (1u << bpp) - 1u;
 
     #pragma omp parallel for
     for(uint32_t i = 0; i < pixel_count; ++i)
     {
-        raw_image_buff[i] = (raw_image_buff[i] + rounding_number) >> bits_shift;
+        const uint32_t sample = (raw_image_buff[i] + rounding_number) >> bits_shift;
+        raw_image_buff[i] = (uint16_t)(sample > sample_max ? sample_max : sample);
     }
+}
+
+/* The end of a run on a clip below 14 bit: the samples go back to the clip's own bit depth, and the levels that the run
+ * reports (the tags of a CinemaDNG file) go back with them. */
+static void llrawproc_return_to_own_depth(llrawprocWorkerState_t * worker,
+                                          struct raw_info * raw_info,
+                                          uint16_t * raw_image_buff,
+                                          size_t raw_image_size,
+                                          uint32_t bpp)
+{
+    const int bits_shift = 14 - (int)bpp;
+    const int rounding = 1 << (bits_shift - 1);
+    const int level_max = (1 << bpp) - 1;
+    undo_14bit(raw_image_buff, raw_image_size, bpp);
+    raw_info->black_level = MIN((raw_info->black_level + rounding) >> bits_shift, level_max);
+    raw_info->white_level = MIN((raw_info->white_level + rounding) >> bits_shift, level_max);
+    raw_info->bits_per_pixel = (int)bpp;
+    llrawproc_worker_reset_dng_bw_levels(worker, raw_info);
 }
 
 /* rescale restricted to imaginary 10-12bit levels of lossless raw data to about real 14bit range */
@@ -6968,6 +6989,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     const uint16_t * dark_frame_data_for_subtraction = NULL;
     uint32_t dark_frame_size_for_subtraction = 0;
     uint32_t dark_frame_black_level = 0;
+    int dark_frame_lift = 0;
     const pixel_map * focus_map_for_interpolation = NULL;
     const pixel_map * bad_map_for_interpolation = NULL;
     int focus_status_snapshot = 0;
@@ -6983,7 +7005,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
 
     if (original_bits_per_pixel < 14)
     {
-        if (!make_14bit(raw_image_buff, raw_image_size, &raw_info))
+        if (!make_14bit(raw_image_buff, raw_image_size, &raw_info, x_res, y_res))
         {
             if (using_stack_worker) llrawproc_free_worker_state(worker);
             return;
@@ -6999,6 +7021,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     if (!shared->fix_raw)
     {
         pthread_mutex_unlock(&video->llrawproc_mutex);
+        if (original_bits_per_pixel < 14) undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
         g_llrawproc_last_shared_lock_ms = (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
         g_llrawproc_last_total_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         if (using_stack_worker) llrawproc_free_worker_state(worker);
@@ -7028,6 +7051,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             dark_frame_data_for_subtraction = worker->dark_frame_data_copy;
             dark_frame_size_for_subtraction = worker->dark_frame_size;
             dark_frame_black_level = worker->dark_frame_hdr_copy.black_level;
+            dark_frame_lift = df_lift_for_clip(original_bits_per_pixel, worker->dark_frame_hdr_copy.bits_per_pixel);
         }
         else
         {
@@ -7239,6 +7263,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         df_subtract_snapshot(dark_frame_data_for_subtraction,
                              dark_frame_size_for_subtraction,
                              dark_frame_black_level,
+                             dark_frame_lift,
                              raw_info.bits_per_pixel,
                              raw_image_buff,
                              raw_image_size);
@@ -7314,6 +7339,12 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
 
     if (stop_before_dual_iso)
     {
+        /* The caller hands this frame to a second run, which lifts it to 14 bit itself, so it goes back in the clip's own
+         * bit depth. */
+        if (original_bits_per_pixel < 14)
+        {
+            undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
+        }
         g_llrawproc_last_pre_dualiso_fix_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         g_llrawproc_last_total_ms = g_llrawproc_last_pre_dualiso_fix_ms;
         g_llrawproc_last_pre_dualiso_fix_completed = 1;
@@ -8167,9 +8198,10 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         chroma_smooth_ms += (mlv_stage_timing_now() - chroma_smooth_start) * 1000.0;
     }
 
-    if (original_bits_per_pixel < 14 && dual_iso_mode != 1)
+    /* The full Dual ISO merge ends in 16 bit. In that mode a clip without Dual ISO data is not merged. */
+    if (original_bits_per_pixel < 14 && !(diso_validity && dual_iso_mode == 1))
     {
-        undo_14bit(raw_image_buff, raw_image_size, video->RAWI.raw_info.bits_per_pixel);
+        llrawproc_return_to_own_depth(worker, &raw_info, raw_image_buff, raw_image_size, original_bits_per_pixel);
     }
 
     {
@@ -8685,12 +8717,13 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     const uint16_t * dark_frame_data_for_subtraction = NULL;
     uint32_t dark_frame_size_for_subtraction = 0;
     uint32_t dark_frame_black_level = 0;
+    int dark_frame_lift = 0;
 
     const double make_14bit_start = mlv_stage_timing_now();
     g_llrawproc_last_residual.setup_ms = (make_14bit_start - apply_start) * 1000.0;
     if (original_bits_per_pixel < 14)
     {
-        if (!make_14bit(raw_image_buff, raw_image_size, &raw_info))
+        if (!make_14bit(raw_image_buff, raw_image_size, &raw_info, override_w, override_h))
         {
             if (using_stack_worker) llrawproc_free_worker_state(worker);
             return 0;
@@ -8708,6 +8741,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     if (!shared->fix_raw)
     {
         pthread_mutex_unlock(&video->llrawproc_mutex);
+        if (original_bits_per_pixel < 14) undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
         g_llrawproc_last_shared_lock_ms = (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
         g_llrawproc_last_total_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         if (using_stack_worker) llrawproc_free_worker_state(worker);
@@ -8725,12 +8759,14 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
             dark_frame_data_for_subtraction = worker->dark_frame_data_copy;
             dark_frame_size_for_subtraction = worker->dark_frame_size;
             dark_frame_black_level = worker->dark_frame_hdr_copy.black_level;
+            dark_frame_lift = df_lift_for_clip(original_bits_per_pixel, worker->dark_frame_hdr_copy.bits_per_pixel);
         }
         /* If the dark frame size doesn't match the scaled buffer, we
          * can't apply it at scale — bail and let the caller fall back. */
         else if (worker->dark_frame_size != 0)
         {
             pthread_mutex_unlock(&video->llrawproc_mutex);
+            if (original_bits_per_pixel < 14) undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
             g_llrawproc_last_shared_lock_ms = (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
             g_llrawproc_last_total_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
             if (using_stack_worker) llrawproc_free_worker_state(worker);
@@ -8797,6 +8833,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
         df_subtract_snapshot(dark_frame_data_for_subtraction,
                              dark_frame_size_for_subtraction,
                              dark_frame_black_level,
+                             dark_frame_lift,
                              raw_info.bits_per_pixel,
                              raw_image_buff,
                              raw_image_size);
@@ -9006,10 +9043,10 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
         chroma_smooth_ms += (mlv_stage_timing_now() - chroma_smooth_start) * 1000.0;
     }
 
-    if (original_bits_per_pixel < 14 && dual_iso_mode != 1)
+    if (original_bits_per_pixel < 14 && !(diso_validity && dual_iso_mode == 1))
     {
         const double undo_14bit_start = mlv_stage_timing_now();
-        undo_14bit(raw_image_buff, raw_image_size, video->RAWI.raw_info.bits_per_pixel);
+        llrawproc_return_to_own_depth(worker, &raw_info, raw_image_buff, raw_image_size, original_bits_per_pixel);
         g_llrawproc_last_residual.make_14bit_ms += (mlv_stage_timing_now() - undo_14bit_start) * 1000.0;
     }
 

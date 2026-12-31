@@ -53,6 +53,10 @@ typedef struct
     uint64_t duplicate_publishes;
 } mlvRawUint16PrefetchStats_t;
 
+/* frame_type of a placeholder for a lost frame while the clip is opened; the open ends by making it a video frame (1). In a clip
+ * with an empty companion file it is a whole run of them during the walk (mlv_walk_note_run), and the sound is read by it. */
+#define MLV_WALK_PLACEHOLDER 4u
+
 /* Struct of index of video and audio frames for quick access */
 typedef struct
 {
@@ -215,6 +219,8 @@ typedef struct {
     /* Open-time index damage (resilient walk): damaged regions resynced over, placeholder entries inserted. */
     uint32_t index_damage_regions;
     uint32_t index_placeholder_frames;
+    uint32_t index_empty_chunks;   /* companion files with no bytes, skipped by the open */
+    uint64_t index_empty_chunk_bits[2];   /* which ones: a bit for each file of the list (at most 100 files) */
     uint16_t ** rgb_raw_frames; /* Pointers to 16bit cached RGB frames */
 
     /* A single cached frame, speeds up when asking for the same (non-cached) frame over and over again */
