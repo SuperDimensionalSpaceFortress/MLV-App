@@ -95,7 +95,8 @@ public:
 
     /* True when the header makes a raw frame that is already portrait narrower than 1:2 (e.g. 1808x2268 that says 3x5
      * where a 3x1 readout was meant). It is about the header only: no receipt value and no output size goes in, and
-     * nothing in the export depends on it. A 9:16 frame is 0.5625 and stays quiet; a sound crop under 1:2 does not. */
+     * nothing in the export depends on it. A 9:16 frame is 0.5625 and stays quiet. A sound crop is flagged only when it
+     * meets all three conditions: 480x600 with 3x5 does, 400x1000 with square pixels does not. */
     static bool isSuspiciousRawcAspect( int rawWidth, int rawHeight, int samplingX, int samplingY )
     {
         if( rawWidth <= 0 || rawHeight <= 0 || samplingX <= 0 || samplingY <= 0 )
@@ -106,7 +107,8 @@ public:
     }
 
     /* The whole log line for such a clip, with its line feed; empty for any other clip. A control character or a line
-     * separator in the name (a POSIX file name can hold a line feed) is written as \uXXXX, so the line stays one line. */
+     * separator in the name (a POSIX file name can hold a line feed) is written as \uXXXX, so the line stays one line;
+     * a backslash is written that way too, so a name that spells the escape reads differently. */
     static QString rawcAspectAnomalyLine( const QString &clipName, int rawWidth, int rawHeight,
                                           int samplingX, int samplingY )
     {
@@ -117,7 +119,7 @@ public:
         {
             const QChar::Category category = ch.category();
             if( category == QChar::Other_Control || category == QChar::Separator_Line
-             || category == QChar::Separator_Paragraph )
+             || category == QChar::Separator_Paragraph || ch == QLatin1Char( '\\' ) )
                 shownName += QString::asprintf( "\\u%04x", static_cast<unsigned>( ch.unicode() ) );
             else
                 shownName += ch;

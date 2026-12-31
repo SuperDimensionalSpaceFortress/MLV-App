@@ -383,6 +383,9 @@ TEST( RenderedVideoRunner, FlagsSuspiciousRawcAspectAnomaly )
     ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1080, 1920, 1, 1 ) );
     ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 2160, 1200, 3, 5 ) );
     ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 640, 684, 3, 5 ) );
+    /* Two sound crops under 1:2: only the one that meets all three conditions is flagged. */
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 480, 600, 3, 5 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 400, 1000, 1, 1 ) );
 }
 
 /* Each limit with the other two conditions met, so only the limit decides. */
