@@ -818,7 +818,9 @@ finally {
     }
     if ($final -and -not $receiptFailed) { Write-Output ("AB_{0} reason={1}" -f $(if ($final.state -eq 'DONE') { 'DONE' } else { 'ABORT' }), $final.reason) }
     elseif ($final -and $final.state -ne 'DONE') { Write-Output ("AB_ABORT reason={0}" -f $final.reason) }
-    Write-SwitchAttempts     # every way out that made an attempt passes here (an `exit` in the window try runs this finally)
+    # every way out that made an attempt passes here (an `exit` in the window try runs this finally). Not after a failed revert: the switch
+    # may still say count 2, which the reader honours while this process lives, so a slow append would prolong it. A refusal writes nothing.
+    if (-not $revertFailed -and -not $script:refused) { Write-SwitchAttempts }
     if ($mutex) { try { $mutex.ReleaseMutex() } catch { }; $mutex.Dispose() }
     if ($script:switchLock) { $script:switchLock.Dispose() }
     if ($script:windowLock) { $script:windowLock.Dispose() }

@@ -1257,27 +1257,45 @@ def _record(line: str):
     return record if isinstance(record, dict) else None
 
 
+def _is_stamp(text) -> bool:
+    """`text` is a stamp in the driver's form."""
+    try:
+        _parse_iso(text)
+    except (AssertionError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _is_arm_of(record, block) -> bool:
+    """The record's arm (and its count, where it has one) is the one the schedule wants for `block`."""
+    return record.get("state") == "AB"[block % 2] and ("count" not in record or (type(record["count"]) is int and record["count"] == 1 + block % 2))
+
+
 def _left_by_a_fault(w, samples, rows):
     """The first thing the driver has left behind that a healthy driver short of its second row does not leave, or None. A healthy one has
-    printed only AB_DRIVER and AB_BLOCK lines, has no receipt, has not reverted the switch, and its logs hold whole records: each row its
-    block's arm and count, each poll the block of a row. samples and rows are the complete lines of the two logs, the samples read first."""
+    printed only AB_DRIVER and AB_BLOCK lines, has no receipt, has a switch (when one can be read) whose arm and count are its own block's,
+    and its logs hold whole records: each row its block's arm, count and stamps, each poll the block of a row, that block's arm and a stamp.
+    samples and rows are the complete lines of the two logs, the samples read first."""
     for line in w.text().splitlines():
         if line.strip() and not line.startswith(("AB_DRIVER ", "AB_BLOCK ")):
             return f"it said {line!r}"
     if (w.window / "ab-receipt.json").exists():
         return "it wrote its receipt"
-    if (w.switch_doc() or {}).get("state") == "REVERTED":
-        return "it reverted the switch"
+    switch = w.switch_doc()
+    if switch is not None and not (type(switch.get("block")) is int and "count" in switch and _is_arm_of(switch, switch["block"])):
+        return f"its switch is not one of a running window: {switch}"     # REVERTED is no block's arm
     blocks = set()
     for line in rows:
         row = _record(line) or {}
-        block, count = row.get("block"), row.get("count")
-        if not (type(block) is int and type(count) is int and row.get("state") == "AB"[block % 2] and count == 1 + block % 2):
+        block = row.get("block")
+        stamps = ("utc", "startUtc", "switchWrittenUtc", "scheduledStartUtc", "windowStartUtc")
+        if not (type(block) is int and "count" in row and _is_arm_of(row, block) and all(_is_stamp(row.get(name)) for name in stamps)):
             return f"its blocks log holds a bad row: {line}"
         blocks.add(block)
     for line in samples:
-        block = (_record(line) or {}).get("block")
-        if not (type(block) is int and block in blocks):
+        poll = _record(line) or {}
+        block = poll.get("block")
+        if not (type(block) is int and block in blocks and _is_arm_of(poll, block) and _is_stamp(poll.get("utc"))):
             return f"its samples log holds a bad poll, or one of a block without a row: {line}"
     return None
 
@@ -1408,7 +1426,7 @@ class _SlowDriver:
             polls = 0
         if polls and self.first_seen is None:
             self.first_seen = self.clock.ms
-        return [json.dumps({"block": 0, "utc": iso(T0 + timedelta(seconds=5.200))})] * polls
+        return [json.dumps({"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.200))})] * polls
 
     def feed_moved_at(self):
         self._delay("feed")
@@ -1749,8 +1767,34 @@ def _whole(record, name):
     assert type(record[name]) is int, f"{name}={record[name]!r} is not a whole number: {record}"
 
 
+def _assert_stamps_in_order(stamps, told):
+    """`stamps` are (name, text) in the order the driver takes them: no earlier one may lie more than CLOCK_STEP after a later one."""
+    for i, (first, at) in enumerate(stamps):
+        for then, later in stamps[i + 1:]:
+            assert _in_order(_parse_iso(at), _parse_iso(later)), f"stamps out of order: {then}={later} lies before {first}={at}: {told}"
+
+
+def _assert_whole_record(attempts, start):
+    """Every attempt of the record, the refused ones and the reverts too, holds what the driver writes, and the readings of all of them come
+    from ONE window start."""
+    least, most = 0, TICK_MS - 1
+    for attempt in attempts:
+        _whole(attempt, "block")
+        assert attempt["state"] in ("REVERTED", "AB"[attempt["block"] % 2]), f"an attempt of the wrong arm: {attempt}"
+        assert attempt["result"] in ("landed", "refused"), f"an attempt with no known result: {attempt}"
+        readings = [name for name in ("chose", "due") if attempt[name + "Utc"] is not None]
+        _assert_stamps_in_order([(name, attempt[name]) for name in [r + "Utc" for r in readings] + ["startUtc", "endUtc"]], attempt)
+        for name in readings:
+            low, high = _lost_part(attempt, name, start)
+            least, most = max(least, low), min(most, high)
+    assert least <= most, f"no one window start renders all the readings of the record: {attempts}"
+
+
 def _assert_every_landed_block_has_its_row(rows, attempts):
-    """The driver writes a block's row right after the attempt that landed it, so the two records name the same blocks."""
+    """The driver writes a block's row right after the attempt that landed it, so the two records name the same blocks. The whole record of
+    attempts is judged here too."""
+    assert len({r["windowStartUtc"] for r in rows}) == 1, f"the rows are of more than one window: {rows}"
+    _assert_whole_record(attempts, _parse_iso(rows[0]["windowStartUtc"]))
     landed = sorted(a["block"] for a in attempts if a["result"] == "landed" and a["state"] != "REVERTED")
     have = [r["block"] for r in rows]
     assert landed == have, f"a landed block and its row do not pair off: landed {landed}, rows {have}"
@@ -1853,8 +1897,11 @@ def _assert_blocks_fit_their_stamps(rows, block_s, attempts):
 
 def _assert_applied_log(rows, samples, block_s, attempts):
     _assert_blocks_fit_their_stamps(rows, block_s, attempts)
-    for sample in samples:
+    applied = {r["block"] for r in rows}
+    for sample in samples:     # every poll of the window, not only the last one before each row
         _whole(sample, "block")
+        assert sample["block"] in applied and sample["state"] == "AB"[sample["block"] % 2], f"a poll of no applied block or arm: {sample}"
+        assert _is_stamp(sample["utc"]), f"a poll without a stamp: {sample}"
     start = _parse_iso(rows[0]["windowStartUtc"])
     for r in rows:
         assert _in_order(_parse_iso(r["startUtc"]), _parse_iso(r["switchWrittenUtc"])), f"startUtc was stamped after the switch was written: {r}"
@@ -2531,6 +2578,84 @@ def test_the_stamps_of_a_write_are_refused_exactly_when_two_of_them_are_reversed
         with pytest.raises(AssertionError, match="out of order"):
             _assert_row_is_its_attempt(row, attempt)
     assert seen == {True, False}
+
+
+@pytest.mark.parametrize("ending", ["revert-fails", "refusal"])
+def test_no_attempts_file_is_written_after_a_failed_revert_or_by_a_refusal(tmp_path, me, ending):
+    # adversary r14 A1: the append ran while the switch still said count 2 and the driver still lived, so a slow disk prolonged that grant.
+    # A2: a refusal writes nothing else.
+    w = World(tmp_path, "noattempts", me, pin_ok=ending != "refusal")
+    holder = None
+    try:
+        attempts_file = w.root / "attempts.jsonl"
+        if ending == "refusal":
+            w.switch.write_text(json.dumps({"state": "REVERTED", "count": 1}), encoding="ascii")
+        proc = w.start(0.012, 0.1, ["-SwitchRetrySeconds", "1", "-SwitchAttemptsFile", str(attempts_file)])
+        if ending == "revert-fails":
+            assert _wait(lambda: (w.switch_doc() or {}).get("state") == "B", 60), w.text()
+            holder = open(w.switch, "rb")
+        assert proc.wait(timeout=90) == {"revert-fails": 4, "refusal": 2}[ending], w.text()
+        assert not attempts_file.exists(), attempts_file.read_text(encoding="utf-8")
+    finally:
+        if holder:
+            holder.close()
+        w.close()
+
+
+# adversary r14 A3: one row and one poll, a live child and a moving feed, and one thing in them that no healthy driver writes
+UNHEALTHY_RECORDS = {
+    "row-stamp": {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "startUtc": "bad"})]},
+    "switch-count": {"switch_doc": lambda self: {"state": "B", "count": 1, "block": 0}},
+    "poll-arm": {"sample_lines": lambda self: [json.dumps({"block": 0, "state": "B", "utc": iso(T0)})]},
+    "poll-stamp": {"sample_lines": lambda self: [json.dumps({"block": 0, "state": "A", "utc": None})]},
+}
+
+
+@pytest.mark.parametrize("name", UNHEALTHY_RECORDS)
+def test_a_driver_whose_records_do_not_hold_together_is_not_skipped(tmp_path, monkeypatch, name):
+    for method, stand_in in UNHEALTHY_RECORDS[name].items():
+        monkeypatch.setattr(_SlowDriver, method, stand_in)
+    with pytest.raises(AssertionError):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("sample", [
+    {"block": 0, "state": "B", "utc": "2026-01-05T00:00:05.200Z"}, {"block": 999, "state": "B", "utc": "2026-01-05T00:00:05.200Z"},
+    {"block": 1, "state": "B", "utc": None},
+])
+def test_every_poll_of_a_finished_window_is_judged(sample):
+    # adversary r14 A4: the oracle read only the polls of the block before each row, and never their arm
+    rows, attempts = [_log_row(0, 0.010), _log_row(1, 5.500)], [_attempt(0, 0.010), _attempt(1, 5.500)]
+    good = {"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.200))}
+    _assert_applied_log(rows, [good], 4.2, attempts)
+    with pytest.raises(AssertionError):
+        _assert_applied_log(rows, [good, sample], 4.2, attempts)
+
+
+@pytest.mark.parametrize("judge", WINDOW_JUDGES)
+@pytest.mark.parametrize("extra", [
+    {"block": 1.5}, {"state": "wrong"}, {"startUtc": "2026-01-05T00:00:10.000Z"}, {"result": "lost"},
+    {"block": True, "state": "REVERTED", "choseUtc": None, "choseTicks": None, "dueUtc": None, "dueTicks": None, "startUtc": "bad",
+     "endUtc": "bad", "result": "landed"},
+])
+def test_every_attempt_of_the_record_is_judged_not_only_the_landed_ones(judge, extra):
+    # adversary r14 A5: a refused attempt, or the revert, could hold anything
+    rows = [_log_row(0, 0.010), _log_row(1, 0.610)]
+    attempts = [_attempt(0, 0.010), _attempt(1, 0.605, 0.606), _attempt(1, 0.610)]
+    WINDOW_JUDGES[judge](rows, attempts)
+    attempts[1] = {**attempts[1], **extra}
+    with pytest.raises(AssertionError):
+        WINDOW_JUDGES[judge](rows, attempts)
+
+
+@pytest.mark.parametrize("judge", WINDOW_JUDGES)
+def test_the_readings_of_all_attempts_come_from_one_window_start(judge):
+    # adversary r14 A6: the first attempt's ticks need a start that lost 0 ticks to the cut, the second's one that lost 1 or more
+    rows = [_log_row(0, 0.010), _log_row(1, 0.610)]
+    attempts = [{**_attempt(0, 0.010), "choseTicks": 109_999, "dueTicks": 109_999},
+                {**_attempt(1, 0.610), "choseTicks": 6_099_999, "dueTicks": 6_099_999}]
+    with pytest.raises(AssertionError, match="no one window start renders all the readings"):
+        WINDOW_JUDGES[judge](rows, attempts)
 
 
 @pytest.mark.parametrize("source", [DRIVER.name, MODULE.name])
