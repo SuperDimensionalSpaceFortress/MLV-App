@@ -22279,6 +22279,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
             QStringLiteral("where=apply_from_frame_ready frame=%1").arg( analysisFrame ) );
         return;
     }
+    m_owedKeptIcon.tried = m_lookAssistDeferredGeneration;
 
     // A pump turn can consume or cancel the pending transition during the drain.
     const auto drainAllowed = captureBaselineAdmission();
@@ -26883,7 +26884,9 @@ void MainWindow::drawOwedKeptIcon()
     // Not between two frames of a playback either. An open that runs meanwhile asks itself once it has ended.
     kept_grade::owedIcon( m_owedKeptIcon, automatedLookTarget(),
                           [this]() { return !ui->actionPlay->isChecked() && !kept_grade::gradeIsComing( *ACTIVE_RECEIPT,
-                                         m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) && m_lookAssistAsyncTarget != ACTIVE_RECEIPT )
+                                         ( m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) && m_lookAssistAsyncTarget != ACTIVE_RECEIPT )
+                                         || kept_grade::analysisEnded( m_owedKeptIcon, m_lookAssistDeferredGeneration,
+                                                m_lookAssistPump.sessionOpen() || m_lookAssistAsyncTarget == ACTIVE_RECEIPT ) )
                                      && keptIconMayBeDrawn(); },
                           [this]() { return refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); },
                           [this]() { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( activeIconFrame() ) ) != 0; },
@@ -44366,6 +44369,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     m_dynamicRegradeReceipt = m_lookToggleRenderIdle ? ACTIVE_RECEIPT : nullptr;
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
+    QTimer::singleShot( 0, this, [this]() { if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } );
     ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): the switch regrades, so the kept label reads the click (sameGrade)
     labelFollowsActiveSliders( ACTIVE_RECEIPT );   // r17 (adversary r17 4fcae002 A1): the switch regrades this receipt's sliders
     updateLookLabel();
@@ -44714,6 +44718,8 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
+        // After the click: a new grade that it asks for comes first.
+        QTimer::singleShot( 0, this, [this]() { if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } );
         if( checked ) return;
         if( m_pProcessingObject )
         {

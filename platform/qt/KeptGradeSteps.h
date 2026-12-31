@@ -81,9 +81,9 @@ struct OwedIcon
 };
 
 // Whether the analysis of the request asked has been started and runs no more, also when its result was dropped.
-inline bool analysisEnded( const OwedIcon &, quint64, bool )
+inline bool analysisEnded( const OwedIcon &owed, quint64 asked, bool running )
 {
-    return false;
+    return owed.tried == asked && !running;
 }
 
 // No grade lands for a kept receipt, so nothing else draws its icon with the edit. An installed icon pays the debt, and a frame that is
