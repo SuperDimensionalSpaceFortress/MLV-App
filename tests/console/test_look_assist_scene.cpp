@@ -15135,7 +15135,8 @@ TEST(LookAssistScene, AnOwedIconThatBecameNoPictureIsTriedAgain)
         window.runTimer();
         ASSERT_EQ( std::string( lost < most ? "graded" : "none" ), window.icon );
         ASSERT_EQ( lost < most ? 1 : 0, window.counted );
-        ASSERT_EQ( std::min( lost + 1, most ), window.drawsOf( 1 ) );
+        const int tries = std::min( lost + 1, most );
+        ASSERT_EQ( tries, window.drawsOf( 1 ) );
     }
 }
 
