@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -130,45 +131,90 @@ STOPWATCH_AHEAD_HOOK = (
     "if ($global:aheadSec -gt 0 -and $null -ne $readClock) { "
     "$f = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance'); "
     "$f.SetValue($readClock, [long]($f.GetValue($readClock) + $global:aheadSec * [Diagnostics.Stopwatch]::Frequency)); "
-    "$global:aheadSec = 0; $global:aheadRead = $readClock.Elapsed.TotalSeconds } } } "
+    "$global:aheadSec = 0; $global:aheadClock = $readClock; $global:aheadRead = $readClock.Elapsed.TotalSeconds } } } "
     f"'{MODULE}'; "
 )
 
-# A row about where the reader puts the end of its reads needs neither the host's wall clock nor a worker. The wall clock is frozen (the module's own seam VenueTestUtcNowScript) at the
-# real time of the install, so the seconds left are exactly what the row sets and no fixed date ages. Read-VenueFileBytesBounded is stood in for: it reads the file itself and adds
-# 'end/sample/atWall/sameClock/timeout/left' to $global:readEnds: the -EndSec it was handed, the reader's own stopwatch sample ($sampleSec), what the stopwatch showed at the FIRST
-# wall-clock read, whether -Clock is the reader's stopwatch, -TimeoutSec and the seconds from t0 to -EndUtc. At that first wall-clock read the stopwatch is also moved
-# AFTER_SAMPLE_SEC ahead, so a sample taken after any wall-clock read, or an end built on a later reading, shows. A row resets $global:atWall before each call.
-# The end is then exactly min(read budget, sample + seconds left), with sample <= atWall, and both reads are on the one stopwatch with that end.
+# A row about where the reader puts the end of its reads needs neither the host's wall clock nor a worker: the test owns every reading of both clocks, and each one it gives out differs,
+# so the end a read is handed says which readings it was built from.
+#   Wall clock (the module's own seam VenueTestUtcNowScript): t0 is the real time of the install plus WALL_AHEAD_SEC (so a reader that asks the host instead is far off, and no fixed date
+#     ages). The first read made while the read stopwatch exists answers t0; each later one is WALL_STEP_BACK_SEC further back; one made while no stopwatch exists answers earlier still and
+#     is counted.
+#   Stopwatch: at that first wall-clock read the hook keeps the stopwatch object and its reading ($global:wallClock, $global:atWall) and moves it AFTER_SAMPLE_SEC ahead.
+# Read-VenueFileBytesBounded is stood in for: it reads the file itself and adds READ_FIELDS to $global:readEnds: the -EndSec it was handed, the reader's own sample ($sampleSec), atWall,
+# whether -Clock is the KEPT stopwatch, -TimeoutSec, the seconds from t0 to -EndUtc, what -Clock shows now, whether it runs, and the wall-clock reads made without a stopwatch.
+# The end is then exactly min(read budget, sample + seconds left). A call with no deadline reads no wall clock and takes no sample: its end is the read budget, and the kept stopwatch is
+# the one STOPWATCH_AHEAD_HOOK moved ($global:aheadClock). A row calls Reset-Reads before each further call.
+# It cannot see: time lost before the stopwatch is first moved (a stopwatch started late reads like a call made later); a deadline whose kind is Local (the rows hand over UTC); the
+# worker. The check after the last read is judged by the state the sweep expects past the read budget, and by the CLOCK_HOOKS rows for the wall clock.
 AFTER_SAMPLE_SEC = 2
+WALL_AHEAD_SEC = 1000
+WALL_STEP_BACK_SEC = 7
+READ_FIELDS = ("end", "sample", "at_wall", "same_clock", "timeout", "end_left", "now", "running", "early_wall_reads")
 FROZEN_READ_HOOK = (
-    "$global:t0 = [DateTime]::UtcNow; $global:readEnds = @(); $global:atWall = $null; "
-    "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { if ($null -eq $global:atWall -and $null -ne $readClock) { "
-    "$global:atWall = $readClock.Elapsed.TotalSeconds; "
+    f"$global:t0 = [DateTime]::UtcNow.AddSeconds({WALL_AHEAD_SEC}); "
+    "function Reset-Reads { $global:readEnds = @(); $global:aheadClock = $null; $global:wallClock = $null;$global:atWall = $null; $global:wallReads = 0; $global:earlyWallReads = 0 }; Reset-Reads; "
+    "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { "
+    f"if ($null -eq $readClock) {{ $global:earlyWallReads++; return $global:t0.AddSeconds(-{WALL_STEP_BACK_SEC} * 100) }}; "
+    f"$global:wallReads++; if ($global:wallReads -gt 1) {{ return $global:t0.AddSeconds(-{WALL_STEP_BACK_SEC} * ($global:wallReads - 1)) }}; "
+    "$global:wallClock = $readClock; $global:atWall = $readClock.Elapsed.TotalSeconds; "
     "$f = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance'); "
-    f"$f.SetValue($readClock, [long]($f.GetValue($readClock) + {AFTER_SAMPLE_SEC} * [Diagnostics.Stopwatch]::Frequency)) }}; $global:t0 }}; "
+    f"$f.SetValue($readClock, [long]($f.GetValue($readClock) + {AFTER_SAMPLE_SEC} * [Diagnostics.Stopwatch]::Frequency)); $global:t0 }}; "
     "function script:Read-VenueFileBytesBounded { param($Path, $TimeoutSec, [switch]$MissingIsNull, $Clock, $EndSec, $EndUtc) "
-    "$global:readEnds += @([string]$EndSec, [string]$sampleSec, [string]$global:atWall, [string][object]::ReferenceEquals($Clock, $readClock), [string]$TimeoutSec, "
-    "[string]($EndUtc - $global:t0).TotalSeconds) -join '/'; ,([IO.File]::ReadAllBytes($Path)) } }; "
+    "$kept = $(if ($null -ne $global:wallClock) { $global:wallClock } else { $global:aheadClock }); "
+    "$global:readEnds += @([string]$EndSec, [string]$sampleSec, [string]$global:atWall, [string]($null -ne $Clock -and [object]::ReferenceEquals($Clock, $kept)), [string]$TimeoutSec, "
+    "[string]$(if ($EndUtc -is [DateTime]) { ($EndUtc - $global:t0).TotalSeconds }), [string]$Clock.Elapsed.TotalSeconds, [string]$Clock.IsRunning, [string]$global:earlyWallReads) -join '/'; "
+    ",([IO.File]::ReadAllBytes($Path)) } }; "
 )
 
 
-def read_end_faults(entries: str, budget: float, left: float) -> list:
-    """The reads a FROZEN_READ_HOOK row recorded, checked exactly; each string is one broken rule (an empty list: both reads are right)."""
+def finite(text: str) -> float | None:
+    """The finite number a hook printed, or None (nan, an infinity, an empty field, any other text)."""
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def read_end_faults(entries: str, budget: float, left: float | None) -> list:
+    """The reads a FROZEN_READ_HOOK row recorded, checked exactly; each string is one broken rule (an empty list: both reads are right). left None: the call had no deadline."""
     reads = [r.split("/") for r in entries.split(";") if r]
     faults = [] if len(reads) == 2 else [f"{len(reads)} reads, not the receipt and result.json"]
-    for end, sample, at_wall, same, timeout, end_left in reads:
-        if same != "True":
-            faults.append("a read is not on the reader's stopwatch")
-        if not float(sample) <= float(at_wall):
-            faults.append(f"the wall clock was read (stopwatch {at_wall}) before the sample ({sample})")
-        expected = min(budget, float(sample) + left)
-        if abs(float(end) - expected) > 1e-6:
-            faults.append(f"a read ends at {end}, not at min({budget}, sample {sample} + {left})")
-        if abs(float(timeout) - float(end)) > 1e-6:
-            faults.append(f"a read's own bound {timeout} is not its end {end}")
-        if abs(float(end_left) - left) > 1e-6:
-            faults.append(f"a read was handed an absolute end {end_left} s from t0, not {left}")
+    shown = None   # the least the stopwatch may show at the next read
+    for read in reads:
+        if len(read) != len(READ_FIELDS):
+            faults.append(f"a read recorded {len(read)} fields, not {len(READ_FIELDS)}: {read}")
+            continue
+        field = dict(zip(READ_FIELDS, read))
+        if field["early_wall_reads"] != "0":
+            faults.append(f"the wall clock was read {field['early_wall_reads']} time(s) while no read stopwatch existed")
+        if field["same_clock"] != "True":
+            faults.append("a read is not on the stopwatch that ran at the first wall-clock read (with no deadline: when the stopwatch was moved)")
+        if field["running"] != "True":
+            faults.append("the stopwatch of a read is not running")
+        dated = ("sample", "at_wall", "end_left")   # the fields only a call with a deadline fills
+        value = {name: finite(field[name]) for name in ("end", "timeout", "now") + (dated if left is not None else ())}
+        unread = [f"{name}={field[name]!r}" for name, number in value.items() if number is None]
+        if unread:
+            faults.append(f"not a finite number: {', '.join(unread)}")
+            continue
+        if left is None:
+            faults += [f"a call with no deadline has {name}={field[name]!r}" for name in dated if field[name]]
+            expected, least = budget, 0.0
+        else:
+            expected, least = min(budget, value["sample"] + left), value["at_wall"] + AFTER_SAMPLE_SEC
+            if not value["sample"] <= value["at_wall"]:
+                faults.append(f"the wall clock was read (stopwatch {field['at_wall']}) before the sample ({field['sample']})")
+            if abs(value["end_left"] - left) > 1e-6:
+                faults.append(f"a read was handed an absolute end {field['end_left']} s from t0, not {left}")
+        if value["now"] < (least if shown is None else shown) - 1e-6:
+            faults.append(f"the stopwatch went back: it shows {field['now']} at a read")
+        shown = value["now"]
+        if abs(value["end"] - expected) > 1e-6:
+            faults.append(f"a read ends at {field['end']}, not at {expected} (budget {budget}, sample {field['sample']!r}, seconds left {left})")
+        if abs(value["timeout"] - value["end"]) > 1e-6:
+            faults.append(f"a read's own bound {field['timeout']} is not its end {field['end']}")
     return faults
 
 
@@ -1378,11 +1424,12 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
     def test_r7_sweep_the_reads_end_at_the_stopwatch_at_the_sample_plus_the_seconds_left_capped_by_the_read_budget(self) -> None:
         # Every timing input of Get-VenueLegHostLoad's read endpoint, on both sides of each bound: S, the read stopwatch at the sample (moved, never slept); R, the seconds left to
         # -CallDeadlineUtc (frozen wall clock); T, -ReadTimeoutSec. No worker, no sleep. R under 1 s starts nothing. Otherwise both reads end at exactly min(T, sample + R) (an exact
-        # oracle on the reader's own sample), and a stopwatch past T reads unknown. A quiet standing is asserted only where 100 s or more of real time would have to pass to change it
-        # (R of READ_BUDGET_SEC and S that far short of T).
+        # oracle on the reader's own sample), and a stopwatch past T reads unknown, as does one past sample + R (with R under AFTER_SAMPLE_SEC the hook's own move passes it). A quiet
+        # standing is asserted only where 100 s or more of real time would have to pass to change it (R of READ_BUDGET_SEC, or no deadline at all, and S that far short of T).
         import hashlib
-        budgets, lefts = (20, 600), (0.999, 1.0, 30, 120)
-        aheads = (0.000001, 19.975, 20, 20.025, 29.975, 30, 30.025, 60, 119.975, 120, 120.025, 240, 610)
+        budgets, lefts = (20, 600), (0.999, 1.0, 30, 120, None)   # None: no -CallDeadlineUtc (the leg's own read), so both reads end at T
+        # (18 with R 1 and T 20, 478.5 with R 120 and T 600: sample + R is under T and a reading AFTER_SAMPLE_SEC later + R is over it, so a cap judged on the later reading shows)
+        aheads = (0.000001, 18, 19.975, 20, 20.025, 29.975, 30, 30.025, 60, 119.975, 120, 120.025, 240, 478.5, 610)
         with tempfile.TemporaryDirectory() as d:
             quiet = json.dumps({"hostLoad": QUIET})
             sha = hashlib.sha256(quiet.encode("utf-8")).hexdigest()
@@ -1390,30 +1437,57 @@ class R7ReceiptDigestGetterAndBaselineObservationGuardTests(unittest.TestCase):
             path = self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET})
             p = run_ps(
                 STOPWATCH_AHEAD_HOOK + FROZEN_READ_HOOK +
-                f"foreach ($t in @({','.join(map(str, budgets))})) {{ foreach ($r in @({','.join(map(str, lefts))})) {{ foreach ($s in @({','.join(f'{a:f}' for a in aheads)})) {{ "
-                "$global:readEnds = @(); $global:atWall = $null; $global:aheadRead = 'not-run'; $global:aheadSec = $s; "
-                f"$x = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec $t -CallDeadlineUtc ($global:t0.AddSeconds($r)); "
+                f"foreach ($t in @({','.join(map(str, budgets))})) {{ foreach ($r in @({','.join('$null' if r is None else str(r) for r in lefts)})) {{ foreach ($s in @({','.join(f'{a:f}' for a in aheads)})) {{ "
+                "Reset-Reads; $global:aheadRead = 'not-run'; $global:aheadSec = $s; $end = @{}; if ($null -ne $r) { $end['CallDeadlineUtc'] = $global:t0.AddSeconds($r) }; "
+                f"$x = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec $t @end; "
                 "Write-Output ('P=' + $t + '|' + $r + '|' + $s + '|' + $x.state + '|' + $global:aheadRead + '|' + ($global:readEnds -join ';')) } } }",
                 timeout=child_limit(reads=1))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         points = [line[2:].split("|") for line in p.stdout.splitlines() if line.startswith("P=")]
         self.assertEqual(len(points), len(budgets) * len(lefts) * len(aheads), p.stdout)
         for t_text, r_text, s_text, state, ahead_text, ends in points:
-            budget, left, set_to = float(t_text), float(r_text), float(s_text)
+            budget, left, set_to = float(t_text), float(r_text) if r_text else None, float(s_text)
             with self.subTest(T=budget, R=left, S=set_to):
                 self.assertNotEqual(ahead_text, "not-run", p.stdout)
                 ahead = float(ahead_text)
                 self.assertGreaterEqual(ahead, set_to, "the stopwatch was moved")
-                if left < 1:
+                if left is not None and left < 1:
                     self.assertEqual((state, ends), ("unknown", ""), "under 1 s to the deadline nothing is started")
                     continue
                 self.assertEqual(read_end_faults(ends, budget, left), [])
                 for entry in ends.split(";"):
-                    self.assertGreaterEqual(float(entry.split("/")[1]), ahead, "the sample follows the move")
-                if set_to >= budget:
-                    self.assertEqual(state, "unknown", "the stopwatch is past the read budget")
-                elif left >= READ_BUDGET_SEC and budget - set_to >= READ_BUDGET_SEC:
+                    follows = "now" if left is None else "sample"   # (with no deadline there is no sample)
+                    self.assertGreaterEqual(float(entry.split("/")[READ_FIELDS.index(follows)]), ahead, f"{follows} follows the move")
+                if set_to >= budget or (left is not None and left < AFTER_SAMPLE_SEC):
+                    self.assertEqual(state, "unknown", "the stopwatch is past the end the reads were given")
+                elif (left is None or left >= READ_BUDGET_SEC) and budget - set_to >= READ_BUDGET_SEC:
                     self.assertEqual(state, "quiet", "time is left on both ends")
+
+    def test_r7_the_read_end_oracle_refuses_what_it_cannot_read(self) -> None:
+        # adversary-c5233a39.json A5, its inputs: a nan in every field, or in the absolute end alone, passed read_end_faults (every comparison with nan is false). No child is started.
+        good = ["240.5", "120.5", "120.5", "True", "240.5", "120", "122.5", "True", "0"]
+        later = good[:6] + ["122.75"] + good[7:]
+
+        def faults(first: list, second: list) -> list:
+            return read_end_faults(";".join("/".join(r) for r in (first, second)), 600, 120)
+
+        self.assertEqual(faults(good, later), [], "the control: two right reads")
+        self.assertNotEqual(read_end_faults("nan/120/120/True/nan/120;nan/120/120/True/nan/120", 600, 120), [])
+        self.assertNotEqual(read_end_faults("", 600, 120), [], "no read at all")
+        for i, name in enumerate(READ_FIELDS):
+            for bad in ("nan", "NaN", "inf", "-inf", "", "x"):
+                for which in (0, 1):
+                    with self.subTest(field=name, value=bad, read=which):
+                        reads = [list(good), list(later)]
+                        reads[which][i] = bad
+                        self.assertNotEqual(faults(*reads), [])
+        # a call with no deadline: no sample, no wall-clock read and no absolute end; the same values are refused, a present one included
+        bare = ["600", "", "", "True", "600", "", "120.5", "True", "0"]
+        self.assertEqual(read_end_faults(";".join(["/".join(bare)] * 2), 600, None), [], "the control: two right reads with no deadline")
+        for i, name in enumerate(READ_FIELDS):
+            for bad in ("nan", "inf", "x", "120" if bare[i] == "" else ""):
+                with self.subTest(field=name, value=bad, deadline=None):
+                    self.assertNotEqual(read_end_faults(";".join("/".join(r) for r in (bare, bare[:i] + [bad] + bare[i + 1:])), 600, None), [])
 
     def test_r7_a3_one_shared_guard_judges_a_standing_against_the_callers_absolute_end(self) -> None:
         # sol r7 A3, its input: the final row's reader passes quiet/nonprovisional/collected at elapsed 899.9 s and the baseline resumes at 901 s with MaxTotalSec=900. The standing
