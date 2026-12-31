@@ -4355,6 +4355,95 @@ TEST(BatchRunnerCli, RenderFailureIsNotCaptured)
     ASSERT_TRUE(processedShots() > 0); /* the capture was on */
 }
 
+/* DUALISO-EXPORT-FRAME-ANNOUNCE-AND-SWITCH-ATOMICS-1: the S1 and S2 captures of a DNG export carry the clip index of the
+ * exported frame, not the index an earlier render left on the thread. Runs itself again, as the row above does. */
+TEST(BatchRunnerCli, ADngExportIsCapturedUnderItsOwnFrameIndex)
+{
+    static const char kDirVar[] = "MLVAPP_PIPELINE_CAPTURE_DIR";
+    static const char kChildVar[] = "MLVAPP_TEST_DNG_EXPORT_CAPTURE_CHILD";
+    if( !qEnvironmentVariableIsSet(kChildVar) )
+    {
+        QTemporaryDir shots;
+        ASSERT_TRUE(shots.isValid());
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QString::fromLatin1(kDirVar), shots.path());
+        env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL"), QStringLiteral("run"));
+        env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_FRAMES"), QStringLiteral("all"));
+        env.insert(QString::fromLatin1(kChildVar), QStringLiteral("1"));
+        QProcess child;
+        child.setProcessEnvironment(env);
+        child.setProcessChannelMode(QProcess::MergedChannels);
+        child.start(QCoreApplication::applicationFilePath(),
+                    QStringList{ QStringLiteral("--gtest_filter=BatchRunnerCli.ADngExportIsCapturedUnderItsOwnFrameIndex") });
+        ASSERT_TRUE(child.waitForFinished(120000));
+        std::printf("%s", child.readAll().constData());
+        ASSERT_EQ(0, child.exitCode());
+        return;
+    }
+    const QDir shots(qEnvironmentVariable(kDirVar));
+    /* S0 is left out: a prefetch thread can write it. */
+    const auto correctionShots = [&]() {
+        return shots.entryList(QStringList() << QStringLiteral("run_S1_pre_dualiso_f*") << QStringLiteral("run_S2_post_dualiso_f*"),
+                               QDir::Files, QDir::Name);
+    };
+    const auto shotOf = [&](const char *stage, int frame, const char *suffix) {
+        QFile f(shots.filePath(QStringLiteral("run_%1_f%2.%3").arg(QString::fromLatin1(stage), QString::number(frame),
+                                                                   QString::fromLatin1(suffix))));
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    };
+    static const char *const kStages[] = { "S1_pre_dualiso", "S2_post_dualiso" };
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainFixture(fixture, dir, false);
+
+    /* the expected bytes: what a render of the same frame, which announces its index, captures */
+    renderBy(fixture, RenderEntry::Frame16, 1);
+    renderBy(fixture, RenderEntry::Frame16, 2);
+    QByteArray expected[2][3];
+    for( int s = 0; s < 2; ++s )
+    {
+        for( int frame = 1; frame <= 2; ++frame )
+        {
+            expected[s][frame] = shotOf(kStages[s], frame, "bin");
+            ASSERT_FALSE(expected[s][frame].isEmpty());
+        }
+        ASSERT_TRUE(expected[s][1] != expected[s][2]);
+    }
+
+    renderBy(fixture, RenderEntry::Frame16, 0); /* the thread now holds 0, as it does when a sequence export starts */
+    for( const QString &name : correctionShots() ) ASSERT_TRUE(QFile::remove(shots.filePath(name)));
+    ASSERT_TRUE(correctionShots().isEmpty());
+
+    int32_t par[4] = { 1, 1, 1, 1 };
+    dngObject_t *dng = initDngObject(fixture.video(), UNCOMPRESSED_RAW, 25.0, par);
+    ASSERT_TRUE(dng != nullptr);
+    QByteArray dngPath = QFile::encodeName(QDir(dir.path()).filePath(QStringLiteral("frame1.dng")));
+    const int saved = saveDngFrame(fixture.video(), dng, 1, dngPath.data(), nullptr);
+    dngFramePayload_t *payload = buildDngFramePayload(fixture.video(), dng, 2, nullptr);
+    const bool built = payload != nullptr;
+    freeDngFramePayload(payload);
+    freeDngObject(dng);
+
+    std::printf("[DNG-CAPTURE] saved=%d built=%d files: %s\n", saved, built ? 1 : 0,
+                correctionShots().join(QLatin1Char(' ')).toLatin1().constData());
+    ASSERT_EQ(0, saved);
+    ASSERT_TRUE(built);
+    ASSERT_FALSE(correctionShots().isEmpty()); /* the capture was on */
+    for( int s = 0; s < 2; ++s )
+    {
+        for( int frame = 1; frame <= 2; ++frame )
+        {
+            ASSERT_TRUE(shotOf(kStages[s], frame, "bin") == expected[s][frame]);
+            const QJsonObject sidecar = QJsonDocument::fromJson(shotOf(kStages[s], frame, "json")).object();
+            ASSERT_EQ(frame, sidecar.value(QStringLiteral("frame_index")).toInt(-1));
+        }
+        ASSERT_TRUE(shotOf(kStages[s], 0, "bin").isEmpty());
+        ASSERT_TRUE(shotOf(kStages[s], 0, "json").isEmpty());
+    }
+    ASSERT_EQ(8, static_cast<int>(correctionShots().size())); /* two stages, two frames, .bin and .json; nothing for f0 */
+}
+
 /* G1: without a failure the encoder gets three pictures, the same ones each time. */
 TEST(BatchRunnerCli, RenderWithoutAFailureExportsEveryFrame)
 {
