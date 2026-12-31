@@ -5822,6 +5822,54 @@ def test_codex_pin_promoter_refuses_when_another_promotion_published_in_between(
     assert not list(tmp_path.glob("codex-pin.json.tmp*"))
 
 
+@pytest.mark.parametrize("same_version", [False, True])
+def test_codex_pin_promoter_keeps_a_replaced_pin_that_lists_no_models(tmp_path, same_version):
+    # r36 (adversary A2): a pin without probedModels was replaced and left no `previous`; a lane reads such a pin as "none probed".
+    legacy = {"version": "7.7.7", "windowsSandbox": "elevated"}
+    old = {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-luna"], "previous": legacy} if same_version else legacy
+    (tmp_path / "codex-pin.json").write_text(json.dumps(old), encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["previous"] == {"version": "7.7.7", "windowsSandbox": "elevated", "probedModels": []}, log
+
+
+@pytest.mark.parametrize("error_text,exit_code,taken", [("", 0, True), (" \r\n" * 3000, 0, True), ("", 7, False), ("warning", 0, False), ("\x0b", 0, False)])
+def test_codex_pin_promoter_refuses_a_resolver_run_that_a_lane_refuses(tmp_path, error_text, exit_code, taken):
+    # r36 (adversary A6): a good answer from a resolver that ended with exit code 7 was probed and could be published.
+    copy_dir = tmp_path / "promoter"; copy_dir.mkdir()
+    (copy_dir / "Promote-CodexPin.ps1").write_bytes(PROMOTER.read_bytes())
+    answer = '{"ok": true, "tier": "sol", "resolvedModel": "gpt-6.2-sol"}'
+    (copy_dir / "resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r); sys.stderr.write(%r); sys.exit(%d)\n" % (answer, error_text, exit_code), encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, promoter=copy_dir / "Promote-CodexPin.ps1", extra_args=["-Tiers", "sol"])
+    assert step["model-sol"]["outcome"].startswith("OK" if taken else "FAILED"), log
+    assert pin.exists() is taken and (code == 0) is taken and (taken or code == 18), log
+
+
+def test_codex_pin_promoter_checks_and_moves_under_one_lock(tmp_path):
+    # r36 (adversary A1): two promoters could both pass the last check, and the second one's `previous` then named a pin it did not replace.
+    # The copy asks, just before the check and just before the move, whether a second promoter could take the lock.
+    text = PROMOTER.read_text(encoding="utf-8")
+    probe = ("try { [IO.File]::Open(\"$PinFile.lock\", 'OpenOrCreate', 'ReadWrite', 'None').Dispose(); $state = 'free' } catch { $state = 'held' }\n"
+             "    [IO.File]::AppendAllText((Join-Path $EvidenceDir 'lock.txt'), \"$state \")\n    ")
+    for anchor in ("if ((Read-PinText) -cne $replacedText)", "Move-Item -LiteralPath $tmp"):
+        assert text.count(anchor) == 1
+        text = text.replace(anchor, probe + anchor)
+    copy = tmp_path / "Promote-CodexPin.ps1"; copy.write_text(text, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy)
+    assert code == 0, log
+    assert (tmp_path / "evidence" / "lock.txt").read_text(encoding="utf-8").split() == ["held", "held"], log
+    assert not Path(str(pin) + ".lock").exists()
+
+
+def test_codex_pin_promoter_publishes_nothing_while_another_one_holds_the_lock(tmp_path):
+    old = json.dumps({"version": "7.7.7", "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]})
+    (tmp_path / "codex-pin.json").write_text(old, encoding="utf-8")
+    with open(tmp_path / "codex-pin.json.lock", "w", encoding="utf-8"):
+        code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 16 and "pin write failed" in ev["result"], log
+    assert pin.read_text(encoding="utf-8") == old and not list(tmp_path.glob("codex-pin.json.tmp*"))
+
+
 def test_codex_pin_claims_only_the_tiers_that_were_probed():
     # r24 (A8): terra is a codex lane too, and no promotion has probed it. The promoter must say so while that is true.
     launcher = CANDIDATE.read_text(encoding="utf-8")
