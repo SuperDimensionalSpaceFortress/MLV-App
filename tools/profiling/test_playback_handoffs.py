@@ -1481,6 +1481,20 @@ class EveryRecordOfTheSliderCounts(unittest.TestCase):
         self.assertEqual(self.travel(*self.PLAY, during=[early]),
                          (None, self.BEFORE + ": position of timer_frame.idle says 8, Play started on 10"))
 
+    def test_the_cursor_of_drop_frame_mode_is_no_place_of_the_slider(self):
+        # Review finding A1 of 41b5c67f. A Play that shows every frame can leave this cursor where an earlier one put it. The line names the
+        # slider too, and that place counts.
+        play = (10, [10, 11], [10, 11], 12, [100, 139], 159)
+        said = dict(cut_in=10, heavy=[10, 11], trace=True, noted=0, left=2, way=2, began=10)
+        line = ("interaction_trace event={} where={} cut_in_before=10 cut_out_before=937 cut_in_after=10 cut_out_after=937 total_frames=937 "
+                "position={} drop_pos_before=8.000")
+        for name in ("play.cut_range_repaired", "play.cut_range_repair_disabled"):
+            for where in ("triggered", "playbackHandling"):
+                with self.subTest(name=name, where=where):
+                    self.assertEqual(self.travel(*play, **said, during=[line.format(name, where, 10)]), (33.898, None))
+                    self.assertEqual(self.travel(*play, **said, during=[line.format(name, where, 8)]),
+                                     (None, f"{self.BEFORE}: position of {name} says 8, Play started on 10"))
+
     def test_a_record_that_holds_no_place_is_refused(self):
         text = replay(*self.PLAY, heavy=[12, 13], way=3, left=1)
         for old, new in ((" position=12 ", " position=x "), (" position=12 ", " position=-1 "), (" position=12 ", " position= "),
@@ -1725,6 +1739,53 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
                             clean.pop("rates")
                             self.assertEqual(trace, clean)
 
+    def test_a_frame_that_the_app_calls_unreadable_is_no_delivery(self):
+        # Review finding A2 of 41b5c67f. The app does not count such a frame as a failed render, and shows it black when no other can stand in.
+        def bad(*frames):
+            return [f"interaction_trace event=playback.bad_frame frame={frame} reason=decode_failed substitute=-1" for frame in frames]
+
+        play, options = (10, [10, 11], [10, 11], 12, [100, 139], 159), dict(pipeline="cpu", presenter="none")
+        clean = inspect(replay(*play), **options)
+        self.assertEqual((clean["issue_counts"], clean["presentation_window"]["presented_fps_after_first_present"]), ({}, 16.129))
+        text = replay(*play)
+        prefix = text.split("playback_smoke.", 1)[0]
+        before = "".join(f"{prefix}{line}\r\n" for line in bad(10, 11)) + text      # the app names a frame once, maybe before Play
+        for name, log_text, frames, index in (("both", replay(*play, during=bad(10, 11)), 2, 0), ("one", replay(*play, during=bad(11)), 1, 1),
+                                              ("before Play", before, 2, 0)):
+            with self.subTest(name=name):
+                result = inspect(log_text, **options)
+                self.assertEqual((result["issue_counts"], result["first_issue_index"]), ({"known_unreadable": frames}, {"known_unreadable": index}))
+                self.assertIsNone(result["render_failed_frames"])
+                self.assertEqual(result["unknown_render_status"],
+                                 f"the app called frame {10 + index} unreadable, and its row says that its render did not fail")
+                window = result["presentation_window"]
+                self.assertIsNone(window["presented_fps_after_first_present"])
+                self.assertEqual({**window, "presented_fps_after_first_present": 16.129}, clean["presentation_window"])
+        # Another frame, and one that the app found after the close, say nothing of these rows.
+        for name, log_text in (("another frame", replay(*play, during=bad(12, 110))), ("after the close", f"{text}{prefix}{bad(10)[0]}\r\n")):
+            with self.subTest(name=name):
+                self.assertEqual(inspect(log_text, **options), clean)
+        # A row that already says it is counted once, as before.
+        marked = text.replace(",97000,1,0;", ",97000,1,1;")
+        self.assertNotEqual(marked, text)
+        failed = inspect(marked, **options)
+        self.assertEqual((failed["issue_counts"], failed["render_failed_frames"]), ({"render_failed": 1}, [10]))
+        self.assertEqual(inspect(marked.replace(f"{prefix}playback_smoke.summary ", f"{prefix}{bad(10)[0]}\r\n{prefix}playback_smoke.summary "),
+                                 **options), failed)
+
+    def test_the_swap_rates_do_not_count_an_unreadable_frame_either(self):
+        for ring in (False, True):
+            text = painted([(100, 14), (150, 15)], ring)
+            clean = inspect(text, **self.SWAPS)
+            line = text.split("playback_smoke.", 1)[0] + "interaction_trace event=playback.bad_frame frame=1 reason=block_lost substitute=-1\r\n"
+            result = inspect(line + text, **self.SWAPS)
+            with self.subTest(ring=ring):
+                self.assertEqual(result["issue_counts"], {"known_unreadable": 1})
+                trace = result["window_swap_trace"]
+                self.assertEqual([trace["new_frame_fps_including_stop"], trace["between_frames_fps"], trace["playback_window"]["frames_per_second"]],
+                                 [None] * 3)
+                self.assertEqual(trace["max_between_frames_ms"], clean["window_swap_trace"]["max_between_frames_ms"])
+
     def test_every_row_says_it_in_one_digit(self):
         good = dated(log(2), [97_000, 138_000], 140, 140)
         self.assertEqual(inspect(good)["render_failed_frames"], [])
@@ -1735,7 +1796,8 @@ class ARenderThatFailedIsNoDelivery(unittest.TestCase):
     def test_the_help_states_it(self):
         from tools.profiling import playback_handoffs
         text = " ".join(playback_handoffs.__doc__.split())
-        for part in ("render_failed_frames names the frame", "unknown_render_status gives the reason", "That is not a run without failures"):
+        for part in ("render_failed_frames names the frame", "unknown_render_status gives the reason", "That is not a run without failures",
+                     "Such a row is the issue known_unreadable"):
             self.assertIn(part, text)
 
 

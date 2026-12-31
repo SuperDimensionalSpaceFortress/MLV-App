@@ -180,6 +180,22 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
                 self.assertEqual((result["issue_counts"], result["render_failed_frames"]), ({"render_failed": len(failed)}, failed))
                 self.assertEqual(result["window_swap_trace"]["between_frames_fps"], round((8 - len(failed)) * 1000 / 328, 3))
 
+    def test_the_app_names_an_unreadable_frame_before_it_shows_it(self):
+        # Review finding A2 of 41b5c67f. The row of such a frame says that its render did not fail, so the line that names it is what counts.
+        # The app writes the line whatever its trace settings are, and before it takes the frame that it shows next.
+        template = joined(re.search(r"inline QString badFrameLogFields\([^{]*\{\s*return " + LITERAL, source("BadFramePlaybackPolicy.h"))[1])
+        line = PREFIX + "interaction_trace event=playback.bad_frame " + fill(template, dict(frame=4, reason="decode_failed", substitute=-1))
+        lines = run()
+        for at in (0, 1, 2):
+            with self.subTest(at=at):
+                result = audit([*lines[:at], line, *lines[at:]], **self.CPU)
+                self.assertEqual((result["issue_counts"], result["first_issue_index"]), ({"known_unreadable": 1}, {"known_unreadable": 4}))
+                self.assertEqual(unexplained(result), [])
+        written = MAIN[MAIN.index('logInteractionEvent( QStringLiteral( "playback.bad_frame" ),'):]
+        self.assertTrue(written[:written.index(";")].endswith("mlvResolveDisplayFrame( m_pMlvObject, frame ) ) )"))
+        ready = MAIN[MAIN.index("void MainWindow::drawFrameReady()"):]
+        self.assertLess(ready.index("    refreshBadFrameIndicators( false );"), ready.index("RenderFrameThread::ReadyFrame readyFrame;"))
+
     def test_a_paced_gpu_run_joins_its_swaps(self):
         texture = handoffs.PIPELINES[4]
         result = audit(run(pipeline=texture, unpaced=False), pipeline=texture, presenter="cuda_amaze", pace="paced",
@@ -704,6 +720,8 @@ class EveryPlaceOfTheSliderIsReadOrHasItsReason(unittest.TestCase):
                *((f"look_assist.{by}.frame_ready_apply", "baseline_frame") for by in ("setSliders", "toggle")),
                *((f"look_assist.{by}.frame_ready_wait_retry", "target_frame") for by in ("setSliders", "toggle")),
                ("look_assist.apply.defer_auto_warmup", "baseline_frame"), ("gui_smoke.look_assist_safety_fallback_settle", "frame")}
+    # The cursor of drop frame mode. A Play that shows every frame can leave it where it was, and the same line names the slider in position.
+    CURSOR = {(name, "drop_pos_before") for name in ("play.cut_range_repaired", "play.cut_range_repair_disabled")}
     PROFILE = "a profile run writes this to its own trace file, not to the log"
     # Variables of these names are printed elsewhere, but not in the log of a Play with a place of the slider.
     OTHER = {"position": "the argument of the handlers of the look's controls", "analysisFrame": "the frame that an analysis of the look read",
@@ -752,7 +770,8 @@ class EveryPlaceOfTheSliderIsReadOrHasItsReason(unittest.TestCase):
         clean = inspect(replay(*play), **options)
         self.assertEqual(clean["presentation_window"]["timeline_fps_after_first_present"], 16.949)
         sites, profile, checked = list(self.sites()), 0, set()
-        self.assertEqual((self.AUDITED | self.EARLIER) - {site[:2] for site in sites}, set())
+        self.assertEqual((self.AUDITED | self.EARLIER | self.CURSOR) - {site[:2] for site in sites}, set())
+        self.assertEqual({name for name, field in self.CURSOR} - {name for name, field, *_ in sites if field == "position"}, set())
         for name, field, text, number in sites:
             if text.startswith("render-"):
                 profile += 1
@@ -767,7 +786,7 @@ class EveryPlaceOfTheSliderIsReadOrHasItsReason(unittest.TestCase):
                     self.assertEqual(inspect(replay(*play, during=[line("11")]), **options), clean)
                     result = inspect(replay(*play, during=[line(place)]), **options)
                     app = result["presentation_window"]
-                    if (name, field) in self.EARLIER:
+                    if (name, field) in self.EARLIER | self.CURSOR:
                         self.assertEqual(result, clean)
                         continue
                     self.assertIsNone(app["timeline_fps_after_first_present"])
