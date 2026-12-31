@@ -76,6 +76,7 @@ inline IconDraw iconDrawn( bool kept, int drawn, bool unreadable, Install instal
 struct OwedIcon
 {
     look_assist_lifecycle::LookTarget visit;
+    bool waits = false;   // for a busy clip: only then does a turn of the timer run the step
 };
 
 // No grade lands for a kept receipt, so nothing else draws its icon with the edit. An installed icon pays the debt, and a frame that is
@@ -86,7 +87,8 @@ inline void owedIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &s
                       Unreadable unreadable, AskAgain askAgain )
 {
     if( !owed.visit.sameVisit( shown ) ) return;
-    if( !mayBeDrawn() ) askAgain();
+    owed.waits = !mayBeDrawn();
+    if( owed.waits ) askAgain();
     else if( unreadable() || draw() == IconDraw::Installed || unreadable() ) owed = OwedIcon();
 }
 

@@ -15098,7 +15098,7 @@ struct OwedIconWindow
     {
         const bool ran = asked;
         asked = false;
-        if( ran && rowLoaded ) step();
+        if( ran && owed.waits && rowLoaded ) step();
         return ran;
     }
     // How often the timer ran until it was not asked for again; the limit is far above every bound.
@@ -15131,6 +15131,22 @@ TEST(LookAssistScene, AFailedDrawOfAnOwedIconIsTriedAgain)
     ASSERT_EQ( 2, window.drawsOf( 1 ) );
     ASSERT_EQ( 0, window.runTimer() );   // the icon is there, so nothing asks for it again
     ASSERT_EQ( 1, window.counted );
+
+    // The clip was busy when the session was opened. It is shown while that timer is still pending, and the draw fails: the timer that
+    // waited for the busy clip does not repeat it either.
+    OwedIconWindow pending;
+    bool busy = true;
+    pending.mayBeDrawn = [&]() { return !busy; };
+    pending.show( { 1, &receipt, true, true } );
+    ASSERT_TRUE( pending.asked );
+    busy = false;
+    pending.failing = 1;
+    pending.show( { 1, &receipt, true, true } );
+    pending.runTimer();
+    ASSERT_EQ( 1, pending.drawsOf( 1 ) );
+    pending.step();
+    ASSERT_EQ( std::string("graded"), pending.icon );
+    ASSERT_EQ( 2, pending.drawsOf( 1 ) );
 }
 
 // The pixels are drawn, but no picture for the list can be made of them (no memory again). That is a failed draw too: one for each action,
@@ -15918,7 +15934,7 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         "[this]() { return refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); }, "
         "[this]() { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( activeIconFrame() ) ) != 0; }, "
         "[this]() { if( m_keptIconAskedAgain ) return; m_keptIconAskedAgain = true; "
-        "QTimer::singleShot( 250, this, [this]() { m_keptIconAskedAgain = false; if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } ); } ); }") ) );
+        "QTimer::singleShot( 250, this, [this]() { m_keptIconAskedAgain = false; if( m_owedKeptIcon.waits && loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } ); } ); }") ) );
     rule( "the draw of the active icon says what came of it", src.contains( QStringLiteral(
         "return kept_grade::activeIcon( m_owedKeptIcon, automatedLookTarget(), look_assist_lifecycle::keepsEditedGrade( *targetReceipt ), "
         "[this]( bool keptRule ) { return previewPicture( SESSION_ACTIVE_CLIP_ROW, activeIconFrame(), true, keptRule ); } ); }") )

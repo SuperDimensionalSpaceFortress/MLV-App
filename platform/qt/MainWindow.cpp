@@ -26894,7 +26894,7 @@ void MainWindow::drawOwedKeptIcon()
         QTimer::singleShot( 250, this, [this]()
         {
             m_keptIconAskedAgain = false;
-            if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon();
+            if( m_owedKeptIcon.waits && loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon();
         } );
     } );
 }
