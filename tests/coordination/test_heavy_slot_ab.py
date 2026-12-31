@@ -223,6 +223,7 @@ class World:
         self.mutex = "Global\\MLV-HeavySlotAbDriver-test-" + uuid.uuid4().hex[:12]
         self.stdout = self.root / "driver.out.txt"
         self.stderr = self.root / "driver.err.txt"
+        self.children = []     # every driver that start() ran: close() lets none of them outlive the test
 
     def feed_moved_at(self):
         """When the writer began to append the feed's last row, on time.monotonic()'s clock (not the time somebody saw the row)."""
@@ -255,7 +256,9 @@ class World:
     def start(self, hours, block_minutes, extra=(), poll=POLL):
         out = open(self.stdout, "ab")
         err = open(self.stderr, "ab")
-        return subprocess.Popen(self.args(hours, block_minutes, extra, poll), stdout=out, stderr=err)
+        child = subprocess.Popen(self.args(hours, block_minutes, extra, poll), stdout=out, stderr=err)
+        self.children.append(child)
+        return child
 
     def text(self):
         return self.stdout.read_text(errors="replace") + self.stderr.read_text(errors="replace")
@@ -283,7 +286,14 @@ class World:
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
     def close(self):
-        self.feed.close()
+        """Ends a driver that still runs (an assertion failed, or a wait ran out) and waits for it, then stops the feed."""
+        try:
+            for child in self.children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=60)
+        finally:
+            self.feed.close()
 
 
 def _wait(pred, timeout, step=0.05):
@@ -311,6 +321,19 @@ def _reader_counts(tmp: Path, switch: Path) -> int:
 
 def _is_live_b(doc) -> bool:
     return bool(doc) and doc.get("state") == "B" and doc.get("count") == 2
+
+
+def _hold_live_b(switch: Path):
+    """The switch, open and saying a live B / count 2, or None. The handle is taken BEFORE the record is read, and the record is read through
+    it: it is not delete-shared, so the driver cannot replace the file while it is open and what was read stays true."""
+    try:
+        holder = open(switch, "rb", buffering=0)
+    except OSError:
+        return None
+    if _is_live_b(_record(holder.read().decode("ascii", "replace"))):
+        return holder
+    holder.close()
+    return None
 
 
 def _read_during_b(w: "World", tmp: Path, timeout=120):
@@ -1274,7 +1297,8 @@ def _is_arm_of(record, block) -> bool:
 def _left_by_a_fault(w, samples, rows):
     """The first thing the driver has left behind that a healthy driver short of its second row does not leave, or None. A healthy one has
     printed only AB_DRIVER and AB_BLOCK lines, has no receipt, has a switch (when one can be read) whose arm and count are its own block's,
-    and its logs hold whole records: each row its block's arm, count and stamps, each poll the block of a row, that block's arm and a stamp.
+    and its logs hold whole records: each row its block's arm, count and stamps in their order, each poll the block of a row, that block's
+    arm and a stamp.
     samples and rows are the complete lines of the two logs, the samples read first."""
     for line in w.text().splitlines():
         if line.strip() and not line.startswith(("AB_DRIVER ", "AB_BLOCK ")):
@@ -1291,6 +1315,10 @@ def _left_by_a_fault(w, samples, rows):
         stamps = ("utc", "startUtc", "switchWrittenUtc", "scheduledStartUtc", "windowStartUtc")
         if not (type(block) is int and "count" in row and _is_arm_of(row, block) and all(_is_stamp(row.get(name)) for name in stamps)):
             return f"its blocks log holds a bad row: {line}"
+        try:
+            _assert_row_stamps(row)
+        except AssertionError as told:
+            return f"its blocks log holds a bad row: {told}"
         blocks.add(block)
     for line in samples:
         poll = _record(line) or {}
@@ -1578,6 +1606,11 @@ def _writes_its_receipt(self, *_args, **_kw):
     return self
 
 
+def _made_poll(block):
+    """A whole line of the samples log, of `block` and its arm."""
+    return json.dumps({"block": block, "state": "AB"[block % 2], "utc": iso(T0 + timedelta(seconds=5.200))})
+
+
 # name: what one driver at the limit has left behind (one row and one poll otherwise), each a fault a healthy driver does not leave
 FAULTS_LEFT = {
     "abort-line": {"text": _says("AB_ABORT reason=driver-exception: sample write failed")},
@@ -1586,11 +1619,11 @@ FAULTS_LEFT = {
     "revert-failed": {"text": _says("AB_REVERT_FAILED a reader holds the switch")},
     "stderr-line": {"text": _says("Write-Error: something broke")},
     "receipt-file": {"start": _writes_its_receipt},
-    "reverted-switch": {"switch_doc": lambda self: {"state": "REVERTED", "count": 1}},
-    "broken-second-sample": {"sample_lines": lambda self: [json.dumps({"block": 0}), '{"block":1, BROKEN}']},
+    "reverted-switch": {"switch_doc": lambda self: {"state": "REVERTED", "count": 1, "block": 0}},
+    "broken-second-sample": {"sample_lines": lambda self: [_made_poll(0), '{"block":1, BROKEN}']},
     "broken-first-sample": {"sample_lines": lambda self: ['{"block":0, BROKEN}']},
     "poll-without-row": {"row_lines": lambda self: []},
-    "poll-of-another-block": {"sample_lines": lambda self: [json.dumps({"block": 1})]},
+    "poll-of-another-block": {"sample_lines": lambda self: [_made_poll(1)]},
     "wrong-arm-row": {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "state": "B"})]},
     "wrong-count-row": {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "count": 2})]},
     "broken-row": {"row_lines": lambda self: ["{BROKEN"]},
@@ -1772,6 +1805,13 @@ def _assert_stamps_in_order(stamps, told):
     for i, (first, at) in enumerate(stamps):
         for then, later in stamps[i + 1:]:
             assert _in_order(_parse_iso(at), _parse_iso(later)), f"stamps out of order: {then}={later} lies before {first}={at}: {told}"
+
+
+def _assert_row_stamps(row):
+    """A row's own stamps, in the order the driver takes them: the window's start, the start of the block's write, its return
+    (`switchWrittenUtc`). The driver writes that last instant into `utc` too, so the two are equal on a host of any speed."""
+    _assert_stamps_in_order([(name, row[name]) for name in ("windowStartUtc", "startUtc", "switchWrittenUtc")], row)
+    assert _parse_iso(row["utc"]) == _parse_iso(row["switchWrittenUtc"]), f"utc is not when the switch was written: {row}"
 
 
 def _assert_whole_record(attempts, start):
@@ -2591,24 +2631,35 @@ def test_no_attempts_file_is_written_after_a_failed_revert_or_by_a_refusal(tmp_p
         attempts_file = w.root / "attempts.jsonl"
         if ending == "refusal":
             w.switch.write_text(json.dumps({"state": "REVERTED", "count": 1}), encoding="ascii")
-        # an hour-long window: it ends on the stop file, written once the switch is held, so a stalled test thread cannot miss the revert (A16)
+        # an hour-long window: a stalled test thread cannot miss the revert (A16). The driver ends on the stop file, written once the switch is
+        # held, or on a block write that the held switch refuses first; either way its revert is refused too
         proc = w.start(1, 0.1, ["-SwitchRetrySeconds", "1", "-SwitchAttemptsFile", str(attempts_file)])
         if ending == "revert-fails":
-            assert _wait(lambda: (w.switch_doc() or {}).get("state") == "B", 60), w.text()
-            holder = open(w.switch, "rb")
+            holder = _wait(lambda: _hold_live_b(w.switch), 120)
+            assert holder, w.text()
             (w.window / "ab-stop").write_text("stop", encoding="ascii")
         assert proc.wait(timeout=90) == {"revert-fails": 4, "refusal": 2}[ending], w.text()
+        if holder:
+            assert w.receipt()["reason"].startswith("revert-failed"), (w.receipt(), w.text())
+            holder.seek(0)
+            assert _is_live_b(json.loads(holder.read())), w.text()
         assert not attempts_file.exists(), attempts_file.read_text(encoding="utf-8")
     finally:
-        if holder:
-            holder.close()
-        w.close()
+        try:
+            w.close()     # first: it ends a driver that still runs, while the switch is still held
+        finally:
+            if holder:
+                holder.close()
 
 
 # adversary r14 A3: one row and one poll, a live child and a moving feed, and one thing in them that no healthy driver writes
 UNHEALTHY_RECORDS = {
     "row-stamp": {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "startUtc": "bad"})]},
     "switch-count": {"switch_doc": lambda self: {"state": "B", "count": 1, "block": 0}},
+    # sol r15: the right arm and the wrong count, so only the count check refuses it
+    "switch-count-of-the-right-arm": {"switch_doc": lambda self: {"state": "A", "count": 2, "block": 0}},
+    # sol r15: the row says the write returned 85 ms before it started
+    "row-stamps-reversed": {"row_lines": lambda self: [json.dumps(_log_row(0, 0.100, 0.015))]},
     "poll-arm": {"sample_lines": lambda self: [json.dumps({"block": 0, "state": "B", "utc": iso(T0)})]},
     "poll-stamp": {"sample_lines": lambda self: [json.dumps({"block": 0, "state": "A", "utc": None})]},
 }
@@ -2620,6 +2671,13 @@ def test_a_driver_whose_records_do_not_hold_together_is_not_skipped(tmp_path, mo
         monkeypatch.setattr(_SlowDriver, method, stand_in)
     with pytest.raises(AssertionError):
         _live_row_that_may_not_skip(tmp_path, monkeypatch)
+
+
+def test_a_row_whose_stamps_are_one_clock_step_apart_is_skipped(tmp_path, monkeypatch):
+    # the healthy neighbour of "row-stamps-reversed": written 50 ms before the start, which a clock stepped back explains
+    monkeypatch.setattr(_SlowDriver, "row_lines", lambda self: [json.dumps(_log_row(0, 0.065, 0.015))])
+    with pytest.raises(pytest.skip.Exception):
+        _live_row(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("sample", [
@@ -2916,7 +2974,8 @@ def test_an_attempts_writer_that_blocks_changes_no_stamp_no_poll_and_no_verdict(
         (standin / MODULE.name).write_text(MODULE.read_text(encoding="ascii") + _BLOCKING_ATTEMPTS_WRITER, encoding="ascii")
         w.set_memory(70.0, 1.0)    # physical memory under the floor; free commit stays above the preflight floor
         attempts_file = w.root / "attempts.jsonl"
-        args = w.args(0.01, 0.07, ["-SwitchAttemptsFile", str(attempts_file)])
+        # 30-minute blocks: no block edge falls into the run however late the second poll comes, the one that aborts
+        args = w.args(1, 30, ["-SwitchAttemptsFile", str(attempts_file)])
         args = [str(standin / DRIVER.name) if a == str(DRIVER) else a for a in args]
         out = subprocess.run(args, capture_output=True, text=True, timeout=120)
         assert out.returncode == 3, (out.returncode, out.stdout, out.stderr)
@@ -2926,7 +2985,9 @@ def test_an_attempts_writer_that_blocks_changes_no_stamp_no_poll_and_no_verdict(
         assert calls[0]["receipt"] is True and calls[0]["state"] == "REVERTED", ("written before the verdict and the revert", calls)
         assert calls[0]["samples"] == len(w.samples()) == 2, ("a poll ran after the write", calls, w.samples())
         assert all(_in_order(_parse_iso(r["switchWrittenUtc"]), _parse_iso(calls[0]["utc"])) for r in w.blocks()), (w.blocks(), calls)
-        assert [a["result"] for a in _switch_attempts(attempts_file)] == ["landed", "landed"], _switch_attempts(attempts_file)
+        # a reader can refuse one write and the retry lands it, so only the landed attempts are counted: block 0 with A, then the revert
+        landed = [(a["block"], a["state"]) for a in _switch_attempts(attempts_file) if a["result"] == "landed"]
+        assert landed == [(0, "A"), (0, "REVERTED")], _switch_attempts(attempts_file)
     finally:
         w.close()
 
