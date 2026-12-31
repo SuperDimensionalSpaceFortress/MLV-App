@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLockFile>
+#include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -240,6 +241,58 @@ TEST(ScriptingTiffMarker, AnImageSequenceAfterAPlainExportHasItsMarkerAndFiles)
         ASSERT_EQ(fixture.outputFolder().toStdString(), readText(QStringLiteral("/tmp/mlvapp_path/output_folder.txt")));
         ASSERT_EQ(std::string("line one\nline two\n"), readText(QStringLiteral("/tmp/mlvapp_path/file_names.txt")));
     });
+}
+
+// The next two rows start no script and touch no shared folder.
+namespace {
+
+// "kind|folders" as the next script would get them.
+std::string nextVariables(const Scripting & scripting)
+{
+    const QProcessEnvironment environment = scripting.nextScriptEnvironment();
+    return (environment.value(QStringLiteral("MLVAPP_EXPORT_KIND"), QStringLiteral("not set")) + QLatin1Char('|')
+            + environment.value(QStringLiteral("MLVAPP_TIFF_FOLDERS"), QStringLiteral("not set"))).toStdString();
+}
+
+} // namespace
+
+TEST(ScriptingHandOff, TheVariablesSayWhatThisExportWrote)
+{
+    qputenv("MLVAPP_EXPORT_KIND", "inherited");
+    qputenv("MLVAPP_TIFF_FOLDERS", "/inherited");
+    qputenv("MLVAPP_TEST_OTHER", "kept");
+    QTemporaryDir folder;
+    Scripting scripting;
+    scripting.setPostExportScript(uint16_t(1));
+    const std::string plain = nextVariables(scripting);
+    scripting.setNextScriptInputTiff(24.0f, folder.path());
+    const std::string sequenceWithoutTiff = nextVariables(scripting);
+    scripting.addNextScriptTiffFolder(QStringLiteral("/out/B"));
+    const std::string tiffSequence = nextVariables(scripting);
+    const bool otherVariableKept =
+        scripting.nextScriptEnvironment().value(QStringLiteral("MLVAPP_TEST_OTHER")) == QLatin1String("kept");
+    qunsetenv("MLVAPP_EXPORT_KIND");
+    qunsetenv("MLVAPP_TIFF_FOLDERS");
+    qunsetenv("MLVAPP_TEST_OTHER");
+
+    ASSERT_TRUE(folder.isValid());
+    ASSERT_EQ(std::string("plain|"), plain);
+    ASSERT_EQ(std::string("sequence|"), sequenceWithoutTiff);
+    ASSERT_EQ(std::string("sequence|/out/B"), tiffSequence);
+    ASSERT_TRUE(otherVariableKept);
+}
+
+TEST(ScriptingHandOff, TheFoldersAreThoseOfThisBatchOnePerLine)
+{
+    Scripting scripting;
+    scripting.setExportDir(QStringLiteral("/out"));
+    for (const char * name : {"/out/B", "/out/it's A", "/out/B", "/out/line\nfeed", "/out/carriage\rreturn"}) {
+        scripting.addNextScriptTiffFolder(QString::fromLatin1(name));
+    }
+    ASSERT_EQ(std::string("/out/B\n/out/it's A"), scripting.nextScriptTiffFolders().toStdString());
+
+    scripting.setExportDir(QStringLiteral("/out"));
+    ASSERT_EQ(std::string(), scripting.nextScriptTiffFolders().toStdString());
 }
 
 // The rows move the user's own /tmp/mlvapp_path, so a second test run must wait even when its temporary folder is another one.

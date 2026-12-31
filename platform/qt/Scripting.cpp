@@ -55,6 +55,8 @@ void Scripting::setPostExportScript(uint16_t index)
 void Scripting::setExportDir(QString dir)
 {
     m_exportDir = dir;
+    //called once for each batch, before its first job: the folders of the last batch do not belong to this one
+    m_tiffFolders.clear();
 }
 
 //Set all mlv filenames
@@ -84,6 +86,29 @@ void Scripting::setNextScriptInputTiff(float fps, QString folderName)
         file.write(fps.toUtf8());
         file.close();
     }
+}
+
+//Add a folder that this batch writes TIFF frames to. The script gets one folder per line, so a name with a line break is left out
+void Scripting::addNextScriptTiffFolder(QString folderName)
+{
+    if( folderName.contains( '\n' ) || folderName.contains( '\r' ) || m_tiffFolders.contains( folderName ) ) return;
+    m_tiffFolders.append( folderName );
+}
+
+//Get the TIFF folders of this batch, one per line
+QString Scripting::nextScriptTiffFolders() const
+{
+    return m_tiffFolders.join( "\n" );
+}
+
+//Get the environment of the next script. The files in /tmp/mlvapp_path belong to the newest export, these two variables to the
+//export that starts the script. Both are always set, so that no inherited value gets through
+QProcessEnvironment Scripting::nextScriptEnvironment() const
+{
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert( "MLVAPP_EXPORT_KIND", m_isTiff ? "sequence" : "plain" );
+    environment.insert( "MLVAPP_TIFF_FOLDERS", nextScriptTiffFolders() );
+    return environment;
 }
 
 //Get name of chosen export script
@@ -147,7 +172,10 @@ void Scripting::executePostExportScript()
 
     //enabling HDR processing, no questions asked. Yet.
     QProcess process;
-    process.startDetached("/bin/bash", QStringList() << m_scriptNames.at( m_postExportScriptIndex ) );
+    process.setProgram( "/bin/bash" );
+    process.setArguments( QStringList() << m_scriptNames.at( m_postExportScriptIndex ) );
+    process.setProcessEnvironment( nextScriptEnvironment() );
+    process.startDetached();
 
     //set back for next time
     m_isTiff = false;

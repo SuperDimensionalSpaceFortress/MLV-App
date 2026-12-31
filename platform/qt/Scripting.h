@@ -10,6 +10,7 @@
 
 #include <QStringList>
 #include <QObject>
+#include <QProcessEnvironment>
 
 class Scripting : public QObject
 {
@@ -24,6 +25,9 @@ public:
     void setMlvFileNames( QStringList mlvFileNames );
     void setNextScriptInputTiff(float fps , QString folderName);
     void resetNextScriptInputTiff( void ) { m_isTiff = false; } //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: for a batch that ran no script
+    void addNextScriptTiffFolder( QString folderName );
+    QString nextScriptTiffFolders( void ) const;
+    QProcessEnvironment nextScriptEnvironment( void ) const;
     QString postExportScriptName( void );
     uint16_t postExportScriptIndex( void );
     void executePostExportScript( void );
@@ -32,6 +36,7 @@ public:
 private:
     QStringList m_scriptNames;
     QStringList m_mlvFileNames;
+    QStringList m_tiffFolders;
     QString m_exportDir;
     bool m_isTiff;
     float m_fps;

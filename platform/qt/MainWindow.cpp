@@ -17823,6 +17823,7 @@ void MainWindow::startExportPipe(QString fileName)
             }
             //Setup for scripting
             m_pScripting->setNextScriptInputTiff( getMlvFramerate( m_pMlvObject ), folderName );
+            m_pScripting->addNextScriptTiffFolder( folderName );
         }
         else
         {
