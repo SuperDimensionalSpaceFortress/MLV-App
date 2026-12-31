@@ -202,6 +202,23 @@ def _launches_outside_run(source: str) -> list[int]:
     return found
 
 
+def _reaped(proc) -> bool:
+    """POSIX: the row's process has been waited for, so its number may be another's. returncode cannot say alone: a wait
+    reaps before it stores the status, and an exception can leave between. A Ctrl+C is held there (_interrupts_held);
+    for any other, the kernel still holds a child that has not been waited for, and a look with WNOWAIT does not wait."""
+    if proc.returncode is not None:
+        return True
+    if not getattr(proc, "_child_created", False):   # a stand-in has no process to ask about
+        return False
+    try:
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return True
+    except AttributeError:   # a host without it has only returncode to go by
+        return False
+    return False
+
+
 def _end_row_tree(proc: subprocess.Popen, job) -> str:
     """End a row's process and all it started, every step under the one clean-up limit. What was seen to fail, or ''."""
     limit, begun = _clean_up_limit(job), time.monotonic()
@@ -215,8 +232,8 @@ def _end_row_tree(proc: subprocess.Popen, job) -> str:
         _shorten(job, "kill_and_wait", left)
     try:
         # A group is signalled by its number, which is the row's only until the row is reaped: after that it may be an
-        # unrelated group's, and no look at it can hold it. The time-out already says a child may still run.
-        if os.name == "nt" or proc.returncode is None:
+        # unrelated group's. The time-out already says a child may still run.
+        if os.name == "nt" or not _reaped(proc):
             doctrine_outbox._kill_route_tree(proc, job)
     except Exception as error:
         problems.append(repr(error))
@@ -355,9 +372,16 @@ def _row_report(proc: subprocess.CompletedProcess, why: str) -> str:
             f"  last lines of stdout:{_last_lines(proc.stdout)}\n  last lines of stderr:{_last_lines(proc.stderr)}")
 
 
-def _require_exit_0(proc: subprocess.CompletedProcess) -> None:
+def _decoded(proc: subprocess.CompletedProcess, decode=json.loads):
+    """What a child printed, decoded. A child that did not exit 0, or whose output does not decode, is reported by
+    _row_report, which shows only the last lines: a decoder's own text is cut at its first colon, past which it quotes."""
     if proc.returncode != 0:
         raise AssertionError(_row_report(proc, "the row's process failed"))
+    try:
+        return decode(proc.stdout)
+    except Exception as error:   # a value nested too deep raises RecursionError, which is no ValueError
+        why = f"{type(error).__name__}: {str(error).split(': ', 1)[0]}"
+        raise AssertionError(_row_report(proc, f"the row's output is not a verdict ({why})")) from None
 
 
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -390,8 +414,7 @@ def _gate(path: Path, window: float, start_frame: int = 0) -> dict:
         f"Test-GuiSmokeClipLength -Path {_q(path)} -WindowSeconds {window} -StartFrame {start_frame} "
         "| ConvertTo-Json -Compress"
     )
-    _require_exit_0(proc)
-    return json.loads(proc.stdout)
+    return _decoded(proc)
 
 
 class _RowCase(unittest.TestCase):
@@ -1192,11 +1215,7 @@ def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Pat
     # throws loses the verdict (no typed failure, no exit 43). Without it the exception is swallowed and the row looks fine.
     proc = _pwsh(f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; "
                  + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop), timeout=_row_limit(timeout))
-    _require_exit_0(proc)
-    try:
-        verdict = _json_once(proc.stdout)
-    except (ValueError, AssertionError) as error:
-        raise AssertionError(_row_report(proc, f"the row's output is not a verdict ({error})")) from None
+    verdict = _decoded(proc, _json_once)
     # sol r3 B3: the fields every caller reads are checked here, so a row without them fails as that row.
     if not (isinstance(verdict, dict) and isinstance(verdict.get("invalid"), bool)
             and isinstance(verdict.get("failures"), list) and all(isinstance(f, str) for f in verdict["failures"])):
@@ -1252,25 +1271,33 @@ def _row_values(rows: list[tuple], names: list[str] | None = None) -> list:
 
 
 @contextlib.contextmanager
-def _marked_by_ctrl_c(stopped: threading.Event):
-    """Sets `stopped` inside the Ctrl+C handler itself, before anything unwinds, when that handler raises."""
+def _marked_by_ctrl_c(stopped: list):
+    """Marks `stopped` inside the Ctrl+C handler itself, before anything unwinds, when that handler raises. The mark is a
+    list: the handler can run inside itself, so it takes no lock, and threading.Event.set() takes one."""
     before = signal.getsignal(signal.SIGINT)
     if threading.current_thread() is not threading.main_thread() or not callable(before):
         yield
         return
+    armed, late = [True], []
 
     def mark(number, frame) -> None:
+        if not armed:   # the batch is ending: a raise from here would cut the restore and leave this handler installed
+            late.append(number)
+            return
         try:
             before(number, frame)
         except BaseException:
-            stopped.set()
+            stopped.append(True)
             raise
 
-    signal.signal(signal.SIGINT, mark)
-    try:
+    try:   # from the install on: one that lands right after it still restores
+        signal.signal(signal.SIGINT, mark)
         yield
     finally:
+        armed.clear()
         signal.signal(signal.SIGINT, before)
+        if late:
+            signal.raise_signal(signal.SIGINT)
 
 
 def _each_row(calls: list) -> list[tuple]:
@@ -1279,13 +1306,13 @@ def _each_row(calls: list) -> list[tuple]:
     # this thread is handling the interrupt no queued row is started: a worker may take the next one at any moment, so
     # the mark it reads is set before anything is cancelled.
     # Not pool.map: on its way out it cancels futures before this thread can set the mark.
-    stopped = threading.Event()
+    stopped = []
     with _marked_by_ctrl_c(stopped), ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
         try:
-            rows = [pool.submit(lambda call=call: None if stopped.is_set() else _settled(call)) for call in calls]
+            rows = [pool.submit(lambda call=call: None if stopped else _settled(call)) for call in calls]
             return [row.result() for row in rows]
         except BaseException:
-            stopped.set()
+            stopped.append(True)
             pool.shutdown(wait=False, cancel_futures=True)
             raise
 
@@ -6157,8 +6184,7 @@ def _run_oracle_table(script_body: str, cases: list[dict]) -> list[dict]:
         table.write_text(json.dumps(cases), encoding="utf-8")
         proc = _pwsh(f"$cases = @(Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json)\n{script_body}\n"
                      "ConvertTo-Json -Compress -Depth 4 -InputObject @($out)")
-    _require_exit_0(proc)
-    return json.loads(proc.stdout)
+    return _decoded(proc)
 
 
 def _dv_block(summary: dict, conform: str | None) -> dict:
@@ -6460,8 +6486,7 @@ PROFILE_REFUSED = {"profile-playback", "i", "input"}
 
 def _policy(name: str) -> dict:
     proc = _pwsh(f". {_q(GATE)}; ${name} | ConvertTo-Json -Compress")
-    _require_exit_0(proc)
-    return json.loads(proc.stdout)
+    return _decoded(proc)
 
 
 def _pass_through(arguments: list[str], context: str = "gui-smoke") -> dict:
@@ -6469,8 +6494,7 @@ def _pass_through(arguments: list[str], context: str = "gui-smoke") -> dict:
     proc = _pwsh(
         f". {_q(GATE)}; Test-GuiSmokePassThroughArguments -Arguments {array} -Context {context} "
         "| ConvertTo-Json -Compress")
-    _require_exit_0(proc)
-    return json.loads(proc.stdout)
+    return _decoded(proc)
 
 
 @requires_pwsh
