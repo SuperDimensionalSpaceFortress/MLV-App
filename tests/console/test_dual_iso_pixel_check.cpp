@@ -1318,6 +1318,34 @@ TEST(DualIsoPixelDecision, AThumbnailOfOtherSettingsIsThrownAway)
     ASSERT_TRUE( fits( unasked, marked, now ) );
 }
 
+/* On purpose: the receipt changed from "not asked" while the job ran, but to the very settings that the job found itself. The picture
+ * stays; without that, opening a clip soon after an import would drop a correct one. */
+TEST(DualIsoPixelDecision, AThumbnailStaysWhenTheOpenedClipGaveTheSameAnswer)
+{
+    struct Row { const char *letters; int check; int mode; };
+    for( const Row &row : { Row{ "yyyyy", dualisopixels::Found, 1 }, Row{ "nnnnn", dualisopixels::Decided, 0 } } )
+    {
+        // the job's check and the editor's check, each on its own copy of the unasked receipt
+        ReceiptSettings started;
+        ReceiptSettings made = started;
+        ReceiptSettings now = started;
+        for( ReceiptSettings *receipt : { &made, &now } )
+        {
+            FakeClip clip;
+            clip.letters = row.letters;
+            FakeVideo video( 5 );
+            resolve( receipt, video, clip );
+        }
+        ASSERT_EQ( 0, started.dualIsoPixelCheck() );
+        ASSERT_EQ( row.check, now.dualIsoPixelCheck() );
+        ASSERT_EQ( row.mode, now.dualIso() );
+        ASSERT_TRUE( dualisopixels::thumbnailStillFits( started, made, now ) );
+        // one click on the other mode, and it is another picture
+        now.setDualIso( 1 - row.mode );
+        ASSERT_FALSE( dualisopixels::thumbnailStillFits( started, made, now ) );
+    }
+}
+
 /* Kept on a found clip, and on a Force On clip that a merged frame made "auto corrected": the choice in it is the user's. A clip with a
  * Dual ISO header (DISO_VALID) opens as on master. */
 TEST(DualIsoPixelDecision, OnlyAutoDetectEveryFrameIsTakenFromAReceipt)

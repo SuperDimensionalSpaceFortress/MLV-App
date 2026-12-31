@@ -11,6 +11,7 @@
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptLoader.h"
+#include "../../src/batch/ReceiptSafety.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <QByteArray>
@@ -478,8 +479,9 @@ struct UnmarkedFixture
     }
 };
 
-/* The first frame as the CDNG export writes it. *ev is the exposure step that the merge found, 0 or 1 when none was merged. */
-QByteArray exportedDng( const ReceiptSettings &receipt, double *ev )
+/* The first frame as the CDNG export writes it. *ev is the exposure step that the merge found, 0 or 1 when none was merged; *black is the
+ * black delta it used. */
+QByteArray exportedDng( const ReceiptSettings &receipt, double *ev, int *black = nullptr )
 {
     UnmarkedFixture clip( receipt );
     mlvObject_t *video = clip.fixture.video();
@@ -490,6 +492,7 @@ QByteArray exportedDng( const ReceiptSettings &receipt, double *ev )
     ASSERT_TRUE( result.success );
     ASSERT_EQ( 1, result.framesExported );
     *ev = video->llrawproc->diso_ev_correction;
+    if( black ) *black = video->llrawproc->diso_black_delta;
     const QStringList written = QDir( dir.filePath( QStringLiteral( "A" ) ) ).entryList( { QStringLiteral( "*.dng" ) } );
     ASSERT_EQ( 1, static_cast<int>( written.size() ) );
     QFile file( dir.filePath( QStringLiteral( "A/" ) + written.first() ) );
@@ -565,6 +568,62 @@ TEST(DualIsoPixelCheckPipeline, AnAutomaticValueOfAForcedClipMeansTheHistogram)
     ASSERT_EQ( DISO_VALID, llrpGetDualIsoValidity( marked.video() ) );
     ASSERT_EQ( -1, marked.video()->llrawproc->diso_auto_correction );
     ASSERT_EQ( -1, llrawproc_analysis_seed( marked.video()->llrawproc ).diso_auto_correction );
+}
+
+// r15: a forced clip with an explicit EV and an automatic black delta. A CDNG export calls applyToMlv alone, a rendered batch export also
+// receiptPrepareForcedHqRender. Until r14 the first one merged with black delta 0 and the second one with the matched value.
+TEST(DualIsoPixelCheckPipeline, ACdngExportAndARenderedExportUseTheSameBlackDelta)
+{
+    // both exports of the recorded frame
+    for( const int ev : { -400, 1 } )
+    {
+        const ReceiptSettings receipt = shownFind( ev, -1 );
+        double cdngEv = 0.0;
+        int cdngBlack = -1;
+        exportedDng( receipt, &cdngEv, &cdngBlack );
+        UnmarkedFixture rendered( receipt );
+        ReceiptSettings prepared = receipt;
+        ASSERT_TRUE( receiptPrepareForcedHqRender( &prepared, rendered.fixture.video() ) );
+        llrpResetLastRunTimingForCurrentThread();
+        rendered.fixture.renderFrame16( 0, 1 );
+        ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), llrpGetLastDualIsoOutcome() );
+        const llrawprocObject_t *raw = rendered.fixture.video()->llrawproc;
+        std::printf( "    receipt EV %d: CDNG EV %.2f black %d, rendered EV %.2f black %d\n", ev, cdngEv, cdngBlack, raw->diso_ev_correction,
+                     raw->diso_black_delta );
+        ASSERT_TRUE( cdngEv <= -0.5 && cdngBlack >= 0 );
+        ASSERT_EQ( raw->diso_ev_correction, cdngEv );
+        ASSERT_EQ( raw->diso_black_delta, cdngBlack );
+    }
+
+    // the same two ways into the decoder, on a clip whose dark rows sit 60 units higher, so the matched value cannot be the old 0
+    struct Merge { int outcome; double ev; int black; std::vector<uint16_t> pixels; };
+    const auto merge = []( const Scene &scene, bool rendered )
+    {
+        MadeUpClip clip( scene, 5 );
+        ReceiptSettings receipt = shownFind( -400, -1 );
+        clip.open( receipt );
+        ASSERT_EQ( 0, clip.reads() );
+        if( rendered ) ASSERT_TRUE( receiptPrepareForcedHqRender( &receipt, clip.video() ) );
+        Merge m{};
+        m.outcome = clip.run( 0, m.pixels );
+        m.ev = clip.video()->llrawproc->diso_ev_correction;
+        m.black = clip.video()->llrawproc->diso_black_delta;
+        std::printf( "    %s: outcome=%d EV %.2f black %d\n", rendered ? "rendered" : "CDNG", m.outcome, m.ev, m.black );
+        return m;
+    };
+    const Scene raised = []( uint32_t, int x, int y ) { return dualRows( x, y ) + ( ( y & 3 ) < 2 ? 0.0 : 60.0 ); };
+    const Merge cdng = merge( raised, false );
+    const Merge rendered = merge( raised, true );
+    ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), cdng.outcome );
+    ASSERT_TRUE( cdng.black > 0 );
+    ASSERT_TRUE( cdng.outcome == rendered.outcome && cdng.ev == rendered.ev && cdng.black == rendered.black );
+    ASSERT_TRUE( cdng.pixels == rendered.pixels );
+
+    // a frame that cannot be matched is merged by neither
+    const Scene dark = []( uint32_t, int, int ) { return 0.0; };
+    const int refused = merge( dark, false ).outcome;
+    ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED ), refused );
+    ASSERT_EQ( refused, merge( dark, true ).outcome );
 }
 
 // r14: the editor asks on its GUI thread. The RAW levels step says whether it read the sampled frames from the file; without that no
