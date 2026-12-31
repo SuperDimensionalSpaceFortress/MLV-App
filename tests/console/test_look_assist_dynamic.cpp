@@ -1473,8 +1473,60 @@ TEST(LookAssistDynamic, SavedKeysStayWhenTheSameDigestIsWrittenInAnotherWay)
     written.setDarkFrameDigest(kDigestA.left(32) + QLatin1Char('\n') + kDigestA.mid(32));
     ASSERT_EQ(kept, keysAfterSave(written, kDigestA).toStdString());
     ASSERT_TRUE(keysAfterSave(written, kDigestB).isEmpty());
-    written.setDarkFrameDigest(kDigestA.left(40));   // cut off: it names no picture
-    ASSERT_EQ(kept, keysAfterSave(written, kDigestB).toStdString());
+}
+
+// A digest that is damaged names no picture, so it decides nothing: not against the same picture and not against another one.
+TEST(LookAssistDynamic, SavedKeysStayWhenADigestIsDamaged)
+{
+    const std::string kept = kDynamicKeys.toStdString();
+    const QStringList damaged = {
+        kDigestA.left(40),
+        kDigestA.left(63),
+        kDigestA + QLatin1Char('a'),
+        kDigestA.left(63) + QLatin1Char('g'),
+    };
+    for (const QString &digest : damaged)
+    {
+        ReceiptSettings receipt = refusedReceipt();
+        receipt.setDarkFrameDigest(digest);
+        ASSERT_EQ(kept, keysAfterSave(receipt, kDigestA).toStdString());
+        ASSERT_EQ(kept, keysAfterSave(receipt, kDigestB).toStdString());
+        ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), digest).toStdString());
+    }
+}
+
+// Every place of a digest, changed in every way that matters. What each change means is known from how it was made.
+TEST(LookAssistDynamic, OnlyAWholeDigestOfAnotherPictureDropsTheSavedKeys)
+{
+    const std::string kept = kDynamicKeys.toStdString();
+    const QString digest = QStringLiteral("0123456789abcdef0f1e2d3c4b5a69788796a5b4c3d2e1f000112233445566ff");
+    ASSERT_EQ(64, digest.size());
+    const auto check = [&](const QString &text, bool drops) {
+        ReceiptSettings saved = refusedReceipt();
+        saved.setDarkFrameDigest(text);
+        ASSERT_EQ(drops ? std::string() : kept, keysAfterSave(saved, digest).toStdString());
+        saved.setDarkFrameDigest(digest);
+        ASSERT_EQ(drops ? std::string() : kept, keysAfterSave(saved, text).toStdString());
+    };
+    check(digest, false);
+    check(digest.toUpper(), false);
+    for (int length = 0; length < 64; ++length)
+        check(digest.left(length), false);
+    for (int at = 0; at < 64; ++at)
+    {
+        const QString before = digest.left(at);
+        const QString after = digest.mid(at + 1);
+        check(before + after, false);                                      // a digit is lost
+        check(before + QLatin1Char('7') + digest.mid(at), false);          // a digit too many
+        for (const QChar blank : {QChar(' '), QChar('\t'), QChar('\r'), QChar('\n')})
+            check(before + blank + digest.mid(at), false);                 // the same picture
+        for (const QChar strange : {QChar('g'), QChar('-'), QChar(0xe9), QChar(0xff11)})
+            check(before + strange + after, false);                        // no hexadecimal digit
+        const QChar other = digest.at(at) == QLatin1Char('7') ? QLatin1Char('8') : QLatin1Char('7');
+        check(before + other + after, true);                               // whole, and another picture
+        check(before + QLatin1Char('\n') + other + after, true);
+        check(before.toUpper() + other + after.toUpper(), true);
+    }
 }
 
 // captureReceiptControls() writes the new name and digest over the old ones, and the keys are written from the active curve.
