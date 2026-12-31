@@ -43461,8 +43461,8 @@ void MainWindow::toolButtonDarkFrameSubtractionChanged( bool checked )
     llrpComputeStripesOn(m_pMlvObject);
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
-    m_frameChanged = true;
     // AUTO-DISO-PIXEL-RESCUE-1: a found clip gets the match of its receipt back after the reset above. setSliders does it itself.
+    m_frameChanged = true;
     if( !m_setSliders ) { m_pendingDualIsoMatch = true; applyPendingDualIsoMatch(); }
 }
 
