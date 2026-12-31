@@ -3,7 +3,7 @@
 # Exit 0 = observed failures are a subset of the manifest (newly-passing names
 # are listed for pruning). Exit 1 = NEW failure names (regression), or, on a
 # self-hosted runner only, an AVX2 capability skip, a skipped or unclear route,
-# or a set MLVAPP_DISABLE_AVX2_* switch. Exit 2 = usage/input error.
+# or a nonempty MLVAPP_DISABLE_AVX2_* switch. Exit 2 = usage/input error.
 param(
     [Parameter(Mandatory = $true)][string]$SuiteOutput,
     [string]$Manifest = ""
@@ -41,9 +41,9 @@ if ($new.Count -gt 0) {
     exit 1
 }
 
-# CI-MQ-SELF-HOSTED-RUNNERS-1 r17: on self-hosted runners, fail closed if ANY AVX2
-# capability/parity oracle skips (HQ, alias-map, debayer, rowscale, processed8, AMaZE,
-# or future siblings), matching after ANSI-stripping so escape codes cannot evade it.
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r17: on self-hosted runners, fail closed on a [SKIP] row whose reason names AVX2
+# (capability/parity oracles: HQ, alias-map, debayer, rowscale, processed8, AMaZE, or future siblings),
+# matched after stripping ESC-prefixed SGR colour codes; a code written in another form is not stripped.
 #
 # CI-MQ-SELF-HOSTED-AVX2-ROUTE-SKIP-1: two ways an AVX2 half goes unrun while every test passes.
 # A test can report one route of a parity pair as skipped (route<N>=SKIPPED), and a per-kernel
