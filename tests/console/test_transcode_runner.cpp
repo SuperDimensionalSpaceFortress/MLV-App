@@ -1625,6 +1625,26 @@ TEST(TranscodeOutputNames, FolderThatIsGoneBeforeTheListingGivesNoPaths)
     ASSERT_TRUE(transcodeOutputPaths(folder, listing, {QStringLiteral("a.out")}).isEmpty());
 }
 
+#ifdef Q_OS_WIN
+TEST(TranscodeOutputNames, ShortNameOfAFileInTheFolderIsTaken)
+{
+    // To give a file any other short name needs an administrator, so the row uses the one that Windows gives.
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString existing = dir.filePath(QStringLiteral("Older Recording.out"));
+    ASSERT_TRUE(writeBytes(existing, QByteArray("clip")));
+    wchar_t buffer[MAX_PATH] = {};
+    const DWORD length = GetShortPathNameW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(existing).utf16()),
+                                           buffer, MAX_PATH);
+    ASSERT_TRUE(length > 0 && length < MAX_PATH);
+    const QString shortName = QFileInfo(QDir::fromNativeSeparators(QString::fromWCharArray(buffer))).fileName();
+    if (shortName == QFileInfo(existing).fileName()) {
+        SKIP_TEST("this volume gives no short names");
+    }
+    ASSERT_TRUE(listTranscodeFolder(dir.path()).names.contains(shortName));
+}
+#endif
+
 TEST(TranscodeOutputNames, NewNameIsNotAFileThatTheListingDoesNotShow)
 {
     QTemporaryDir dir;
@@ -1666,7 +1686,7 @@ TEST(TranscodeOutputNames, DialogSettlesTheOutputPathsBeforeItStartsTheRunner)
     // before the loop, and a task gets its settled path as argument and as output.
     const QStringList steps = {
         QStringLiteral("const TranscodeFolderListing listing = listTranscodeFolder( folderName );"),
-        QStringLiteral("if( !listing.listed )"),
+        QStringLiteral("if( !listing.listed )\n    {"),
         QStringLiteral("return;"),
         QStringLiteral("m_lastTargetPath = folderName;"),
         QStringLiteral("const QStringList outPaths = transcodeOutputPaths( folderName, listing, wantedNames );"),

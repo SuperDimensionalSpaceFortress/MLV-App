@@ -22,7 +22,8 @@
 #include <dirent.h>
 #endif
 
-// The names in a folder, from one listing. Without "listed" the names say nothing: the folder is gone or cannot be read.
+// The names in a folder, on Windows with the short names, from one listing. Without "listed" the names say nothing: the folder
+// is gone or cannot be read.
 struct TranscodeFolderListing
 {
     bool listed = false;
@@ -47,7 +48,12 @@ inline TranscodeFolderListing listTranscodeFolder( const QString &folder )
         listing.listed = GetLastError() == ERROR_FILE_NOT_FOUND;
         return listing;
     }
-    do add( QString::fromWCharArray( entry.cFileName ) );
+    do
+    {
+        add( QString::fromWCharArray( entry.cFileName ) );
+        // A file with a short name can be opened by it too, and that name can be any.
+        if( entry.cAlternateFileName[0] ) add( QString::fromWCharArray( entry.cAlternateFileName ) );
+    }
     while( FindNextFileW( search, &entry ) );
     listing.listed = GetLastError() == ERROR_NO_MORE_FILES;
     FindClose( search );
@@ -73,8 +79,9 @@ inline TranscodeFolderListing listTranscodeFolder( const QString &folder )
 // it, when a part or map file in the folder has its stem, or when it has the form of a Windows short name. Names are compared
 // without letter case on every system. A new name is never one that another clip of the batch wants.
 // Limits: a file that another program makes after the listing is not seen. A name or path that is too long for the system
-// makes its task fail. Two names that differ only by an invisible format character can be one file on an old Mac volume. The
-// Windows converter reads its arguments in the ANSI code page, so a letter outside it can turn one name into another.
+// makes its task fail. Two names that differ only by an invisible format character can be one file on some volumes (old
+// Mac volumes, ext4 folders that ignore letter case). The Windows converter reads its arguments in the ANSI code page, so a
+// letter outside it can turn one name into another.
 inline QStringList transcodeOutputPaths( const QString &folder, const TranscodeFolderListing &listing, const QStringList &wantedNames )
 {
     if( !listing.listed ) return QStringList();
