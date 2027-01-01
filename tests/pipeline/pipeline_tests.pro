@@ -8,6 +8,7 @@ TEMPLATE = app
 TARGET = pipeline_tests
 
 DEFINES += STDOUT_SILENT
+# src/mlv/video_mlv.c is compiled through tests/pipeline/video_mlv_with_prints.c: its prints go to a seam, not to stdout.
 
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than
@@ -79,7 +80,7 @@ SOURCES += \
     $$REPO_ROOT/src/matrix/matrix.c \
     $$REPO_ROOT/src/mlv/frame_caching.c \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
-    $$REPO_ROOT/src/mlv/video_mlv.c \
+    $$REPO_ROOT/tests/pipeline/video_mlv_with_prints.c \
     $$REPO_ROOT/src/mlv/video_mlv_misc.c \
     $$REPO_ROOT/src/mlv/audio_mlv.c \
     $$REPO_ROOT/src/mlv/liblj92/lj92.c \
