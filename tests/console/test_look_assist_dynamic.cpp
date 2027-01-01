@@ -1574,7 +1574,7 @@ TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOn
     const int digest = body.indexOf(QStringLiteral("const QString savedDarkDigest = receipt->darkFrameDigest();"));
     const int capture = body.indexOf(QStringLiteral("captureReceiptControls( receipt );"));
     ASSERT_TRUE(detached > 0 && use > detached && name > detached && digest > detached);
-    ASSERT_TRUE(capture > use &&capture > name && capture > digest);
+    ASSERT_TRUE(capture > use && capture > name && capture > digest);
     const int drop = body.indexOf(QStringLiteral(
         "if( receipt == m_activeDynamicLookReceipt "
         "&& look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkUse, savedDarkName, savedDarkDigest ) ) "
