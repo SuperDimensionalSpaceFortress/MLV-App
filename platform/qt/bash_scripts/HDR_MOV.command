@@ -140,8 +140,8 @@ rm /tmp/HDRMOV
 fi
 
 #start of each generated script. It runs later and without the variables of the app, so it carries the kind and the output folder.
-#The lists stay in /tmp. A second start of HDR_MOV replaces them, and a first one that still works then goes on in the folders
-#of the second export, also in another output folder (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1)
+#The lists stay in /tmp. A second start of HDR_MOV replaces them while a first one still works. When both exports wrote tif
+#folders, the first one goes on in those of the second, also in another output folder (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1)
 script_start() {
 echo '#!/bin/bash'
 echo "kind=$MLVAPP_EXPORT_KIND"

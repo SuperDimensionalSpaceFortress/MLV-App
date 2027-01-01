@@ -1,7 +1,7 @@
 """Three bundled post-export scripts work only on the TIFF folders of the export that started them.
 
-No row starts a script a second time while its first run still works. The second start replaces the shared lists in /tmp, and the
-first run then goes on in the folders of the second export (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1).
+No row starts a script a second time while its first run still works. The second start replaces the shared lists in /tmp. When both
+exports wrote TIFF folders, the first run then goes on in those of the second (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1).
 
 EXPORT-SCRIPT-TIFF-MARKER-LIFETIME-1 and EXPORT-SCRIPT-DELETES-OLDER-TIFF-FOLDERS-1.
 
@@ -698,8 +698,17 @@ class TifCleanRows(BranchRows, RefusalRow, ScriptCase):
 
     # Two movies with one base name share a folder. ffmpeg would ask before it replaces the result of the first pass.
     def test_a_folder_with_two_movies_is_encoded_once(self):
-        for ending in ("avi", "mp4"):
-            write(self.out / f"CLIP1.{ending}", f"movie {ending}")
+        self.encoded_once("CLIP1.avi", "CLIP1.mp4")
+
+    # A disk of macOS usually ignores case, so CLIP1 and clip1 are one folder there. A link gives one folder two names here.
+    def test_a_folder_with_two_names_is_encoded_once(self):
+        (self.out / "CLIP1").mkdir()
+        self.make_link(self.out / "CLIP1", self.out / "CLIP2")
+        self.encoded_once("CLIP1.avi", "CLIP2.mp4")
+
+    def encoded_once(self, *movies):
+        for movie in movies:
+            write(self.out / movie, "movie")
         self.program(self.app / "ffmpeg", FFMPEG.replace('*) echo "made', '*) echo "$last" >> "@T@/encoded" ; echo "made'))
         self.run_all(self.export_ends("plain", ["CLIP1"]))
         self.assert_worked_on(self.out / "CLIP1")

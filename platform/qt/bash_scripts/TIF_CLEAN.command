@@ -133,17 +133,17 @@ ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} >/dev/null 2>&1 > /tmp/TIFCLEAN
 fi
 
 #Terminal opens the generated script later and without the variables of the app, so it carries the kind and the output folder.
-#The list stays in /tmp. A second start of TIF_CLEAN replaces it, and a first one that still works then goes on in the folders
-#of the second export, also in another output folder (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1)
+#The list stays in /tmp. A second start of TIF_CLEAN replaces it while a first one still works. When both exports wrote tif
+#folders, the first one goes on in those of the second, also in another output folder (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1)
 {
 echo '#!/bin/bash'
 echo "kind=$MLVAPP_EXPORT_KIND"
 printf 'out=%q\n' "$(pwd -P)"
 } > /tmp/TIF_CLEAN.command
 cat <<'EOF' >> /tmp/TIF_CLEAN.command
-#the folders with a result. An array, because the name of the output folder can hold a line break
-finished=()
-seen=
+#the folders with a result. An array, because the name of the output folder can hold a line break. The first entry stays empty:
+#bash 3.2 can stop at an array without one
+finished=("")
 
 #goes into the folder of the first item in the list $1. When that fails, the item must be left alone
 enter_item() {
@@ -503,11 +503,19 @@ done
 #send the folder to a ffmpeg output list
 if [ -n "$(find . -maxdepth 1 -name '*.tiff')" ]
 then
-#two movies with one base name share a folder, which is encoded once. No path holds the separator //
-case "$seen" in
-*"//$PWD//"*) ;;
-*) finished+=("$PWD") ; seen="$seen//$PWD//" ;;
-esac
+#a folder that two movies share is encoded once. -ef compares the folders, because TAKE and take can be one folder
+new=yes
+for folder in "${finished[@]}"
+do
+if [ "$folder" -ef . ]
+then
+new=no
+fi
+done
+if [ $new = yes ]
+then
+finished+=("$PWD")
+fi
 fi
 #let´s go back
 cd -
@@ -519,7 +527,7 @@ done
 #only the folders that this script has worked on
 for folder in "${finished[@]}"
 do
-if ! cd "$folder"
+if [ -z "$folder" ] || ! cd "$folder"
 then
 continue
 fi
