@@ -1138,6 +1138,21 @@ TEST(ExportRenderFailureWiring, ReceiptParityIsNotAPassAfterAFailedRender)
     ASSERT_TRUE(body.indexOf(QStringLiteral("report.insert(QStringLiteral(\"renderFailed\"),renderFailed);")) > lastRender);
 }
 
+// GUI-HDR-PROBE-RENDER-STATUS-1 R9: the pipe export asks the shared HDR probe (test_hdr_clip_probe.cpp runs it) once, only
+// with HDR blending on, and renders nothing of its own before the first encoder.
+TEST(ExportRenderFailureWiring, ThePipeExportAsksTheHdrProbeOnce)
+{
+    const QString pipe = exportPipeBody();
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("hdr_clip_probe::clipIsHdr(")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("isHdrClip="))); // no second answer beside a disabled call
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral(
+        "constboolisHdrClip=m_hdrExport&&hdr_clip_probe::clipIsHdr(m_pMlvObject,*m_pRenderThread,QThread::idealThreadCount());")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("if(m_hdrExport&&isHdrClip)hdrString=QString(\",tblend=all_mode=average\");")));
+    const int firstEncoder = pipe.indexOf(QStringLiteral("stabPipeline.start("));
+    ASSERT_TRUE(firstEncoder > pipe.indexOf(QStringLiteral("hdr_clip_probe::clipIsHdr(")));
+    ASSERT_EQ(0, countOccurrences(pipe.left(firstEncoder), QStringLiteral("getMlvProcessedFrame16(")));
+}
+
 // (5)
 TEST(ExportRenderedLookAssistWiring, CdngExportLookAssistIsUnchanged)
 {
