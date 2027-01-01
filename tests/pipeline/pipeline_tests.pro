@@ -205,7 +205,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.cpp \
     $$REPO_ROOT/src/batch/DebayerAdvisorClip.cpp \
     $$REPO_ROOT/tests/pipeline/test_debayer_advisor_fixture.cpp \
-    $$REPO_ROOT/tests/pipeline/test_look_assist_dynamic_pipeline.cpp
+    $$REPO_ROOT/tests/pipeline/test_look_assist_dynamic_pipeline.cpp \
+    $$REPO_ROOT/tests/pipeline/test_hdr_clip_probe.cpp
 
 RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
@@ -239,6 +240,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/DetachedThread.h \
     $$REPO_ROOT/platform/qt/PlaybackBackend.h \
     $$REPO_ROOT/platform/qt/PlaybackBackendPolicy.h \
+    $$REPO_ROOT/platform/qt/HdrClipProbe.h \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.h \
     $$REPO_ROOT/platform/qt/PlaybackPrepCpuRoute.h \
     $$REPO_ROOT/platform/qt/GpuPreviewHostRoute.h \
