@@ -6411,12 +6411,13 @@ ReceiptSettings receiptWithCut( uint32_t in, uint32_t out )
 // open: initCutInOut fills the boxes, showFileInEditor marks the receipt as loaded, setSliders repairs the cut and sets the boxes.
 CutPair openShown( ReceiptSettings &r, int frames )
 {
-    r.setLoaded();
+    const bool firstOpen = r.wasNeverLoaded();
     const playback_frame_range::InitialCutRangePlan plan = playback_frame_range::initialCutRangeForLoadedClip(
-        frames, true, r.wasNeverLoaded(), static_cast<int>( r.savedCutIn() ), static_cast<int>( r.savedCutOut() ) );
+        frames, true, firstOpen, static_cast<int>( r.savedCutIn() ), static_cast<int>( r.savedCutOut() ) );
     ASSERT_TRUE( plan.applyRange );
     const CutPair first = { static_cast<uint32_t>( plan.normalized.cutIn ), static_cast<uint32_t>( plan.normalized.cutOut ) };
 
+    r.setLoaded();
     r.restoreSavedCut();
     const playback_frame_range::CutRange normalized = playback_frame_range::normalizeCutRange(
         static_cast<int>( r.cutIn() ), static_cast<int>( r.cutOut() ), frames );
@@ -6424,7 +6425,8 @@ CutPair openShown( ReceiptSettings &r, int frames )
         r.takeCutForClip( static_cast<uint32_t>( normalized.cutIn ), static_cast<uint32_t>( normalized.cutOut ),
                           static_cast<uint32_t>( frames ) );
     const CutPair boxes = { r.cutIn(), r.cutOut() };
-    ASSERT_EQ( first, boxes );   // the two places that set the boxes agree
+    // The two places that set the boxes agree. On the first open initCutInOut shows the whole clip and does not read the receipt.
+    ASSERT_EQ( first, ( firstOpen ? CutPair{ 1, static_cast<uint32_t>( frames ) } : boxes ) );
     return boxes;
 }
 
@@ -6531,6 +6533,18 @@ TEST( ShortOpenSavedCut, CutAtTheOldShortLengthAfterAFullOpenIsSaved )
     ASSERT_EQ( ( CutPair{ 1, 1000 } ), openAndCapture( r, 1000 ) );
     captureBoxes( r, { 1, 700 } );
     ASSERT_EQ( ( CutPair{ 1, 700 } ), savedCut( r ) );
+}
+
+// Row 3e. Play widens a cut of one frame to the end of the open clip. The end that the app sets there is the one of row 3b, so the
+// saved cut-out is meant again; the cut-in is the user's.
+TEST( ShortOpenSavedCut, PlayWideningAOneFrameCutEndsAtTheSavedCutOut )
+{
+    ReceiptSettings r = receiptWithCut( 1, 900 );
+    openAndCapture( r, 700 );
+    const playback_frame_range::CutRange widened = playback_frame_range::normalizeCutRange( 500, 500, 700, true );
+    captureBoxes( r, { static_cast<uint32_t>( widened.cutIn ), static_cast<uint32_t>( widened.cutOut ) } );
+    ASSERT_EQ( ( CutPair{ 500, 700 } ), ( CutPair{ r.cutIn(), r.cutOut() } ) );
+    ASSERT_EQ( ( CutPair{ 500, 900 } ), savedCut( r ) );
 }
 
 // Row 4.
