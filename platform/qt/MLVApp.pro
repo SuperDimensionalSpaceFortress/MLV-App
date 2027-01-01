@@ -607,6 +607,7 @@ HEADERS += MainWindow.h \
     TranscodeJobRunner.h \
     CrossElement.h \
     BadPixelFileHandler.h \
+    BadPixelMapFile.h \
     ../../src/processing/tinyexpr/tinyexpr.h \
     DownloadManager.h \
     FocusPixelMapManager.h \

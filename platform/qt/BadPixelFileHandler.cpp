@@ -6,13 +6,13 @@
  */
 
 #include "BadPixelFileHandler.h"
+#include "BadPixelMapFile.h"
 #include "MoveToTrash.h"
 #include "stdint.h"
 
 #include <QApplication>
 #include <QFile>
 #include <QFileInfo>
-#include <QTextStream>
 #include <QDebug>
 
 //Constructor
@@ -29,10 +29,7 @@ void BadPixelFileHandler::addPixel(mlvObject_t *pMlvObject, uint32_t x, uint32_t
     uint32_t yCor = getRealY( pMlvObject, y );
     //qDebug() << x << y << xCor << yCor << pMlvObject->VIDF.cropPosX << pMlvObject->VIDF.cropPosY;
     QFile file( fileName );
-    file.open( QIODevice::WriteOnly | QIODevice::Append );
-    QTextStream ts(&file);
-    ts << getPixelLine( xCor, yCor );
-    file.close();
+    bad_pixel_map_file::appendLine( file, getPixelLine( xCor, yCor ).toLatin1() );
 }
 
 //Delete a pixel from bpm file
@@ -42,18 +39,7 @@ void BadPixelFileHandler::removePixel(mlvObject_t *pMlvObject, uint32_t x, uint3
     uint32_t xCor = getRealX( pMlvObject, x );
     uint32_t yCor = getRealY( pMlvObject, y );
 
-    QFile file( fileName );
-    file.open( QIODevice::ReadOnly );
-    QString txt = file.readAll();
-    file.close();
-
-    if( !txt.contains( getPixelLine( xCor, yCor ) ) ) return;
-    txt.remove( getPixelLine( xCor, yCor ) );
-
-    file.open( QIODevice::WriteOnly );
-    QTextStream ts(&file);
-    ts << txt;
-    file.close();
+    bad_pixel_map_file::removePixel( fileName, { xCor, yCor } );
 }
 
 //Delete the current bad pixel map
@@ -78,10 +64,10 @@ bool BadPixelFileHandler::isPixelIncluded(mlvObject_t *pMlvObject, uint32_t x, u
 
     QFile file( fileName );
     file.open( QIODevice::ReadOnly );
-    QString txt = file.readAll();
+    const QByteArray bytes = file.readAll();
     file.close();
 
-    return txt.contains( getPixelLine( xCor, yCor ) );
+    return bad_pixel_map_file::containsPixel( bytes, { xCor, yCor } );
 }
 
 //Prepare all crosses in GraphicsScene, to be able to show it...
@@ -99,30 +85,14 @@ void BadPixelFileHandler::crossesPrepareAll(mlvObject_t *pMlvObject, QVector<Cro
 
     QFile file( fileName );
     file.open( QIODevice::ReadOnly );
-    QString txt = file.readAll();
+    const QByteArray bytes = file.readAll();
     file.close();
 
-    txt.replace( "\r", "" );
-    txt.replace( "\t", "" );
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-    QStringList pixels = txt.split( "\n", QString::SkipEmptyParts );
-#else
-    QStringList pixels = txt.split( "\n", Qt::SkipEmptyParts );
-#endif
-    foreach( QString pixel, pixels )
+    const QVector<bad_pixel_map_file::Pixel> pixels = bad_pixel_map_file::pixels( bytes );
+    for( const bad_pixel_map_file::Pixel &pixel : pixels )
     {
-        bool ok;
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-        QStringList xy = pixel.split( " ", QString::SkipEmptyParts );
-#else
-        QStringList xy = pixel.split( " ", Qt::SkipEmptyParts );
-#endif
-        uint32_t x = xy.at( 0 ).toUInt( &ok );
-        if( !ok ) continue;
-        uint32_t y = xy.at( 1 ).toUInt( &ok );
-        if( !ok ) continue;
-        x = getPicX( pMlvObject, x );
-        y = getPicY( pMlvObject, y );
+        uint32_t x = getPicX( pMlvObject, pixel.x );
+        uint32_t y = getPicY( pMlvObject, pixel.y );
         //paintCross( pMlvObject, pRawImage, x, y );
 
         QPolygon poly;

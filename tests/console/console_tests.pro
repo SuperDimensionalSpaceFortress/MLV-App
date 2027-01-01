@@ -194,6 +194,7 @@ HEADERS += \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
     $$REPO_ROOT/platform/qt/FpmNameValidator.h \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
+    $$REPO_ROOT/platform/qt/BadPixelMapFile.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
     $$REPO_ROOT/platform/qt/Updater/Updater.h \
