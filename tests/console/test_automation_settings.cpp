@@ -98,6 +98,37 @@ TEST( AutomationSettings, WithNoRequestedDirectoryTheRunGetsAFreshEmptyStoreOfIt
     ASSERT_TRUE( QDir( dir ).removeRecursively() );
 }
 
+// FOCUS-MAP-CATALOG-FOLDER-MISMATCH-1: the app changes its working folder after the directory was chosen.
+TEST( AutomationSettings, ARelativeDirectoryStaysTheSameWhenTheWorkingFolderChanges )
+{
+    ReleaseGuard guard;
+    const QString launch = freshDir(), program = freshDir();
+    ASSERT_TRUE( QDir().mkpath( launch + QStringLiteral( "/run-settings" ) ) && QDir().mkpath( program ) );
+    {
+        QFile seeded( launch + QStringLiteral( "/run-settings/MLVApp.ini" ) );
+        ASSERT_TRUE( seeded.open( QIODevice::WriteOnly | QIODevice::Text ) );
+        seeded.write( "[Playback]\nVSync=false\n" );
+    }
+    struct FolderGuard
+    {
+        QString before = QDir::currentPath();
+        ~FolderGuard() { QDir::setCurrent( before ); }
+    } folderGuard;
+
+    ASSERT_TRUE( QDir::setCurrent( launch ) );
+    ASSERT_FALSE( automation_settings::isolate( QStringLiteral( "run-settings" ) ).isEmpty() );
+    ASSERT_TRUE( QDir::setCurrent( program ) );
+    {
+        const std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
+        ASSERT_FALSE( settings->value( "Playback/VSync", true ).toBool() );
+        settings->setValue( "frameRate", 12 );
+    }
+    ASSERT_TRUE( QDir( program ).isEmpty() );
+    ASSERT_TRUE( QSettings( launch + QStringLiteral( "/run-settings/MLVApp.ini" ), QSettings::IniFormat ).contains( "frameRate" ) );
+    ASSERT_TRUE( QDir::setCurrent( folderGuard.before ) );
+    ASSERT_TRUE( QDir( launch ).removeRecursively() && QDir( program ).removeRecursively() );
+}
+
 TEST( AutomationSettings, AnUncreatableDirectoryFailsClosedWithAnEmptyResult )
 {
     ReleaseGuard guard;

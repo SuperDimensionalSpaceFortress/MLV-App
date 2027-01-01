@@ -28,6 +28,13 @@
 #include <cstring>
 #include <memory>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 const char kMapName[] = "80000285_1808x1190.fpm";
@@ -733,4 +740,251 @@ TEST(ProgramFolder, TwoStartsTogetherKeepBothMarks)
     QStringList marks = carriedPixelMaps(next);
     marks.sort();
     ASSERT_TRUE(marks == QStringList({ QStringLiteral("aa"), QStringLiteral("bb") }));
+}
+
+// The rows from here on come from the adversary pass on 16ca0fc7. The ones that are called a guard were green before the fix.
+
+namespace {
+
+const char kBadPixels[] = "80000285_1808x1190.bpm";   // comes before kMapName
+
+// While it lives, nobody can read this file. Its name and its size are still there.
+class NoReading
+{
+public:
+    explicit NoReading(const QString &path) : m_path(path), m_before(QFile::permissions(path))
+    {
+#ifdef Q_OS_WIN
+        m_file = CreateFileW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16()), GENERIC_READ, 0, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+        QFile::setPermissions(path, QFileDevice::WriteOwner | QFileDevice::WriteUser);
+#endif
+    }
+    ~NoReading()
+    {
+#ifdef Q_OS_WIN
+        if (m_file != INVALID_HANDLE_VALUE) CloseHandle(m_file);
+#else
+        QFile::setPermissions(m_path, m_before);
+#endif
+    }
+
+private:
+    QString m_path;
+    QFileDevice::Permissions m_before;
+#ifdef Q_OS_WIN
+    HANDLE m_file = INVALID_HANDLE_VALUE;
+#endif
+};
+
+} // namespace
+
+// The first copy works and the second does not. The app stays in the start folder, so a map that the user deletes there must
+// not come back from a copy later. The copy is read-only here, as the file it came from.
+TEST(ProgramFolder, AFailedCopyTakesBackTheCopiesOfThisStart)
+{
+    QTemporaryDir w, parent, store;
+    ASSERT_TRUE(w.isValid() && store.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    const QString bpm = w.filePath(QLatin1String(kBadPixels)), there = QStringLiteral("80000285_1x1.fpm");
+    put(bpm, "1 2\n");
+    put(w.filePath(QLatin1String(kMapName)), "3 4\n");
+    put(w.filePath(there), "5 6\n");
+    put(p + '/' + there, "5 6\n");
+    const QStringList before = filesIn(w.path());
+    const QFileDevice::Permissions writable = QFile::permissions(bpm);
+    ASSERT_TRUE(QFile::setPermissions(bpm, QFileDevice::ReadOwner | QFileDevice::ReadUser));
+    QSettings settings(store.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p, settings, [](const QString &from, const QString &to) {
+        return !from.endsWith(QLatin1String(kMapName)) && QFile::copy(from, to);
+    });
+    ASSERT_FALSE(entry.entered);
+    ASSERT_TRUE(workingFolderIs(w.path()));
+    ASSERT_TRUE(entry.notCopied == QStringList(QLatin1String(kMapName)));
+    ASSERT_TRUE(filesIn(p) == QStringList(there));
+    ASSERT_TRUE(bytesOf(p + '/' + there) == "5 6\n");
+    ASSERT_TRUE(filesIn(w.path()) == before && bytesOf(bpm) == "1 2\n");
+    ASSERT_TRUE(carriedPixelMaps(settings).isEmpty());
+
+    ASSERT_TRUE(QFile::setPermissions(bpm, writable) && QFile::remove(bpm));
+    ASSERT_TRUE(enterProgramFolder(p, settings).entered);
+    ASSERT_TRUE(filesIn(p) == QStringList({ QLatin1String(kMapName), there }));
+}
+
+// A guard: what is under that name now is no copy of this start.
+TEST(ProgramFolder, AFailedCopyLeavesAMapThatSomebodyChanged)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kBadPixels)), "1 2\n");
+    put(w.filePath(QLatin1String(kMapName)), "3 4\n");
+    ScopedFolder start(w.path());
+
+    ASSERT_FALSE(enterProgramFolder(p, [&p](const QString &from, const QString &to) {
+        if (from.endsWith(QLatin1String(kBadPixels))) return QFile::copy(from, to);
+        put(p + '/' + QLatin1String(kBadPixels), "1 2\n7 8\n");
+        return false;
+    }).entered);
+    ASSERT_TRUE(bytesOf(p + '/' + QLatin1String(kBadPixels)) == "1 2\n7 8\n");
+}
+
+// A folder under the name of the settings file: nothing can be written there.
+TEST(ProgramFolder, WithoutSavedMarksTheStartFolderStaysInUse)
+{
+    QTemporaryDir w, parent, store;
+    ASSERT_TRUE(w.isValid() && store.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    const QString file = subFolder(store, QStringLiteral("settings.ini"));
+    put(w.filePath(QLatin1String(kBadPixels)), "1 2\n");
+    ScopedFolder start(w.path());
+    {
+        QSettings settings(file, QSettings::IniFormat);
+        const ProgramFolderEntry entry = enterProgramFolder(p, settings);
+        ASSERT_FALSE(entry.entered);
+        ASSERT_FALSE(entry.marksSaved);
+        ASSERT_TRUE(workingFolderIs(w.path()));
+        ASSERT_TRUE(filesIn(p).isEmpty() && entry.carried.isEmpty());
+        ASSERT_TRUE(bytesOf(w.filePath(QLatin1String(kBadPixels))) == "1 2\n");
+        ASSERT_TRUE(QDir(store.path()).rmdir(QStringLiteral("settings.ini")));
+    }
+    // The settings can be written from here on. No mark of the failed start may reach them: the map would stay behind.
+    QSettings settings(file, QSettings::IniFormat);
+    ASSERT_TRUE(carriedPixelMaps(settings).isEmpty());
+    const ProgramFolderEntry next = enterProgramFolder(p, settings);
+    ASSERT_TRUE(next.entered && next.marksSaved);
+    ASSERT_TRUE(carriedPixelMaps(settings) == next.carried);
+    ASSERT_TRUE(QFile::remove(p + '/' + QLatin1String(kBadPixels)));
+
+    ASSERT_TRUE(QDir::setCurrent(w.path()));
+    ASSERT_TRUE(enterProgramFolder(p, settings).entered);
+    ASSERT_TRUE(filesIn(p).isEmpty());
+}
+
+// A guard: settings that cannot be written do not matter to an app that has no map to bring along.
+TEST(ProgramFolder, WithoutMapsTheSettingsDoNotMatter)
+{
+    QTemporaryDir w, parent, store;
+    ASSERT_TRUE(w.isValid() && store.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    QSettings settings(subFolder(store, QStringLiteral("settings.ini")), QSettings::IniFormat);
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p, settings);
+    ASSERT_TRUE(entry.entered && entry.marksSaved);
+}
+
+// A check of the text: the window says in the log that the settings did not take the marks.
+TEST(ProgramFolder, TheWindowLogsMarksThatWereNotSaved)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral("if\\( !programFolder\\.marksSaved \\)\\n\\s+qWarning\\(\\)"))));
+}
+
+// Another start puts the same map there between the look at the program folder and the copy, which then is refused.
+TEST(ProgramFolder, AMapThatAnotherStartBroughtMeanwhileIsNoFailure)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kMapName)), "3 4\n");
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p, [](const QString &from, const QString &to) {
+        return QFile::copy(from, to) && QFile::copy(from, to);
+    });
+    ASSERT_TRUE(entry.entered);
+    ASSERT_TRUE(entry.notCopied.isEmpty() && entry.differing.isEmpty());
+    ASSERT_EQ(1, static_cast<int>(entry.carried.size()));
+    ASSERT_TRUE(bytesOf(p + '/' + QLatin1String(kMapName)) == "3 4\n");
+}
+
+// A guard: this start did not make that copy, so it does not take it back. A refused copy with other bytes is a failure.
+TEST(ProgramFolder, AFailedCopyLeavesTheMapOfAnotherStart)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kBadPixels)), "1 2\n");
+    put(w.filePath(QLatin1String(kMapName)), "3 4\n");
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p, [](const QString &from, const QString &to) {
+        if (from.endsWith(QLatin1String(kBadPixels))) return QFile::copy(from, to) && QFile::copy(from, to);
+        put(to, "9 9\n");
+        return QFile::copy(from, to);
+    });
+    ASSERT_FALSE(entry.entered);
+    ASSERT_TRUE(workingFolderIs(w.path()));
+    ASSERT_TRUE(bytesOf(p + '/' + QLatin1String(kBadPixels)) == "1 2\n");
+    ASSERT_TRUE(bytesOf(p + '/' + QLatin1String(kMapName)) == "9 9\n");
+}
+
+TEST(ProgramFolder, AMapThatCannotBeReadIsNotCalledDifferent)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    const QString from = w.filePath(QLatin1String(kMapName));
+    put(from, "3 4\n");
+    put(p + '/' + QLatin1String(kMapName), "3 4\n");
+    ScopedFolder start(w.path());
+    {
+        const NoReading locked(from);
+        if (bytesOf(from) != "(no file)") SKIP_TEST("this user can read every file");
+        ASSERT_TRUE(QFileInfo(from).isFile());
+        const ProgramFolderEntry entry = enterProgramFolder(p);
+        ASSERT_TRUE(entry.differing.isEmpty());
+        ASSERT_TRUE(entry.notCopied == QStringList(QLatin1String(kMapName)));
+        ASSERT_FALSE(entry.entered);
+        ASSERT_TRUE(workingFolderIs(w.path()));
+    }
+    ASSERT_TRUE(enterProgramFolder(p).entered);
+}
+
+// Another program writes to the copy before it is looked at. Its bytes are not those of the start folder, so there is no mark.
+TEST(ProgramFolder, ACopyThatSomebodyChangedGetsNoMark)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kBadPixels)), "1 2\n");
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry entry = enterProgramFolder(p, [](const QString &from, const QString &to) {
+        if (!QFile::copy(from, to)) return false;
+        put(to, "5 6\n");
+        return true;
+    });
+    ASSERT_TRUE(entry.carried.isEmpty());
+    ASSERT_TRUE(entry.entered);
+    ASSERT_TRUE(entry.differing == QStringList(QLatin1String(kBadPixels)));
+    ASSERT_TRUE(bytesOf(p + '/' + QLatin1String(kBadPixels)) == "5 6\n");
+    ASSERT_TRUE(bytesOf(w.filePath(QLatin1String(kBadPixels))) == "1 2\n");
+}
+
+// A guard: the start folder changes after the copy. The mark is the one of the bytes that were copied, so the new ones are news.
+TEST(ProgramFolder, ANewMapAfterTheCopyComesAlongLater)
+{
+    QTemporaryDir w, parent;
+    ASSERT_TRUE(w.isValid());
+    const QString p = subFolder(parent, outsideLatin1());
+    put(w.filePath(QLatin1String(kBadPixels)), "1 2\n");
+    ScopedFolder start(w.path());
+
+    const ProgramFolderEntry first = enterProgramFolder(p, [](const QString &from, const QString &to) {
+        if (!QFile::copy(from, to)) return false;
+        put(from, "5 6\n");
+        return true;
+    });
+    ASSERT_TRUE(first.entered && first.carried.size() == 1);
+    ASSERT_TRUE(QFile::remove(p + '/' + QLatin1String(kBadPixels)));
+    ASSERT_TRUE(QDir::setCurrent(w.path()));
+    ASSERT_TRUE(enterProgramFolder(p, copyPixelMap, first.carried).entered);
+    ASSERT_TRUE(bytesOf(p + '/' + QLatin1String(kBadPixels)) == "5 6\n");
 }

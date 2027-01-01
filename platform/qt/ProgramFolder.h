@@ -22,6 +22,7 @@ struct ProgramFolderEntry
     QStringList differing;   // maps left alone: the program folder has other bytes under that name
     QStringList notCopied;   // maps that could not be copied: the working folder stays, and no other map is copied after one
     QStringList carried;     // marks of the maps that the program folder has now: give them to the next start
+    bool marksSaved = true;  // false: the settings did not take these marks
 };
 
 // Copies one file and returns whether that worked. It must not replace a file.
