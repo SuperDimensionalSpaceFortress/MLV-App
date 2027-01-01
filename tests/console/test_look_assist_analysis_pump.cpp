@@ -1286,9 +1286,17 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     const QString cleanup = functionBody( source, QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) );
     const int current = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() == generation && m_lookAssistAsyncTarget == receipt;" ) );
     const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runWhenIdle( this," ) );
-    const int asked = cleanup.indexOf( QStringLiteral( "if( !current() ) return;" ) );
-    const int clear = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
+    // The work and the way without memory each ask, and each leaves before it clears the target when the answer is no.
+    const QString question = QStringLiteral( "if( !current() )" );
+    const QString cleared = QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" );
+    const int asked = cleanup.indexOf( question );
+    const int clear = cleanup.indexOf( cleared );
     ASSERT_TRUE( current > 0 && hold > current && asked > hold && clear > asked );
+    ASSERT_TRUE( cleanup.mid( asked, clear - asked ).simplified().endsWith( QStringLiteral( "return; }" ) ) );
+    const int askedLost = cleanup.indexOf( question + QStringLiteral( " return;" ), clear );
+    ASSERT_TRUE( askedLost > clear && cleanup.indexOf( cleared, clear + 1 ) > askedLost );
+    ASSERT_EQ( 2, static_cast<int>( cleanup.count( question ) ) );
+    ASSERT_EQ( 2, static_cast<int>( cleanup.count( cleared ) ) );
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
@@ -1817,7 +1825,7 @@ bool undoIsWired( const QString &source )
     const int overlay = undo.indexOf( QStringLiteral( "hideAutoPlayNextFullscreenOverlay();" ) );
     const int progress = undo.indexOf( QStringLiteral( "clearLookAssistProgress();" ) );
     const int log = undo.indexOf( QStringLiteral( "\"look_assist.apply.skip\"" ) );
-    return withdraw > 0 && decide > withdraw && restore > decide && captured > restore && overlay > captured && progress > overlay && log > progress
+    return withdraw > 0 && decide > withdraw && overlay > decide && restore > overlay && captured > restore && progress > captured && log > progress
         && undo.contains( QStringLiteral( "\"reason=analysis_exception\"" ) );
 }
 

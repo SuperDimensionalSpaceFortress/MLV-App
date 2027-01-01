@@ -22362,13 +22362,13 @@ void MainWindow::undoLookAssistAfterAnalysisException( ReceiptSettings *receipt 
     if( !look_assist_lifecycle::undoAfterAnalysisException(
             callFailed, receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) )
         return;
+    hideAutoPlayNextFullscreenOverlay();   // takes no memory, so it goes in front of what does
     // Detached sliders take no baseline (captureLookAssistBaseline), so there is none to put back or to mark.
     if( receipt->lookAssistBaselineValid() )
     {
         restoreLookAssistBaseline( receipt );
         look_assist_lifecycle::baselineCaptured( *receipt );
     }
-    hideAutoPlayNextFullscreenOverlay();
     clearLookAssistProgress();
     logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
 }
