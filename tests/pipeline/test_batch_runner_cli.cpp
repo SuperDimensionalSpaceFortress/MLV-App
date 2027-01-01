@@ -4393,13 +4393,24 @@ volatile std::sig_atomic_t s_strayCancels = 0;
 
 void countAStrayCancel(int) { s_strayCancels = s_strayCancels + 1; }
 
-/* The line sink runs on the export's own thread, so the signal comes at exactly this line. */
-void cancelAtTheLine(const QString &line)
+/* The sinks run on the export's own thread, so the signal comes at exactly this line. */
+void raiseIfThisIsTheLine(const QString &line)
 {
-    captureEvents(line);
     if( s_cancelAt.isEmpty() || s_cancelRaises > 0 || !line.startsWith(s_cancelAt) ) return;
     ++s_cancelRaises;
     std::raise(SIGINT);
+}
+
+void cancelAtTheLine(const QString &line)
+{
+    captureEvents(line);
+    raiseIfThisIsTheLine(line);
+}
+
+void cancelAtTheRecord(const QString &record)
+{
+    captureRecord(record);
+    raiseIfThisIsTheLine(record);
 }
 
 /* Without it a signal outside the product's scope would end the test process. */
@@ -4438,7 +4449,7 @@ CancelledBatch runCancelledBatch(const QStringList &clips, bool skipErrors, cons
         StrayCancelScope stray;
         BatchCliScope scope(log);
         EncoderStandInScope standIn;
-        BatchLogger::setProgressSink(&cancelAtTheLine, &captureRecord); /* the scope takes it off */
+        BatchLogger::setProgressSink(&cancelAtTheLine, &cancelAtTheRecord); /* the scope takes them off */
         useRenderedH264(QCoreApplication::applicationFilePath());
         BatchContext::setReceiptPath(receipt);
         BatchContext::setSkipErrors(skipErrors);
@@ -4535,6 +4546,29 @@ TEST(BatchRunnerCli, CancelledBatch_ACancelledLastClipIsNotAnOrdinaryFailure)
     ASSERT_EQ(2, static_cast<int>(r.starts.size()));
     ASSERT_EQ(std::string("a"), r.published.toStdString());
     ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 ")));
+}
+
+/* adversary 572fb638 A1: the last clip fails on its own, and the signal comes while that failure is written. The cancel cut nothing,
+ * so the run ends as it does after any failure: 1 with --skip-errors, the clip's own code without. With a clip left to start the same
+ * signal does end the run. */
+TEST(BatchRunnerCli, CancelledBatch_ACancelBesideTheLastClipsOwnFailureIsThatFailure)
+{
+    const QString publishFailed = QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 ");
+    for( const bool skipErrors : { true, false } )
+    {
+        const CancelledBatch r = runCancelledBatch({ QStringLiteral("a"), QStringLiteral("b") }, skipErrors,
+                                                   publishFailed.arg(QStringLiteral("b")), QStringLiteral("b"));
+        ASSERT_EQ(skipErrors ? 1 : 4, r.exitCode);
+        assertNotCancelled(r);
+        ASSERT_EQ(0, r.lines(QStringLiteral("[BATCH] RENDER_CANCELLED ")));
+        ASSERT_EQ(std::string("a"), r.published.toStdString());
+        ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 ")));
+    }
+    const CancelledBatch first = runCancelledBatch({ QStringLiteral("a"), QStringLiteral("b") }, true,
+                                                   publishFailed.arg(QStringLiteral("a")), QStringLiteral("a"));
+    assertEndedByTheCancel(first, 1);
+    ASSERT_EQ(1, static_cast<int>(first.starts.size()));
+    ASSERT_EQ(std::string(), first.published.toStdString());
 }
 
 /* Guard: an ordinary failure still goes on under --skip-errors and still ends with 1. A folder at the first clip's output name makes
