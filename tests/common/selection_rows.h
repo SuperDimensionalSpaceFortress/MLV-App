@@ -10,6 +10,7 @@
 #include <QList>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 
@@ -31,6 +32,15 @@ const char kChildVariable[] = "MLVAPP_TEST_SELECTION_CHILD";
 // Written out, not taken from minitest.h: callers outside these programs read the numbers.
 const int kSelectedNoTest = 7;
 const int kSelectedAnotherNumber = 8;
+
+// The lines of a text as str.splitlines() of Python makes them, the reader with the most line ends that the tools use.
+inline QStringList lines_of(const QString & text)
+{
+    static const QRegularExpression line_end(QStringLiteral("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\x{85}\\x{2028}\\x{2029}]"));
+    QStringList lines = text.split(line_end);
+    if (lines.last().isEmpty()) lines.removeLast();
+    return lines;
+}
 
 // The line that refuses an --expect-selected with this value; one without = is its own value.
 inline QString wrong_number(const QString & value)
@@ -77,6 +87,17 @@ inline QList<Row> refused(const QString & known, const QString & other)
     // A4: a line break in the filter must not make a second line, here one that reads like a summary.
     rows << Row{ { filter + QStringLiteral("NoSuchSuite.A\n[SUMMARY] tests=1") }, kSelectedNoTest,
                  none + QStringLiteral("NoSuchSuite.A [SUMMARY] tests=1") };
+    // Adversary 24fb9442 A1: nor must any other byte that a reader takes for a line end, or a terminal for a command. ASCII only here,
+    // because Windows hands other characters to the child in its code page; the UTF-8 ones are in the table of console_tests.
+    for (const char byte : { '\x0b', '\x0c', '\x0d', '\x1c', '\x1d', '\x1e', '\x1b', '\x7f' }) {
+        rows << Row{ { filter + QStringLiteral("NoSuchSuite.A") + QLatin1Char(byte) + QStringLiteral("[SUMMARY] tests=1") }, kSelectedNoTest,
+                     none + QStringLiteral("NoSuchSuite.A [SUMMARY] tests=1") };
+    }
+    // The same for the other two lines that repeat what the caller wrote. In pipeline_tests [RECEIVED-FILTER] repeats the filter too.
+    rows << Row{ { filter + known, expect + QStringLiteral("=1\x0b[SUMMARY] tests=1") }, kSelectedAnotherNumber,
+                 wrong_number(QStringLiteral("1 [SUMMARY] tests=1")) };
+    rows << Row{ { filter + known + QStringLiteral(":NoSuchSuite.A\x0b[SUMMARY] tests=1"), expect + QStringLiteral("=2") }, kSelectedAnotherNumber,
+                 QStringLiteral("[ERROR] --expect-selected 2, but 1 selected by the filter: ") + known + QStringLiteral(":NoSuchSuite.A [SUMMARY] tests=1") };
     // Adversary e962da8a A2, A3, A4: a filter that names nothing is refused also when a later one is good. The good one stands last, so
     // that a runner that does not refuse runs one test and not the whole program.
     for (const QString & bad_filter : QStringList{ QString(), QStringLiteral(":"), QStringLiteral("-"), QStringLiteral(":-NoSuchSuite.NoSuchTest"),
@@ -129,16 +150,15 @@ inline int count_wrong(const QList<Row> & rows)
         const int exit_code = finished && child.exitStatus() == QProcess::NormalExit ? child.exitCode() : -1;
         bool said = false;
         bool ran = false;
-        for (const QString & text : QString::fromLocal8Bit(child.readAll()).split(QLatin1Char('\n'))) {
-            const QString line = text.endsWith(QLatin1Char('\r')) ? text.chopped(1) : text;
+        for (const QString & line : lines_of(QString::fromLocal8Bit(child.readAll()))) {
             const bool summary = line.startsWith(QStringLiteral("[SUMMARY] tests="));
             ran = ran || summary || line.startsWith(QStringLiteral("[PASS] "));
             said = said || (row.exitCode != 0 ? line == row.says : summary && line.endsWith(row.says));
         }
         const bool right = exit_code == row.exitCode && said && ran == (row.exitCode == 0);
         std::printf("[SELECTION-ROW] args=[%s]: exit=%d expected=%d said=%d ran=%d right=%d\n",
-                    row.arguments.join(QLatin1Char(' ')).replace(QLatin1Char('\n'), QLatin1Char(' ')).toLocal8Bit().constData(), exit_code, row.exitCode, said ? 1 : 0, ran ? 1 : 0,
-                    right ? 1 : 0);
+                    minitest::in_one_line(row.arguments.join(QLatin1Char(' ')).toStdString()).c_str(), exit_code, row.exitCode, said ? 1 : 0,
+                    ran ? 1 : 0, right ? 1 : 0);
         std::fflush(stdout);
         if (!right) ++wrong;
     }

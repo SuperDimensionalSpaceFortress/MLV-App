@@ -45,7 +45,8 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
     for (const QStringList & apart : { QStringList{ filter + other }, QStringList{ filter + other, expect + QStringLiteral("=1") } }) {
         narrowed << selection_rows::Row{ apart, 6, QStringLiteral("[ERROR] The narrowed run selected no test") };
     }
-    const QString mark = QStringLiteral("48x40@25:%1/%2").arg(QString::number(QCoreApplication::applicationPid()), known);
+    // The [NARROWED] line repeats the mark, so the mark holds a line end too (adversary 24fb9442 A1).
+    const QString mark = QStringLiteral("48x40@25:%1/%2:NoSuchSuite.A\x0b[SUMMARY] tests=1").arg(QString::number(QCoreApplication::applicationPid()), known);
     qputenv("MLVAPP_TEST_ENCODER_STANDIN", mark.toLatin1());
     const int wrong = selection_rows::count_wrong(narrowed);
     qunsetenv("MLVAPP_TEST_ENCODER_STANDIN");

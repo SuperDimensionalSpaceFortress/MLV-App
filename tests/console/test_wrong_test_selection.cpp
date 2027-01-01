@@ -193,7 +193,7 @@ TEST(WrongTestSelection, AFilterIsAListWithExclusions)
     for (const Row & row : rows) {
         const Outcome outcome = outcome_of(row.arguments);
         // One line when the run is refused, no line when it is not.
-        const auto lines = std::count(outcome.says.begin(), outcome.says.end(), '\n');
+        const auto lines = selection_rows::lines_of(QString::fromStdString(outcome.says)).size();
         if (outcome.exit_code == row.exit_code && outcome.runs == row.runs && lines == (row.exit_code == 0 ? 0 : 1)) continue;
         ++wrong;
         std::cout << "[SELECTION-TABLE] args=[";
@@ -203,6 +203,51 @@ TEST(WrongTestSelection, AFilterIsAListWithExclusions)
     }
     ASSERT_EQ(0, wrong);
     ASSERT_EQ(std::string("[ERROR] filter selected no test: :\n"), outcome_of({ f + ":", f + "No.Such", f + "B.Two" }).says);
+}
+
+// Adversary 24fb9442 A1: each of the three refusals repeats what the caller wrote. It stays one line, also for a reader that splits at
+// more than CR and LF, and carries no byte that a terminal takes for a command.
+TEST(WrongTestSelection, ARefusalIsOneLineForEveryReader)
+{
+    struct Refusal { std::vector<std::string> before; std::string option; int exit_code; std::string says; };
+    const std::vector<Refusal> refusals = {
+        { { "--gtest_filter=A.One" }, "--expect-selected=1", 8, "[ERROR] write --expect-selected=<number>, a whole number above 0, not: 1" },
+        { {}, "--gtest_filter=No.Such", 7, "[ERROR] filter selected no test: No.Such" },
+        { { "--expect-selected=2" }, "--gtest_filter=A.One:No.Such", 8, "[ERROR] --expect-selected 2, but 1 selected by the filter: A.One:No.Such" },
+    };
+    // The last three are U+0085, U+2028 and U+2029 in UTF-8.
+    const std::vector<std::string> separators = { "\x0a", "\x0b", "\x0c", "\x0d", "\x0d\x0a", "\x1c", "\x1d", "\x1e", "\x1b", "\x7f",
+                                                  "\xc2\x85", "\xe2\x80\xa8", "\xe2\x80\xa9" };
+    const std::string forged = "[SUMMARY] tests=1";
+    int wrong = 0;
+    for (const std::string & separator : separators) {
+        for (const Refusal & refusal : refusals) {
+            std::vector<std::string> arguments = refusal.before;
+            arguments.push_back(refusal.option + separator + forged);
+            const Outcome outcome = outcome_of(arguments);
+            const auto lines = selection_rows::lines_of(QString::fromStdString(outcome.says)).size();
+            const std::string says = refusal.says + std::string(separator.size(), ' ') + forged + "\n";
+            if (outcome.exit_code == refusal.exit_code && outcome.says == says && lines == 1) continue;
+            ++wrong;
+            std::cout << "[SELECTION-LINE] option=" << refusal.option << " separator=" << QByteArray::fromStdString(separator).toHex().constData()
+                      << " exit=" << outcome.exit_code << " expected=" << refusal.exit_code << " lines=" << lines << "\n";
+        }
+    }
+    ASSERT_EQ(0, wrong);
+}
+
+// Every byte there is, at the start, in the middle and at the end, against the printable ASCII characters written out.
+TEST(WrongTestSelection, AOneLineTextKeepsPrintableAsciiOnly)
+{
+    const std::string kept = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    ASSERT_EQ(std::size_t(95), kept.size());
+    std::string wrong;
+    for (int value = 0; value < 256; ++value) {
+        const std::string byte(1, static_cast<char>(value));
+        const std::string shown = kept.find(byte) == std::string::npos ? " " : byte;
+        if (minitest::in_one_line(byte + "A" + byte + "B" + byte) != shown + "A" + shown + "B" + shown) wrong += std::to_string(value) + " ";
+    }
+    ASSERT_EQ(std::string(), wrong);
 }
 
 TEST(WrongTestSelection, AnExpectedNumberIsAWholeNumberAboveZero)
