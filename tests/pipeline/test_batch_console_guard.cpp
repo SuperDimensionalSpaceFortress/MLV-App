@@ -725,6 +725,50 @@ void assertSameRecords(const Exported &control, const Exported &e)
 
 } // namespace
 
+/* The two checkers the rows below rely on: what they must tell apart, and what differs between any two runs. */
+TEST(BatchConsoleGuard, TheComparisonSeesEveryDifferenceButTimesAndGeneratedNames)
+{
+    const auto refused = [](const auto &check) { try { check(); } catch( const std::exception & ) { return true; } return false; };
+    const auto sameLogs = [&refused](const char *a, const char *b)
+    {
+        Exported control, other;
+        control.folder = QStringLiteral("aaaaaa");
+        other.folder = QStringLiteral("bbbbbb");
+        control.run.log = a;
+        other.run.log = b;
+        return !refused([&] { assertSameRecords(control, other); });
+    };
+    ASSERT_TRUE(sameLogs("[BATCH] DONE plain exported=3 skipped=0 elapsed=1.5\n", "[BATCH] DONE plain exported=3 skipped=0 elapsed=12.0\n"));
+    ASSERT_TRUE(sameLogs("[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=1.5\n", "[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=2\n"));
+    ASSERT_TRUE(sameLogs("[BATCH] RAW_LEVELS frames=3/3 ms=0.5 version=1 rawi_blocks=1\n", "[BATCH] RAW_LEVELS frames=3/3 ms=0.6 version=1 rawi_blocks=1\n"));
+    ASSERT_TRUE(sameLogs("partial_removed=/t/aaaaaa/out/plain.mlvapp-partial-1-1.mp4\n", "partial_removed=/t/bbbbbb/out/plain.mlvapp-partial-22-7.mp4\n"));
+    ASSERT_FALSE(sameLogs("[BATCH] ERROR: encoder rejected elapsed=12 ms\n", "[BATCH] ERROR: encoder rejected elapsed=97 ms\n"));
+    ASSERT_FALSE(sameLogs("[BATCH] FAIL plain error=rejected elapsed=12 exported=0 skipped=0 elapsed=1.5\n",
+                          "[BATCH] FAIL plain error=rejected elapsed=97 exported=0 skipped=0 elapsed=1.5\n"));
+    ASSERT_FALSE(sameLogs("partial_removed=/t/aaaaaa/out/plain.mlvapp-partial-1-1.mp4\n", "partial_removed=/t/bbbbbb/out/other.mlvapp-partial-1-1.mp4\n"));
+    ASSERT_FALSE(sameLogs("partial_removed=/t/aaaaaa/out/plain.mlvapp-partial-1-1.mp4\n", "partial_removed=/t/bbbbbb/out/plain.mlvapp-partial-1-1.mov\n"));
+
+    const auto sameEvents = [&refused](const char *a, const char *b)
+    {
+        Exported control, other;
+        control.json = other.json = true;
+        control.folder = other.folder = QStringLiteral("aaaaaa");
+        control.run.out = a;
+        other.run.out = b;
+        return !refused([&] { assertSameRecords(control, other); });
+    };
+    ASSERT_TRUE(sameEvents("{\"seq\":1,\"ms\":5,\"event\":\"done\",\"elapsed\":1.5}\n", "{\"seq\":1,\"ms\":9,\"event\":\"done\",\"elapsed\":2}\n"));
+    ASSERT_TRUE(sameEvents("{\"seq\":1,\"event\":\"log\",\"text\":\"[BATCH] RAW_LEVELS frames=3/3 ms=0.5 version=1 rawi_blocks=1\"}\n",
+                           "{\"seq\":1,\"event\":\"log\",\"text\":\"[BATCH] RAW_LEVELS frames=3/3 ms=0.6 version=1 rawi_blocks=1\"}\n"));
+    ASSERT_FALSE(sameEvents("{\"seq\":1,\"event\":\"error\",\"message\":\"rejected elapsed=12 ms\"}\n",
+                            "{\"seq\":1,\"event\":\"error\",\"message\":\"rejected elapsed=97 ms\"}\n"));
+
+    ASSERT_EQ(1, static_cast<int>(eventsOf("{\"seq\":1,\"event\":\"error\"}\n").size()));
+    ASSERT_EQ(0, static_cast<int>(eventsOf("").size()));
+    for( const char *out : { "{\"seq\":1,\"event\":\"error\"}\n\n", "{\"seq\":1,\"event\":\"error\"}", "{\"seq\":1,\"event\":\"error\"}\xe2\x80\xa8" } )
+        ASSERT_TRUE(refused([out] { eventsOf(out); }));
+}
+
 /* A, B and C: the first stderr record, and the healthy runs the others are compared with. */
 TEST(BatchConsoleGuard, AFirstErrorOutlivesItsReader)
 {
@@ -812,6 +856,25 @@ TEST(BatchConsoleGuard, WithoutItsOwnLogTheRecordGoesToTheRotatingLog)
             ASSERT_EQ(badLog ? 2 : 1, static_cast<int>(events.size()));
             if( badLog ) ASSERT_TRUE(events.first().value(QStringLiteral("message")).toString().startsWith(QStringLiteral("Cannot open log file: ")));
         }
+}
+
+/* A log that is open and takes everything, but keeps nothing. */
+TEST(BatchConsoleGuard, ALogThatKeepsNothingIsNotWhereTheRecordGoes)
+{
+    for( const Fault &fault : kFaults )
+    {
+        Row row;
+        row.err = fault.reads;
+#ifdef Q_OS_WIN
+        row.logPath = QStringLiteral("NUL");
+#else
+        row.logPath = QStringLiteral("/dev/null");
+#endif
+        const ConsoleRun r = row.run("usage", 5);
+        ASSERT_TRUE(r.ended);
+        ASSERT_EQ(2, r.code);
+        assertOneTrace(r, fault.trace, false);
+    }
 }
 
 /* No log and no rotating log: plain runs say it on the other console stream, also when the failed one used the waiting

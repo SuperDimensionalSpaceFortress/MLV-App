@@ -40,8 +40,17 @@
 namespace batch_console_guard {
 namespace {
 
-typedef std::chrono::steady_clock Clock;
 typedef std::chrono::milliseconds Ms;
+#ifndef BATCH_CONSOLE_GUARD_OWN_CLOCK /* tests/pipeline/test_batch_console_guard_timing.cpp compiles this file with its own two */
+typedef std::chrono::steady_clock Clock;
+
+/* False: `until` came first. */
+template<typename Done>
+bool waitUntil( std::condition_variable &changed, std::unique_lock<std::mutex> &lock, Clock::time_point until, Done done )
+{
+    return changed.wait_until( lock, until, done );
+}
+#endif
 
 /* One write to the reader takes at most this much, and never more than one line. So a line that fits is delivered before
  * a longer one behind it blocks, and a write that has to be given up leaves few bytes unaccounted for. */
@@ -419,7 +428,7 @@ struct Mirror
             {
                 const Clock::time_point from = Clock::now();
                 const Clock::time_point until = std::min( from + roomWaitLeft, settleDeadline );
-                changed.wait_until( lock, until, [this, until] { return writerStops() || size < kFifoBytes || settleDeadline < until; } );
+                waitUntil( changed, lock, until, [this, until] { return writerStops() || size < kFifoBytes || settleDeadline < until; } );
                 roomWaitLeft -= std::min<Clock::duration>( roomWaitLeft, Clock::now() - from );
                 if( !writerStops() && size == kFifoBytes && ( roomWaitLeft == Clock::duration::zero() || Clock::now() >= settleDeadline ) )
                 {
@@ -475,7 +484,7 @@ struct Mirror
         }
         if( !writeLocal( localWrite, token, kTokenBytes ) ) return false;
         std::unique_lock<std::mutex> lock( mutex );
-        return changed.wait_until( lock, deadline, [this] { return tokensPending == 0 || drainerDone; } );
+        return waitUntil( changed, lock, deadline, [this] { return tokensPending == 0 || drainerDone; } );
     }
 
     void settle( Clock::time_point deadline )
@@ -484,7 +493,7 @@ struct Mirror
         barrier( std::max( deadline, Clock::now() + Ms( kWriterAbortMs ) ) );
         std::unique_lock<std::mutex> lock( mutex );
         if( writerStops() ) return;
-        if( !changed.wait_until( lock, deadline, [this] { return writerStops() || ( size == 0 && inFlight == 0 ); } ) )
+        if( !waitUntil( changed, lock, deadline, [this] { return writerStops() || ( size == 0 && inFlight == 0 ); } ) )
             retire( Reason::Backpressure );
     }
 
@@ -497,7 +506,7 @@ struct Mirror
         {
             /* again and again: on Windows a cancel that comes just before the blocking call starts does nothing */
             if( reason != Reason::None ) abortWriter();
-            changed.wait_until( lock, std::min( deadline, Clock::now() + Ms( 5 ) ), [this] { return writerDone; } );
+            waitUntil( changed, lock, std::min( deadline, Clock::now() + Ms( 5 ) ), [this] { return writerDone; } );
         }
 #ifdef _WIN32
         /* Nothing to cancel in all that time: the thread is held up between the decision to write and the write, and would

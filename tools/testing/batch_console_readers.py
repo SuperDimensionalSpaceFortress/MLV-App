@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 POSIX = os.name == "posix"
@@ -38,7 +39,7 @@ ERROR = "[BATCH] ERROR: --input and --output are required.\n\n"
 TRACE = "[BATCH] WARNING STREAM_DISABLED "
 GUARD = Path(__file__).resolve().parents[2] / "src" / "batch"
 
-# a library whose initialiser writes EARLY_BYTES to stderr, in lines of 4096
+# a library whose initialiser writes EARLY_BYTES to stderr, in lines of 4096, and EARLY_PAIRS times "E" to stderr and "O" to stdout
 EARLY_WRITER = r"""
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,33 @@ __attribute__((constructor)) static void early(void)
         if (done <= 0) return;
         left -= done;
     }
+    const char *pairs = getenv("EARLY_PAIRS");
+    for (left = pairs ? atol(pairs) : 0; left > 0; --left)
+        if (write(2, "E\n", 2) != 2 || write(1, "O\n", 2) != 2) return;
+}
+"""
+# starts argv[1] where memfd_create is refused (a sandbox), with the library above
+NO_MEMORY_FILE = r"""
+#include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(int argc, char **argv)
+{
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_memfd_create, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    struct sock_fprog program = {sizeof code / sizeof code[0], code};
+    if (argc < 2 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) return 90;
+    setenv("LD_PRELOAD", getenv("EARLY_LIBRARY"), 1);
+    execv(argv[1], argv + 1);
+    return 91;
 }
 """
 # the guard with argv[1] descriptors left: stdout is a full pipe, stderr a file
@@ -150,9 +178,13 @@ class Run:
     read-end (the read end of stdout's pipe: a descriptor that takes no output)."""
 
     def __init__(self, app: str, arguments: list[str], root: Path, *, out: str = "read", err: str = "read",
-                 sigpipe: str = "default", environment: dict[str, str] | None = None, leads_session: bool = False) -> None:
+                 sigpipe: str = "default", environment: dict[str, str] | None = None, leads_session: bool = False,
+                 through: Path | None = None, rotating_log: Callable[[Path], None] | None = None) -> None:
         self.forensics = root / "forensics"
         self.forensics.mkdir(parents=True, exist_ok=True)
+        if rotating_log:  # makes what stands under the rotating log's name; the local date may change while the row runs
+            for day in (time.time(), time.time() + 86400):
+                rotating_log(self.forensics / time.strftime("mlvapp-%Y%m%d.log", time.localtime(day)))
         env = dict(os.environ)
         env.update({"QT_QPA_PLATFORM": "offscreen" if POSIX else "windows", "HOME": str(root),
                     "MLVAPP_CRASH_FORENSICS_LOG_DIR": str(self.forensics)})
@@ -182,7 +214,7 @@ class Run:
 
         extra = {"preexec_fn": before_exec, "restore_signals": False} if POSIX else {}
         started = time.monotonic()
-        child = subprocess.Popen([app, *arguments], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env,
+        child = subprocess.Popen([*([str(through)] if through else []), app, *arguments], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env,
                                  cwd=root, creationflags=_NO_WINDOW, **extra)
         for writer in {stdout, stderr}:
             os.close(writer)
@@ -209,7 +241,7 @@ class Run:
 
     def file_traces(self) -> list[str]:
         """The stream records in the rotating log."""
-        return [line for path in sorted(self.forensics.glob("mlvapp-*.log"))
+        return [line for path in sorted(self.forensics.glob("mlvapp-*.log")) if path.is_file() and not path.is_symlink()
                 for line in path.read_text("utf-8", "replace").splitlines() if TRACE in line]
 
 
@@ -272,7 +304,11 @@ class Rows:
 
     def few_descriptors(self) -> None:
         """Whatever number of descriptors is left, the full pipe does not stay under stdout."""
-        program = self.compile("few.cpp", FEW_DESCRIPTORS, "c++", "-std=c++17", "-pthread", f"-I{GUARD}", str(GUARD / "BatchConsoleGuard.cpp"))
+        try:
+            program = self.compile("few.cpp", FEW_DESCRIPTORS, "c++", "-std=c++17", "-pthread", f"-I{GUARD}", str(GUARD / "BatchConsoleGuard.cpp"))
+        except subprocess.CalledProcessError:
+            self.verdict("descriptors left", ["the guard does not build by itself"])
+            return
         for left in range(9):
             reader, writer = full_pipe()
             said = self.base / f"few-{left}.txt"
@@ -306,9 +342,56 @@ class Rows:
         os.close(writer)
         self.verdict("another process on the same pipe", [] if (first, second) == (0, 7) else ["it lost its protection"], first=first, second=second)
 
+    def no_file(self) -> None:
+        """POSIX: a log that keeps nothing (the failed stream itself, the null device) is not the place for the stream's record, and
+        neither is a rotating log that is a link to the stream or a FIFO, which must not stop the run either."""
+        for name, log in (("the stream itself", "/dev/fd/2"), ("the null device", "/dev/null")):
+            self.check(f"log is {name}", ["--batch", "--log", log], 2, log_body=None, err="gone", trace="stream=stderr reason=broken_pipe")
+        for name, make in (("a link to the stream", lambda path: path.symlink_to("/dev/fd/2")), ("a fifo", os.mkfifo)):
+            run, _, _ = self.start(f"rotating log is {name}", ["--batch"], err="gone", rotating_log=make)
+            problems = [] if run.code == 2 and not run.timed_out else ["did not end with 2"]
+            if run.out.count(TRACE + "stream=stderr reason=broken_pipe ") != 1:
+                problems.append("the other stream did not get the record, which nothing else kept")
+            self.row(f"rotating log is {name}", run, problems)
+
+    def refused_start(self) -> None:
+        """POSIX: a batch start that asks for playback on the hub host is refused before anything else, and says so."""
+        hub = {"COMPUTERNAME": "VIRTUAL-TEN", "MLVAPP_AUTOPLAY_SECONDS": "1"}
+        for kind, reason in (("read", ""), ("gone", "broken_pipe"), ("full", "backpressure")):
+            run, _, _ = self.start(f"refused start, stderr {kind}", ["--batch", "--help"], err=kind, environment=hub)
+            problems = [] if run.code == 17 and not run.timed_out else ["did not end with 17"]
+            if kind == "read" and run.err.count("HUB_VM_LOCAL_PLAYBACK_REFUSED") != 1:
+                problems.append("the reader did not get the refusal")
+            if run.out.count(TRACE + f"stream=stderr reason={reason} ") != (kind != "read"):  # there is no log yet
+                problems.append("the failed stream's record is wrong")
+            self.row(f"refused start, stderr {kind}", run, problems)
+
+    def event_checker(self) -> None:
+        """events() itself: one event per line, LF at its end, nothing else."""
+        event = json.dumps({"seq": 1, "event": "error"})
+        for name, text, count in (("one line", event + "\n", 1), ("nothing", "", 0), ("U+2028 as the line end", event + "\u2028", 0),
+                                  ("an empty line", event + "\n\n", 0), ("no line end", event, 0)):
+            self.verdict(f"event checker, {name}", [] if len(self.events(text)) == count else [f"expected {count} events"])
+
     def before_main(self, logged: str) -> None:
-        """Linux: a library writes to stderr before main(), more than any pipe holds, or just before a worker's start is refused."""
+        """Linux: a library writes to stderr before main(), more than any pipe holds, or just before a worker's start is refused;
+        or to both streams; or where no file in memory can be made."""
         library = self.compile("early.c", EARLY_WRITER, "cc", "-shared", "-fPIC")
+        pairs = {"LD_PRELOAD": str(library), "EARLY_PAIRS": "3"}
+        helped = ["--batch", "--help", "--log", "{log}"]
+        run = self.check("early text on both streams, one pipe", helped, 0, log_body=self.help, trace=None, err="same", environment=pairs)
+        if "E\nO\n" * 3 not in run.out:
+            self.verdict("early text on both streams, one pipe, the reader", ["not in the order it was written"], got=run.out[:200])
+        for kind, reason in (("gone", "broken_pipe"), ("full", "backpressure")):
+            self.check(f"early text, stdout's reader {kind}", helped, 0, log_body=self.help, trace=f"stream=stdout reason={reason}",
+                       out=kind, environment=pairs)
+        launcher = self.compile("no_memory_file.c", NO_MEMORY_FILE, "cc")
+        refused_file = {"EARLY_LIBRARY": str(library), "EARLY_BYTES": "1"}
+        for kind in ("gone", "full"):
+            self.check(f"no file in memory, reader {kind}", ["--batch", "--log", "{log}"], 2, log_body=logged, err=kind,
+                       trace="stream=stderr reason=setup_failed", environment=refused_file, through=launcher)
+            self.check(f"no file in memory, both on one pipe, reader {kind}", ["--batch", "--log", "{log}"], 2, log_body=logged, out=kind,
+                       err="same", trace="stream=stdout+stderr reason=setup_failed", environment=refused_file, through=launcher)
         for name, err, size, trace in (("early text", "read", 1048577, None), ("early text, reader full", "full", 1048577, "stream=stderr reason=backpressure")):
             run = self.check(name, ["--batch", "--log", "{log}"], 2, log_body=logged, trace=trace, err=err,
                              environment={"LD_PRELOAD": str(library), "EARLY_BYTES": str(size)})
@@ -320,6 +403,7 @@ class Rows:
             self.verdict("a session leader is no worker, the reader", ["it did not get all of it"], got=len(refused.err))
 
     def all(self) -> int:
+        self.event_checker()
         usage = ["--batch", "--log", "{log}"]
         control, log, _ = self.start("control", usage)
         logged = log.read_text("utf-8", "replace") if log.is_file() else ""
@@ -361,6 +445,8 @@ class Rows:
             lock = {"MLVAPP_BATCH_PARENT_PID": str(os.getpid()), "MLVAPP_BATCH_WORKER_LOCK": "/no/such/folder/w.lock"}
             self.check("worker lock exit stderr gone", ["--batch"], 131, log_body=None, err="gone", environment=lock,
                        trace="stream=stderr reason=broken_pipe")
+            self.no_file()
+            self.refused_start()
 
         # --progress-json: one reader fails, the other one still gets everything
         events = ["--batch", "--progress-json", "--log", "{log}"]

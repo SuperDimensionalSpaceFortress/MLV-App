@@ -167,6 +167,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_cdng_sequence_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_batch_runner_cli.cpp \
     $$REPO_ROOT/tests/pipeline/test_batch_console_guard.cpp \
+    $$REPO_ROOT/tests/pipeline/test_batch_console_guard_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_fixture_scene.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_wb_gate_probe.cpp \
     $$REPO_ROOT/tests/pipeline/test_repo_root_pin.cpp \
