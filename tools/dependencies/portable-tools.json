@@ -1,0 +1,14 @@
+{
+  "python": {
+    "version": "3.13.15",
+    "url": "https://api.nuget.org/v3-flatcontainer/python/3.13.15/python.3.13.15.nupkg",
+    "sha256": "05357887df50d3153efc681bdf432c321d3e2f9ce5788f99f4515b27e8fda0ac",
+    "folder": "tools"
+  },
+  "mingw": {
+    "version": "13.1.0",
+    "url": "https://github.com/niXman/mingw-builds-binaries/releases/download/13.1.0-rt_v11-rev1/x86_64-13.1.0-release-posix-seh-msvcrt-rt_v11-rev1.7z",
+    "sha256": "6b41fdf246756c04d2ac413d8835e347ffc18fdeda265f5310ac6aeb3c1dbbcf",
+    "folder": "mingw64"
+  }
+}
