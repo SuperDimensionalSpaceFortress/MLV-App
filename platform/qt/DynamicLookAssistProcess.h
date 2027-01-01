@@ -9,12 +9,16 @@
  *
  * What: the child is this same executable, started by the sampler thread. It runs the same DynamicLookAssistSampler with the
  * same job and sends the curve back, so the curve is the in-process one. Anything the child cannot take, or any failure,
- * is reported as a reason and the caller samples in-process, once. Cancellation is not a failure. */
+ * is reported as a reason and the caller samples in-process, once. Cancellation is not a failure.
+ *
+ * LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal priority class, unless it has been
+ * silent for half of its limit (ChildPriority). */
 
 #include "DynamicLookAssistDelivery.h"
 
 #ifdef Q_OS_WIN
 #include "AutomationSettings.h"
+#include "DetachedThread.h"
 #include "DynamicLookAssistSource.h"
 
 #include <QDir>
@@ -26,10 +30,13 @@
 #include <QUuid>
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -45,6 +52,8 @@ struct DynamicLookAssistProcessOptions
     int firstSampleMs = 120000;   // from launch to the first sampled frame (opening and indexing the clip)
     int noProgressMs = 60000;     // from one sampled frame to the next, and from the last one to the exit
     QString program;              // empty: this executable (tests name a missing one)
+    std::shared_ptr<const std::atomic<bool>> playing;   // whether Play is on; empty: the child never gives way to it
+    BOOL (WINAPI *setPriorityClass)(HANDLE, DWORD) = SetPriorityClass;   // tests replace it
 };
 
 /* Those limits, as the player applies them at each look: a sample or an exit counts from when it was seen, and one that is
@@ -54,8 +63,13 @@ class DynamicLookAssistSilence
 public:
     DynamicLookAssistSilence(int firstSampleMs, int noProgressMs) : m_firstMs(firstSampleMs), m_nextMs(noProgressMs) {}
 
-    // now, here and below: ms since the launch. How long the next wait may be: at most this long, and not past the limit.
-    int waitMs(qint64 now, int most) const { return int(qBound(qint64(0), left(now), qint64(most))); }
+    // now, here and below: ms since the launch. How long the next wait may be: at most this long, and not past the limit. Before half of
+    // it not past that half either, because a child that gave way gets its class back there.
+    int waitMs(qint64 now, int most) const
+    {
+        const qint64 rest = left(now), half = limit() / 2;
+        return int(qBound(qint64(0), rest > half ? rest - half : rest, qint64(most)));
+    }
 
     // The reason to give up, or nothing. Asked before anything that was read by now is used, so that nothing late counts.
     QString late(qint64 now) const
@@ -63,6 +77,9 @@ public:
         if (left(now) > 0) return {};
         return m_records ? QStringLiteral("no_progress_timeout") : QStringLiteral("first_sample_timeout");
     }
+
+    // Whether half of the limit that runs now has passed since the last sample, or since the launch before the first one.
+    bool halfPassed(qint64 now) const { return left(now) <= limit() / 2; }
 
     // records: the samples read by now, in time.
     void seen(qint64 now, quint32 records)
@@ -73,7 +90,8 @@ public:
     }
 
 private:
-    qint64 left(qint64 now) const { return (m_records ? m_nextMs : m_firstMs) - (now - m_since); }
+    int limit() const { return m_records ? m_nextMs : m_firstMs; }
+    qint64 left(qint64 now) const { return limit() - (now - m_since); }
 
     const int m_firstMs;
     const int m_nextMs;
@@ -94,6 +112,31 @@ public:
 
     static QString option() { return QStringLiteral("--look-assist-sampler-child"); }
 
+    // The default options, with a child that gives way to playback while playing is true. The caller keeps the flag up to date.
+    static Options yieldingTo(std::shared_ptr<const std::atomic<bool>> playing)
+    {
+        Options options;
+        options.playing = std::move(playing);
+        return options;
+    }
+
+    // How many lines of the launches may wait for stderr, and how many one launch keeps until its end.
+    static constexpr size_t maxLogLines = 256;
+
+    // The tests replace this by one that throws: it is called directly before a thread that writes the lines is made.
+    static void (*&beforeLogThread())()
+    {
+        static void (*hook)() = nullptr;
+        return hook;
+    }
+
+    // How many threads write lines to stderr: none or one (LogWriter). Nothing in the player waits for it; the tests do.
+    static std::atomic<int> &logsUnderWay()
+    {
+        static std::atomic<int> count{0};
+        return count;
+    }
+
     // The control arm: MLVAPP_LOOK_ASSIST_SAMPLER=inprocess keeps the sampler in the player. Any other value is the default.
     static const char *modeSwitchName() { return "MLVAPP_LOOK_ASSIST_SAMPLER"; }
 
@@ -110,6 +153,7 @@ public:
         clip.pixelMap = QString::asprintf("%x_%ix%i", openClip->IDNT.cameraModel, openClip->RAWI.raw_info.width,
                                           openClip->RAWI.raw_info.height);
         clip.focusPixels = llrpDetectFocusDotFixMode(const_cast<mlvObject_t *>(openClip));   // it only reads the clip's headers
+        clip.frameRate = getMlvFramerate(openClip);
         return [clip, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
                                        const Sampler::ProgressCallback &progress) {
             return run(job, clip, writer, options, cancelled, progress);
@@ -171,44 +215,7 @@ public:
     }
 
 private:
-    // What Sampler::clipIndex() reads of an open clip. Only immutable indexed fields are copied (never live worker
-    // counters, mutable VIDF headers, or mutex state). The copy is quick, also for a clip with millions of frames; the
-    // digest is computed on the sampler thread.
-    struct ClipCopy
-    {
-        mlvObject_t clip = {};
-        std::vector<frame_index_t> frames;
-        std::vector<uint16_t> table;
-
-        explicit ClipCopy(const mlvObject_t &open)
-        {
-            clip.RAWI = open.RAWI;
-            clip.original_black_level = open.original_black_level;
-            clip.original_white_level = open.original_white_level;
-            clip.MLVI = open.MLVI;
-            clip.RAWC = open.RAWC;
-            clip.IDNT = open.IDNT;
-            clip.EXPO = open.EXPO;
-            clip.WBAL = open.WBAL;
-            clip.DISO = open.DISO;
-            clip.DARK = open.DARK;
-            clip.dark_frame_offset = open.dark_frame_offset;
-            clip.filenum = open.filenum;
-            clip.frames = open.frames;
-            if (open.video_index && open.frames > 0)
-            {
-                frames.assign(open.video_index, open.video_index + open.frames);
-                clip.video_index = frames.data();
-            }
-            if (open.linearise_lut)
-            {
-                table.assign(open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES);
-                clip.linearise_lut = table.data();
-            }
-        }
-        ClipCopy(const ClipCopy &) = delete;
-        ClipCopy &operator=(const ClipCopy &) = delete;
-    };
+    using ClipCopy = Sampler::ClipCopy;
 
     // The clip as the player has it open.
     struct OpenClip
@@ -217,15 +224,207 @@ private:
         std::shared_ptr<const ClipCopy> read;
         QString pixelMap;     // the name, without its suffix, by which the decoder looks for a pixel map (pixelproc.c)
         int focusPixels = 0;  // the mode that a receipt with -1 gets for this clip, as in ReceiptApplier::applyToMlv
+        double frameRate = 0.0;
     };
 
-    // One line of a launch on the player's stderr. Its tag is not the player's, so that no reader of the player's records counts it.
-    static void tell(const QString &launch, const QByteArray &text)
+    /* The one way of the launches to the player's stderr. A sampler thread hands its lines over and goes on: a stderr that nobody reads
+     * must not hold up the end of the sampler, because closing the app waits for that. One thread writes for the whole process, and it is
+     * there only while there is something to write. What cannot be kept or written is lost and counted: when maxLogLines wait already, when
+     * there is no memory or no thread for it, or when stderr does not take it. The count is told after the lines that were kept, and again
+     * with a later launch when stderr does not take the count. A player that ends before leaves the rest out.
+     * A write that waits has the descriptor of stderr, so another part of the player that prints would wait as well, also where its own
+     * text still fits. So no write waits for long (Patience): it is given up, and the same line is tried again after a rest.
+     * The tag of the lines is not the player's, so that no reader of the player's records counts them. */
+    class LogWriter
     {
-        const QByteArray line = "[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ' + text + '\n';
-        std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
-        std::fflush(stderr);
-    }
+    public:
+        // Waits for nothing but the lock, which nobody holds while writing or allocating. lost: lines that the caller could not keep.
+        static void tell(const QString &launch, const std::vector<QByteArray> &texts, quint64 lost) noexcept
+        {
+            if (texts.empty() && !lost) return;
+            std::list<QByteArray> lines;   // so that nothing below allocates
+            try
+            {
+                for (const QByteArray &text : texts)
+                    lines.push_back("[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ' + text + '\n');
+            }
+            catch (...) {}   // the others are lost
+            lost += texts.size() - lines.size();
+            Shared &all = shared();
+            bool start = false;
+            {
+                const Hold hold(all.lock);
+                while (!lines.empty() && all.lines.size() < maxLogLines) all.lines.splice(all.lines.end(), lines, lines.begin());
+                all.lost += lost + lines.size();
+                start = logsUnderWay().load() == 0;
+                if (start) ++logsUnderWay();
+            }
+            if (!start) return;
+            bool started = false;
+            try
+            {
+                if (const auto hook = beforeLogThread()) hook();
+                started = startDetached(writeAll);
+            }
+            catch (...) {}   // no memory for it
+            if (started) return;
+            const Hold hold(all.lock);   // no thread, no lines
+            all.lost += all.lines.size();
+            all.lines.clear();
+            --logsUnderWay();
+        }
+
+    private:
+        struct Shared
+        {
+            SRWLOCK lock = SRWLOCK_INIT;
+            std::list<QByteArray> lines;
+            quint64 lost = 0;
+            bool piece = false;   // stderr ends in a part of a line of these. Only the thread that writes uses it, and there is only one.
+        };
+
+        struct Hold
+        {
+            SRWLOCK &lock;
+            explicit Hold(SRWLOCK &l) noexcept : lock(l) { AcquireSRWLockExclusive(&lock); }
+            Hold(const Hold &) = delete;
+            Hold &operator=(const Hold &) = delete;
+            ~Hold() { ReleaseSRWLockExclusive(&lock); }
+        };
+
+        // Never destroyed: the thread can still be there while the program ends.
+        static Shared &shared() noexcept
+        {
+            alignas(Shared) static unsigned char room[sizeof(Shared)];
+            static Shared &all = *new (room) Shared;
+            return all;
+        }
+
+        /* Gives up what the thread that made it writes, when that takes longer than writeMs. Only another thread can do that: a timer of the
+         * pool that Windows keeps for this process, which has a thread only while there is something for it. Without a timer, nothing is
+         * written. */
+        class Patience
+        {
+        public:
+            explicit Patience(bool &piece) noexcept : m_piece(piece)
+            {
+                if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &m_writer, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                    m_timer = CreateThreadpoolTimer(giveUp, this, nullptr);
+            }
+            Patience(const Patience &) = delete;
+            Patience &operator=(const Patience &) = delete;
+            ~Patience()
+            {
+                if (m_timer) CloseThreadpoolTimer(m_timer);
+                if (m_writer) CloseHandle(m_writer);
+            }
+
+            // Whether stderr took all of the line. After a piece of an earlier one it gets an end of line first, so that this one is not the
+            // rest of that.
+            bool write(const char *line, int size) noexcept { return (!m_piece || put("\n", 1)) && put(line, size); }
+
+        private:
+            static constexpr DWORD writeMs = 100, restMs = 400;
+
+            // It asks until stderr takes the text or refuses. One call each time, so no other record lands inside it. Not through the C
+            // stream: this thread would have its lock too, and would leave there what was given up.
+            bool put(const char *text, int size) noexcept
+            {
+                while (m_timer)
+                {
+                    m_gaveUp = false;
+                    LARGE_INTEGER due;
+                    due.QuadPart = -10000LL * writeMs;
+                    FILETIME first{due.LowPart, DWORD(due.HighPart)};
+                    SetThreadpoolTimer(m_timer, &first, writeMs, 0);   // again and again: the write may not have begun at the first
+                    const int file = _fileno(stderr);
+                    const int written = file >= 0 ? _write(file, text, unsigned(size)) : -1;
+                    SetThreadpoolTimer(m_timer, nullptr, 0, 0);
+                    WaitForThreadpoolTimerCallbacks(m_timer, TRUE);   // so that it gives up nothing later
+                    if (written >= 0) m_piece = written < size;   // 0: one byte. _write() leaves out the CR that it adds to the end of the line.
+                    if (written >= 0 || !m_gaveUp) return written == size;
+                    Sleep(restMs);
+                }
+                return false;
+            }
+
+            static VOID CALLBACK giveUp(PTP_CALLBACK_INSTANCE, PVOID self, PTP_TIMER) noexcept
+            {
+                auto &patience = *static_cast<Patience *>(self);
+                if (CancelSynchronousIo(patience.m_writer)) patience.m_gaveUp = true;
+            }
+
+            bool &m_piece;
+            HANDLE m_writer = nullptr;
+            PTP_TIMER m_timer = nullptr;
+            std::atomic<bool> m_gaveUp{false};
+        };
+
+        static void writeAll() noexcept
+        {
+            Shared &all = shared();
+            Patience patience(all.piece);
+            quint64 unwritten = 0;   // lines that the last write has lost
+            bool told = true;        // false: stderr did not take the last count, nor any line since
+            for (;;)
+            {
+                std::list<QByteArray> line;
+                quint64 lost = 0;
+                {
+                    const Hold hold(all.lock);
+                    all.lost += unwritten;
+                    if (!all.lines.empty()) line.splice(line.end(), all.lines, all.lines.begin());
+                    else if (all.lost && told) std::swap(lost, all.lost);
+                    else
+                    {
+                        --logsUnderWay();   // under the lock, so that the next line gets a thread of its own
+                        return;
+                    }
+                }
+                if (!line.empty())
+                {
+                    const bool written = patience.write(line.front().constData(), int(line.front().size()));
+                    unwritten = written ? 0 : 1;
+                    told = told || written;
+                    continue;
+                }
+                char text[80];
+                told = patience.write(text, std::snprintf(text, sizeof(text), "[look-assist-sampler-timing] lines_lost count=%llu\n",
+                                                          static_cast<unsigned long long>(lost)));
+                unwritten = told ? 0 : lost;
+            }
+        }
+    };
+
+    /* The lines of one launch. They are only kept while the child is there, and LogWriter gets them when the launch has ended, on every
+     * way out. */
+    struct LaunchLog
+    {
+        const QString launch;
+        std::vector<QByteArray> lines;
+        quint64 lost = 0;
+
+        explicit LaunchLog(const QString &name) : launch(name) {}
+        LaunchLog(const LaunchLog &) = delete;
+        LaunchLog &operator=(const LaunchLog &) = delete;
+        ~LaunchLog() { LogWriter::tell(launch, lines, lost); }
+
+        // line() makes the text. When there is no memory for it, the line is lost and nothing else.
+        template <typename Line>
+        void add(Line line) noexcept
+        {
+            try
+            {
+                if (lines.size() < maxLogLines)
+                {
+                    lines.push_back(line());
+                    return;
+                }
+            }
+            catch (...) {}
+            ++lost;
+        }
+    };
 
     friend struct LookAssistTempFolderTestAccess;
 
@@ -618,7 +817,9 @@ private:
         {
             for (const Folder &folder : folders)
                 if (!folder.remove())
-                    tell(folder.launch, "folder_not_removed path=" + QDir::toNativeSeparators(folder.path).toLocal8Bit());
+                    LaunchLog(folder.launch).add([&folder]() -> QByteArray {
+                        return "folder_not_removed path=" + QDir::toNativeSeparators(folder.path).toLocal8Bit();
+                    });
         }
     };
 
@@ -677,6 +878,105 @@ private:
         return true;
     }
 
+    /* The class at which Windows schedules the child: below normal while Play is on, so that playback gets the processor first, and
+     * the class it was started with at any other time. Half of a silence limit without a sample gives that one back too, until the
+     * next sample, so the child has the other half at its own class. The limits stay as they are: a frame that needs most of one can
+     * still come too late because its child gave way, and is then sampled in-process like after any other timeout.
+     * A class that something else gives the child in between is left alone until Play or the silence asks for another one.
+     * A change that fails is told and changes nothing else. */
+    class ChildPriority
+    {
+    public:
+        // Directly after the launch, while QProcess holds the child, so that the pid is no other process's.
+        ChildPriority(LaunchLog &log, qint64 pid, const Options &options)
+            : m_log(log), m_playing(options.playing), m_set(options.setPriorityClass ? options.setPriorityClass : SetPriorityClass)
+        {
+            if (!m_playing) return;
+            m_process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
+            m_own = m_process ? GetPriorityClass(m_process) : 0;
+            if (!m_own) addFailure("priority_not_set", GetLastError());
+            m_ownName = higherName(m_own);
+        }
+        ChildPriority(const ChildPriority &) = delete;
+        ChildPriority &operator=(const ChildPriority &) = delete;
+        ~ChildPriority() { if (m_process) CloseHandle(m_process); }
+
+        // now: ms since the launch, and the time that the line gives: when the change was decided. Asked again and again; it calls
+        // Windows only when the class has to change.
+        void apply(qint64 now, const DynamicLookAssistSilence &silence)
+        {
+            if (!m_ownName) return;
+            const bool playing = m_playing->load();
+            const bool low = playing && !silence.halfPassed(now);
+            if (low == m_low || (low && m_refused)) return;
+            const DWORD wanted = low ? DWORD(BELOW_NORMAL_PRIORITY_CLASS) : m_own;
+            SetLastError(ERROR_SUCCESS);
+            // Read back: in a job with a class of its own Windows accepts the call and changes nothing (error=0 below).
+            if (m_set(m_process, wanted) && GetPriorityClass(m_process) == wanted)
+            {
+                m_low = low;
+                m_log.add([&]() -> QByteArray {
+                    return (low ? QByteArray("priority=below_normal from=") + m_ownName : QByteArray("priority=") + m_ownName)
+                        + " at_ms=" + QByteArray::number(now) + (low ? "" : playing ? " reason=silence" : " reason=play_stopped");
+                });
+                return;
+            }
+            const DWORD error = GetLastError();
+            bool &told = low ? m_refused : m_kept;   // the way down is tried once, the way back at each look
+            if (!told) addFailure(low ? "priority_not_set" : "priority_not_restored", error);
+            told = true;
+        }
+
+        // The look before a wait, and how long that wait may be. clock() gives the ms since the launch. One reading for both: with two, half
+        // of the limit could fall between them, and a child that is still below normal would get a whole wait.
+        template <typename Clock>
+        int beforeWait(Clock clock, const DynamicLookAssistSilence &silence, int most)
+        {
+            const qint64 now = clock();
+            apply(now, silence);
+            return silence.waitMs(now, most);
+        }
+
+        /* What a wait brought. read() takes the samples that came by now, tells the caller of them and gives their number. The silence up to
+         * now comes first, so that a sample does not hide that half of the limit had passed, and the child does not wait for its class while
+         * the caller is told. It then has its own class until the next look lets it give way again. */
+        template <typename Read>
+        void afterWait(qint64 now, DynamicLookAssistSilence &silence, Read read)
+        {
+            apply(now, silence);
+            silence.seen(now, read());
+        }
+
+    private:
+        void addFailure(const char *what, DWORD error)
+        {
+            m_log.add([&]() -> QByteArray { return what + (" error=" + QByteArray::number(qulonglong(error))); });
+        }
+
+        // The name of a class above below normal; nothing for any other, which is left alone. Their numbers are in no order.
+        static const char *higherName(DWORD priorityClass)
+        {
+            switch (priorityClass)
+            {
+            case NORMAL_PRIORITY_CLASS: return "normal";
+            case ABOVE_NORMAL_PRIORITY_CLASS: return "above_normal";
+            case HIGH_PRIORITY_CLASS: return "high";
+            case REALTIME_PRIORITY_CLASS: return "realtime";
+            default: return nullptr;
+            }
+        }
+
+        LaunchLog &m_log;
+        const std::shared_ptr<const std::atomic<bool>> m_playing;
+        BOOL (WINAPI *const m_set)(HANDLE, DWORD);
+        HANDLE m_process = nullptr;
+        DWORD m_own = 0;                    // the class the child was started with
+        const char *m_ownName = nullptr;    // null: the child keeps its class, whatever plays
+        bool m_low = false;
+        bool m_refused = false;
+        bool m_kept = false;
+    };
+
     // On the sampler thread. A cancelled run returns an outcome with neither a curve nor a reason.
     static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
                        const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
@@ -687,6 +987,8 @@ private:
         if (cancelled()) return {};
         if (!Source::supportedPath(job.clipPath)) return fallback(QStringLiteral("unsupported_clip"));
         if (openStamp.isEmpty()) return fallback(QStringLiteral("no_open_stamp"));
+        if (!job.expectedSourceStamp.isEmpty() && openStamp != job.expectedSourceStamp)
+            return fallback(QStringLiteral("clip_changed"));
         // Before the clip's name is looked up, which could block for long when a folder on the way leads to a network share.
         if (!Source::openedOnItsDrive(job.clipPath, openStamp)) return fallback(QStringLiteral("unsupported_clip"));
         const Source::Hold clip(job.clipPath, openStamp);   // until the child is gone
@@ -699,7 +1001,8 @@ private:
          * .bpm only when the bad pixels come from a map. The folder can be on a share that hangs. The child has another current
          * folder, an empty one, so none that comes later reaches it. */
         ReceiptSettings receipt = job.receipt;
-        if (receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
+        if (receipt.darkFrameEnabled() == 1
+            || receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
             return fallback(QStringLiteral("external_dark_frame"));
         const int focusPixels = receipt.focusPixels() == -1 ? open.focusPixels : receipt.focusPixels();
         if (receipt.rawFixesEnabled()
@@ -707,9 +1010,16 @@ private:
                 || (receipt.badPixels() == 3 && pixelMapMayExist(open.pixelMap + QStringLiteral(".bpm")))))
             return fallback(QStringLiteral("pixel_map_file"));
         const QByteArray openIndex = Sampler::clipIndex(&open.read->clip);
+        if (job.openClip && openIndex != Sampler::clipIndex(&job.openClip->clip))
+            return fallback(QStringLiteral("clip_changed"));
 
+        const int totalFrames = int(open.read->clip.frames);
+        if (totalFrames <= 0) return fallback(QStringLiteral("request_rejected"));
         Request request;
         request.job = job;
+        // The sampler bounds the cut to the clip. The child is asked for that cut, and its reply must fit it.
+        request.job.cutIn0 = qBound(0, job.cutIn0, totalFrames - 1);
+        request.job.cutOut0 = qBound(request.job.cutIn0, job.cutOut0, totalFrames - 1);
         request.generation = job.generation;
         request.nonce = QUuid::createUuid().toByteArray(QUuid::Id128);
         const auto parts = Source::identity(openStamp);
@@ -725,11 +1035,13 @@ private:
             return fallback(QStringLiteral("temp_not_local"));
 
         // Declared in this order so the child is gone before its pinned folder is removed.
+        if (cancelled()) return {};
         Leftovers::ofThisThread().tryAgain();
         const QString tempPath = QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)));
         QString settingsPath;
         TempFolder::DirId settingsId;
         HANDLE settingsHandle = INVALID_HANDLE_VALUE;
+        if (cancelled()) return {};
         if (!TempFolder::createUnique(tempPath, settingsPath, settingsId, &settingsHandle))
             return fallback(QStringLiteral("no_settings_dir"));
         const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(request.nonce);
@@ -744,6 +1056,7 @@ private:
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
+        LaunchLog log(launch);   // before the teardown, so that its lines are handed over when the child has ended
         const Teardown teardown{jobObject, process};
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settingsPath);
@@ -754,24 +1067,34 @@ private:
         if (cancelled()) return {};
         QElapsedTimer clock;
         clock.start();
-        if (!jobObject.start(child)) return fallback(QStringLiteral("launch_failed"));
+        bool stopped = false;
+        if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
         const qint64 pid = child.processId();
+        DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
+        ChildPriority priority(log, pid, options);
+        priority.apply(clock.elapsed(), silence);   // before the request: a child has nothing to sample until it has read that
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
         child.closeWriteChannel();
         DynamicLookAssistFrames frames;
-        DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
         for (;;)
         {
             if (cancelled()) return {};
-            if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(clock.elapsed(), 20));
+            const int wait = priority.beforeWait([&clock] { return clock.elapsed(); }, silence, 20);
+            if (child.state() != QProcess::NotRunning) child.waitForFinished(wait);
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
             const QByteArray bytes = child.readAllStandardError();
             const qint64 now = clock.elapsed();
             const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);
-            if (!frames.feed(bytes, progress)) return fallback(QStringLiteral("bad_reply"));
-            silence.seen(now, frames.records());
+            bool good = false;
+            const auto feed = [&] {
+                good = frames.feed(bytes, progress);
+                return frames.records();
+            };
+            if (ended) feed();   // it has no class anymore
+            else priority.afterWait(now, silence, feed);
+            if (!good) return fallback(QStringLiteral("bad_reply"));
             if (ended) break;
         }
         if (cancelled()) return {};
@@ -783,10 +1106,27 @@ private:
             return fallback(QStringLiteral("clip_changed"));
 
         Outcome outcome;
+        Delivery::Measurement measurement;
         Delivery delivery(packet, pid, openIndex);
-        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, &outcome.allSamplesMeasured))
+        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, measurement))
+            return fallback(QStringLiteral("bad_reply"));
+        const int anchorFrame = qBound(0, job.anchorKeyframe.frameIndex, totalFrames - 1);
+        const std::vector<int> sampleFrames = lookassist::lookAssistDynamicSampleFrames(
+            request.job.cutIn0, request.job.cutOut0, open.frameRate, job.config);
+        int64_t nonAnchorCount = 0;
+        for (int f : sampleFrames)
+            if (f != anchorFrame) ++nonAnchorCount;
+        // The sampler reports each frame of the schedule once.
+        if (frames.records() != sampleFrames.size()
+            || !Sampler::validMeasurementCounts(job, measurement.workersStarted, measurement.workersSampled,
+                                                measurement.allSamplesMeasured, int64_t(sampleFrames.size()), nonAnchorCount))
             return fallback(QStringLiteral("bad_reply"));
         if (cancelled()) return {};
+        outcome.workersStarted = measurement.workersStarted;
+        outcome.workersSampled = measurement.workersSampled;
+        outcome.allSamplesMeasured = measurement.allSamplesMeasured;
+        outcome.sourceIdentityMatched = !openStamp.isEmpty()
+            && (job.expectedSourceStamp.isEmpty() || openStamp == job.expectedSourceStamp);
         return outcome;
     }
 
@@ -868,7 +1208,10 @@ private:
             return true;
         }
 
-        bool start(QProcess &child)
+        /* Asked directly before the launch: when the caller has cancelled, or its deadline has passed, nothing is started. The launch
+         * takes time of its own, so it is asked again directly after it. Then the child is there, and the caller has to end it and
+         * may use nothing of it. Both set stopped, also when that late launch failed. */
+        bool start(QProcess &child, const std::function<bool()> &cancelled, bool &stopped)
         {
             handle = CreateJobObjectW(nullptr, nullptr);
             if (!handle) return false;
@@ -894,11 +1237,16 @@ private:
                     handleListReady = configureChildAttributes(list, handleListAttribute, inherited,
                                                                UpdateProcThreadAttribute, startup, a);
                 });
-                child.start();
+                stopped = cancelled();
+                if (!stopped)
+                {
+                    child.start();
+                    stopped = cancelled();
+                }
                 child.setCreateProcessArgumentsModifier({});
             }
             DeleteProcThreadAttributeList(list);
-            return ready && handleListReady && child.state() == QProcess::Running && child.processId() > 0;
+            return !stopped && ready && handleListReady && child.state() == QProcess::Running && child.processId() > 0;
         }
     };
 

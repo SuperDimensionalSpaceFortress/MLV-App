@@ -573,7 +573,7 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
     {
         struct Done { std::mutex m; std::condition_variable cv; bool done = false; };
         const std::shared_ptr<Done> done = std::make_shared<Done>();
-        (void)detachOrKeep(new std::thread([done, call]() {
+        const bool started = startDetached([done, call]() {
             if (call == 0)
             {
                 llrpGpuPlaybackReconBackendInfo_t info;
@@ -599,7 +599,8 @@ TEST(PlaybackBackendApply, AProbeThatNeverAnswersIsBoundedLatchedAndTheStartGoes
             std::lock_guard<std::mutex> lock(done->m);
             done->done = true;
             done->cv.notify_all();
-        }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
+        });
+        ASSERT_TRUE(started);
         std::unique_lock<std::mutex> lock(done->m);
         ASSERT_TRUE(done->cv.wait_for(lock, std::chrono::seconds(3), [&done]() { return done->done; }));
     }
@@ -700,62 +701,6 @@ TEST(PlaybackBackendApply, APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRou
     double ms = 0.0;
     ASSERT_EQ(0, llrpGpuPlaybackReconPreloadBackend(&ms));
     ASSERT_EQ(1, g_menuCheckCalls.load());            // and nothing was checked or probed again
-}
-
-namespace
-{
-// r14 (adversary pass 25 A1 on 471437e3): stands for std::thread::detach throwing after the worker started.
-// r15 (Grok G9 on 457da1a1): each call is counted, so a test proves its seam fired: a worker that detached normally
-// passes every other assert, and a call site that stopped passing the seam must read RED, not GREEN.
-std::atomic<int> g_detachThatFailsCalls{0};
-
-void detachThatFails()
-{
-    g_detachThatFailsCalls.fetch_add(1);
-    throw std::system_error(std::make_error_code(std::errc::invalid_argument), "detach failed (test)");
-}
-
-std::atomic<int> g_keptWorkerRan{0};
-
-struct FailedDetachScope
-{
-    FailedDetachScope() { playback_backend::setBeforeDetachForTesting(detachThatFails); }
-    ~FailedDetachScope() { playback_backend::setBeforeDetachForTesting(nullptr); }
-};
-} // namespace
-
-// r14 (adversary pass 25 A1 on 471437e3): `std::thread(...).detach()` on a temporary called std::terminate when detach threw,
-// because the still-joinable temporary was destroyed in the unwind before the catch. detachOrKeep keeps that handle instead: no
-// terminate (this process would end here), and the started worker still runs to the end.
-TEST(PlaybackBackendApply, AFailedDetachKeepsTheStartedWorkerAndNeverTerminates)
-{
-    g_keptWorkerRan.store(0);
-    std::thread *worker = new std::thread([]() { g_keptWorkerRan.fetch_add(1); });
-    ASSERT_FALSE(detachOrKeep(worker, detachThatFails));   // kept, still joinable, not destroyed
-    ASSERT_TRUE(worker->joinable());
-    worker->join();                                        // the test may still join the handle it was handed back
-    delete worker;
-    ASSERT_EQ(1, g_keptWorkerRan.load());
-    // ...and a detach that works deletes the handle and reads true
-    ASSERT_TRUE(detachOrKeep(new std::thread([]() {})));
-}
-
-// ...and the probe's own thread: a CPU start whose probe-thread detach fails still answers from that worker within the wait (not
-// installed here), instead of terminating the app or reading "probe thread not started" / "probe timed out".
-TEST(PlaybackBackendApply, AProbeThreadWhoseDetachFailsStillAnswersTheStart)
-{
-    Scope scope;
-    FailedDetachScope failedDetach;
-    playback_backend::writeSetting(playback_backend::Backend::Cpu);
-    g_detachThatFailsCalls.store(0);
-    playback_backend::applyAtStartup(false, false);
-    // r15 (Grok G9): the failed-detach path ran, once: RED when PlaybackBackend.cpp stops passing g_beforeDetachForTesting
-    ASSERT_EQ(1, g_detachThatFailsCalls.load());
-    const playback_backend::Probe &probe = playback_backend::sessionProbe();
-    ASSERT_EQ(0, probe.installed);
-    ASSERT_TRUE(probe.reason != QStringLiteral("probe thread not started"));
-    ASSERT_TRUE(probe.reason != QStringLiteral("probe timed out"));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU"), labelNow());
 }
 
 namespace
@@ -1064,7 +1009,7 @@ TEST(PlaybackBackendApply, ABoundedWaitKeepsAnAnswerReleasedInTimeButSeenLateAcr
 namespace
 {
 // r18 (adversary 383db220:A6): an install check that answers "installed" at 80 ms, and a window's thread paused for 200 ms
-// right after it started the worker (the detach seam), so no wedge is set when the check answers past a 40 ms deadline.
+// right after it started the worker (the hook after the start), so no wedge is set when the check answers past a 40 ms deadline.
 std::atomic<int> g_lateCheckReturned{0};
 int installedCheckThatAnswersAt80Ms()
 {
@@ -1801,7 +1746,7 @@ struct ReadResult
 std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
 {
     const std::shared_ptr<ReadResult> result = std::make_shared<ReadResult>();
-    (void)detachOrKeep(new std::thread([result, which]() {
+    const bool started = startDetached([result, which]() {
         long long value = 0;
         std::string text;
         int rc = 0;
@@ -1822,7 +1767,8 @@ std::shared_ptr<ReadResult> readWithin(int which, int boundMs, bool *answered)
         }
         result->done.store(true, std::memory_order_release);   // r17 (f117acbd:A1 sibling): after the mutex is let go
         result->cv.notify_all();
-    }));   // r14 (pass 25 A1 class): a failed detach keeps the handle, never std::terminate
+    });
+    ASSERT_TRUE(started);
     // r16 (adversary pass 28 A1 sibling on 62bcf2f0): the bound is a steady poll, so a wall clock step neither cuts nor stretches it.
     // r17 (adversary f117acbd:A1 sibling): the peek takes no lock, so a thread paused inside its publication cannot stretch it
     *answered = steady_poll::waitSteadyPolled([&result]() {
@@ -2694,37 +2640,6 @@ TEST(PlaybackBackendApply, TheRealCardReadIsBoundedAndReturnsOnlyKnownIdentities
     const std::vector<Card> cards = GpuCardIdentity::readNvidiaCards(2000);
     ASSERT_TRUE(timer.elapsed() < 10000);
     for (const Card &card : cards) ASSERT_TRUE(GpuDeviceLossBreakerCore::identityKnown(card));
-}
-
-// r15 (Grok G9 on 457da1a1): the card read's own failed-detach path, which had no behavioral test. A read whose detach
-// throws neither terminates nor loses its answer: the kept worker still publishes the same list a detached one does, and
-// the seam fired exactly once (RED when GpuCardIdentity.cpp stops passing it). The non-Windows read starts no thread.
-TEST(PlaybackBackendApply, ACardReadWhoseDetachFailsStillAnswersAndItsSeamFired)
-{
-    const std::vector<Card> detached = GpuCardIdentity::readNvidiaCards(5000);
-    g_detachThatFailsCalls.store(0);
-    GpuCardIdentity::setBeforeDetachForTesting(detachThatFails);
-    const std::vector<Card> kept = GpuCardIdentity::readNvidiaCards(5000);
-    GpuCardIdentity::setBeforeDetachForTesting(nullptr);
-#ifdef Q_OS_WIN
-    ASSERT_EQ(1, g_detachThatFailsCalls.load());
-#else
-    ASSERT_EQ(0, g_detachThatFailsCalls.load());
-#endif
-    for (const Card &card : kept) ASSERT_TRUE(GpuDeviceLossBreakerCore::identityKnown(card));
-    // r15 (adversary pass 27 A10 on aa73021f): compared only when the detached read answered. An empty first read may be
-    // a timeout, not "no card", and must not fail a correct kept read. On a machine with no NVIDIA card both reads are
-    // empty, so the census pin test_a_dropped_or_commented_detach_seam_is_reported ("returns on a kept worker") is what
-    // catches a caller that drops the kept worker's answer there.
-    if (!detached.empty())
-    {
-        ASSERT_EQ(detached.size(), kept.size());
-        for (size_t i = 0; i < kept.size(); ++i)
-        {
-            ASSERT_TRUE(kept[i].renderer == detached[i].renderer);
-            ASSERT_TRUE(kept[i].driver == detached[i].driver);
-        }
-    }
 }
 
 // A loss with the application already there is queued by onFault itself; a later delivery adds nothing.

@@ -769,11 +769,15 @@ class HeavySetTests(unittest.TestCase):
         # One step runs the tool, on the matrix's own part, unconditionally.
         self.assertEqual(plain.count("ci_unittest_shard"), 1)
         self.assertIn(f"        run: {HEAVY_RUN}\n", job)
-        # Its only condition is the dispatch-order gate (CI-TESTS-WALL-TIME-1); no step is conditional.
+        # Its only condition is the dispatch-order gate (CI-TESTS-WALL-TIME-1). The two conditional steps are the two
+        # halves of the Python setup, one per kind of runner (CI-MQ-SELF-HOSTED-PYTHON-SETUP-1).
         self.assertEqual(re.findall(r"(?m)^\s+if:.*$", plain),
-                         ["    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"])
+                         ["    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}",
+                          "        if: runner.environment == 'github-hosted'",
+                          "        if: runner.environment == 'self-hosted'"])
         self.assertNotRegex(plain, r"--heavy-part\s+(?!\$\{\{ matrix\.part \}\})")
-        self.assertIn("    runs-on: windows-latest\n", job)
+        # Hosted in every event since CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6.
+        self.assertEqual(re.findall(r"(?m)^    [\"']?runs-on\b.*$", plain), ["    runs-on: windows-latest"])
 
     def test_the_shard_job_never_runs_a_heavy_part(self) -> None:
         self.assertNotIn("--heavy-part", _windows_shard_job())

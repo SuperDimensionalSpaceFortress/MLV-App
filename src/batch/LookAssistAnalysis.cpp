@@ -46,7 +46,22 @@ static double lookAssistPercentile( const int *histogram, int totalSamples, doub
     return 255.0;
 }
 
-LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height )
+static bool neutralBalanceCandidate( int luma, int spread )
+{
+    return luma >= 20 && luma <= 230 && spread <= qMax( 14, luma / 5 );
+}
+
+static bool neutralMidtone( int luma, int spread )
+{
+    return luma >= 40 && luma <= 215 && spread <= qMax( 14, luma / 5 );
+}
+
+static bool broadNeutralMidtones( int count, int pixels )
+{
+    return count >= 128 && count <= pixels && int64_t( count ) * 4 >= pixels;
+}
+
+static LookAssistStats analyzeThumbnail( const unsigned char *rgb, int width, int height, bool dynamic )
 {
     LookAssistStats stats;
     if( !rgb || width <= 0 || height <= 0 ) return stats;
@@ -55,6 +70,7 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     int histogramR[256] = { 0 };
     int histogramG[256] = { 0 };
     int histogramB[256] = { 0 };
+    int midtones[3][256] = {};
     int balanceHistogramR[256] = { 0 };
     int balanceHistogramG[256] = { 0 };
     int balanceHistogramB[256] = { 0 };
@@ -114,17 +130,26 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
             magentaArtifactAxisTotal += -greenAxis;
             stats.magentaArtifactSamples++;
         }
-        if( luma >= 20
-         && luma <= 230
-         && saturationProxy <= qMax( 14, luma / 5 ) )
+        if( neutralBalanceCandidate( luma, saturationProxy ) )
         {
             balanceHistogramR[r]++;
             balanceHistogramG[g]++;
             balanceHistogramB[b]++;
             stats.balanceSamples++;
+            if( neutralMidtone( luma, saturationProxy ) )
+            {
+                ++stats.neutralMidtoneSamples;
+                if( dynamic )
+                {
+                    ++midtones[0][r];
+                    ++midtones[1][g];
+                    ++midtones[2][b];
+                }
+            }
         }
     }
 
+    stats.independentNeutralSubset = stats.balanceSamples != totalSamples;
     stats.midtoneFraction = (double)midtoneSamples / (double)totalSamples;
     stats.median = lookAssistPercentile( histogram, totalSamples, 0.50 );
     stats.p05 = lookAssistPercentile( histogram, totalSamples, 0.05 );
@@ -135,7 +160,15 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     stats.medianG = lookAssistPercentile( histogramG, totalSamples, 0.50 );
     stats.medianB = lookAssistPercentile( histogramB, totalSamples, 0.50 );
 
-    if( stats.balanceSamples >= qMax( 32, totalSamples / 100 ) )
+    if( dynamic && broadNeutralMidtones( stats.neutralMidtoneSamples, totalSamples ) )
+    {
+        stats.balanceSamples = stats.neutralMidtoneSamples;
+        stats.independentNeutralSubset = stats.balanceSamples != totalSamples;
+        stats.balanceR = lookAssistPercentile( midtones[0], stats.balanceSamples, 0.50 );
+        stats.balanceG = lookAssistPercentile( midtones[1], stats.balanceSamples, 0.50 );
+        stats.balanceB = lookAssistPercentile( midtones[2], stats.balanceSamples, 0.50 );
+    }
+    else if( stats.balanceSamples >= qMax( 32, totalSamples / 100 ) )
     {
         stats.balanceR = lookAssistPercentile( balanceHistogramR, stats.balanceSamples, 0.50 );
         stats.balanceG = lookAssistPercentile( balanceHistogramG, stats.balanceSamples, 0.50 );
@@ -143,6 +176,7 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     }
     else
     {
+        stats.balanceFromWholeImage = true;
         stats.balanceR = stats.medianR;
         stats.balanceG = stats.medianG;
         stats.balanceB = stats.medianB;
@@ -175,6 +209,16 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     stats.channelClipHigh = (double)channelClipHighSamples / (double)totalSamples;
     stats.aboveVideoWhite = (double)aboveVideoWhiteSamples / (double)totalSamples;
     return stats;
+}
+
+LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height )
+{
+    return analyzeThumbnail( rgb, width, height, false );
+}
+
+LookAssistStats analyzeDynamicLookAssistThumbnail( const unsigned char *rgb, int width, int height )
+{
+    return analyzeThumbnail( rgb, width, height, true );
 }
 
 bool lookAssistSceneEv100( double isoValue, double shutterMicroseconds, double apertureTimes100, double *ev100 )
@@ -317,6 +361,83 @@ bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
             && fabs( ba ) <= 28.0 && fabs( ga ) <= 18.0;
     }
     return false;
+}
+
+/* ---- ETTR sky recovery (LOOK-ASSIST-ETTR-SKY-1); the contract is in the header. ---- */
+static const double kEttrMinEv100 = 11.0;           // recorded EV100 or its f/1.0 bound
+static const double kEttrMaxClip = 0.002;           // share of clipped luma, and of pixels above video white
+static const double kEttrMaxChannelClip = 0.005;    // share of pixels with one clipped channel
+static const double kEttrMinMedian = 16.0;          // exclusive: at or below video black there is no mid-tone to lift
+static const double kEttrMaxMedian = 72.0;
+static const double kEttrMaxProvenMedian = 40.0;    // with proven daylight and a small sky
+static const double kEttrMinP95 = 140.0;            // a broad sky; not asked when daylight is proven
+static const double kEttrMinP99 = 190.0;
+static const double kEttrMaxP99 = 245.0;
+static const double kEttrMinSpread = 80.0;          // p95 over the median
+
+// The luma statistics the recovery reads: the display meter when it read a picture, otherwise the RAW thumbnail.
+static const LookAssistStats &lookAssistEttrLuma( const LookAssistStats &stats, const LookAssistStats *displayStats )
+{
+    return ( displayStats && displayStats->median != 0.0 ) ? *displayStats : stats;
+}
+
+static bool lookAssistEttrHighlightsUnclipped( const LookAssistStats &s )
+{
+    // Written so that a value that is not a number fails: a share is within 0 and its limit, or the frame is refused.
+    return s.clipHigh >= 0.0 && s.clipHigh <= kEttrMaxClip
+        && s.aboveVideoWhite >= 0.0 && s.aboveVideoWhite <= kEttrMaxClip
+        && s.channelClipHigh >= 0.0 && s.channelClipHigh <= kEttrMaxChannelClip;
+}
+
+bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
+                                        const LookAssistStats &stats,
+                                        const LookAssistStats *displayStats,
+                                        bool floorLiftedNight,
+                                        bool flatNoiseFloor,
+                                        bool highKeyScene )
+{
+    if( highKeyScene || floorLiftedNight || flatNoiseFloor ) return false;
+    // Night, lamp light and a window-lit room are not an underexposed sky, whatever exposure was recorded.
+    if( scene == LookAssistScene::Night || scene == LookAssistScene::ArtificialLights || stats.windowLitInteriorEvidence )
+        return false;
+    // A recorded exposure below daylight says the frame is dim, not underexposed on purpose.
+    const bool recordedDaylight = std::isfinite( stats.sceneEv100 ) && stats.sceneEv100 >= kEttrMinEv100;
+    if( stats.hasSceneEv100 && !recordedDaylight ) return false;
+
+    const LookAssistStats &luma = lookAssistEttrLuma( stats, displayStats );
+    if( !std::isfinite( luma.median ) || !std::isfinite( luma.p95 ) || !std::isfinite( luma.p99 ) ) return false;
+    if( !lookAssistEttrHighlightsUnclipped( stats ) || !lookAssistEttrHighlightsUnclipped( luma ) ) return false;
+    if( luma.median <= kEttrMinMedian || luma.median > kEttrMaxMedian ) return false;
+    if( luma.p99 < kEttrMinP99 || luma.p99 > kEttrMaxP99 ) return false;
+    if( luma.p95 - luma.median < kEttrMinSpread ) return false;
+
+    // Case B: a broad bright sky.
+    if( luma.p95 >= kEttrMinP95 ) return true;
+    // Case A: a small sky over a darker body, only when the exposure and the rendered picture both prove daylight.
+    const bool boundDaylight = stats.hasSceneEv100Bound && std::isfinite( stats.sceneEv100Bound )
+                            && stats.sceneEv100Bound >= kEttrMinEv100;
+    return ( stats.hasSceneEv100 || boundDaylight )
+        && stats.daylightPictureEvidence
+        && luma.median <= kEttrMaxProvenMedian;
+}
+
+LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
+                                                            const LookAssistStats &stats,
+                                                            const LookAssistStats *displayStats,
+                                                            bool floorLiftedNight,
+                                                            bool flatNoiseFloor,
+                                                            bool highKeyScene )
+{
+    LookAssistEttrSkyRecovery out;
+    if( !lookAssistIsEttrSkyProtectedScene( scene, stats, displayStats, floorLiftedNight, flatNoiseFloor, highKeyScene ) )
+        return out;
+
+    // The darker the mid-tones, the stronger the pull: full strength at a median of 20, none at 76.
+    const double midDeficit = qBound( 0.0, ( 76.0 - lookAssistEttrLuma( stats, displayStats ).median ) / 56.0, 1.0 );
+    out.applied = true;
+    out.targetHighlights = -35 - qRound( 15.0 * midDeficit );
+    out.targetShadows = 16 + qRound( 14.0 * midDeficit );
+    return out;
 }
 
 LookAssistScene classifyLookAssistScene( const LookAssistStats &stats )
@@ -2092,24 +2213,30 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                     && std::isfinite( verifyBalG )
                     && std::isfinite( verifyBalBA )
                     && ( fabs( verifyBalG ) > 5.0 || fabs( verifyBalBA ) > 6.0 || verifyBalBA >= 4.0 );
-                const bool mildWarmCoolCastOvercooled =
-                    mildWarmIndoorBaseCandidate
-                    && primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
+                // A neutral patch in a dark room can put the visible mean just
+                // over the blue limit. With Dynamic on, let the existing bounded walk
+                // try a warmer picture. Verification still uses the original limits.
+                const bool retryOvercooled =
+                    primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
                     && static_cast<int64_t>( verify.stats.balanceSamples ) >= requiredNeutralGain
                     && std::isfinite( out->tungstenVerifyWarmFraction )
                     && out->tungstenVerifyWarmFraction <= warmLocusFraction
                     && std::isfinite( verify.stats.magentaArtifactRatio )
                     && verify.stats.magentaArtifactRatio < 0.02
                     && std::isfinite( verifyBalG )
-                    && std::isfinite( verifyBalBA );
+                    && std::isfinite( verifyBalBA )
+                    && ( mildWarmIndoorBaseCandidate
+                      || ( verify.stats.visibleMeanB - verify.stats.visibleMeanR <= 10.0
+                        && lookAssistCoolFraction( verify ) <= 0.25
+                        && preset->dynamicStep() ) );
                 if( primaryFailReason == QStringLiteral("verify-surface-not-neutral")
                  || residualRoomBalanceBias
-                 || mildWarmCoolCastOvercooled )
+                 || retryOvercooled )
                 {
                     // Seed rendered fallback directly from (solvedTemperature, solvedTint) instead of resetting
                     // back to probeTint = 0, and steer on room neutral balance when the room has residual bias.
                     seedFallbackFromVerify = true;
-                    steerFromRoomBalance = residualRoomBalanceBias || mildWarmCoolCastOvercooled;
+                    steerFromRoomBalance = residualRoomBalanceBias || retryOvercooled;
                     verifySeedTemp = solvedTemperature;
                     verifySeedTint = solvedTint;
                     verifySeedSurface = solutionSurface;
@@ -2210,9 +2337,10 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                 const double bestCoolFrac = lookAssistCoolFraction( bestPicture );
                 const double maxAllowedCoolFrac = mildWarmIndoorBaseCandidate ? 0.38 : 0.25;
                 const double maxAllowedVisBA = mildWarmIndoorBaseCandidate ? 10.0 : 6.0;
-                const bool overCooledCoolCast = mildWarmIndoorBaseCandidate
-                    && ( ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
-                      || verifyVisBA > maxAllowedVisBA );
+                const bool overCooledCoolCast =
+                    ( ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
+                      || verifyVisBA > maxAllowedVisBA )
+                    && ( mildWarmIndoorBaseCandidate || preset->dynamicStep() );
                 if( overCooledCoolCast )
                 {
                     const double visExcess = qMax( 0.0, verifyVisBA - ( maxAllowedVisBA - 2.0 ) );
@@ -3617,6 +3745,7 @@ LookAssistWhiteBalanceResolution resolveLookAssistWhiteBalance( const LookAssist
         LookAssistWhiteBalanceResolution probeOut = out;
         LookAssistPreset probePreset = *preset;
         refineTungstenFromRenderedPicture( request, solve, &probePreset, &probeOut, true );
+        preset->dependsOnDynamic = probePreset.dependsOnDynamic;
         out.tungstenRefineAttempted = probeOut.tungstenRefineAttempted;
         out.tungstenRefineRenders = probeOut.tungstenRefineRenders;
         out.tungstenRefineReason = probeOut.tungstenRefineReason;
@@ -4437,15 +4566,41 @@ QString lookAssistSelectorValueForReceipt( const QString &receiptValue, LookAssi
     return lookAssistFlavorName( resolved.flavor );
 }
 
+// The one place that lays the ETTR sky recovery over the two sliders. It only lifts shadows and only lowers highlights; what
+// the sliders held before is kept for a flavor that is laid over later.
+static void lookAssistLayEttrSkyRecovery( LookAssistPreset *preset )
+{
+    if( !preset->ettrSkyRecovery ) return;
+    preset->shadowsWithoutEttrSky = preset->shadows;
+    preset->highlightsWithoutEttrSky = preset->highlights;
+    preset->shadows = qMax( preset->shadows, preset->ettrSkyTargetShadows );
+    preset->highlights = qMin( preset->highlights, preset->ettrSkyTargetHighlights );
+}
+
 void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scene, LookAssistFlavor flavor )
 {
     if( !preset || flavor == LookAssistFlavor::Classic ) return;
+    // A finished Classic preset (the window's sync path, the manual-lens daylight preset) already holds the recovery. The row
+    // goes onto the sliders without it, and the recovery is laid again at the end.
+    if( preset->ettrSkyRecovery )
+    {
+        preset->shadows = preset->shadowsWithoutEttrSky;
+        preset->highlights = preset->highlightsWithoutEttrSky;
+    }
     // Exposure is deliberately absent: the white-balance refinement renders the picture at the preset's exposure,
     // and the scene limits (Night >= 0, BrightSun <= 0) are Classic's own, already applied. Re-clamping here once
     // turned a BrightSun exposure of 114 into 0.
     // Every flavor has its own row (LOOK-ASSIST-FLAVOR-DISTINCT-1): Film's and Vision50d's tone used to be Cinematic's, and
     // the three graded flavors read as one look.
-    const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+    LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+    if( flavor == LookAssistFlavor::Cinematic && scene == LookAssistScene::Night
+     && preset->protectNightShadows && preset->dynamicStep() )
+    {
+        // The normal -50 would turn the night rescue into shadow suppression.
+        // Retain half the recovered lift and keep the S-curve at half strength.
+        d.shadows = qMax( d.shadows, -preset->shadows / 2 );
+        d.contrast /= 2;
+    }
     preset->contrast += d.contrast;
     preset->pivot += d.pivot;
     preset->shadows += d.shadows;
@@ -4456,6 +4611,7 @@ void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scen
     preset->shadows = qBound( -100, preset->shadows, 100 );
     preset->highlights = qBound( -100, preset->highlights, 100 );
     preset->vibrance = qBound( -100, preset->vibrance, 100 );
+    lookAssistLayEttrSkyRecovery( preset );
 }
 
 // The Film grade: the ONE strength table, one row per scene in LookAssistScene order (docs/look-assist-flavors.md,
@@ -4908,9 +5064,11 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
                                            const LookAssistStats &stats,
                                            const LookAssistStats *colorStats,
                                            const LookAssistStats *displayStats,
-                                           LookAssistFlavor flavor )
+                                           LookAssistFlavor flavor,
+                                           bool dynamic )
 {
     LookAssistPreset preset;
+    preset.dynamicLook = dynamic;
     int targetMedian = 110;
 
     switch( scene )
@@ -5103,6 +5261,10 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
     }
 
     preset.exposure = exposure;
+    preset.protectNightShadows = floorLiftedNightThumbnail && displayStats
+        && displayStats->median > 0.0 && displayStats->median <= 4.0
+        && displayStats->p99 > 16.0 && displayStats->p99 <= 210.0
+        && displayStats->aboveVideoWhite <= 0.002 && !nightNeonSpike;
 
     if( stats.dynamicRange < 100.0 ) preset.contrast += 6;
     else if( stats.dynamicRange < 130.0 ) preset.contrast += 3;
@@ -5209,6 +5371,17 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
     // The only flavor code in this function: Classic never enters it. Tone sliders only; exposure and the white
     // balance deltas above are left exactly as the analysis made them.
     lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+
+    // After every adjustment above, the flavor included: the recovery moves a slider only where the preset does not already
+    // pull harder, so it never lowers shadows and never raises highlights. BrightSun caps the shadow TARGET at 6, its own
+    // limit above, not the slider: shadows that a flavor lifted past 6 stay where the flavor put them.
+    const LookAssistEttrSkyRecovery ettrSkyRecovery = lookAssistComputeEttrSkyRecovery(
+        scene, stats, displayStats, floorLiftedNightThumbnail, flatNoiseFloorThumbnail, highKeyScene );
+    preset.ettrSkyRecovery = ettrSkyRecovery.applied;
+    preset.ettrSkyTargetHighlights = ettrSkyRecovery.targetHighlights;
+    preset.ettrSkyTargetShadows = scene == LookAssistScene::BrightSun ? qMin( ettrSkyRecovery.targetShadows, 6 )
+                                                                      : ettrSkyRecovery.targetShadows;
+    lookAssistLayEttrSkyRecovery( &preset );
 
     preset.contrast = qBound( -100, preset.contrast, 100 );
     preset.pivot = qBound( 0, preset.pivot, 100 );
@@ -5692,6 +5865,46 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
      && !( input.postBalanceVerificationRequired && input.postStatsRendered ) )
         decision.action = LookAssistSafetyAction::RevertBaseline;
     return decision;
+}
+
+bool lookAssistTryBaselineWhiteBalance(
+    LookAssistPreset &preset, LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
+    const std::function<bool( int temperature, int tint, LookAssistStats *stats )> &render )
+{
+    if( !render || !input.canAnalyzeProcessedColor || !input.postStatsRendered
+     || !input.autoWhiteBalanceValid || input.baseTemperature <= 0
+     || ( input.finalTemperature == input.baseTemperature && input.finalTint == input.baseTint ) )
+        return false;
+
+    const auto first = evaluateLookAssistPostSafety( input, appliedExposure, baselineExposure );
+    if( first.action == LookAssistSafetyAction::Keep
+     || ( first.warning != QStringLiteral("processed-floor-lifted-awb-risk")
+       && first.warning != QStringLiteral("global-green-cast")
+       && first.warning != QStringLiteral("localized-green-artifact") ) )
+        return false;
+    if( !preset.dynamicStep() ) return false;   // before the render: without Dynamic there is none
+
+    LookAssistPostSafetyInput retry = input;
+    retry.finalTemperature = input.baseTemperature;
+    retry.finalTint = input.baseTint;
+    retry.postStats = LookAssistStats();
+    if( !render( retry.finalTemperature, retry.finalTint, &retry.postStats )
+     || !lookAssistRetreatMeasurementHasVisibleCoverage( true, retry.postStats, minSamples )
+     || retry.postStats.balanceSamples < qMax( 32, minSamples )
+     || !lookAssistHasNeutralBalanceSamples( retry.postStats ) )
+        return false;
+
+    retry.postStatsValid = true;
+    retry.allowGreenCastEscalation = true;
+    retry.autoWhiteBalanceValid = false;
+    retry.autoWhiteBalanceDecision = QStringLiteral("retreated-to-baseline-wb");
+    const auto checked = evaluateLookAssistPostSafety( retry, appliedExposure, baselineExposure );
+    if( checked.action != LookAssistSafetyAction::Keep || checked.warning != QStringLiteral("none")
+     || !lookAssistPostAppliedBalanceIsVerifiedNeutral( true, retry.postStats, checked.visibleGreenAxis ) )
+        return false;
+
+    input = retry;
+    return true;
 }
 
 LookAssistPostSafetyOutcome lookAssistResolvePostSafety(
@@ -6344,9 +6557,12 @@ std::vector<int> lookAssistDynamicSampleFrames(
                              ? cfg.sampleIntervalSeconds
                              : 1.25;
     const int maxCount = qBound( 2, cfg.maxKeyframes, kLookAssistDynamicMaxSerializedKeyframes );
-    const int step = qMax( 1, static_cast<int>( std::llround( safeFps * intervalSec ) ) );
-    const int64_t step64 = static_cast<int64_t>( step );
     const int64_t span64 = static_cast<int64_t>( cutOut0 ) - static_cast<int64_t>( start );
+    // A step longer than the clip needs just the endpoints. Bound the product
+    // before rounding, including when two finite inputs overflow to infinity.
+    const double spacing = safeFps * intervalSec;
+    if( spacing >= static_cast<double>( span64 ) ) return { start, cutOut0 };
+    const int64_t step64 = qMax<int64_t>( 1, std::llround( spacing ) );
 
     // Determine whether natural stepping stays within maxCount (including the cutOut0 endpoint).
     const int64_t naturalCount = ( span64 / step64 ) + 1 + ( ( span64 % step64 ) != 0 ? 1 : 0 );
@@ -6622,6 +6838,79 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     return curve;
 }
 
+LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
+    const unsigned char *anchorRgb, const unsigned char *sampleRgb, int pixels,
+    double anchorMedian, double sampleMedian )
+{
+    LookAssistDynamicNeutralPair pair;
+    if( !anchorRgb || !sampleRgb || pixels <= 0 || pixels > INT_MAX / 3 ) return pair;
+    auto usable = []( const unsigned char *p, bool &midtone ) {
+        const int luma = ( 54 * p[0] + 183 * p[1] + 19 * p[2] ) >> 8;
+        const int high = qMax( p[0], qMax( p[1], p[2] ) );
+        const int low = qMin( p[0], qMin( p[1], p[2] ) );
+        midtone = neutralMidtone( luma, high - low );
+        return neutralBalanceCandidate( luma, high - low );
+    };
+    // A brightness change can move one surface out of the neutral band.
+    // Count both sides together, even if the two original counts were equal.
+    int anchor[3][256] = {}, sample[3][256] = {};
+    int anchorMid[3][256] = {}, sampleMid[3][256] = {};
+    int count = 0;
+    int sharedMidtones = 0;
+    for( int i = 0; i < pixels; ++i, anchorRgb += 3, sampleRgb += 3 )
+    {
+        bool aMid, sMid;
+        if( !usable( anchorRgb, aMid ) || !usable( sampleRgb, sMid ) ) continue;
+        if( aMid && sMid ) ++sharedMidtones;
+        ++count;
+        // Match the intensity at each coordinate before ranking the channels.
+        // Two surfaces can exchange brightness without changing either color.
+        const int a = anchorRgb[0] + anchorRgb[1] + anchorRgb[2];
+        const int s = sampleRgb[0] + sampleRgb[1] + sampleRgb[2];
+        const int common = qMin( a, s );
+        for( int channel = 0; channel < 3; ++channel )
+        {
+            const int ar = ( anchorRgb[channel] * common + a / 2 ) / a;
+            const int sr = ( sampleRgb[channel] * common + s / 2 ) / s;
+            ++anchor[channel][ar];
+            ++sample[channel][sr];
+            if( aMid && sMid )
+            {
+                ++anchorMid[channel][ar];
+                ++sampleMid[channel][sr];
+            }
+        }
+    }
+    if( count < qMax( 32, pixels / 100 ) ) return pair;
+    // Preserve the low-light fallback when there is no broad midtone region.
+    const bool useMidtones = broadNeutralMidtones( sharedMidtones, pixels );
+    if( useMidtones ) count = sharedMidtones;
+    auto measure = [count, sharedMidtones]( LookAssistStats &stats, const int hist[3][256], double median ) {
+        stats.median = median;
+        stats.neutralMidtoneSamples = sharedMidtones;
+        stats.balanceSamples = count;
+        stats.balanceR = lookAssistPercentile( hist[0], count, 0.50 );
+        stats.balanceG = lookAssistPercentile( hist[1], count, 0.50 );
+        stats.balanceB = lookAssistPercentile( hist[2], count, 0.50 );
+    };
+    measure( pair.anchor, useMidtones ? anchorMid : anchor, anchorMedian );
+    measure( pair.sample, useMidtones ? sampleMid : sample, sampleMedian );
+    return pair;
+}
+
+bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount )
+{
+    // A moving foreground can change the chosen patch every sample. Prefer the
+    // existing median residual if at least a quarter of the image supports it.
+    // Keep the full RAW solve for dim scenes, sparse neutrals or strong casts.
+    return pixelCount > 0 && stats.median >= 64.0 && !stats.balanceFromWholeImage
+        && broadNeutralMidtones( stats.neutralMidtoneSamples, pixelCount )
+        && stats.neutralMidtoneSamples <= stats.balanceSamples && stats.balanceSamples <= pixelCount
+        && lookAssistHasNeutralBalanceSamples( stats )
+        && std::abs( stats.balanceB - stats.balanceR ) <= 16.0
+        && std::abs( stats.balanceG - ( stats.balanceR + stats.balanceB ) * 0.5 ) <= 16.0;
+}
+
 void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistStats &sampleStats,
     const LookAssistAutoWhiteBalancePatch &patch,
@@ -6631,7 +6920,8 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistKeyframe &anchorKeyframe,
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
-    int *outTint )
+    int *outTint,
+    const LookAssistStats &neutralReference )
 {
     int temp = anchorKeyframe.temperature;
     int tint = anchorKeyframe.tint;
@@ -6652,10 +6942,24 @@ void lookAssistResolveDynamicSampleWhiteBalance(
             wbSolved = true;
         }
     }
-    if( !wbSolved && lookAssistHasNeutralBalanceSamples( sampleStats ) )
+    if( !wbSolved && !sampleStats.balanceFromWholeImage && !neutralReference.balanceFromWholeImage
+        && !sampleStats.independentNeutralSubset && !neutralReference.independentNeutralSubset
+        && sampleStats.balanceSamples == neutralReference.balanceSamples
+        && lookAssistHasNeutralBalanceSamples( sampleStats )
+        && lookAssistHasNeutralBalanceSamples( neutralReference ) )
     {
-        const double ba = sampleStats.balanceB - sampleStats.balanceR;
-        const double ga = sampleStats.balanceG - ( ( sampleStats.balanceR + sampleStats.balanceB ) * 0.5 );
+        // Compare chromaticity at the dimmer neutral's intensity. Equal RGB
+        // ratios then cancel without amplifying noise in the darker sample.
+        const double sampleSum = sampleStats.balanceR + sampleStats.balanceG + sampleStats.balanceB;
+        const double anchorSum = neutralReference.balanceR + neutralReference.balanceG + neutralReference.balanceB;
+        const double common = qMin( sampleSum, anchorSum );
+        const double s = common / sampleSum;
+        const double a = common / anchorSum;
+        const double r = s * sampleStats.balanceR - a * neutralReference.balanceR;
+        const double g = s * sampleStats.balanceG - a * neutralReference.balanceG;
+        const double b = s * sampleStats.balanceB - a * neutralReference.balanceB;
+        const double ba = b - r;
+        const double ga = g - ( r + b ) * 0.5;
         const double anchorMired = kelvinToMired( static_cast<double>( anchorKeyframe.temperature ) );
         const double dMired = qBound( -80.0, -ba * 1.6, 80.0 );
         const double targetMired = qBound( 100.0, anchorMired + dMired, 500.0 );

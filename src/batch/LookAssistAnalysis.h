@@ -93,6 +93,12 @@ struct LookAssistStats
     bool hasAsShotWb = false;
     int asShotTemperature = 6000;
     int asShotTint = 0;
+    // The thumbnail used whole-image medians because the neutral histogram
+    // had too little support. Keep those medians for scene analysis only.
+    bool balanceFromWholeImage = false;
+    int neutralMidtoneSamples = 0;
+    // An independently filtered subset cannot be compared to another frame.
+    bool independentNeutralSubset = false;
 };
 
 struct LookAssistPreset
@@ -102,9 +108,24 @@ struct LookAssistPreset
     int pivot = 75;
     int shadows = 0;
     int highlights = 0;
+    // The ETTR sky recovery laid over the two sliders above (false for every other frame): its targets, and what the sliders
+    // held without it. lookAssistApplyFlavorDeltas reads them, so a flavor laid over later does not undo the recovery.
+    bool ettrSkyRecovery = false;
+    int ettrSkyTargetShadows = 0;
+    int ettrSkyTargetHighlights = 0;
+    int shadowsWithoutEttrSky = 0;
+    int highlightsWithoutEttrSky = 0;
     int vibrance = 0;
     int temperatureDelta = 0;
     int tintDelta = 0;
+    // Keep the metering decision when the GUI overlays a flavor after its WB pass.
+    bool protectNightShadows = false;
+    // Dynamic is on for this grade. The night protection above, the wider tungsten retry and the baseline balance attempt run only
+    // then; without it a grade has the values and the renders it had before Dynamic.
+    bool dynamicLook = false;
+    // One of those steps applied, or would have applied with Dynamic on: the other mode grades this picture differently.
+    bool dependsOnDynamic = false;
+    bool dynamicStep() { dependsOnDynamic = true; return dynamicLook; }
 };
 
 struct LookAssistAutoWhiteBalancePatch
@@ -126,6 +147,8 @@ QString lookAssistSceneName( LookAssistScene scene );
 
 /* rgb = interleaved 8-bit RGB thumbnail of width*height pixels. */
 LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height );
+// Dynamic sampling uses the same midtone support for its cast gate and residual.
+LookAssistStats analyzeDynamicLookAssistThumbnail( const unsigned char *rgb, int width, int height );
 
 /* EV at ISO 100 = log2( N^2 / t ) - log2( ISO / 100 ), from the MLV EXPO/LENS blocks
  * (iso, shutter in microseconds, f-number * 100). False when any value is missing/zero. */
@@ -261,6 +284,39 @@ LookAssistScene classifyLookAssistScene( const LookAssistStats &stats );
 bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
                                const LookAssistStats *colorStats = nullptr,
                                const LookAssistStats *displayStats = nullptr );
+
+/* True for a frame underexposed on purpose to protect a bright sky (ETTR): dark mid-tones under bright, unclipped
+ * highlights. Never for Night, ArtificialLights, a window-lit interior, a high-key frame, a floor-lifted or flat-noise
+ * thumbnail, or a recorded EV100 below 11. The luma is the display meter's when its median is not 0, else the RAW
+ * thumbnail's: 16 < median <= 72, 190 <= p99 <= 245, p95 - median >= 80, no clipping (clipHigh and aboveVideoWhite <= 0.002,
+ * channelClipHigh <= 0.005, on both). Then either
+ *   B: p95 >= 140 (a broad sky), or
+ *   A: median <= 40, the recorded EV100 or its f/1.0 bound is at least 11, AND daylightPictureEvidence.
+ * The bound is used only here; it does not open lookAssistExposureIsDaylightBright. resolveLookAssistScene asks for picture
+ * evidence only behind that gate, so today a clip with a bound and no recorded aperture does not reach A. */
+bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
+                                        const LookAssistStats &stats,
+                                        const LookAssistStats *displayStats = nullptr,
+                                        bool floorLiftedNight = false,
+                                        bool flatNoiseFloor = false,
+                                        bool highKeyScene = false );
+
+struct LookAssistEttrSkyRecovery
+{
+    bool applied = false;
+    int targetHighlights = 0;   // -35 .. -50
+    int targetShadows = 0;      // +16 .. +30
+};
+
+/* The recovery of such a frame, stronger the darker its mid-tones are; applied = false for every other frame.
+ * presetForLookAssistScene lays it after the flavor and uses each target only where the preset does not already pull harder:
+ * it never lowers shadows and never raises highlights. In BrightSun it uses min( targetShadows, 6 ), that scene's own cap. */
+LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
+                                                            const LookAssistStats &stats,
+                                                            const LookAssistStats *displayStats = nullptr,
+                                                            bool floorLiftedNight = false,
+                                                            bool flatNoiseFloor = false,
+                                                            bool highKeyScene = false );
 
 /* Render the processed thumbnail at an absolute exposure (stops) and return its statistics. */
 typedef std::function<bool( double exposureStops, LookAssistStats *processedStats )> LookAssistRenderFn;
@@ -857,6 +913,7 @@ LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, Lo
  * are NEVER touched, and Classic is a no-op. presetForLookAssistScene ends in this very function, so a caller that
  * must measure pictures on the Classic preset first (the GUI's white-balance walk renders the picture, so the walk
  * must not see the grade) and lay the flavor over afterwards gets exactly the preset the one call would have made.
+ * That holds with an ETTR sky recovery too: the row is added to the sliders without it, then the recovery is laid again.
  * Each flavor lays its own row, lookAssistFlavorDeltasForScene (Vision50d's includes lookAssistVision50dVibranceDelta()),
  * before the clamp; the colour grades of Film, Vision50d and Alexa are the gradation curves below. */
 void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scene, LookAssistFlavor flavor );
@@ -1130,13 +1187,14 @@ private:
     const void *m_baselineShownReceipt = nullptr;   // r10: baseline put back on this receipt, nothing landed since (label only)
 };
 
-/* flavor defaults to Classic, so every caller that does not pass one is master's. The scene verdict is the
- * caller's (always the Classic classifier); the flavor only shapes the sliders. */
+/* flavor defaults to Classic and dynamic to off, so every caller that does not pass one is master's. The scene verdict is
+ * the caller's (always the Classic classifier); the flavor only shapes the sliders. dynamic: LookAssistPreset::dynamicLook. */
 LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
                                            const LookAssistStats &stats,
                                            const LookAssistStats *colorStats = nullptr,
                                            const LookAssistStats *displayStats = nullptr,
-                                           LookAssistFlavor flavor = LookAssistFlavor::Classic );
+                                           LookAssistFlavor flavor = LookAssistFlavor::Classic,
+                                           bool dynamic = false );
 
 /* Shared green-cast escalation predicate used identically by GUI sync, GUI async, and headless ReceiptApplier:
  * escalates green casts/artifacts when WB pushed tint strongly negative (finalTint <= -20 or tintDelta <= -20)
@@ -1358,6 +1416,12 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                            int appliedExposure,
                                                            int baselineExposure );
 
+// With Dynamic on, try the original temperature and tint on a fresh clone at the SAME exposure and grade.
+// Replace the measured input only when that image clears the full safety check.
+bool lookAssistTryBaselineWhiteBalance(
+    LookAssistPreset &preset, LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
+    const std::function<bool( int temperature, int tint, LookAssistStats *stats )> &render );
+
 struct LookAssistPostSafetyOutcome
 {
     LookAssistPostSafetyDecision initial;
@@ -1528,6 +1592,17 @@ struct LookAssistKeyframeCurve
     static bool parse( const QString &text, LookAssistKeyframeCurve *out );
 };
 
+/* No key of a built curve is further from the anchor's exposure than the bound it was built with
+ * (LookAssistDynamicConfig::maxExposureExcursion). compare_look_assist_apply.py checks the same of a record. */
+inline bool lookAssistCurveWithinExcursion( const LookAssistKeyframeCurve &curve, int anchorExposure, int maxExcursion )
+{
+    const int64_t anchor = qBound( kLookAssistExposureMin, anchorExposure, kLookAssistExposureMax );
+    const int64_t bound = qMax( 0, maxExcursion );
+    for( const LookAssistKeyframe &key : curve.keyframes )
+        if( key.exposure < anchor - bound || key.exposure > anchor + bound ) return false;
+    return true;
+}
+
 /* Computes the strictly increasing 0-based frame schedule in [cutIn0, cutOut0]
  * for dynamic Look Assist sampling, capped to cfg.maxKeyframes. */
 std::vector<int> lookAssistDynamicSampleFrames(
@@ -1546,8 +1621,52 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     const LookAssistWhiteBalanceBounds &wbBounds,
     const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
 
+// Only a measured exposure target and every requested sample qualify for replay.
+// RGB alone cannot establish whether a requested dark frame was applied.
+inline bool lookAssistDynamicMeasurementComplete( double anchorMedian, bool unverifiedDarkFrame,
+                                                  bool allFramesMeasured )
+{
+    return anchorMedian >= 8.0 && !unverifiedDarkFrame && allFramesMeasured;
+}
+
+// Require both overall cut completion and per-reading exposure measurement
+// (never certifying an exposureFallback reading such as median <= 1.0).
+inline bool finalizeDynamicLookAssistMeasurement( double anchorMedian,
+                                                  bool unverifiedDarkFrame,
+                                                  int anchorFrame,
+                                                  const std::vector<int> &sampleFrames,
+                                                  const std::vector<LookAssistDynamicSample> &orderedSamples,
+                                                  std::size_t validSampleCount,
+                                                  bool *outAllSamplesMeasured )
+{
+    const bool strictMeasured = measuredLookAssistCut(
+        anchorMedian, anchorFrame, sampleFrames, orderedSamples );
+    if( outAllSamplesMeasured ) *outAllSamplesMeasured = false;
+    if( !lookAssistDynamicMeasurementComplete( anchorMedian, unverifiedDarkFrame,
+                                               validSampleCount == sampleFrames.size() ) )
+        return false;
+    if( outAllSamplesMeasured ) *outAllSamplesMeasured = strictMeasured;
+    return true;
+}
+
+// Two neutral histograms measured over the same thumbnail coordinates.
+// Match intensity within each pair. Count shared midtones separately so a
+// dim fallback cannot by itself displace the full RAW patch solve.
+// Only median and balance fields are populated. The caller owns both RGB buffers.
+struct LookAssistDynamicNeutralPair
+{
+    LookAssistStats anchor;
+    LookAssistStats sample;
+};
+LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
+    const unsigned char *anchorRgb, const unsigned char *sampleRgb, int pixels,
+    double anchorMedian, double sampleMedian );
+
+// A broad field of low-chroma midtones can guide WB without another full RAW decode.
+bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount );
+
 /* Resolves one dynamic sample's white balance from an optional neutral-patch solve
- * (stability-checked against the anchor) with neutral-balance residual fallback,
+ * (stability-checked against the anchor) with anchor-relative residual fallback,
  * clamped to wbBounds. Lives in LookAssistAnalysis so consumers share one stability gate. */
 void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistStats &sampleStats,
@@ -1558,7 +1677,8 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistKeyframe &anchorKeyframe,
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
-    int *outTint );
+    int *outTint,
+    const LookAssistStats &neutralReference );
 
 /* Strict XML boundary parser for <lookAssistDynamic>: accepts only "1"/"true" (true)
  * and "0"/"false" (false), case-insensitively after trimming; rejects garbage as false. */

@@ -1,0 +1,226 @@
+{
+ "unscaled": {
+  "metrics": {
+   "framesRequested": 30,
+   "framesExported": 30,
+   "exportFramesSkipped": 0,
+   "exportFramesFailed": 0,
+   "profileFramesSucceeded": null,
+   "profileFramesFailed": null,
+   "stageFramesSeen": 30,
+   "dualIsoActiveFrames": null,
+   "dualIsoClassAgrees": null,
+   "outputFileCount": 1,
+   "outputBytes": 1000,
+   "wallSeconds": 20.0,
+   "exportFps": 1.5,
+   "largestStage": "debayered_frame",
+   "largestStageShare": 0.714286,
+   "profileFramesSucceededCouldNotCheck": "a ProRes export is timed by the stage-timing log, not the export stage profiler",
+   "renderPipeTimed": true,
+   "dualIsoActiveFramesCouldNotCheck": "DUALISO_APPLIED_UNKNOWN: llrawproc_dual_iso is above 0 ms on 30 of 30 timed frame(s), and a time above 0 is the attempt's (llrawproc.c times it, dualiso.c can refuse the reconstruction inside it), so whether dual-ISO was applied is not readable until the producer publishes an applied signal (successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1)",
+   "dualIsoClassAgreesCouldNotCheck": "DUALISO_APPLIED_UNKNOWN: llrawproc_dual_iso is above 0 ms on 30 of 30 timed frame(s), and a time above 0 is the attempt's (llrawproc.c times it, dualiso.c can refuse the reconstruction inside it), so whether dual-ISO was applied is not readable until the producer publishes an applied signal (successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1)"
+  },
+  "stages": {
+   "denominator": "processed16_total",
+   "denominatorMeanMs": 56.0,
+   "denominatorMedianMs": 56.0,
+   "rows": {
+    "raw_uint16": {
+     "samples": 30,
+     "meanMs": 9.0,
+     "medianMs": 9.0,
+     "share": 0.160714
+    },
+    "raw_uint16_disk_read": {
+     "samples": 30,
+     "meanMs": 3.0,
+     "medianMs": 3.0,
+     "share": 0.053571
+    },
+    "raw_uint16_decompress": {
+     "samples": 30,
+     "meanMs": 5.0,
+     "medianMs": 5.0,
+     "share": 0.089286
+    },
+    "llrawproc": {
+     "samples": 30,
+     "meanMs": 31.0,
+     "medianMs": 31.0,
+     "share": 0.553571
+    },
+    "llrawproc_dual_iso": {
+     "samples": 30,
+     "meanMs": 30.0,
+     "medianMs": 30.0,
+     "share": 0.535714
+    },
+    "debayered_frame": {
+     "samples": 30,
+     "meanMs": 40.0,
+     "medianMs": 40.0,
+     "share": 0.714286
+    },
+    "processing": {
+     "samples": 30,
+     "meanMs": 15.0,
+     "medianMs": 15.0,
+     "share": 0.267857
+    },
+    "processed16_total": {
+     "samples": 30,
+     "meanMs": 56.0,
+     "medianMs": 56.0,
+     "share": 1.0
+    },
+    "export_scale": {
+     "samples": 0,
+     "meanMs": null,
+     "medianMs": null,
+     "share": null
+    },
+    "export_pipe_write": {
+     "samples": 30,
+     "meanMs": 10.0,
+     "medianMs": 10.0,
+     "share": null
+    }
+   },
+   "clipRows": {
+    "export_pipe_drain": {
+     "samples": 1,
+     "meanMs": 100.0,
+     "medianMs": 100.0,
+     "share": null
+    },
+    "export_verify": {
+     "samples": 1,
+     "meanMs": 200.0,
+     "medianMs": 200.0,
+     "share": null
+    }
+   },
+   "nesting": "raw_uint16 (and its disk_read, decompress) and llrawproc (and its llrawproc_dual_iso) nest inside debayered_frame; debayered_frame and processing are disjoint children of processed16_total, the share denominator; export_scale and export_pipe_write follow it per frame, export_pipe_drain and export_verify once per clip",
+   "disjointSumMs": 55.0,
+   "disjointWithin5Percent": true,
+   "batchWallPerFrameMs": 666.666667,
+   "untimedPerFrameMs": 590.666667,
+   "untimed": "batch wall per frame minus processed16_total, export_scale, export_pipe_write and (export_pipe_drain + export_verify) / frames exported; what is left (clip open, receipt apply, frame plan and ffmpeg start before the first frame, the encoder diagnostics read and the frame-buffer and clip teardown between the drain and the verify, and the publish) is not timed per stage by the app",
+   "drainVerify": "export_pipe_drain and export_verify are timed once per clip (clipRows) and spread over the exported frames in untimedPerFrameMs",
+   "largestStage": "debayered_frame"
+  }
+ },
+ "scaled": {
+  "metrics": {
+   "framesRequested": 30,
+   "framesExported": 30,
+   "exportFramesSkipped": 0,
+   "exportFramesFailed": 0,
+   "profileFramesSucceeded": null,
+   "profileFramesFailed": null,
+   "stageFramesSeen": 30,
+   "dualIsoActiveFrames": null,
+   "dualIsoClassAgrees": null,
+   "outputFileCount": 1,
+   "outputBytes": 1000,
+   "wallSeconds": 20.0,
+   "exportFps": 1.5,
+   "largestStage": "debayered_frame",
+   "largestStageShare": 0.714286,
+   "profileFramesSucceededCouldNotCheck": "a ProRes export is timed by the stage-timing log, not the export stage profiler",
+   "renderPipeTimed": true,
+   "dualIsoActiveFramesCouldNotCheck": "DUALISO_APPLIED_UNKNOWN: llrawproc_dual_iso is above 0 ms on 30 of 30 timed frame(s), and a time above 0 is the attempt's (llrawproc.c times it, dualiso.c can refuse the reconstruction inside it), so whether dual-ISO was applied is not readable until the producer publishes an applied signal (successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1)",
+   "dualIsoClassAgreesCouldNotCheck": "DUALISO_APPLIED_UNKNOWN: llrawproc_dual_iso is above 0 ms on 30 of 30 timed frame(s), and a time above 0 is the attempt's (llrawproc.c times it, dualiso.c can refuse the reconstruction inside it), so whether dual-ISO was applied is not readable until the producer publishes an applied signal (successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1)"
+  },
+  "stages": {
+   "denominator": "processed16_total",
+   "denominatorMeanMs": 56.0,
+   "denominatorMedianMs": 56.0,
+   "rows": {
+    "raw_uint16": {
+     "samples": 30,
+     "meanMs": 9.0,
+     "medianMs": 9.0,
+     "share": 0.160714
+    },
+    "raw_uint16_disk_read": {
+     "samples": 30,
+     "meanMs": 3.0,
+     "medianMs": 3.0,
+     "share": 0.053571
+    },
+    "raw_uint16_decompress": {
+     "samples": 30,
+     "meanMs": 5.0,
+     "medianMs": 5.0,
+     "share": 0.089286
+    },
+    "llrawproc": {
+     "samples": 30,
+     "meanMs": 31.0,
+     "medianMs": 31.0,
+     "share": 0.553571
+    },
+    "llrawproc_dual_iso": {
+     "samples": 30,
+     "meanMs": 30.0,
+     "medianMs": 30.0,
+     "share": 0.535714
+    },
+    "debayered_frame": {
+     "samples": 30,
+     "meanMs": 40.0,
+     "medianMs": 40.0,
+     "share": 0.714286
+    },
+    "processing": {
+     "samples": 30,
+     "meanMs": 15.0,
+     "medianMs": 15.0,
+     "share": 0.267857
+    },
+    "processed16_total": {
+     "samples": 30,
+     "meanMs": 56.0,
+     "medianMs": 56.0,
+     "share": 1.0
+    },
+    "export_scale": {
+     "samples": 30,
+     "meanMs": 6.0,
+     "medianMs": 6.0,
+     "share": null
+    },
+    "export_pipe_write": {
+     "samples": 30,
+     "meanMs": 10.0,
+     "medianMs": 10.0,
+     "share": null
+    }
+   },
+   "clipRows": {
+    "export_pipe_drain": {
+     "samples": 1,
+     "meanMs": 100.0,
+     "medianMs": 100.0,
+     "share": null
+    },
+    "export_verify": {
+     "samples": 1,
+     "meanMs": 200.0,
+     "medianMs": 200.0,
+     "share": null
+    }
+   },
+   "nesting": "raw_uint16 (and its disk_read, decompress) and llrawproc (and its llrawproc_dual_iso) nest inside debayered_frame; debayered_frame and processing are disjoint children of processed16_total, the share denominator; export_scale and export_pipe_write follow it per frame, export_pipe_drain and export_verify once per clip",
+   "disjointSumMs": 55.0,
+   "disjointWithin5Percent": true,
+   "batchWallPerFrameMs": 666.666667,
+   "untimedPerFrameMs": 584.666667,
+   "untimed": "batch wall per frame minus processed16_total, export_scale, export_pipe_write and (export_pipe_drain + export_verify) / frames exported; what is left (clip open, receipt apply, frame plan and ffmpeg start before the first frame, the encoder diagnostics read and the frame-buffer and clip teardown between the drain and the verify, and the publish) is not timed per stage by the app",
+   "drainVerify": "export_pipe_drain and export_verify are timed once per clip (clipRows) and spread over the exported frames in untimedPerFrameMs",
+   "largestStage": "debayered_frame"
+  }
+ }
+}

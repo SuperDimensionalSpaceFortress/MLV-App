@@ -1,4 +1,8 @@
+import concurrent.futures
 import hashlib
+import http.server
+import io
+import itertools
 import json
 import os
 import re
@@ -7,8 +11,10 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+import zipfile
 from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
@@ -193,6 +199,166 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
     return timeouts
 
 
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r3: the one runner selector in tests.yml. The repository variable is an on
+# switch; the self-hosted labels are a literal, so no value can name another runner.
+SELF_HOSTED_SELECTOR = (
+    "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && "
+    "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}"
+)
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: the jobs that the switch moves, each with the seconds it took on our own runners
+# in merge group run 52813042528, where all seven passed. Three runners must be able to finish all of them in 45
+# minutes, in whatever order they are started. Every other Windows job is hosted. One that is added here must have
+# passed there and brings its measured time, and the limit must still hold.
+SELF_HOSTED_JOB = "windows-product-oracles-part"
+SELF_HOSTED_PART_SECONDS = {2: 732, 3: 773, 4: 681, 5: 785, 6: 720, 7: 835, 8: 706}
+SELF_HOSTED_RUNNERS = 3
+SELF_HOSTED_LIMIT_SECONDS = 45 * 60
+SELF_HOSTED_LABELS = ["self-hosted", "Windows", "X64", "mlv-win-fast"]
+WINDOWS_RUNNER_JOBS = {
+    "repo-hygiene-python-windows-shard",
+    "repo-hygiene-python-windows-containment",
+    "repo-hygiene-python-windows-coordination-heavy",
+    "repo-hygiene-python-windows-slot-heavy",
+    "repo-hygiene-python-windows-guardrails-heavy",
+    "repo-hygiene-python-windows-unittest-heavy",
+    "windows-product-oracles-part",
+    "windows-gui-pilot",
+    "batch-compile",
+}
+WINDOWS_RUNS_ON = dict.fromkeys(WINDOWS_RUNNER_JOBS, "windows-latest") | {SELF_HOSTED_JOB: SELF_HOSTED_SELECTOR}
+
+
+def windows_matrix(workflow_text: str) -> list[tuple[str, dict[str, int]]]:
+    """Every Windows job of tests.yml with its matrix values, one entry per job that GitHub starts.
+
+    A strategy that is more than one plain list (an ``include:``, a second axis) starts other jobs, so it is refused.
+    """
+    started: list[tuple[str, dict[str, int]]] = []
+    for job in sorted(WINDOWS_RUNNER_JOBS):
+        block = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow_text[workflow_text.index(f"\n  {job}:\n") + 1 :])[1]
+        if not re.search(r"(?m)^    [\"']?strategy\b", block):
+            started.append((job, {}))
+            continue
+        axis = re.fullmatch(r"strategy:\nfail-fast: false\nmatrix:\n(\w+): \[([0-9, ]+)\]", "\n".join(_strategy_block(block)))
+        if not axis:
+            raise AssertionError(f"{job}: its strategy is not one plain list of numbers")
+        started += [(job, {axis[1]: int(n)}) for n in axis[2].split(",")]
+    return started
+
+
+def workflow_runners(workflow_text: str) -> dict[str, list[str]]:
+    """Every job id with the values of its job-level ``runs-on`` keys, as written (no key gives ``[]``)."""
+    workflow = workflow_text.replace("\r\n", "\n")
+    lines = workflow[workflow.index("\njobs:\n") + len("\njobs:\n") :].split("\n")
+    runners: dict[str, list[str]] = {}
+    current = ""
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 2:
+            current = line.strip().split(":", 1)[0].strip("\"' ")
+            runners.setdefault(current, [])
+        elif indent == 4:
+            found = re.match(r"""["']?runs-on["']?\s*:\s*(.*?)\s*$""", line.strip())
+            if found:
+                runners[current].append(found.group(1))
+    return runners
+
+
+def windows_runner_problems(workflow_text: str) -> list[str]:
+    """Why the runner of a tests.yml job is not the pinned one: WINDOWS_RUNS_ON for the nine Windows jobs, ubuntu-latest for every other."""
+    runners = workflow_runners(workflow_text)
+    problems = [f"{job}: this Windows job is missing" for job in sorted(WINDOWS_RUNNER_JOBS - set(runners))]
+    for job, values in runners.items():
+        want = WINDOWS_RUNS_ON.get(job, "ubuntu-latest")
+        if values != [want]:
+            problems.append(f"{job}: runs-on is {values}, not {[want]}")
+    return problems
+
+
+def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int]):
+    """GitHub's result for a runs-on scalar: a plain label, or a ``${{ }}`` with the operators and names the selector uses.
+
+    ``&&`` and ``||`` return an operand and stop early, strings compare without regard to case, an unset
+    variable reads as an empty string, and an array is true even when it is empty. A matrix value and a number
+    compare as numbers; a matrix value the job does not have is an error here.
+    """
+    if re.fullmatch(r"[\w-]+", value):
+        return value
+    source = value.strip().removeprefix("${{").removesuffix("}}").strip()
+    tokens = re.findall(r"'(?:[^']|'')*'|==|!=|&&|\|\||[()]|[A-Za-z_][\w.-]*|\d+", source)
+    if "".join(tokens) != re.sub(r"\s+(?=(?:[^']*'[^']*')*[^']*$)", "", source):
+        raise ValueError(f"not an expression this reader knows: {source}")
+    at = 0
+
+    def take(expected: str | None = None) -> str:
+        nonlocal at
+        token = tokens[at]
+        if expected is not None and token != expected:
+            raise ValueError(f"expected {expected}, got {token}")
+        at += 1
+        return token
+
+    def primary():
+        token = take()
+        if token.startswith("'"):
+            return lambda: token[1:-1].replace("''", "'")
+        if token == "fromJSON":
+            take("(")
+            inner = either()
+            take(")")
+            return lambda: json.loads(inner())
+        if token == "github.event_name":
+            return lambda: event
+        if token.startswith("vars."):
+            return lambda: variables.get(token.removeprefix("vars."), "")
+        if token.startswith("matrix."):
+            return lambda: matrix[token.removeprefix("matrix.")]
+        if token.isdigit():
+            return lambda: int(token)
+        raise ValueError(f"unknown name {token}")
+
+    def same(left, right) -> bool:
+        if type(left) is not type(right):
+            raise ValueError(f"this reader does not compare {left!r} with {right!r}")
+        return left.casefold() == right.casefold() if isinstance(left, str) else left == right
+
+    def comparison():
+        left = primary()
+        if at < len(tokens) and tokens[at] in ("==", "!="):
+            operator, right = take(), primary()
+            return lambda: same(left(), right()) is (operator == "==")
+        return left
+
+    def chain(operator: str, operand, stop_on: bool):
+        terms = [operand()]
+        while at < len(tokens) and tokens[at] == operator:
+            take()
+            terms.append(operand())
+
+        def run():
+            result = None
+            for term in terms:
+                result = term()
+                if (isinstance(result, (list, dict)) or bool(result)) is stop_on:
+                    break
+            return result
+
+        return run
+
+    def both():
+        return chain("&&", comparison, False)
+
+    def either():
+        return chain("||", both, True)
+
+    program = either()
+    if at != len(tokens):
+        raise ValueError(f"unread tokens: {tokens[at:]}")
+    return program()
+
+
 def merge_group_trigger_problem(trigger_section: str) -> str | None:
     """Why the workflow's trigger block is not the merge-group run on every master commit, or None."""
     if "  merge_group:\n    types: [checks_requested]\n" not in trigger_section:
@@ -236,7 +402,12 @@ CANCEL_ONLY_SKIP_REQUIRED_JOBS = {"windows-gui-pilot"}
 # The shell and job-level env a required job's guard steps may run under: Batch Compile's own defaults
 # and Qt variables. The aggregates set neither.
 ALLOWED_GUARD_JOB_SHELL = "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \". '{0}'\""
-ALLOWED_GUARD_JOB_ENV = {"QT_VERSION", "QT_OUTPUT_DIR"}
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r6: the nine build variables are read by qmake and make only, never by the guard step's
+# shell; test_hosted_windows_skips.BUILD_VALUES pins their values.
+ALLOWED_GUARD_JOB_ENV = {
+    "QT_VERSION", "QT_OUTPUT_DIR", "MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKE",
+    "QMAKEFLAGS", "QMAKEFEATURES", "QMAKEPATH", "QMAKESPEC", "XQMAKESPEC",
+}
 # A guard step's env and run bodies sit ten spaces in, under the step's own eight-space keys.
 GUARD_STEP_BODY_INDENT = " " * 10
 
@@ -399,6 +570,676 @@ SLOT_HEAVY_PATHS = [
     "tests\\coordination\\test_heavy_slot_order_proof.py",
     "tests\\coordination\\test_lane_dirty_save.py",
 ]
+
+
+class WindowsRunnerSelectorTests(unittest.TestCase):
+    """CI-MQ-SELF-HOSTED-RUNNERS-1 r3: which runner each job of tests.yml can reach, for every switch value and event."""
+
+    # `on` in any letter case is the contract, not an accident (r4): GitHub compares strings without case.
+    # The last six rows are the values of the r2 reviews: a bare word failed to parse, `[]` passed an empty
+    # label list, and the arrays and the quoted label sent Windows jobs to any runner they named.
+    SWITCH_VALUES = (
+        (None, False), ("", False), ("on", True), ("ON", True), ("off", False), ("true", False), ("on ", False), (" ", False),
+        ("windows", False), ("[]", False), ('["self-hosted"]', False), ('["self-hosted","Windows","X64","mlv-win-fast"]', False),
+        ('"ubuntu-latest"', False), ("null", False),
+    )
+
+    def setUp(self) -> None:
+        self.workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def test_the_switch_moves_only_the_listed_jobs_whatever_its_value(self) -> None:
+        # r6: each of the 47 Windows jobs that GitHub starts, not only each job id. A job outside the list never gets the
+        # self-hosted labels. A new oracle part is outside the list until it has a measured time.
+        runners = workflow_runners(self.workflow)
+        started = windows_matrix(self.workflow)
+        self.assertEqual(len(started), 47)
+        moved = set()
+        for job, matrix in started:
+            for event in ("merge_group", "pull_request", "workflow_dispatch"):
+                for value, switched_on in self.SWITCH_VALUES:
+                    with self.subTest(job=job, matrix=matrix, event=event, value=value):
+                        # Both names: the row is about what a value of the workflow's own variable can do.
+                        variables = {} if value is None else {"CI_MQ_SELF_HOSTED": value, "CI_RUNS_ON": value}
+                        listed = job == SELF_HOSTED_JOB and matrix["part"] in SELF_HOSTED_PART_SECONDS
+                        want = SELF_HOSTED_LABELS if listed and switched_on and event == "merge_group" else "windows-latest"
+                        got = evaluate_runs_on(runners[job][0], event, variables, matrix)
+                        if got != "windows-latest":
+                            moved.add((job, *matrix.values()))
+                        self.assertEqual(got, want, "contract: `on` in any letter case moves the listed jobs of a merge_group run, and nothing else")
+        self.assertEqual(moved, {(SELF_HOSTED_JOB, part) for part in SELF_HOSTED_PART_SECONDS})
+        # A ninth part that the list of parts does not show (review of 2c04ecf7, A4).
+        parts = "        part: [1, 2, 3, 4, 5, 6, 7, 8]\n"
+        self.assertEqual(self.workflow.count(parts), 1)
+        for extra in ("        include: [{part: 9}]\n", "        again: [1, 2]\n"):
+            with self.subTest(beside_the_parts=extra), self.assertRaisesRegex(AssertionError, SELF_HOSTED_JOB):
+                windows_matrix(self.workflow.replace(parts, parts + extra))
+
+    def test_the_listed_jobs_fit_on_three_runners_in_45_minutes_in_any_order(self) -> None:
+        seconds = SELF_HOSTED_PART_SECONDS.values()
+        # The last job to end starts when every runner is busy, so at the latest after a third of all the other work.
+        latest_end = max((sum(seconds) - last) / SELF_HOSTED_RUNNERS + last for last in seconds)
+        self.assertLessEqual(latest_end, SELF_HOSTED_LIMIT_SECONDS)
+        slowest_order = 0
+        for order in itertools.permutations(seconds):
+            free = [0] * SELF_HOSTED_RUNNERS
+            for job in order:
+                free[free.index(min(free))] += job
+            slowest_order = max(slowest_order, max(free))
+        self.assertLessEqual(slowest_order, latest_end)
+
+    def test_every_windows_job_carries_its_pinned_runner_and_every_other_job_is_ubuntu(self) -> None:
+        self.assertEqual(windows_runner_problems(self.workflow), [])
+        self.assertEqual(len(WINDOWS_RUNNER_JOBS), 9)
+        self.assertEqual(self.workflow.count(f"\n    runs-on: {SELF_HOSTED_SELECTOR}\n"), 1)
+        self.assertEqual(self.workflow.count("\n    runs-on: windows-latest\n"), 8)
+
+    def test_a_changed_or_added_windows_runner_is_refused(self) -> None:
+        selector, hosted = f"    runs-on: {SELF_HOSTED_SELECTOR}\n", "    runs-on: windows-latest\n"
+        for job in sorted(WINDOWS_RUNNER_JOBS):
+            start = self.workflow.index(f"\n  {job}:\n")
+            line = f"    runs-on: {WINDOWS_RUNS_ON[job]}\n"
+            at = self.workflow.index(line, start)
+            for label, changed in (
+                ("hosted where the selector belongs, or the other way round", selector if line == hosted else hosted),
+                ("the selector for every part", selector.replace(" && matrix.part != 1", "")),
+                ("the selector for other parts", selector.replace("!= 1", "!= 2")),
+                ("another event", selector.replace("'merge_group'", "'pull_request'")),
+                ("hard-coded self-hosted", "    runs-on: [self-hosted, Windows, X64, mlv-win-fast]\n"),
+                ("labels from the variable", selector.replace("fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]')", "fromJSON(vars.CI_RUNS_ON)")),
+                ("block list", "    runs-on:\n      - self-hosted\n"),
+                ("quoted key twice", line + "    \"runs-on\": windows-latest\n"),
+            ):
+                with self.subTest(job=job, mutant=label):
+                    mutated = self.workflow[:at] + changed + self.workflow[at + len(line) :]
+                    problems = windows_runner_problems(mutated)
+                    self.assertTrue(len(problems) == 1 and problems[0].startswith(f"{job}: "), problems)
+        for label, job, extra in (
+            ("tenth hosted Windows job", "extra-windows", "    runs-on: windows-latest\n"),
+            ("tenth job with the selector", "extra-windows", selector),
+            ("tenth job, self-hosted", "Extra_Job", "    runs-on: self-hosted\n"),
+            ("job with a matrix runner", "extra-matrix", "    runs-on: ${{ matrix.os }}\n"),
+            ("job that calls a workflow", "extra-call", "    uses: ./.github/workflows/Windows.yml\n"),
+        ):
+            with self.subTest(mutant=label):
+                problems = windows_runner_problems(self.workflow.rstrip("\n") + f"\n\n  {job}:\n{extra}")
+                self.assertTrue(len(problems) == 1 and problems[0].startswith(f"{job}: "), problems)
+        gate = self.workflow.index("\n  windows-dispatch-order:\n")
+        at = self.workflow.index("    runs-on: ubuntu-latest\n", gate)
+        moved = self.workflow[:at] + "    runs-on: windows-2022\n" + self.workflow[at + len("    runs-on: ubuntu-latest\n") :]
+        self.assertEqual([p.split(":")[0] for p in windows_runner_problems(moved)], ["windows-dispatch-order"])
+
+
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: the two halves of the Python setup in the nine Windows jobs. The hosted ones keep
+# both, so that a changed runs-on alone brings one back to our own runners.
+# The first is the step every other job has, less its `if:`; the second never runs an installer.
+SETUP_PYTHON_BODY = (
+    "        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6\n"
+    "        with:\n"
+    '          python-version-file: ".python-version"\n'
+)
+HOSTED_PYTHON_STEP = "      - name: Set up Python\n        if: runner.environment == 'github-hosted'\n" + SETUP_PYTHON_BODY
+GUARDED_PWSH = (
+    "        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
+    "\"$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'\"\n"
+)
+SELF_HOSTED_PYTHON_STEP = (
+    "      - name: Set up Python without an installer (self-hosted)\n"
+    "        if: runner.environment == 'self-hosted'\n" + GUARDED_PWSH
+    + "        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'\n"
+)
+COMPILER_STEP = (
+    "      - name: Put a C compiler on PATH (self-hosted)\n"
+    "        if: runner.environment == 'self-hosted' && matrix.shard <= 7\n" + GUARDED_PWSH
+    + "        run: '& tools/dependencies/install-portable-tool.ps1 -Tool mingw'\n"
+)
+
+
+def python_setup_problems(workflow_text: str) -> list[str]:
+    """Where a job's Python setup is not the one it needs: split in the nine Windows jobs and in any other that can move, plain elsewhere."""
+    workflow = re.sub(r"(?m)^[ \t]*#.*\n", "", workflow_text.replace("\r\n", "\n"))
+    problems: list[str] = []
+    for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]:
+        job = block.split(":", 1)[0]
+        uses, portable = block.count("actions/setup-python@"), block.count("install-portable-tool.ps1 -Tool python")
+        if job in WINDOWS_RUNNER_JOBS or "self-hosted" in " ".join(workflow_runners("\njobs:\n  " + block)[job]) or "vars.CI_MQ_SELF_HOSTED" in block:
+            split = HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP
+            if (uses, portable, block.count(split)) != (1, 1, 1):
+                problems.append(f"{job}: is a Windows job or can run on our own runner, and does not carry the split Python setup once")
+            # Python with an argument or inside brackets, or as all that a `run:` or a line of its block holds.
+            elif re.search(
+                r"(?im)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]?(?:[ \t]+\S|\))"
+                r"|^[ \t]*(?:-[ \t]+)?(?:run:)?[ \t'\"&]*py(?:thon)?3?(?:\.exe)?['\"]*[ \t]*$",
+                block[block.index("\n    steps:\n") : block.index(split)],
+            ):
+                problems.append(f"{job}: calls python before the setup")
+        elif portable or uses != block.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY):
+            problems.append(f"{job}: a hosted job does not carry the plain Python setup")
+    return problems
+
+
+class PythonSetupStepTests(unittest.TestCase):
+    """CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: which Python setup each job of tests.yml carries."""
+
+    def setUp(self) -> None:
+        self.workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def test_every_windows_job_splits_the_python_setup(self) -> None:
+        self.assertEqual(python_setup_problems(self.workflow), [])
+        self.assertEqual(self.workflow.count(HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP), len(WINDOWS_RUNNER_JOBS))
+        self.assertEqual(self.workflow.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY), 2)
+
+    def test_a_job_without_the_split_setup_is_refused(self) -> None:
+        plain = "      - name: Set up Python\n" + SETUP_PYTHON_BODY
+        for job in sorted(WINDOWS_RUNNER_JOBS):
+            start = self.workflow.index(f"\n  {job}:\n")
+            for label, old, new in (
+                ("hosted step without its condition", HOSTED_PYTHON_STEP, plain),
+                ("no hosted step", HOSTED_PYTHON_STEP + "\n", ""),
+                ("no self-hosted step", SELF_HOSTED_PYTHON_STEP, ""),
+                ("self-hosted step never runs", "if: runner.environment == 'self-hosted'\n", "if: false\n"),
+                *(
+                    (f"before the setup: {call}", HOSTED_PYTHON_STEP, f"      - run: {call}\n\n" + HOSTED_PYTHON_STEP)
+                    for call in (
+                        "python -V", "PYTHON.EXE -V", "py -3 -V", "python\t-V", "\"& 'python.exe' -V\"",
+                        "'& (Get-Command python) -V'", "\"& (Get-Command 'py.exe').Source -V\"",
+                        "python", "python.exe", "py", "py.exe", "|\n          python",
+                    )
+                ),
+            ):
+                with self.subTest(job=job, mutant=label):
+                    at = self.workflow.index(old, start)
+                    problems = python_setup_problems(self.workflow[:at] + new + self.workflow[at + len(old) :])
+                    self.assertEqual([p.split(":")[0] for p in problems], [job])
+        for label, runs_on in (("selector", SELF_HOSTED_SELECTOR),("labels", "[self-hosted, Windows]")):
+            with self.subTest(added_job=label):
+                added = f"\n  extra-windows:\n    runs-on: {runs_on}\n    steps:\n{plain}"
+                self.assertEqual([p.split(":")[0] for p in python_setup_problems(self.workflow + added)], ["extra-windows"])
+
+    def test_the_shards_that_compile_c_get_a_compiler_on_our_own_runner(self) -> None:
+        shard = self.workflow[self.workflow.index("\n  repo-hygiene-python-windows-shard:\n") :]
+        self.assertLess(shard.index(COMPILER_STEP), shard.index("      - name: Run repo hygiene unittest shard"))
+        self.assertEqual(self.workflow.count("install-portable-tool.ps1 -Tool mingw"), 1)
+        # Only light shards get it, so the class that fails in CI without gcc must stay out of the heavy parts.
+        heavy = (ROOT / "tools/repo_hygiene/ci_unittest_heavy_set.json").read_text(encoding="utf-8")
+        self.assertNotIn("test_raw_uint16_per_frame_keys", heavy)
+
+
+@unittest.skipUnless(sys.platform == "win32", "the script runs in the Windows jobs only")
+class PortableToolScriptTests(unittest.TestCase):
+    """CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: the real script in a scratch tree, on an archive made from the running Python."""
+
+    VERSION = ".".join(map(str, sys.version_info[:3]))
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="portable tool ", ignore_cleanup_errors=True)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.tools = self.root / "repo" / "tools" / "dependencies"
+        self.tools.mkdir(parents=True)
+        for name in ("install-portable-tool.ps1", "portable_py_launcher.py"):
+            shutil.copyfile(ROOT / "tools" / "dependencies" / name, self.tools / name)
+        self.runner_temp = self.root / "temp"
+        self.runner_temp.mkdir()
+
+    def make_archive(self, pip: bool = False) -> Path:
+        """The running Python without its site-packages; with ``pip`` also a stand-in pip that holds pip's real launcher stub."""
+        base = Path(sys.base_prefix)
+        archive = self.root / "python.zip"
+        library = [f for f in (base / "Lib").rglob("*.py") if not {"site-packages", "test", "idlelib"} & set(f.relative_to(base).parts)]
+        with zipfile.ZipFile(archive, "w") as target:
+            for file in [base / "python.exe", *base.glob("*.dll"), *(base / "DLLs").glob("*.pyd"), *library]:
+                target.write(file, f"tools/{file.relative_to(base).as_posix()}")
+            if pip:
+                import pip as real_pip
+
+                stub = Path(real_pip.__file__).parent / "_vendor" / "distlib" / "t64.exe"
+                target.write(stub, "tools/Lib/site-packages/pip/_vendor/distlib/t64.exe")
+                target.writestr("tools/Lib/site-packages/pip/__init__.py", "")
+                target.writestr("tools/Lib/site-packages/pip/__main__.py", "import pip\nprint('pip 0 from', pip.__path__[0])\n")
+        return archive
+
+    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: object = ..., tool: str = "python", folder: object = "tools", **environ: str):
+        pinned = {"version": pin or self.VERSION, "url": archive.as_uri() if url is ... else url, "folder": folder,
+                  "sha256": hashlib.sha256(archive.read_bytes()).hexdigest() if sha256 is None else sha256}
+        (self.tools / "portable-tools.json").write_text(json.dumps({tool: pinned}), encoding="utf-8")
+        (self.root / "repo" / ".python-version").write_text((wanted or pinned["version"]) + "\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "PIP_"))}
+        env |= {"RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env"), **environ}
+        return subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.tools / "install-portable-tool.ps1"), "-Tool", tool],
+            cwd=self.root / "repo", env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+
+    def test_each_wrong_archive_is_refused_by_name_and_nothing_reaches_the_path(self) -> None:
+        archive = self.make_archive()
+        for label, code, options in (
+            ("wrong hash", "PORTABLE_TOOL_HASH", {"sha256": "0" * 64}),
+            ("no hash", "PORTABLE_TOOL_PIN", {"sha256": ""}),
+            ("upper-case text that is no digest", "PORTABLE_TOOL_PIN", {"sha256": "X" * 64}),
+            ("another version in the archive", "PORTABLE_PYTHON_VERSION", {"pin": "3.1.4"}),
+            ("another folder in the archive", "PORTABLE_TOOL_ERROR", {"folder": "elsewhere"}),
+            (".python-version moved, pin did not", "PORTABLE_TOOL_PIN", {"wanted": "3.1.4"}),
+            ("no pip", "PORTABLE_PYTHON_PIP", {}),
+            ("no RUNNER_TEMP", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": ""}),
+            ("a list where the hash belongs", "PORTABLE_TOOL_PIN", {"sha256": []}),
+            ("a folder that PATH would split", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": str(self.root / "a;b")}),
+            ("a folder that a cp1252 pipe cannot carry", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": str(self.root / "\u6784\u5efa")}),
+            ("a version that is no text", "PORTABLE_TOOL_PIN", {"pin": True, "wanted": self.VERSION}),
+            ("RUNNER_TEMP is a file", "PORTABLE_TOOL_ERROR", {"RUNNER_TEMP": str(archive)}),
+            ("a list of four addresses", "PORTABLE_TOOL_PIN", {"url": [archive.as_uri()] * 4}),
+            ("an empty list of addresses", "PORTABLE_TOOL_PIN", {"url": []}),
+            ("no address", "PORTABLE_TOOL_PIN", {"url": None}),
+            ("a number where the address belongs", "PORTABLE_TOOL_PIN", {"url": 7}),
+            ("one text that curl reads as two addresses", "PORTABLE_TOOL_PIN", {"url": archive.as_uri().replace("python.zip", "{python.zip,python.zip}")}),
+            ("an option of curl where the address belongs", "PORTABLE_TOOL_PIN", {"url": "-V"}),
+        ):
+            with self.subTest(case=label):
+                done = self.run_script(archive, **options)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn(code + ":", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr), done.stdout)
+                self.assertFalse((self.root / "path").exists() or (self.root / "env").exists())
+
+    def test_a_good_archive_gives_a_new_folder_with_python_pip_and_py(self) -> None:
+        left_behind = self.runner_temp / "portable-python-000000000000" / "tools"
+        left_behind.mkdir(parents=True)
+        (left_behind / "python.exe").write_bytes(b"left by an earlier job")
+        done = self.run_script(self.make_archive(pip=True))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        scripts, folder = (self.root / "path").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(Path(scripts), Path(folder) / "Scripts")
+        self.assertTrue(Path(scripts).is_dir())
+        self.assertEqual(Path(folder).parents[1], self.runner_temp)
+        self.assertNotEqual(Path(folder), left_behind)
+        self.assertEqual((self.root / "env").read_text(encoding="utf-8"), "PYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
+        py =str(Path(folder) / "py.exe")
+        program = "import sys; print(sys.prefix, sys.argv[1:], sys.stdin.read()); sys.exit(7)"
+        arguments = ["a b", 'q"x', "tail\\"]
+        for selector in ([], ["-3"], [f"-3.{sys.version_info.minor}"]):
+            with self.subTest(selector=selector):
+                ran = subprocess.run([py, *selector, "-c", program, *arguments], input="in", capture_output=True, text=True, timeout=60)
+                self.assertEqual((ran.returncode, ran.stdout), (7, f"{folder} {arguments} in\n"), ran.stderr)
+        # Windows looks beside the calling program before its own folders, so a bare `py` of this Python never reaches a
+        # C:\Windows\py.exe. Shown with the name of a program that every Windows has in System32.
+        shutil.copyfile(py, Path(folder) / "hostname.exe")
+        system_only = {**os.environ, "PATH": str(Path(os.environ["SystemRoot"]) / "System32")}
+        for name in ("py", "hostname"):
+            with self.subTest(bare_name=name):
+                nested = f"import subprocess; subprocess.run(['{name}', '-3', '-c', 'import sys; print(sys.prefix)'], check=True)"
+                ran = subprocess.run([str(Path(folder) / "python.exe"), "-c", nested], env=system_only, capture_output=True, text=True, timeout=60)
+                self.assertEqual((ran.returncode, ran.stdout.strip()), (0, folder), ran.stderr)
+        for selector in ("-2", "-3.1", "-V:3.1", "--list"):
+            with self.subTest(selector=selector):
+                self.assertEqual(subprocess.run([py, selector, "-c", "pass"], capture_output=True, timeout=60).returncode, 103)
+
+    def test_python_and_pip_settings_of_the_machine_stop_at_this_step(self) -> None:
+        archive = self.make_archive(pip=True)
+        for name, value in (("PIP_USER", "1"), ("PYTHONIOENCODING", "utf-16-le"), ("PYTHONHOME", sys.base_prefix), ("PIP_CONFIG_FILE", "machine.ini"), ("__PYVENV_LAUNCHER__", "C:\\absent\\Scripts\\python.exe")):
+            with self.subTest(variable=name):
+                (self.root / "env").unlink(missing_ok=True)
+                done = self.run_script(archive, **{name: value})
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                # Later steps get it empty, which Python and pip read as not set.
+                self.assertEqual((self.root / "env").read_text(encoding="utf-8"), f"{name}=\nPYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
+        python = str(Path((self.root / "path").read_text(encoding="utf-8").splitlines()[-1]) / "python.exe")
+        ran = subprocess.run([python, "-c", "import sys; print(sys.executable)"], env={**os.environ, "__PYVENV_LAUNCHER__": ""}, capture_output=True, text=True, timeout=60)
+        self.assertEqual(ran.stdout.strip(), python, ran.stderr)
+
+    def test_the_tool_is_published_whole_or_not_at_all(self) -> None:
+        import msvcrt
+
+        archive = self.make_archive(pip=True)
+        for blocked, other in (("GITHUB_PATH", "env"), ("GITHUB_ENV", "path")):
+            with self.subTest(cannot_be_written=blocked):
+                done = self.run_script(archive, **{blocked: str(self.runner_temp)})
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                left = self.root / other
+                self.assertEqual(left.read_bytes() if left.exists() else b"", b"")
+        # A file that opens and then cannot be written, like one on a full disk: both files keep what earlier steps wrote and
+        # get nothing of this one, whichever of the two fails (review of 2c04ecf7, A2: the settings stayed). The lock begins
+        # behind the old content, so it stops the write and not the look at the last byte.
+        for ending in (b"\n", b"", b"\r"):
+            earlier = {"env": b"EARLIER=1" + ending, "path": b"C:\\earlier" + ending}
+            for locked in earlier:
+                with self.subTest(opens_and_cannot_be_written=locked, last_line_ends_with=ending):
+                    for name, content in earlier.items():
+                        (self.root / name).write_bytes(content)
+                    with open(self.root / locked, "rb") as held:
+                        held.seek(len(earlier[locked]))
+                        msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 4096)
+                        done = self.run_script(archive)
+                        held.seek(len(earlier[locked]))
+                        msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 4096)
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                    self.assertEqual({name: (self.root / name).read_bytes() for name in earlier}, earlier)
+            # Each record is a line of its own, also behind a last line without an end (sol on 5df14619), and a file that
+            # ends well gets no empty line. The runner ends a setting at LF or CR LF, so a CR alone belongs to the old value
+            # and stays in it only when CR LF follows (review of 3998c877, A2).
+            with self.subTest("a good run adds to what earlier steps wrote", last_line_ends_with=ending):
+                for name, content in earlier.items():
+                    (self.root / name).write_bytes(content)
+                done = self.run_script(archive)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                for name, added in (
+                    ("env", rb"PYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n"),
+                    ("path", rb"[^\r\n]+\\tools\\Scripts\n[^\r\n]+\\tools\n"),
+                ):
+                    with self.subTest(file=name):
+                        old = re.escape(earlier[name] + (b"" if ending == b"\n" else b"\r\n"))
+                        self.assertRegex((self.root / name).read_bytes(), rb"\A" + old + added + rb"\Z")
+
+    def test_a_python_that_also_reads_another_folder_is_refused(self) -> None:
+        # The registry of the machine can add folders to sys.path; a .pth file does the same without touching the registry.
+        archive = self.make_archive(pip=True)
+        with zipfile.ZipFile(archive, "a") as target:
+            target.writestr("tools/Lib/site-packages/elsewhere.pth", f"{self.runner_temp}\n")
+        done = self.run_script(archive)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("PORTABLE_PYTHON_FOLDER:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+        self.assertFalse((self.root / "path").exists())
+
+    def make_gcc(self, code: str) -> bytes:
+        """A gcc.exe that runs ``code``: pip's launcher stub with a program behind it."""
+        import pip as real_pip
+
+        program = io.BytesIO()
+        with zipfile.ZipFile(program, "w") as target:
+            target.writestr("__main__.py", code)
+        stub = (Path(real_pip.__file__).parent / "_vendor" / "distlib" / "t64.exe").read_bytes()
+        return stub + f'#!"{sys.executable}" -I\n'.encode() + program.getvalue()
+
+    def make_older_gcc(self) -> tuple[Path, Path]:
+        """The mingw64 folder of an earlier extraction, whose gcc.exe reports 13.1.0, and the file it writes when it runs."""
+        folder, ran = self.runner_temp / "portable-mingw-000000000000" / "mingw64", self.root / "older-gcc-ran"
+        (folder / "bin").mkdir(parents=True)
+        (folder / "bin" / "gcc.exe").write_bytes(self.make_gcc(f"open({str(ran)!r}, 'w').close()\nprint('13.1.0')\n"))
+        return folder, ran
+
+    def test_a_compiler_package_must_hold_what_its_pin_says(self) -> None:
+        # The digest is right in every row, so only what the script measures after unpacking can refuse.
+        archive = self.root / "mingw.zip"
+        for label, reports, exit_code, folder, refusal in (
+            ("another version", "12.2.0", 0, "mingw64", "PORTABLE_MINGW_VERSION: gcc reports '12.2.0', not 13.1.0"),
+            ("the pinned version and an error", "13.1.0", 1, "mingw64", "PORTABLE_MINGW_VERSION: gcc reports '13.1.0', not 13.1.0"),
+            ("another folder", "13.1.0", 0, "elsewhere", "PORTABLE_TOOL_ERROR:"),
+            ("the pinned version", "13.1.0", 0, "mingw64", None),
+        ):
+            with self.subTest(package=label):
+                for name in ("path", "env"):
+                    (self.root / name).unlink(missing_ok=True)
+                with zipfile.ZipFile(archive, "w") as target:
+                    answer = f"print({reports!r} if sys.argv[1:] == ['-dumpfullversion'] else sys.argv)"
+                    target.writestr("mingw64/bin/gcc.exe", self.make_gcc(f"import sys\n{answer}\nsys.exit({exit_code})\n"))
+                done = self.run_script(archive, tool="mingw", folder=folder, pin="13.1.0")
+                if refusal:
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertIn(refusal, re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                    self.assertFalse((self.root / "path").exists() or (self.root / "env").exists())
+                else:
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    bin_folder = Path((self.root / "path").read_text(encoding="utf-8").rstrip("\n"))
+                    self.assertEqual((bin_folder.parts[-2:], bin_folder.parents[2]), (("mingw64", "bin"), self.runner_temp))
+                    self.assertTrue((bin_folder / "gcc.exe").is_file())
+                    self.assertEqual((self.root / "env").read_text(encoding="utf-8"), "")
+
+    def test_a_folder_outside_the_new_extraction_is_refused_before_any_probe(self) -> None:
+        older_gcc, ran = self.make_older_gcc()
+        fresh = self.root / "mingw.zip"
+        with zipfile.ZipFile(fresh, "w") as target:
+            target.writestr("mingw64/bin/readme.txt", "no compiler")
+        python = self.make_archive(pip=True)
+        with zipfile.ZipFile(python) as source:
+            source.extractall(self.runner_temp / "portable-python-000000000000")
+        before = sorted(self.runner_temp.iterdir())
+        for tool, archive, folder in (
+            ("mingw", fresh, "..\\portable-mingw-000000000000\\mingw64"),
+            ("mingw", fresh, "mingw64/../../portable-mingw-000000000000/mingw64"),
+            ("mingw", fresh, str(older_gcc)),
+            ("mingw", fresh, ".."),
+            ("mingw", fresh, ""),
+            ("mingw", fresh, ["mingw64"]),
+            ("python", python, ["tools"]),
+            ("python", python, "..\\portable-python-000000000000\\tools"),
+            ("python", python, str(self.runner_temp / "portable-python-000000000000" / "tools")),
+        ):
+            with self.subTest(tool=tool, folder=folder):
+                done = self.run_script(archive, tool=tool, folder=folder, **({"pin": "13.1.0"} if tool == "mingw" else {}))
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("PORTABLE_TOOL_FOLDER:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                self.assertFalse(ran.exists() or (self.root / "path").exists() or (self.root / "env").exists())
+                self.assertEqual(sorted(self.runner_temp.iterdir()), before, "refused before the download")
+
+    def test_a_link_in_the_archive_cannot_lead_to_an_older_folder(self) -> None:
+        older_gcc, ran = self.make_older_gcc()
+        archive = self.root / "link.zip"
+        link = zipfile.ZipInfo("mingw64")
+        link.create_system, link.external_attr = 3, 0o120777 << 16
+        with zipfile.ZipFile(archive, "w") as target:
+            target.writestr(link, older_gcc.as_posix())
+        done = self.run_script(archive, tool="mingw", folder="mingw64", pin="13.1.0")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        # An account without the right to make a link already fails to unpack it.
+        self.assertRegex(re.sub(r"\x1b\[[0-9;]*m", "", done.stderr), "PORTABLE_TOOL_(FOLDER|UNPACK):")
+        self.assertFalse(ran.exists() or (self.root / "path").exists())
+
+    def test_a_server_cannot_stretch_the_download(self) -> None:
+        # The real curl against a local server, with short times: 3 attempts of 2 s and waits of 1 s.
+        requests: list[str] = []
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requests.append(self.path)
+                if self.path == "/third-time" and len(requests) == 3:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"not the archive")
+                elif self.path == "/stalls":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "9")
+                    self.end_headers()
+                    self.wfile.flush()
+                    released.wait(30)
+                else:
+                    self.send_response(404 if self.path == "/absent" else 503)
+                    self.send_header("Retry-After", "20")
+                    self.end_headers()
+
+            def log_message(self, *arguments: object) -> None:
+                pass
+
+        released = threading.Event()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(released.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        script = self.tools / "install-portable-tool.ps1"
+        text = script.read_text(encoding="utf-8")
+        for old, new in (("'=https,file'", "'=http,file'"), ("[Math]::Min(180,", "[Math]::Min(2,"), ("in 0, 5, 15)", "in 0, 1, 1)")):
+            text = text.replace(old, new)
+        script.write_text(text, encoding="utf-8")
+        archive = self.root / "archive.zip"
+        archive.write_bytes(b"the archive")
+        for path in ("/busy", "/absent", "/stalls", "/third-time"):
+            code = "PORTABLE_TOOL_HASH" if path == "/third-time" else "PORTABLE_TOOL_DOWNLOAD"
+            with self.subTest(server=path):
+                requests.clear()
+                start = time.monotonic()
+                done = self.run_script(archive, tool="mingw", folder="mingw64", pin="13.1.0", url=f"http://127.0.0.1:{server.server_port}{path}")
+                took = time.monotonic() - start
+                self.assertIn(code + ":", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr), done.stdout)
+                self.assertFalse((self.root / "path").exists() or (self.root / "env").exists())
+                self.assertEqual(requests, [path] * 3)
+                # One obeyed Retry-After is 20 s; the script itself needs 8 s and the start of PowerShell.
+                self.assertLess(took, 20)
+
+    def test_the_download_ends_inside_its_total_limit(self) -> None:
+        """Every timing input of the download, on a clock that nobody waits for: curl, Start-Sleep and Get-Uptime are stand-ins."""
+        durations = sorted({*range(0, 401, 40), 1, 179, 180, 181, 3600})
+        # A row: seconds the process stands still after the first look at the clock (the start of the limit), seconds it
+        # stands still after ONE later look (each look of the run in its turn; 0 is no second stop), length of an attempt,
+        # attempts that fail, Retry-After of the server, and how much longer than asked each wait lasts.
+        busy = [(after, 0) for after in (60, 3600)] + [(0, late) for late in (0.01, 0.5, 10, 45, 200, 403.5, 404.25, 582, 600)]
+        begins = (1, 408, 409, 410, 573, 574, 583, 584, 587, 588, 588.5, 588.75, 589, 590, 3600)
+        rows = [(0, 0, duration, failures, 0, 0) for duration in durations for failures in range(4)]
+        rows += [(0, 0, duration, failures, *slow) for duration in (0, 40, 180, 3600) for failures in range(4) for slow in busy]
+        rows += [(begin, 0, duration, failures, 0, 0) for duration in (0, 1, 40, 180, 3600) for failures in range(4) for begin in begins]
+        rows += [
+            (begin, stop, duration, failures, 0, 0) for begin in (0, 573.75, 583.75, 588, 588.75) for stop in (0.25, 1.5, 6.5, 600)
+            for duration, failures in ((0, 3), (0.5, 0), (0.5, 1), (180, 3))
+        ]
+        # The two inputs of the reviews of 497dd4ae and 666f86e8. Both are rows of the table above, pinned by name below.
+        late_transfer, late_wait = (588.75, 1.5, 0.5, 0, 0, 0), (583.75, 6.5, 0, 3, 0, 0)
+        driver = self.root / "sweep.ps1"
+        driver.write_text(textwrap.dedent(r"""
+            param($Script, $Rows, [int]$Part)
+            # A transfer and a wait record the simulated clock at the moment they START. A start is late at 589 s or more:
+            # the limit of the script in whole seconds seen (590 s real), so a look at that moment would already refuse.
+            function Add-Start([string]$What) {
+                if ($global:clock -ge 589) { $global:lateStarts += "$What@$($global:clock)@$($global:looks)" }
+            }
+            # Each wait and each transfer needs a look at the clock of its own, right before it, that saw time left.
+            function Use-Look([string]$What, [double]$Given, [double]$Least, [double]$Most) {
+                if ($null -eq $global:look) { $global:bad += "$What-without-a-look" }
+                elseif ($global:look -ge 589) { $global:bad += "$What-past-the-limit" }
+                elseif ($Given -lt $Least -or $Given -gt $Most) { $global:bad += "$What-of-$Given-s" }
+                $global:look = $null
+            }
+            # One call of curl as its manual has it: --max-time cuts one attempt, and a wait between two attempts of
+            # --retry is at least the Retry-After of the server.
+            function Use-StandIn {
+                $most = [double]::PositiveInfinity; $retries = 0
+                for ($i = 0; $i -lt $args.Count; $i++) {
+                    switch -CaseSensitive ($args[$i]) { '--max-time' { $most = $args[$i + 1] } '--retry' { $retries = $args[$i + 1] } '--output' { $file = $args[$i + 1] } }
+                }
+                $right = [Math]::Min(180, 589 - $global:seen)
+                Add-Start 'transfer'
+                Use-Look 'transfer' $most $right $right
+                if ($most -le 0) { $most = [double]::PositiveInfinity }
+                for ($try = 0; $true; $try++) {
+                    $global:clock += [Math]::Min($duration, $most)
+                    $global:calls++
+                    if ($duration -le $most -and $global:calls -gt $failures) { [IO.File]::WriteAllText($file, 'x'); $global:LASTEXITCODE = 0; return }
+                    if ($try -ge $retries) { $global:LASTEXITCODE = 22; return }
+                    $global:clock += [Math]::Max([Math]::Pow(2, $try), $after)
+                }
+            }
+            function Start-Sleep {
+                param([double]$Seconds, [double]$Milliseconds)
+                $asked = $Seconds + $Milliseconds / 1000
+                if ($asked) { Add-Start 'wait'; Use-Look 'wait' $asked 0 0.25; $global:clock += $asked + $late }
+            }
+            # Like the real one it counts whole seconds, so it can be almost one behind. The process can stand still after it.
+            function Get-Uptime {
+                $global:looks++
+                $global:look = $global:seen = [Math]::Floor($global:clock)
+                if ($global:looks -eq 1) { $global:clock += $begin }
+                if ($global:looks -eq $at) { $global:clock += $stop }
+                [timespan]::FromSeconds(1000 + $global:seen)
+            }
+            Set-Alias -Name "$env:SystemRoot\System32\curl.exe" -Value Use-StandIn
+            function Test-Point([int]$at) {
+                $global:clock = 0; $global:calls = 0; $global:looks = 0; $global:bad = @(); $global:lateStarts = @()
+                # A program that ran before the script ended well.
+                $global:LASTEXITCODE = 0
+                try { & $Script -Tool mingw; $end = 'none' } catch { $end = "$_".Split(':')[0] }
+                $worked = $global:LASTEXITCODE -eq 0
+                # It goes on to the hash only after a look that saw the transfer end in time, and it gives up only when all
+                # three attempts failed or when the time for the next wait is not left.
+                if ($end -ceq 'PORTABLE_TOOL_HASH') {
+                    if (-not $worked -or -not $global:calls -or $null -eq $global:look -or $global:look -ge 589) { $global:bad += 'accepted-late' }
+                } elseif ($end -cne 'PORTABLE_TOOL_DOWNLOAD') { $global:bad += 'wrong-end' }
+                elseif ($worked -or $global:calls -lt 3) {
+                    if ($global:seen -lt 589 - $(if ($worked) { 0 } else { (0, 5, 15)[$global:calls] })) { $global:bad += 'gave-up-early' }
+                }
+                $started = if ($global:lateStarts) { $global:lateStarts -join ';' } else { '-' }
+                "$row $at $global:looks $global:clock $end $started $($global:bad | Select-Object -Unique)"
+            }
+            $row = 0
+            foreach ($values in Get-Content -LiteralPath $Rows -Raw | ConvertFrom-Json) {
+                $begin, $stop, $duration, $failures, $after, $late = $values
+                if ($row % 4 -eq $Part) {
+                    Test-Point 0
+                    if ($stop) { foreach ($number in 1..$global:looks) { Test-Point $number } }
+                }
+                $row++
+            }
+        """), encoding="utf-8")
+        (self.root / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
+        pin = {"version": "13.1.0", "url": "https://example.invalid/a", "folder": "mingw64", "sha256": "0" * 64}
+        (self.tools / "portable-tools.json").write_text(json.dumps({"mingw": pin}), encoding="utf-8")
+
+        def sweep(part: int) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver),
+                 str(self.tools / "install-portable-tool.ps1"), str(self.root / "rows.json"), str(part)],
+                env={**os.environ, "RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env")},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            parts = list(pool.map(sweep, range(4)))
+        runs: dict[tuple, list] = {row: [] for row in rows}
+        self.assertEqual(len(runs), len(rows), "a row stands there twice")
+        for line in "".join(part.stdout for part in parts).splitlines():
+            number, at, looks, clock, end, started, *bad = line.split()
+            late = [] if started == "-" else [(what, float(when), int(look)) for what, when, look in (item.split("@") for item in started.split(";"))]
+            runs[rows[int(number)]].append((int(at), int(looks), float(clock), end, late, bad))
+        for row, points in runs.items():
+            # The stop came after every look that the run without it makes.
+            last = points[0][1] if points and row[1] else 0
+            self.assertEqual([point[0] for point in points], list(range(last + 1)), f"{row}\n{[part.stderr[-2000:] for part in parts]}")
+        # A process that stands still between a look and the next command cannot be kept from starting that command, so one
+        # late start is possible. The clock never goes back: any start behind a late one would be late too and counted.
+        late_points = [(row, at, clock, end, late) for row, points in runs.items() for at, _, clock, end, late, _ in points if late]
+
+        def broken(rule) -> list[str]:
+            return [f"{row}, stop after look {at}: {end} at {clock:g} s, late starts {late}" for row, at, clock, end, late in late_points if rule(at, end, late)][:5]
+
+        with self.subTest("a: without a stop of the process nothing starts late"):
+            self.assertEqual(broken(lambda at, end, late: not at), [])
+        with self.subTest("b: one stop gives at most one late start, directly behind the look where the process stood"):
+            self.assertEqual(broken(lambda at, end, late: at and (len(late) > 1 or late[0][2] != at)), [])
+        with self.subTest("c: behind a late start come no other start and no hash"):
+            self.assertEqual(broken(lambda at, end, late: len(late) > 1 or end != "PORTABLE_TOOL_DOWNLOAD"), [])
+        with self.subTest("the sweep reaches a late transfer and a late wait"):
+            self.assertEqual({what for *_, late in late_points for what, _, _ in late}, {"transfer", "wait"})
+        with self.subTest("look at 588.75 s, curl starts at 590.25 s and ends with 0 at 590.75 s: refused"):
+            self.assertEqual(runs[late_transfer][3][2:5], (590.75, "PORTABLE_TOOL_DOWNLOAD", [("transfer", 590.25, 3)]))
+        with self.subTest("look at 583.75 s, a 250 ms wait starts at 590.25 s: refused at 590.50 s"):
+            self.assertEqual(runs[late_wait][6][2:5], (590.5, "PORTABLE_TOOL_DOWNLOAD", [("wait", 590.25, 6)]))
+        with self.subTest("a stop between the failed transfer and the wait: no wait follows"):
+            self.assertEqual([point[2:5] for point in runs[late_wait][4:6]], [(590.25, "PORTABLE_TOOL_DOWNLOAD", [])] * 2)
+        wrong = [f"{row}, stop after look {at}: {end} at {clock:g} s, {' '.join(bad)}" for row, points in runs.items() for at, _, clock, end, _, bad in points if bad]
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {sum(map(len, runs.values()))} points")
+        on_time = {row: points[0][2] for row, points in runs.items() if row[0] < 589 and not row[5]}
+        self.assertLessEqual(max(on_time.values()), 590)
+        self.assertEqual(max(clock for row, clock in on_time.items() if not row[0]), 560, "every wait on time")
+        # The shortest job that calls the script must have time left to say why it failed.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        jobs = [block for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow) if "install-portable-tool.ps1" in block]
+        self.assertEqual(len(jobs), len(WINDOWS_RUNNER_JOBS))
+        self.assertLess(590, 60 * min(int(re.search(r"(?m)^    timeout-minutes: (\d+)$", block)[1]) for block in jobs) / 3)
+
+
+class PortableToolPinTests(unittest.TestCase):
+    def test_the_pins_are_the_reviewed_archives(self) -> None:
+        pins = json.loads((ROOT / "tools" / "dependencies" / "portable-tools.json").read_text(encoding="utf-8"))
+        self.assertEqual(pins, {
+            "python": {
+                "version": (ROOT / ".python-version").read_text(encoding="utf-8").strip(),
+                "url": "https://api.nuget.org/v3-flatcontainer/python/3.13.15/python.3.13.15.nupkg",
+                "sha256": "05357887df50d3153efc681bdf432c321d3e2f9ce5788f99f4515b27e8fda0ac",
+                "folder": "tools",
+            },
+            "mingw": {
+                "version": "13.1.0",
+                "url": "https://github.com/niXman/mingw-builds-binaries/releases/download/13.1.0-rt_v11-rev1/x86_64-13.1.0-release-posix-seh-msvcrt-rt_v11-rev1.7z",
+                "sha256": "6b41fdf246756c04d2ac413d8835e347ffc18fdeda265f5310ac6aeb3c1dbbcf",
+                "folder": "mingw64",
+            },
+        })
 
 
 class RepoHygieneTests(unittest.TestCase):
@@ -1744,10 +2585,11 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(required_context_skip_problems(workflow), [])
 
         # The shape r3 shipped, built from the real file: Batch Compile behind the gate, skippable.
+        runs_on = "    runs-on: windows-latest\n"
         skippable = workflow.replace(
-            "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30",
+            f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30",
             "    needs: windows-dispatch-order\n    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}\n"
-            "    runs-on: windows-latest\n    timeout-minutes: 30",
+            f"{runs_on}    timeout-minutes: 30",
         )
         self.assertNotEqual(skippable, workflow)
         problems = required_context_skip_problems(skippable)
@@ -1764,11 +2606,11 @@ class RepoHygieneTests(unittest.TestCase):
 
         # adversary r4 A1: a missing `if:` (the implicit success() skips it behind a failed gate), a quoted
         # `"if":` key, and a constant-false condition are all skippable.
-        always_line = "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30"
+        always_line = f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30"
         for label, replacement in (
-            ("no if", "    needs: windows-dispatch-order\n    runs-on: windows-latest\n    timeout-minutes: 30"),
-            ("quoted false", '    needs: windows-dispatch-order\n    "if": ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30'),
-            ("plain false", "    needs: windows-dispatch-order\n    if: ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30"),
+            ("no if", f"    needs: windows-dispatch-order\n{runs_on}    timeout-minutes: 30"),
+            ("quoted false", f'    needs: windows-dispatch-order\n    "if": ${{{{ false }}}}\n{runs_on}    timeout-minutes: 30'),
+            ("plain false", f"    needs: windows-dispatch-order\n    if: ${{{{ false }}}}\n{runs_on}    timeout-minutes: 30"),
         ):
             with self.subTest(mutant=label):
                 mutated = workflow.replace(always_line, replacement)
@@ -2071,7 +2913,11 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(slot_job, "      - name: Run heavy slot and dirty-save tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", strip_comments(slot_job)), [DISPATCH_ORDER_IF])
+        # The two conditional steps are the two halves of the Python setup, one per kind of runner.
+        self.assertEqual(
+            re.findall(r"(?m)^\s+if:.*$", strip_comments(slot_job)),
+            [DISPATCH_ORDER_IF, "        if: runner.environment == 'github-hosted'", "        if: runner.environment == 'self-hosted'"],
+        )
 
     def test_heavy_guardrail_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
