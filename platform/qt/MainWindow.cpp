@@ -17747,7 +17747,7 @@ void MainWindow::startExportPipe(QString fileName)
             if( !stabFinished && !m_exportAbortPressed )
             {
                 staberr = true;
-                if( stabRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
+                if( stabRenderFailedFrame >= 0 ) m_exportOutcome.jobFailed();
                 QMessageBox::critical(
                     this, tr( "File export failed" ),
                     stabRenderFailedFrame >= 0
@@ -18402,7 +18402,7 @@ void MainWindow::startExportPipe(QString fileName)
             if( !processFinished && !m_exportAbortPressed )
             {
                 const QString diagnostics = exportPipeline.diagnostics().trimmed();
-                if( streamRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
+                if( streamRenderFailedFrame >= 0 ) m_exportOutcome.jobFailed();
                 QMessageBox::critical(
                     this,
                     tr( "File export failed" ),
@@ -18541,7 +18541,7 @@ void MainWindow::startExportCdng(QString fileName)
     const double cdngEntryExpStops = m_pProcessingObject ? m_pProcessingObject->exposure_stops : 0.0;
     const double cdngEntryKelvin = m_pProcessingObject ? processingGetWhiteBalanceKelvin( m_pProcessingObject ) : 6000.0;
     const double cdngEntryTint = m_pProcessingObject ? processingGetWhiteBalanceTint( m_pProcessingObject ) : 0.0;
-    CdngSequenceExport::exportCdngSequence(
+    const ProcessResult exported = CdngSequenceExport::exportCdngSequence(
         m_pMlvObject,
         exportOutDir,
         exportBaseName,
@@ -18560,6 +18560,8 @@ void MainWindow::startExportCdng(QString fileName)
         nullptr,
         nullptr,
         cdngDynamicActive ? &cdngDynamicCurve : nullptr );
+    //A frame that is missing was reported when it failed; skipped or not, the sequence is not complete
+    if( !exported.success ) m_exportOutcome.jobFailed();
     if( cdngDynamicActive && m_pProcessingObject )
     {
         processingSetExposureStops( m_pProcessingObject, cdngEntryExpStops );
@@ -18634,6 +18636,7 @@ void MainWindow::startExportMlv(QString fileName)
         //Save audio and video frames
         if( ret || saveMlvAVFrame( m_pMlvObject, mlvOut, exportAudio, m_codecOption, m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut(), frame , averagedImage, errorMessage) )
         {
+            m_exportOutcome.jobFailed();   //before the message: the file is removed, so the batch is not complete
             fclose(mlvOut); mlvOut = NULL;
             QFile( pathName ).remove();
 
@@ -18949,7 +18952,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
     freeAVEncoder(encoder);
     if( avfRenderFailedFrame >= 0 )
     {
-        m_exportRenderFailed = true;
+        m_exportOutcome.jobFailed();
         QMessageBox::critical( this, tr( "File export failed" ),
                                tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
                                    .arg( QString::number( avfRenderFailedFrame + 1 ), fileName ) );
@@ -22365,8 +22368,34 @@ void MainWindow::undoLookAssistAfterAnalysisException( ReceiptSettings *receipt 
         restoreLookAssistBaseline( receipt );
         look_assist_lifecycle::baselineCaptured( *receipt );
     }
+    hideAutoPlayNextFullscreenOverlay();
     clearLookAssistProgress();
     logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
+}
+
+// An edit ended the analysis on its own thread before the thread threw. The picture is the user's then. What the apply had moved for that
+// analysis is not: the RAW levels and the chroma smoothing go back. A second call finds nothing that is left to do.
+void MainWindow::putBackSettingsMovedByApply( ReceiptSettings *receipt )
+{
+    if( m_slidersDetachedFromReceipt || !receipt->lookAssistBaselineValid() || receipt->lookAssistGradeLanded() ) return;
+    look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
+    const int black = receipt->lookAssistBaselineRawBlack();
+    const int white = receipt->lookAssistBaselineRawWhite();
+    const int chromaSmooth = qBound( 0, receipt->lookAssistBaselineChromaSmooth(), 3 );
+    const bool blackBack = look_assist_lifecycle::movedSettingGoesBack(
+        owned.black, m_movedByApply.rawBlack, black, ui->horizontalSliderRawBlack->value() );
+    const bool whiteBack = look_assist_lifecycle::movedSettingGoesBack(
+        owned.white, m_movedByApply.rawWhite, white, ui->horizontalSliderRawWhite->value() );
+    const bool chromaSmoothBack = look_assist_lifecycle::movedSettingGoesBack(
+        false, m_movedByApply.chromaSmooth, chromaSmooth, toolButtonChromaSmoothCurrentIndex() );
+    if( blackBack ) receipt->setRawBlack( black );
+    if( whiteBack ) receipt->setRawWhite( white );
+    setRawLevelSliders( blackBack ? black : -1, whiteBack ? white : -1 );
+    if( !chromaSmoothBack ) return;
+    receipt->setChromaSmooth( chromaSmooth );
+    setToolButtonChromaSmooth( chromaSmooth );
+    toolButtonChromaSmoothChanged();
 }
 
 // The analysis on its own thread has ended with nothing to land: its time ran out, or its decoder threw. The thread has queued this, and
@@ -22378,15 +22407,28 @@ void MainWindow::endAsyncLookAssistWithoutResult( int generation, ReceiptSetting
     {
         return m_lookAssistAsyncGeneration.load() == generation && m_lookAssistAsyncTarget == receipt;
     };
+    // After an edit, what the apply had moved is still on the sliders as long as this visit of the clip lasts.
+    const auto editedSince = [this, generation, receipt]()
+    {
+        return m_movedByApply.isFrom( generation, receipt, m_clipOpenGeneration ) && m_fileLoaded
+            && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT;
+    };
     m_lookAssistPump.runWhenIdle( this,
         // The same condition as for the undo of an apply: putting the settings back drains the threads, and that has no limit.
-        [this, current, threw]()
+        [this, current, editedSince, threw]()
         {
-            return threw && current() && m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;
+            return threw && ( current() || editedSince() ) && m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;
         },
-        [this, current, receipt, threw]()
+        [this, current, editedSince, receipt, threw]()
         {
-            if( !current() ) return;
+            if( !current() )
+            {
+                if( !threw || !editedSince() ) return;
+                // Two tries, as for the whole baseline.
+                const auto putBack = [this, receipt]() { putBackSettingsMovedByApply( receipt ); };
+                if( !look_assist_lifecycle::deliver( putBack ) ) look_assist_lifecycle::deliver( putBack );
+                return;
+            }
             m_lookAssistAsyncTarget = nullptr;
             if( !threw ) m_lookAssistApplied.clearIf( receipt );
             else if( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT
@@ -22395,7 +22437,8 @@ void MainWindow::endAsyncLookAssistWithoutResult( int generation, ReceiptSetting
                 // As the undo of an apply that threw: what it moved before the dispatch goes back, and the marker stays,
                 // so there is no automatic retry.
                 m_lastLookAssistDiagnosticsValid = false;
-                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, [this, receipt]()
+                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); },
+                    [this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]()
                 {
                     restoreLookAssistBaseline( receipt );
                     if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
@@ -22412,6 +22455,7 @@ void MainWindow::endAsyncLookAssistWithoutResult( int generation, ReceiptSetting
             m_lookAssistAsyncTarget = nullptr;
             m_lastLookAssistDiagnosticsValid = false;
             if( !threw ) m_lookAssistApplied.clearIf( receipt );
+            hideAutoPlayNextFullscreenOverlay();
             clearLookAssistProgress();
         } );
 }
@@ -23228,6 +23272,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // Bump generation so a stale worker result from a previous clip is discarded.
         const int dispatchGeneration = ++m_lookAssistAsyncGeneration;
         m_lookAssistAsyncTarget = receipt;   // r15: a disable of this receipt invalidates this analysis
+        m_movedByApply = { dispatchGeneration, receipt, m_clipOpenGeneration, ui->horizontalSliderRawBlack->value(),
+                           ui->horizontalSliderRawWhite->value(), toolButtonChromaSmoothCurrentIndex() };
         m_asyncResumeAllowed = captureBaselineAdmission();
 
         // Capture by value for the worker lambda.
@@ -26872,10 +26918,19 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
                     Qt::IgnoreAspectRatio,
                     Qt::SmoothTransformation ) );
+                if( pic.isNull() ) return;   // how Qt says that it found no memory: the old preview stays, and the clip is not counted
                 pic.setDevicePixelRatio( devicePixelRatio() );
-                m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
-                // Counted only now: when the picture finds no memory, the app goes on, and the clip has no graded one.
-                m_preGradedThumbnailClips.insert( result.clipPtrKey );
+                const QIcon icon( pic );
+                look_assist_lifecycle::publishGradedPicture(
+                    [&]()
+                    {
+                        if( m_preGradedThumbnailClips.contains( result.clipPtrKey ) ) return false;
+                        m_preGradedThumbnailClips.insert( result.clipPtrKey );
+                        return true;
+                    },
+                    [&]() { m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), icon, Qt::DecorationRole ); },
+                    [&]() { return targetClip->getPreview().cacheKey() == icon.cacheKey(); },
+                    [&]() { m_preGradedThumbnailClips.remove( result.clipPtrKey ); } );
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
@@ -33959,7 +34014,8 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                 // undo, so its work is done here, with its record. The undo behind the direct caller then finds nothing left to do.
                 m_lastLookAssistDiagnosticsValid = false;
                 // The queued callers catch nothing, and none of the three clears the progress after this answer.
-                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, [this, receipt]()
+                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); },
+                    [this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]()
                 {
                     restoreLookAssistBaseline( receipt );
                     if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
@@ -35833,7 +35889,7 @@ void MainWindow::exportHandler( void )
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
-        m_exportRenderFailed = false;
+        m_exportOutcome.beginBatch();
         m_pScripting->resetNextScriptInputTiff(); //a failed or aborted batch ran no script, which is what clears it otherwise
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
@@ -36002,7 +36058,7 @@ void MainWindow::exportHandler( void )
         // before anything of it is written, and the rest of the queue goes on.
         if( m_lookAssistPump.failedCalls() != failedCallsBefore )
         {
-            m_exportRenderFailed = true;   // first: the end of the batch runs no script then and does not say that it is ready
+            m_exportOutcome.jobFailed();   // first: the end of the batch runs no script then and does not say that it is ready
             look_assist_lifecycle::deliver( [&]()
             {
                 logInteractionEvent( QStringLiteral("export.job_failed"),
@@ -36084,13 +36140,14 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
-        if( m_exportRenderFailed && !m_exportAbortPressed )
+        const ExportBatchOutcome::End batchEnd = m_exportOutcome.end( m_exportAbortPressed );
+        if( batchEnd == ExportBatchOutcome::End::Incomplete )
         {
             //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a file of this batch is incomplete (already reported): no post-export script
             if( ui->actionNotificationExportFinished->isChecked() )
                 QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) );
         }
-        else if( !m_exportAbortPressed )
+        else if( batchEnd == ExportBatchOutcome::End::Ready )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
@@ -43215,6 +43272,7 @@ void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 //Chroma Smooth changed
 void MainWindow::toolButtonChromaSmoothChanged( void )
 {
+    m_movedByApply.chromaSmooth = -1;   // chosen again since that apply, also when it is the same one
     // The new grade of a click on Dynamic would put the baseline over this choice: it is not made, as after a slider edit.
     if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
      && ACTIVE_RECEIPT == m_dynamicRegradeReceipt && ACTIVE_RECEIPT->lookAssistRegradePending() )

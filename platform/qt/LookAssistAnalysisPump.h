@@ -270,17 +270,20 @@ public:
     // The same for work that would wait for something without a limit. As long as that is busy, or a session is open, the work comes back
     // on a later turn of the event loop, so the window never waits here. It is not held for the landing: giving held work out takes
     // memory once more, outside of this guard. Nothing that is thrown gets out. When there is no memory to come back with, or the work
-    // itself throws, lost runs instead of it or after it. Each turn asks a new copy of busy, so busy keeps nothing in itself.
+    // itself throws, lost runs instead of it or after it. The first question needs no memory. After it the three are held once for every
+    // turn: a copy for a turn would be made in front of the guard, by the timer.
     template <typename Busy, typename Work, typename Lost>
     void runWhenIdle( QObject *context, Busy busy, Work work, Lost lost )
     {
+        std::shared_ptr<Waiting<Busy, Work, Lost>> held;
         const bool done = look_assist_lifecycle::deliver( [&]()
         {
-            if( !sessionOpen() && !busy() ) work();
-            else QTimer::singleShot( kTurnWaitMs, context,
-                                     [this, context, busy, work, lost]() { runWhenIdle( context, busy, work, lost ); } );
+            if( !sessionOpen() && !busy() ) { work(); return; }
+            held = std::make_shared<Waiting<Busy, Work, Lost>>( busy, work, lost );
+            comeBack( context, held );
         } );
-        if( !done ) look_assist_lifecycle::deliver( lost );
+        // Nothing has been moved yet when there was no memory to hold them.
+        if( !done ) look_assist_lifecycle::deliver( held ? held->lost : lost );
     }
 
     // gui_block_max_ms: the longest the event queue went unserved, whatever held it (GUI-side code between heavy calls,
@@ -461,6 +464,31 @@ public:
     }
 
 private:
+    // What runWhenIdle holds while it waits. lost moves last, so a throw on the way here leaves the caller's own.
+    template <typename Busy, typename Work, typename Lost>
+    struct Waiting
+    {
+        Waiting( Busy &b, Work &w, Lost &l ) : busy( std::move( b ) ), work( std::move( w ) ), lost( std::move( l ) ) {}
+        Busy busy;
+        Work work;
+        Lost lost;
+    };
+
+    // The next turn of runWhenIdle. The timer and its event copy one pointer, which takes no memory and throws nothing.
+    template <typename Held>
+    void comeBack( QObject *context, const std::shared_ptr<Held> &held )
+    {
+        QTimer::singleShot( kTurnWaitMs, context, [this, context, held]()
+        {
+            const bool done = look_assist_lifecycle::deliver( [&]()
+            {
+                if( !sessionOpen() && !held->busy() ) held->work();
+                else comeBack( context, held );
+            } );
+            if( !done ) look_assist_lifecycle::deliver( held->lost );
+        } );
+    }
+
     // The C caller of the raw decoder catches what the decoder throws. The render that asked has no picture then, or a black one, and
     // some callers go on from both, so the call itself throws.
     template <typename Heavy>

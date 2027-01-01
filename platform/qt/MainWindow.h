@@ -40,6 +40,7 @@
 #include "Updater/Updater.h"
 #include "DynamicLookAssistSampler.h"
 #include "SessionThumbnailLookAssistWorker.h"
+#include "ExportBatchOutcome.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
 #include <QSet>
@@ -1102,7 +1103,7 @@ private:
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
-    bool m_exportRenderFailed = false; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame of this batch could not be rendered
+    ExportBatchOutcome m_exportOutcome; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: whether a job of this batch has failed
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;
@@ -1341,6 +1342,7 @@ private:
     // LOOK-FULLSCREEN-PARITY-1 r15 (sol r14 B1): the receipt the newest async analysis was dispatched for. Identity only (UI
     // thread), never dereferenced: turning Look Assist off on it invalidates that analysis (invalidateLookAssistAsyncOnDisable).
     const void *m_lookAssistAsyncTarget = nullptr;
+    look_assist_lifecycle::MovedByApply m_movedByApply;   // of the newest dispatch; the receipt is compared, never read
     int m_lookAssistResumeSuppressDepth = 0;
     ReceiptSettings *m_lookAssistSuppressedResumeReceipt = nullptr;
     uint64_t m_lookAssistSuppressedResumeManualEditSerial = 0;
@@ -2898,6 +2900,7 @@ private:
                                    int analysisFrame = -1 );
     void undoLookAssistAfterAnalysisException( ReceiptSettings *receipt );
     void endAsyncLookAssistWithoutResult( int generation, ReceiptSettings *receipt, bool threw );
+    void putBackSettingsMovedByApply( ReceiptSettings *receipt );
     void syncLookAssistDerivedUiToReceipt( ReceiptSettings *receipt );
     lookassist::LookAssistFlavor currentLookAssistFlavor();
     void updateLookAssistFlavorSummary( void );

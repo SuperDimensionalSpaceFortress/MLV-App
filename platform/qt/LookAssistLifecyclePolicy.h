@@ -19,12 +19,52 @@ template<class Body> inline bool deliver( Body &&body ) noexcept
 }
 
 // What a failed measurement leaves for the window when no undo comes behind it. Putting the settings back takes memory, which can be
-// what ran out, so there are two tries, and the progress goes first: nothing that follows can keep it on the screen.
-template<class ClearProgress, class PutBack>
-inline void endAfterAnalysisException( ClearProgress clearProgress, PutBack putBack ) noexcept
+// what ran out, so there are two tries, and the progress goes first: nothing that follows can keep it on the screen. The full screen has
+// a progress of its own, which covers the picture, and it goes also when the other one does not.
+template<class ClearProgress, class LeaveOverlay, class PutBack>
+inline void endAfterAnalysisException( ClearProgress clearProgress, LeaveOverlay leaveOverlay, PutBack putBack ) noexcept
 {
     deliver( clearProgress );
+    deliver( leaveOverlay );
     if( !deliver( putBack ) ) deliver( putBack );
+}
+
+// A setting that an apply moved before it gave its analysis to a thread. An edit of something else ends that analysis, and when the
+// thread has thrown, the setting goes back all the same. A setting that the user owns, or that has moved again since, stays.
+inline bool movedSettingGoesBack( bool owned, int leftByApply, int before, int now )
+{
+    return !owned && before != -1 && leftByApply != before && now == leftByApply;
+}
+
+// Which apply that was, and how it left those settings. The same receipt in a later visit of its clip has other ones.
+struct MovedByApply
+{
+    int generation = 0;   // of the dispatch; 0 is never one
+    const void *receipt = nullptr;
+    quint64 visit = 0;
+    int rawBlack = -1;
+    int rawWhite = -1;
+    int chromaSmooth = -1;
+
+    bool isFrom( int dispatch, const void *of, quint64 now ) const
+    {
+        return dispatch != 0 && generation == dispatch && receipt == of && visit == now;
+    }
+};
+
+// The graded picture of a clip and its mark go in together, or neither does. The mark takes its memory first, and it is taken back when
+// the picture did not get in. A picture that is in keeps its mark, also when somebody who is told about it throws. mark answers whether
+// the clip had none before.
+template<class Mark, class Show, class Shown, class Unmark>
+inline void publishGradedPicture( Mark mark, Show show, Shown shown, Unmark unmark )
+{
+    const bool added = mark();
+    try { show(); }
+    catch( ... )
+    {
+        if( added && !shown() ) unmark();
+        throw;
+    }
 }
 
 inline bool shouldClearLookAssistStatusMessage( const QString &currentMessage,
