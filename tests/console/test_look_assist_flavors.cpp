@@ -496,7 +496,7 @@ TEST(LookAssistFlavors, HeadlessApplierReadsTheEnvironmentOverTheReceiptAndRepor
     // Appended, never inserted: the existing fields keep their order.
     ASSERT_TRUE( applier.contains( QStringLiteral("initialPatchFinalChroma=%38 %39 flavor=%40") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral(
-        ".arg( lookAssistDecisionLogFields( stats, decisionTrace ) )\n        .arg( lookAssistFlavorName( flavor ) ) );") ) );
+        ".arg( lookAssistDecisionLogFields( stats, decisionTrace ) )\n        .arg( lookAssistFlavorName( flavor ) );") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) )") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("unknown flavor '%1' from %2; using classic") ) );
 }
