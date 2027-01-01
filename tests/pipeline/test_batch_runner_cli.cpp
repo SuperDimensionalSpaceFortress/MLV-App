@@ -4701,12 +4701,17 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
 
 /* sol r5 blocker 1: a failed allocation while the line was put together or written left the function and ended the export on both
  * routes. Read from the source: Qt allocates inside its own library, where no seam of this program can refuse a request. The whole
- * body is one guard, each route makes one call of that function, and nothing else in the runner makes the line. */
+ * body is one guard, each route makes one call of that function, and nothing else in the runner makes the line.
+ * Adversary b38d7bf4 A1 and A2: a stream that could not encode the line kept it, and failed again in its destructor or in the next
+ * line, outside the guard. So the logger makes the bytes first and gives the line to no stream. */
 TEST(BatchRunnerCli, RawcAspectAnomalyThatCannotBeWrittenDoesNotEndTheExport)
 {
-    QString source = readText(repo_file_path(QStringLiteral("src/batch/BatchRunner.cpp")));
-    source.remove(QLatin1Char('\r'));
-    const auto bodyOf = [&source](const QString &head) {
+    const auto sourceOf = [](const char *path) {
+        QString text = readText(repo_file_path(QString::fromLatin1(path)));
+        return text.remove(QLatin1Char('\r'));
+    };
+    const QString source = sourceOf("src/batch/BatchRunner.cpp");
+    const auto bodyIn = [](const QString &source, const QString &head) {
         const qsizetype at = source.indexOf(head);
         const qsizetype open = at < 0 ? -1 : source.indexOf(QStringLiteral("\n{\n"), at);
         const qsizetype end = open < 0 ? -1 : source.indexOf(QStringLiteral("\n}\n"), open);
@@ -4714,16 +4719,50 @@ TEST(BatchRunnerCli, RawcAspectAnomalyThatCannotBeWrittenDoesNotEndTheExport)
         return source.mid(open + 1, end + 2 - open - 1).simplified();
     };
     const QString call = QStringLiteral("warnOnRawcAspectAnomaly( mlvObject, baseName );");
-    ASSERT_EQ(1, static_cast<int>(bodyOf(QStringLiteral("int BatchRunner::exportRenderedVideoFile(")).count(call)));
-    ASSERT_EQ(1, static_cast<int>(bodyOf(QStringLiteral("ProcessResult BatchRunner::exportSingleFile(")).count(call)));
+    ASSERT_EQ(1, static_cast<int>(bodyIn(source, QStringLiteral("int BatchRunner::exportRenderedVideoFile(")).count(call)));
+    ASSERT_EQ(1, static_cast<int>(bodyIn(source, QStringLiteral("ProcessResult BatchRunner::exportSingleFile(")).count(call)));
     ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("warnOnRawcAspectAnomaly(")))); /* the function and the two calls */
-
-    const QString body = bodyOf(QStringLiteral("static void warnOnRawcAspectAnomaly("));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("rawcAspectAnomalyLine("))));
-    ASSERT_TRUE(body.contains(QStringLiteral("rawcAspectAnomalyLine(")) && body.contains(QStringLiteral("BatchLogger::err( line );")));
-    const QString guardEnd = QStringLiteral("} catch( ... ) {} }");
-    ASSERT_TRUE(body.startsWith(QStringLiteral("{ try { ")));
-    ASSERT_TRUE(body.endsWith(guardEnd));
-    /* No brace closes the guard before its end. */
-    ASSERT_EQ(-1, static_cast<int>(body.mid(8, body.size() - 8 - guardEnd.size()).indexOf(QLatin1Char('}'))));
+
+    /* Word for word, so nothing can stand outside the guard (adversary b38d7bf4 A3). */
+    ASSERT_EQ(std::string("{ try { if( !mlvObject->RAWC.blockType[0] ) return;"
+                          " const QString line = CdngSequenceExport::rawcAspectAnomalyLine("
+                          " baseName, static_cast<int>(getMlvWidth( mlvObject )), static_cast<int>(getMlvHeight( mlvObject )),"
+                          " mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x,"
+                          " mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y );"
+                          " if( !line.isEmpty() ) BatchLogger::err( line ); } catch( ... ) {} }"),
+              bodyIn(source, QStringLiteral("static void warnOnRawcAspectAnomaly(")).toStdString());
+
+    const QString logger = bodyIn(sourceOf("src/batch/BatchLogger.cpp"), QStringLiteral("void BatchLogger::err("));
+    ASSERT_FALSE(logger.contains(QStringLiteral("QTextStream")) || logger.contains(QStringLiteral("s_logStream")));
+    ASSERT_TRUE(logger.contains(QStringLiteral("s_logFile.write( bytes );")));
+}
+
+/* err() encodes its line itself: the log has to get the bytes that out()'s stream writes for the same text, also for half a surrogate
+ * pair, and the lines of both have to stay in order. */
+TEST(BatchRunnerCli, AnErrorLineIsLoggedWithTheBytesOfAnOrdinaryLine)
+{
+    const QString text = QStringLiteral("[BATCH] a%1 \\ \r\n  b\t") + QChar(0xe9) + QChar(0x2028) + QChar(0xd83d) + QChar(0xde00)
+                       + QChar(0xd83d) + QLatin1Char('x') + QChar(0xde00) + QChar(0) + QStringLiteral("\n\nend\n");
+    QTemporaryDir dir;
+    const auto logOf = [&](bool errors) {
+        const QString path = QDir(dir.path()).filePath(errors ? QStringLiteral("err.log") : QStringLiteral("out.log"));
+        {
+            BatchCliScope scope(path);
+            for( int i = 0; i < 3; ++i )
+            {
+                BatchLogger::out(QStringLiteral("before %1\n").arg(i));
+                if( errors ) BatchLogger::err(text);
+                else BatchLogger::out(text);
+            }
+            BatchLogger::err(QString());
+            BatchLogger::out(QStringLiteral("after\n"));
+        }
+        QFile f(path);
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        return f.readAll();
+    };
+    const QByteArray ordinary = logOf(false);
+    ASSERT_TRUE(ordinary.size() > 100 && ordinary.count("before ") == 3);
+    ASSERT_TRUE(logOf(true) == ordinary);
 }
