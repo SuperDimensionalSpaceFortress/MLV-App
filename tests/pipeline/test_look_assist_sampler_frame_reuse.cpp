@@ -3,6 +3,7 @@
 
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "curve_engine_faults.h"
 
 #include "../../platform/qt/DynamicLookAssistSampler.h"
 #include "../../platform/qt/ReceiptSettings.h"
@@ -566,16 +567,14 @@ ThreadMemory threadMemory;
 
 } // namespace
 
-extern "C" void *__real_malloc(size_t);
+// malloc itself is wrapped in curve_engine_faults.cpp, which calls these two.
+bool look_assist_sampler_faults::refusesMalloc(size_t bytes) { return threadMemory.here() && threadMemory.refuses(bytes); }
+void look_assist_sampler_faults::gotFromMalloc(void *memory) { if (threadMemory.here()) threadMemory.got(memory); }
+
 extern "C" void *__real_calloc(size_t, size_t);
 extern "C" void *__real_realloc(void *, size_t);
 extern "C" void __real_free(void *);
 
-extern "C" void *__wrap_malloc(size_t bytes)
-{
-    if (!threadMemory.here()) return __real_malloc(bytes);
-    return threadMemory.refuses(bytes) ? nullptr : threadMemory.got(__real_malloc(bytes));
-}
 extern "C" void *__wrap_calloc(size_t count, size_t size)
 {
     if (!threadMemory.here()) return __real_calloc(count, size);

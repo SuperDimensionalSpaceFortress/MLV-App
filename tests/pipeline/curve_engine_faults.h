@@ -46,4 +46,19 @@ public:
 
 } // namespace curve_engine_faults
 
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the sampler tests refuse memory through the same two wrapped calls, and a program can
+ * define each only once. So curve_engine_faults.cpp defines them and asks these functions first. Each works only while its
+ * own tests have armed it, and only on the thread they name. None may allocate or use thread_local. */
+namespace look_assist_sampler_faults {
+
+/* test_look_assist_sampler_process.cpp: throws std::bad_alloc when the thread is refused this request. */
+void beforeOperatorNew(std::size_t bytes);
+
+/* test_look_assist_sampler_frame_reuse.cpp: counts the request and says whether it finds no memory, then books the memory
+ * that was given. */
+bool refusesMalloc(std::size_t bytes);
+void gotFromMalloc(void *memory);
+
+} // namespace look_assist_sampler_faults
+
 #endif // MLV_APP_CURVE_ENGINE_FAULTS_H

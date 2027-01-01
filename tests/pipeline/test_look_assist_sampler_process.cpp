@@ -3,6 +3,7 @@
 
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "curve_engine_faults.h"
 #include "look_assist_sampler_test_child.h"
 
 #include "../../platform/qt/DynamicLookAssistDelivery.h"
@@ -929,21 +930,16 @@ void assertFellBackOnce(const Arm &arm, const Arm &reference, const char *reason
 
 } // namespace
 
-// operator new(size_t) as this program calls it: pipeline_tests.pro links with --wrap=_Znwy. The Qt and runtime libraries keep theirs.
-extern "C" void *__real__Znwy(std::size_t size);
-extern "C" void *__wrap__Znwy(std::size_t size)
+// Asked by every operator new(size_t) of this program: pipeline_tests.pro links with --wrap=_Znwy, and curve_engine_faults.cpp defines
+// that function. The Qt and runtime libraries keep theirs.
+void look_assist_sampler_faults::beforeOperatorNew(std::size_t size)
 {
-    if (size > sizeof(void *))
-    {
-        const DWORD refused = refusedThread.load(std::memory_order_relaxed);
-        if (refused && refused == GetCurrentThreadId())
-        {
-            refusedThread = 0;
-            ++refusedAllocations;
-            throw std::bad_alloc();
-        }
-    }
-    return __real__Znwy(size);
+    if (size <= sizeof(void *)) return;
+    const DWORD refused = refusedThread.load(std::memory_order_relaxed);
+    if (!refused || refused != GetCurrentThreadId()) return;
+    refusedThread = 0;
+    ++refusedAllocations;
+    throw std::bad_alloc();
 }
 
 /* The receipt changes the raw frame here (chroma smoothing), so a private clip opened without it meters another picture, and
