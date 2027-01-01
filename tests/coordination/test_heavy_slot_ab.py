@@ -3045,7 +3045,7 @@ def test_recording_a_refused_attempt_never_moves_its_retry_decision(tmp_path):
     # driver on the simulated clock, with a record that costs time and a jitter at its minimum, and swept over budget x write time x record cost
     # against the same run with no record. The last line is the finding's own input: held until 13 ms, 8 ms writes, 50 ms budget, 3 ms record.
     costs, writes, budgets = (0.5, 1, 2, 3, 5, 10, 50), (0, 8, 30), (50, 100, 1000)
-    jitters = (0, 15, 29)    # r18 A1: the second rule, asked after the sleep, is swept too (both rules of the first attempt, all jitters)
+    jitters = (0, 15, 29)    # r18 A1: every jitter; the rule asked after the sleep is swept by the test of records shorter than the pause
     out = _driver_cut(tmp_path, "\n".join([
         "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost; public void Add(object o) { Sim.Work(Cost); } }"
         " public class NoJitter { public static int Add; public int Next(int low, int high) { return low + Add; } }'",
@@ -3070,8 +3070,8 @@ def test_recording_a_refused_attempt_never_moves_its_retry_decision(tmp_path):
         "foreach ($budget in " + ", ".join(map(str, budgets)) + ") { foreach ($write in " + ", ".join(map(str, writes)) + ") { foreach ($cost in " + ", ".join(map(str, costs)) + ") {",
         "  foreach ($jitter in " + ", ".join(map(str, jitters)) + ") {",
         "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write; [NoJitter]::Add = $jitter",
-        "    $null = Invoke-Case ([long]::MaxValue) $cost $false; $off = ($script:asked | Select-Object -First 2) -join ','",
-        "    $null = Invoke-Case ([long]::MaxValue) $cost $true; $on = ($script:asked | Select-Object -First 2) -join ','",
+        "    $null = Invoke-Case ([long]::MaxValue) $cost $false; $off = ($script:asked | Select-Object -First 1) -join ','",
+        "    $null = Invoke-Case ([long]::MaxValue) $cost $true; $on = ($script:asked | Select-Object -First 1) -join ','",
         "    Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}' -f $budget, $write, $cost, $off, $on, $jitter)",
         "} } } }",
         "$SwitchRetrySeconds = 0.05; $script:writeTicks = 80000; [NoJitter]::Add = 0",
@@ -3216,6 +3216,7 @@ def test_a_mapped_drive_is_refused_before_anything_under_it_is_read(tmp_path):
     assert out.returncode == 0, out.stdout + out.stderr
     wanted = [f"{f'{reason} ({given})' if reason else 'accepted'}|{walks}" for given, _, reason, walks in cases]
     assert out.stdout.strip().splitlines() == wanted, out.stdout + out.stderr
+    # (the walk is a seam too)
     # the seam stands for the drive's type only: the real one answers for this machine's own drive
     real = _driver_cut(tmp_path, "\n".join([
         ". ([scriptblock]::Create((Get-DriverFunction 'Get-PathDriveType')))",
@@ -3244,6 +3245,42 @@ def test_a_directory_that_became_a_link_after_the_preflight_is_not_written_throu
     ]))
     assert out.returncode == 0, out.stdout + out.stderr
     assert out.stdout.strip() == "False|True", out.stdout + out.stderr
+
+
+def test_a_record_shorter_than_the_pause_moves_no_retry_start_and_no_result(tmp_path):
+    # r18 second pass A1: the record delayed the NEXT attempt, which could then start at the deadline, or find no retry left. Set-Switch runs on
+    # the simulated clock with and without a record, swept over budget x write time x release x jitter x record cost (every cost below the
+    # 10 ms minimum pause): the starts of all attempts and the result are the same. The two inputs of the finding are in the grid.
+    budgets, writes, releases, jitters, costs = (50, 89, 200), (0, 8), (20, 40, 52, 70, 120, 300), (0, 10, 29), (1, 3, 9)
+    out = _driver_cut(tmp_path, "\n".join([
+        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost; public void Add(object o) { Sim.Work(Cost); } }"
+        " public class Jit { public static int Add; public int Next(int low, int high) { return Add; } }'",
+        "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[Jit]::new()')",
+        ". ([scriptblock]::Create($fn))",
+        "$SwitchPath = 'unused'; $script:blockSec = 0",
+        "function New-SwitchText { return 'x' }",
+        "function Write-AtomicText([string]$Path, [string]$Text) { $script:starts.Add([Sim]::True); [Sim]::Work($script:writeTicks); if ([Sim]::Held()) { throw 'held' } }",
+        "function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }",
+        "function Invoke-Case($Release, $Cost, [bool]$On) {",
+        "    [Sim]::True = 0; [Sim]::HoldFrom = 0; [Sim]::HoldTo = 10000 * $Release",
+        "    $list = [CostList]::new(); $list.Cost = 10000 * $Cost",
+        "    $script:switchAttempts = if ($On) { $list } else { $null }",
+        "    $script:starts = New-Object System.Collections.Generic.List[long]",
+        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw' }",
+        "    return ('{0} {1}' -f $r, (@($script:starts | ForEach-Object { [long][Math]::Round($_ / 10000.0) }) -join ','))",
+        "}",
+        "foreach ($budget in " + ", ".join(map(str, budgets)) + ") { foreach ($write in " + ", ".join(map(str, writes)) + ") {",
+        "  foreach ($release in " + ", ".join(map(str, releases)) + ") { foreach ($jit in " + ", ".join(map(str, jitters)) + ") { foreach ($cost in " + ", ".join(map(str, costs)) + ") {",
+        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write; [Jit]::Add = $jit",
+        "    Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $budget, $write, $release, $jit, $cost, (Invoke-Case $release $cost $false), (Invoke-Case $release $cost $true))",
+        "} } } } }",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == len(budgets) * len(writes) * len(releases) * len(jitters) * len(costs), out.stdout + out.stderr
+    moved = [line for line in lines if line.split("|")[5] != line.split("|")[6]]
+    assert not moved, ("budget|write|release|jitter|cost|with no record|with one", moved[:20])
+    assert {line.split("|")[5].split()[0] for line in lines} == {"returned", "threw"}
 
 
 def test_the_record_of_an_attempt_moves_no_written_stamp_and_a_record_that_throws_changes_no_rewrite(tmp_path):
@@ -3280,6 +3317,7 @@ def test_the_record_of_an_attempt_moves_no_written_stamp_and_a_record_that_throw
     (r"other\ab-headroom-summary.json", "attempts-file-reserved-name"),
     (r"link\attempts.jsonl", "attempts-file-through-link"),                      # r18 A3: a link may name a share
     ("   ", "attempts-file-unusable"),                                           # r18 A5: no path at all
+    (r"run-b", "attempts-file-not-jsonl"),                                       # r18 A3: another run's window directory, not there yet
 ])
 def test_the_attempts_file_is_a_new_local_file_with_a_name_of_its_own(tmp_path, me, target, reason):
     w = World(tmp_path, "ownfile", me)
@@ -4227,7 +4265,8 @@ def test_the_attempts_seam_changes_no_reading_sleep_row_or_switch_text_of_the_wi
     runs = _simulate(tmp_path, cases + [{**c, "params": {**c["params"], "SwitchAttemptsFile": "unused"}} for c in cases])
     for case, off, on in zip(cases, runs, runs[len(cases):]):
         assert off["attempts"] == "" and off["reads"] > 0 and off["naps"] and off["rows"] and off["texts"], (case, off)
-        assert on["reads"] == off["reads"] and _attempt_lines(on["attempts"]), (case, off["reads"], on["reads"])
+        refused = sum(a["result"] == "refused" for a in _attempt_lines(on["attempts"]))    # a retry with a record reads once more: its pause
+        assert off["reads"] <= on["reads"] <= off["reads"] + refused and _attempt_lines(on["attempts"]), (case, off["reads"], on["reads"])
         for row in on["rows"]:      # a row's written stamp IS the end of the attempt that landed its block: nothing stands between them
             assert row["switchWrittenUtc"] == _landed(_attempt_lines(on["attempts"]), row["block"])["endUtc"], (case, row)
         same = [{k: v for k, v in run.items() if k not in ("reads", "attempts")} for run in (off, on)]

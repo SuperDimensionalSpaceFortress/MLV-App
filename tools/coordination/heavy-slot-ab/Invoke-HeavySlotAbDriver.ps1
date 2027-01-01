@@ -315,26 +315,26 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block, $ChoseRead = $null
         catch { $lastError = $_ }
         # ONE reading after the attempt, with or without the record: a landed write's stamp, or the instant the retry rule is asked
         $after = [DateTime]::UtcNow
-        $again = $false
+        $mayRetry = $false
         if ($wrote) { $script:switchWrittenAt = $after }
-        else {
-            # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
-            if (Test-HeavySlotAbRetryMayStart -Now $after -GiveUp $giveUp -MaxJitterMs 40) {
-                Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
-                # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the
-                # sleep, so the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
-                $again = Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0
-            }
-        }
+        # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
+        else { $mayRetry = Test-HeavySlotAbRetryMayStart -Now $after -GiveUp $giveUp -MaxJitterMs 40 }
+        $pause = 0
+        if ($mayRetry) { $pause = 10 + $jitter.Next(0, 30) }
         # test seam: MEMORY only. No diagnostic I/O happens here or in the polling loop; Write-SwitchAttempts runs when the driver ends.
-        # The record comes after the write's stamp and both retry rules of this attempt, outside the write's try, and swallows its own
-        # failure: the time it takes or an error in it cannot move a stamp, turn a retry into a give-up or make a landed write a refused one.
+        # The record comes after the write's stamp and the retry rule, outside the write's try, and swallows its own failure. The time it
+        # takes comes OUT OF the pause, so the retry starts when it would have started with no record (a record that outlasts the pause aside).
         if ($null -ne $script:switchAttempts) {
             try { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = $after; result = $(if ($wrote) { 'landed' } else { 'refused' }) }) }
             catch { }
+            if ($mayRetry) { $pause = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min($pause, $pause - ([DateTime]::UtcNow - $after).TotalMilliseconds))) }
         }
         if ($wrote) { return }
-        if (-not $again) { break }
+        if (-not $mayRetry) { break }
+        Start-Sleep -Milliseconds $pause
+        # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
+        # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
+        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0)) { break }
     }
     throw $lastError
 }
@@ -581,6 +581,8 @@ if ($SwitchAttemptsFile) {
     # names a stream of another file (ab-stop::$DATA is ab-stop).
     $leaf = [IO.Path]::GetFileName([IO.Path]::GetFullPath($SwitchAttemptsFile))
     if ($leaf.Contains(':') -or $leaf -in 'ab-stop', 'ab-blocks.jsonl', 'ab-samples.jsonl', 'ab-receipt.json', 'ab-receipt.json.tmp', 'ab-window.lock', 'ab-verdict.json', 'ab-holds.jsonl', 'ab-headroom-summary.json') { Write-Refused "attempts-file-reserved-name ($leaf)" }
+    # it is a .jsonl file by name, so it cannot take the name another run will want for its window directory (r18 second pass A3)
+    if (-not $leaf.EndsWith('.jsonl', [StringComparison]::OrdinalIgnoreCase)) { Write-Refused "attempts-file-not-jsonl ($leaf)" }
     if ([IO.File]::Exists($SwitchAttemptsFile) -or [IO.Directory]::Exists($SwitchAttemptsFile)) { Write-Refused "attempts-file-exists ($SwitchAttemptsFile)" }
 }
 
