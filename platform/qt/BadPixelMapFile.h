@@ -27,15 +27,15 @@ inline bool operator==( const Pixel &a, const Pixel &b )
 }
 
 //Move pos behind the spaces and tabs
-inline void skipBlanks( const QByteArray &line, int *pos )
+inline void skipBlanks( const QByteArray &line, qint64 *pos )
 {
     while( *pos < line.size() && ( line.at( *pos ) == ' ' || line.at( *pos ) == '\t' ) ) ++*pos;
 }
 
 //Read decimal digits that fit into a signed 32 bit int, and move pos behind them
-inline bool readNumber( const QByteArray &line, int *pos, quint32 *number )
+inline bool readNumber( const QByteArray &line, qint64 *pos, quint32 *number )
 {
-    const int start = *pos;
+    const qint64 start = *pos;
     quint64 value = 0;
     for( ; *pos < line.size() && line.at( *pos ) >= '0' && line.at( *pos ) <= '9'; ++*pos )
     {
@@ -50,11 +50,11 @@ inline bool readNumber( const QByteArray &line, int *pos, quint32 *number )
 //too (load_pixel_map in pixelproc.c). Every other line is no pixel.
 inline bool parseLine( const QByteArray &line, Pixel *pixel )
 {
-    int pos = 0;
+    qint64 pos = 0;
     quint32 x = 0, y = 0;
     skipBlanks( line, &pos );
     if( !readNumber( line, &pos, &x ) ) return false;
-    const int gap = pos;
+    const qint64 gap = pos;
     skipBlanks( line, &pos );
     if( pos == gap ) return false;
     if( !readNumber( line, &pos, &y ) ) return false;
@@ -63,17 +63,17 @@ inline bool parseLine( const QByteArray &line, Pixel *pixel )
 }
 
 //The end of the line that starts at from, its line feed included
-inline int lineEnd( const QByteArray &bytes, int from )
+inline qint64 lineEnd( const QByteArray &bytes, qint64 from )
 {
-    const int feed = static_cast<int>( bytes.indexOf( '\n', from ) );
-    return feed < 0 ? static_cast<int>( bytes.size() ) : feed + 1;
+    const qint64 feed = bytes.indexOf( '\n', from );
+    return feed < 0 ? bytes.size() : feed + 1;
 }
 
 //All pixels of the map in file order, duplicates included
 inline QVector<Pixel> pixels( const QByteArray &bytes )
 {
     QVector<Pixel> result;
-    for( int from = 0, to = 0; from < bytes.size(); from = to )
+    for( qint64 from = 0, to = 0; from < bytes.size(); from = to )
     {
         to = lineEnd( bytes, from );
         Pixel pixel = { 0, 0 };
@@ -92,7 +92,7 @@ inline bool containsPixel( const QByteArray &bytes, const Pixel &pixel )
 inline QByteArray withoutPixel( const QByteArray &bytes, const Pixel &pixel )
 {
     QByteArray rest;
-    for( int from = 0, to = 0; from < bytes.size(); from = to )
+    for( qint64 from = 0, to = 0; from < bytes.size(); from = to )
     {
         to = lineEnd( bytes, from );
         const QByteArray line = bytes.mid( from, to - from );
@@ -106,8 +106,8 @@ inline QByteArray withoutPixel( const QByteArray &bytes, const Pixel &pixel )
 inline bool appendLine( QFile &file, const QByteArray &line )
 {
     const bool existed = file.exists();
-    //ReadWrite does not empty an existing file
-    if( !file.open( QIODevice::ReadWrite | QIODevice::Unbuffered ) ) return false;
+    //ReadWrite does not empty an existing file. Append: where the system can, a second copy of the app does not write over us.
+    if( !file.open( QIODevice::ReadWrite | QIODevice::Append | QIODevice::Unbuffered ) ) return false;
     const qint64 oldSize = file.size();
     QByteArray bytes = line;
     bool saved = true;
@@ -120,9 +120,13 @@ inline bool appendLine( QFile &file, const QByteArray &line )
     saved = saved && file.seek( oldSize ) && file.write( bytes ) == bytes.size();
     if( !saved )
     {
-        file.resize( oldSize );
+        //When the file cannot be cut back, a whole new file takes over the old bytes, which still stand at its start
+        const bool cut = file.resize( oldSize );
+        QByteArray old;
+        if( !cut && file.seek( 0 ) ) old = file.read( oldSize );
         file.close();
         if( !existed ) file.remove();
+        else if( !cut && old.size() == oldSize ) writeAtomically( file.fileName(), old );
         return false;
     }
     file.close();
