@@ -2,17 +2,11 @@
 #define KEPTGRADESTEPS_H
 
 // The steps of the window that decide what happens to a kept grade (a grade that the user edited): when its receipt is loaded, when a
-// look is pasted onto it, when its frame is ready and when its icon is drawn. MainWindow.cpp calls them, and the tests run the same ones.
+// look is pasted onto it and when its frame is ready. MainWindow.cpp calls them, and the tests run the same ones.
 
 #include "ExportReceiptClone.h"
 #include "LookAssistLifecyclePolicy.h"
 #include "ReceiptSettings.h"
-#include "../../src/mlv_include.h"
-#include "../../src/batch/LookAssistAnalysis.h"
-#include "../../src/batch/ReceiptGradeMapping.h"
-
-#include <cstring>
-#include <mutex>
 
 namespace kept_grade
 {
@@ -53,116 +47,6 @@ inline bool gradeOnFrame( lookassist::LookAssistAppliedMarker &applied, Active a
     applied.markApplied( active() );
     landed();
     return true;
-}
-
-// What came of one attempt to draw an icon.
-enum class IconDraw { Installed, Failed };
-
-// The end of a draw. For a kept grade only a picture of that grade is shown and counted: when nothing was drawn the buffer holds another
-// picture, and a frame that is known to be unreadable comes back black and as a success. install puts the picture in the list and says
-// whether it is there.
-template<class Install, class Count>
-inline IconDraw iconDrawn( bool kept, int drawn, bool unreadable, Install install, Count count )
-{
-    if( kept && ( !drawn || unreadable ) ) return IconDraw::Failed;
-    const bool installed = install();
-    if( !kept ) return IconDraw::Installed;
-    if( !installed ) return IconDraw::Failed;
-    count();
-    return IconDraw::Installed;
-}
-
-// The icon that is owed to one visit of a clip with its receipt, whatever its modes are.
-struct OwedIcon
-{
-    look_assist_lifecycle::LookTarget visit;
-    bool waits = false;   // for a busy clip: only then does a turn of the timer run the step
-    quint64 tried = 0;    // the last request for a new grade whose analysis was started
-};
-
-// Whether the analysis of the request asked has been started and runs no more, also when its result was dropped.
-inline bool analysisEnded( const OwedIcon &owed, quint64 asked, bool running )
-{
-    return owed.tried == asked && !running;
-}
-
-// No grade lands for a kept receipt, so nothing else draws its icon with the edit. An installed icon pays the debt, and a frame that is
-// known to be unreadable ends it. While the clip is busy, askAgain has this step run once more later. Nothing repeats a draw that failed:
-// the icon stays owed until the next action on the clip asks for it.
-template<class MayBeDrawn, class Draw, class Unreadable, class AskAgain>
-inline void owedIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, MayBeDrawn mayBeDrawn, Draw draw,
-                      Unreadable unreadable, AskAgain askAgain )
-{
-    if( !owed.visit.sameVisit( shown ) ) return;
-    owed.waits = !mayBeDrawn();
-    if( owed.waits ) askAgain();
-    else if( unreadable() || draw() == IconDraw::Installed || unreadable() ) owed = OwedIcon();
-}
-
-// The draw of the icon of the clip on screen, for the debt or for a grade that landed. draw gets whether the rule of a kept grade applies:
-// for a debt it always does, also after a mode went off that kept the edit.
-template<class Draw>
-inline IconDraw activeIcon( OwedIcon &owed, const look_assist_lifecycle::LookTarget &shown, bool keepsEdit, Draw draw )
-{
-    const bool pays = owed.visit.sameVisit( shown );
-    if( pays ) owed.waits = false;   // no timer repeats this draw
-    const IconDraw result = draw( pays || keepsEdit );
-    if( pays && result == IconDraw::Installed ) owed = OwedIcon();
-    return result;
-}
-
-// Whether a new grade was asked for and is still to come: its landing draws the icon. analysed: its analysis has ended.
-inline bool gradeIsComing( ReceiptSettings &receipt, bool analysed )
-{
-    return receipt.lookAssistEnabled() && !receipt.lookAssistGradeLanded() && !look_assist_lifecycle::keepsEditedGrade( receipt ) && !analysed;
-}
-
-// Whether an icon may be drawn now. It is worth no wait, and it reads a frame, which can take longer than the time that is left to start
-// a playback. So it comes after an automatic start (startOpen) and that of the next clip are decided, whatever the decision is. idle is
-// asked last.
-template<class Idle>
-inline bool iconMayBeDrawn( const look_assist_lifecycle::NextClipAdmission &next, bool startOpen, int workers, Idle idle )
-{
-    return !next.pending() && !startOpen && workers <= 0 && idle();
-}
-
-// Whether neither the preparation of a frame nor the renderer works on the clip. It waits for nothing. The preparation is asked first,
-// because one that ends can still hand the renderer something.
-template<class PrepInFlight, class RendererIdle>
-inline bool clipIsIdle( std::mutex &prepMutex, const PrepInFlight &prep, const bool &prepPending, RendererIdle rendererIdle )
-{
-    {
-        std::unique_lock<std::mutex> lk( prepMutex, std::try_to_lock );
-        if( !lk.owns_lock() || prep.inFlightLocked() || prepPending ) return false;
-    }
-    return rendererIdle();
-}
-
-// The picture of an icon. kept: the receipt of a kept grade, or null. 0: out does not hold the picture of that grade.
-inline int drawIcon( mlvObject_t *video, const ReceiptSettings *kept, bool keepRawFix, int frame, int downscale, int threads, unsigned char *out )
-{
-    processingObject_t *clone = keepRawFix ? processingCloneForAnalysis( video->processing ) : nullptr;
-    if( !clone )
-    {
-        if( kept ) return 0;
-        get_area_average_downscale_thumnail( video, frame, downscale, threads, out );
-        return 1;
-    }
-    // The sliders hold one value for all frames; the editor shows this frame with the value of the curve.
-    lookassist::LookAssistKeyframeCurve own;
-    if( kept && kept->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv()
-     && lookassist::LookAssistKeyframeCurve::parse( kept->lookAssistKeyframes(), &own ) && own.isDynamic() )
-    {
-        const lookassist::LookAssistKeyframe key = own.evaluate( frame );
-        processingSetExposureStops( clone, receipt_grade::exposureStops( key.exposure ) );
-        processingSetWhiteBalance( clone, key.temperature, receipt_grade::tint( key.tint ) );
-    }
-    mlv_processed_thumbnail_settings_t settings;
-    memset( &settings, 0, sizeof( settings ) );
-    settings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-    const int drawn = get_area_average_downscale_thumnail_with_processing( video, frame, downscale, threads, clone, &settings, out );
-    processingFreeClone( clone );
-    return drawn;
 }
 
 } // namespace kept_grade

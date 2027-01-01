@@ -73,7 +73,6 @@
 #include "LookAssistFlavorUiLabels.h"
 #include "LookAssistAnalysisCache.h"
 #include "../../src/mlv_include.h"
-#include "KeptGradeSteps.h"                         // kept_grade::OwedIcon member below
 #include "InfoDialog.h"
 #include "StatusDialog.h"
 #include "AudioWave.h"
@@ -1434,8 +1433,6 @@ private:
     bool m_lookToggleRenderIdle = false;   // only during the regrade of a click on Dynamic, which has waited for the render already
     const void *m_dynamicRegradeReceipt = nullptr;   // whose grade the last such regrade asked for; compared only
     const void *m_keptEditedGradeReceipt = nullptr;   // whose edited grade this visit took over without a new analysis; compared only
-    kept_grade::OwedIcon m_owedKeptIcon;   // the icon that this visit still has to get
-    bool m_keptIconAskedAgain = false;     // a timer asks for it again
     bool activeLookIsDynamic() const;
     QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
@@ -2786,12 +2783,8 @@ private:
     void scheduleClipReopenRetry( int row, unsigned long long generation, int deferrals );
     void resetExportOpenAbortRetries( void );
     bool addClipToExportQueue( int row, QString fileName );
-    kept_grade::IconDraw previewPicture( int row, int frameIndex = 0, bool keepRawFix = false, bool keptRule = false );
-    int activeIconFrame( void ) const;
-    kept_grade::IconDraw refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
-    bool keptIconMayBeDrawn( void );
-    void refreshKeptGradeThumbnail( void );
-    void drawOwedKeptIcon( void );
+    void previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );
+    void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
     bool keptGradeIsActive( void ) const;
     QString lookFlavorForReport( void ) const;
     bool nextClipLookMayBecomeReady( void );

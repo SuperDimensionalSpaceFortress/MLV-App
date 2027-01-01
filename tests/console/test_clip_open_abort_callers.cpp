@@ -234,11 +234,7 @@ TEST(ClipOpenAbortCallersWiring, SlidersThatDescribeNoReceiptAreNeverSaved)
     const QString rename = bodyBetween(source, QStringLiteral("void MainWindow::renameActiveClip( void )"),
                                        QStringLiteral("void MainWindow::retryClipReopenAfterPrepAbort( int row )"));
     ASSERT_TRUE(rename.contains(QStringLiteral(
-        "    if( !clipOpenAbortedForPrep( reopenResult ) )\n"
-        "    {\n"
-        "        setSliders( ACTIVE_RECEIPT, false );\n"
-        "        refreshKeptGradeThumbnail();\n"
-        "    }\n")));
+        "if( !clipOpenAbortedForPrep( reopenResult ) ) setSliders( ACTIVE_RECEIPT, false );")));
     ASSERT_EQ(rename.count(QStringLiteral("setSliders(")), 1);
     const QString session = bodyBetween(source, QStringLiteral("void MainWindow::openSession(QString fileNameSession)"),
                                         QStringLiteral("void MainWindow::saveSession(QString fileName)"));
@@ -277,11 +273,10 @@ TEST(ClipOpenAbortCallersWiring, OpenSessionGatesSlidersThumbnailAndActiveRowOnT
     const int plan = body.indexOf(QStringLiteral("sessionClipOpenPlan( openResult, lastOpenedRow );"));
     ASSERT_TRUE(plan >= 0);
     ASSERT_TRUE(body.indexOf(QStringLiteral("if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );")) > plan);
-    const int icon = body.indexOf(QStringLiteral("if( plan.takeThumbnail && look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) )"));
-    ASSERT_TRUE(icon > plan && body.indexOf(QStringLiteral("else if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );")) > icon);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );")) > plan);
     ASSERT_TRUE(body.indexOf(QStringLiteral("else if( plan.restoreLastOpened ) m_pModel->setActiveRow( lastOpenedRow );")) > plan);
     ASSERT_EQ(body.count(QStringLiteral("setSliders( SESSION_LAST_CLIP, false );")), 1);
-    ASSERT_EQ(body.count(QStringLiteral("previewPicture(")), 1);
+    ASSERT_EQ(body.count(QStringLiteral("previewPicture( SESSION_CLIP_COUNT - 1 );")), 1);
     ASSERT_EQ(body.count(QStringLiteral("m_pModel->setActiveRow( SESSION_CLIP_COUNT - 1 );")), 1);
     // surfaced, not silent
     ASSERT_TRUE(body.contains(QStringLiteral("if( !prepRefusedClips.isEmpty() )")));
@@ -536,7 +531,8 @@ TEST(ClipOpenAbortR4Wiring, PasteAndResetWhileDetachedNeverTouchTheLoadedClip)
     const QString paste = bodyBetween(source, QStringLiteral("void MainWindow::pasteReceiptFromClipboardTo(int row)"),
                                       QStringLiteral("void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)"));
     ASSERT_FALSE(paste.isEmpty());
-    ASSERT_TRUE(paste.contains(QStringLiteral("if( row == SESSION_ACTIVE_CLIP_ROW && !m_slidersDetachedFromReceipt )")));
+    // one guard for the save and for the sliders: APasteOntoARowThatIsNotLoadedLeavesTheSlidersAlone pins the whole function
+    ASSERT_TRUE(paste.contains(QStringLiteral("row == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( \"paste-receipt\" );")));
     const QString reset = bodyBetween(source, QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()"),
                                       QStringLiteral("ReceiptSettings *receipt = new ReceiptSettings(); //default"));
     // r5: the reset guard is the one ownership predicate (attached AND the loaded clip is the active row's)
@@ -544,10 +540,29 @@ TEST(ClipOpenAbortR4Wiring, PasteAndResetWhileDetachedNeverTouchTheLoadedClip)
     const QString importBody = bodyBetween(source, QStringLiteral("bool MainWindow::importNewMlv(QString fileName)"),
                                            QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"));
     ASSERT_TRUE(importBody.contains(QStringLiteral(
-        "if( plan.detachSliders ) m_slidersDetachedFromReceipt = true;")));
-    for (const int refused : {kClipOpenAbortedPrepBusy, kClipOpenAbortedPrepBusyAfterFree})
-        for (const bool loaded : {false, true})
-            ASSERT_EQ(refusedImportPlan(refused, loaded).detachSliders, !(clipOpenFailureKeptRetainedClip(refused) && loaded));
+        "if( !keptPrevious ) m_slidersDetachedFromReceipt = true;")));
+}
+
+// LOOK-ASSIST-REOPEN-KEEPS-MANUAL-EDIT-1 r17 (sol r16 blocker 2): clip A is loaded, and an import has made the new row B active. A
+// paste that arrives in the event pump of addFileToSession goes to B's receipt only. Put on the sliders, it graded A's picture, and
+// when the import was refused the next save wrote it into A's receipt. The whole function is compared, so a call that cannot be
+// reached, or a second one without the guard, turns this red.
+TEST(ClipOpenAbortR4Wiring, APasteOntoARowThatIsNotLoadedLeavesTheSlidersAlone)
+{
+    // attached sliders, a loaded clip, an active receipt: only whose clip is loaded decides
+    ASSERT_FALSE(activeReceiptOwnsLoadedClip(false, true, true, false));   // B active, A loaded
+    ASSERT_TRUE(activeReceiptOwnsLoadedClip(false, true, true, true));     // the clip on screen
+    ASSERT_FALSE(activeReceiptOwnsLoadedClip(true, true, true, true));     // detached, as before
+
+    QString paste = bodyBetween(mainWindowSource(), QStringLiteral("void MainWindow::pasteReceiptFromClipboardTo(int row)"),
+                                QStringLiteral("void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)"));
+    paste.remove(QRegularExpression(QStringLiteral("//[^\\n]*")));
+    ASSERT_EQ(std::string("void MainWindow::pasteReceiptFromClipboardTo(int row) { "
+                          "const bool onSliders = row == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( \"paste-receipt\" ); "
+                          "if( onSliders ) setReceipt( GET_RECEIPT(row) ); "
+                          "replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true ); "
+                          "if( onSliders ) setSliders( GET_RECEIPT(row), true ); }"),
+              paste.simplified().toStdString());
 }
 
 // A3: the retry budget is per job: abort, completion and a new batch all reset it, and a retry timer from an
@@ -1005,7 +1020,7 @@ TEST(ClipOpenAbortR5Wiring, EveryImportCallerShowsTheLastRowOnlyFromTheBatchOutc
     const int removed = importBody.indexOf(QStringLiteral("m_pModel->removeRow( importedRow, QModelIndex() );"));
     ASSERT_TRUE(lookup >= 0 && removed > lookup);
     ASSERT_TRUE(importBody.contains(QStringLiteral(
-        "const RefusedImportPlan plan = refusedImportPlan( ret, loadedClipIsRow( previousRow ) );")));
+        "const bool keptPrevious = clipOpenFailureKeptRetainedClip( ret ) && loadedClipIsRow( previousRow );")));
     ASSERT_TRUE(importBody.contains(QStringLiteral("    }\n    return true;\n}")));
 
     const QString show = QStringLiteral("if( SESSION_CLIP_COUNT && imports.showLastRow() ) showFileInEditor( SESSION_CLIP_COUNT - 1 );");
@@ -1142,7 +1157,7 @@ TEST(ClipOpenAbortR7Wiring, RefusedImportFindsItsRowAndThePreviousClipByPathAndR
     const int removed = importBody.indexOf(QStringLiteral("if( importedRow >= 0 ) m_pModel->removeRow( importedRow, QModelIndex() );"));
     const int found = importBody.indexOf(QStringLiteral("if( GET_CLIP( i ) == previousClip ) { previousRow = i; break; }"));
     const int kept = importBody.indexOf(QStringLiteral(
-        "const RefusedImportPlan plan = refusedImportPlan( ret, loadedClipIsRow( previousRow ) );"));
+        "const bool keptPrevious = clipOpenFailureKeptRetainedClip( ret ) && loadedClipIsRow( previousRow );"));
     const int retry = importBody.indexOf(QStringLiteral(
         "if( m_slidersDetachedFromReceipt && SESSION_CLIP_COUNT > 0 ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );"));
     ASSERT_TRUE(removed >= 0);

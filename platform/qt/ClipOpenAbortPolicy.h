@@ -131,21 +131,6 @@ inline int refusedImportActiveRow( int previousActive, int activeBeforeRemoval, 
     return row;
 }
 
-// The clip that was open before a refused import is active again. previousLoaded: it is also still the one that is loaded.
-struct RefusedImportPlan
-{
-    bool detachSliders = false;   // the clip was freed, or another one opened meanwhile: the sliders do not describe it
-    bool oweKeptIcon = false;     // it is on screen without an open: the icon that its kept grade is still owed is asked for here
-};
-
-inline RefusedImportPlan refusedImportPlan( int openResult, bool previousLoaded )
-{
-    RefusedImportPlan plan;
-    plan.oweKeptIcon = clipOpenFailureKeptRetainedClip( openResult ) && previousLoaded;
-    plan.detachSliders = !plan.oweKeptIcon;
-    return plan;
-}
-
 // showFileInEditor( row ) after openMlv( row ) failed. The active row moves back to the clip the sliders
 // still describe before anything saves a receipt, so a later setReceipt( ACTIVE_RECEIPT ) never writes
 // one clip's sliders into another clip's receipt. The old clip is reopened only when it is no longer loaded.
@@ -160,9 +145,6 @@ struct ShowFileOpenFailurePlan
     bool detachSliders = false;
     // A prep refusal that left the sliders detached is retried once later (no reopen of the old clip runs now).
     bool retryReopenLater = false;
-    // The old clip is on screen again without an open, so nothing else asks for the icon of its kept grade. It can still be
-    // owed: its draw at the session open failed, or the timer came while the other row was active.
-    bool oweKeptIcon = false;
 };
 
 inline ShowFileOpenFailurePlan showFileOpenFailurePlan( int openResult, int row, int oldActive,
@@ -186,8 +168,6 @@ inline ShowFileOpenFailurePlan showFileOpenFailurePlan( int openResult, int row,
     // the restored clip is then reopened later too, or every later edit of it is dropped.
     plan.retryReopenLater = ( plan.detachSliders || slidersAlreadyDetached ) && !plan.reopenOld
                             && clipOpenAbortedForPrep( openResult );
-    plan.oweKeptIcon = ( plan.restoreOldActive || oldIsRowItself ) && !plan.reopenOld
-                       && clipOpenFailureKeptRetainedClip( openResult ) && oldClipStillLoaded;
     return plan;
 }
 

@@ -14901,9 +14901,8 @@ bool MainWindow::importNewMlv(QString fileName)
             else deleteSession();
             // r4 (adversary A1 sibling): refused after the free, an empty object is loaded, not previousActive.
             // r6: so is any clip that opened inside this import; the sliders then describe no restored receipt.
-            const RefusedImportPlan plan = refusedImportPlan( ret, loadedClipIsRow( previousRow ) );
-            if( plan.detachSliders ) m_slidersDetachedFromReceipt = true;
-            if( plan.oweKeptIcon ) drawOwedKeptIcon();
+            const bool keptPrevious = clipOpenFailureKeptRetainedClip( ret ) && loadedClipIsRow( previousRow );
+            if( !keptPrevious ) m_slidersDetachedFromReceipt = true;
             // r5 (adversary 4b41aa22 A1): the caller shows no other row, so the restored clip is reopened later
             // (a no-op once any other clip opens first).
             // r7 (adversary 7fd2d2f1 A1): also when an open inside this import's event pumps detached them already.
@@ -19228,13 +19227,7 @@ void MainWindow::openSession(QString fileNameSession)
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
                         if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );
-                        // The ordinary icon has no saved curve, so a kept grade is owed its own.
-                        if( plan.takeThumbnail && look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) )
-                        {
-                            m_owedKeptIcon.visit = automatedLookTarget();
-                            drawOwedKeptIcon();
-                        }
-                        else if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );
+                        if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );
                         if( plan.takeThumbnail ) enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         if( plan.activateClip )
@@ -20465,7 +20458,6 @@ void MainWindow::pasteReceiptFromClipboardTo(int row)
     if( row == SESSION_ACTIVE_CLIP_ROW && !m_slidersDetachedFromReceipt )
     {
         setSliders( GET_RECEIPT(row), true );
-        refreshKeptGradeThumbnail();
     }
 }
 
@@ -21515,7 +21507,7 @@ void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )
 {
     m_keptEditedGradeReceipt = receipt;
     m_lastLookAssistWbBounds = LookAssistWhiteBalanceBounds();   // the bounds of another clip never shape a sample of this one
-    m_lastLookAssistAnalysisFrame = -1;                          // nor does its frame choose the icon
+    m_lastLookAssistAnalysisFrame = -1;                          // nor does a report name its frame
     const QString named = receipt->lookAssistFlavor();
     const QString flavor = named.isEmpty() ? lookAssistFlavorName( currentLookAssistFlavor() ) : named;
     labelFollowsActiveSliders( receipt );
@@ -22252,7 +22244,6 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
             QStringLiteral("where=apply_from_frame_ready frame=%1").arg( analysisFrame ) );
         return;
     }
-    m_owedKeptIcon.tried = m_lookAssistDeferredGeneration;
 
     // A pump turn can consume or cancel the pending transition during the drain.
     const auto drainAllowed = captureBaselineAdmission();
@@ -26523,7 +26514,6 @@ int MainWindow::showFileInEditor( int row, quint64 nextTicket )
             m_pSelectionModel->setCurrentIndex( m_pProxyModel->mapFromSource( m_pModel->index( oldActive, 0, QModelIndex() ) ), QItemSelectionModel::ClearAndSelect );
         }
         if( plan.reopenOld ) showFileInEditor( oldActive );
-        if( plan.oweKeptIcon ) drawOwedKeptIcon();
         return 1;
     }
     //Now set it was loaded once
@@ -26532,7 +26522,6 @@ int MainWindow::showFileInEditor( int row, quint64 nextTicket )
     recordLoadedClipReceipt( m_loadedClipFileName, row );
     //Set sliders to receipt
     setSliders( GET_RECEIPT( row ), false );
-    refreshKeptGradeThumbnail();
 
     //Repaint the tables
     ui->listViewSession->reset();
@@ -26732,10 +26721,8 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 }
 
 //Handles preview pictures - make sure that right clip for row is loaded before!
-kept_grade::IconDraw MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix, bool keptRule )
+void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
-    const ReceiptSettings *const kept = keptRule && row >= 0 && row < SESSION_CLIP_COUNT ? GET_RECEIPT( row ) : nullptr;
-
     //disable low level raw fixes for preview
     if( !keepRawFix && m_pMlvObject->llrawproc->fix_raw != 0 )
     {
@@ -26771,108 +26758,68 @@ kept_grade::IconDraw MainWindow::previewPicture( int row, int frameIndex, bool k
     auto gren = m_pMlvObject->processing->gradient_enable;
     m_pMlvObject->processing->vignette_strength = 0;
     m_pMlvObject->processing->gradient_enable = 0;
-    // An edited grade gets no graded picture from anywhere else, so this one has all of it and counts as graded once it is drawn.
-    const int drawn = kept_grade::drawIcon( m_pMlvObject, kept, keepRawFix, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+    if( keepRawFix )
+    {
+        processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );
+        if( thumbClone )
+        {
+            mlv_processed_thumbnail_settings_t thumbSettings;
+            memset( &thumbSettings, 0, sizeof( thumbSettings ) );
+            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+            get_area_average_downscale_thumnail_with_processing(
+                m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(),
+                thumbClone, &thumbSettings, m_pRawImage );
+            processingFreeClone( thumbClone );
+        }
+        else
+        {
+            get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+        }
+    }
+    else
+    {
+        get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+    }
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
-    const kept_grade::IconDraw result = kept_grade::iconDrawn(
-        kept != nullptr, drawn, mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( safeFrame ) ) != 0,
-        [&]()
+
+    QImage img( m_pRawImage,
+                width,
+                height,
+                width * 3,
+                QImage::Format_RGB888 );
+
+    double hStretch = getHorizontalStretchFactor( true );
+    double vStretch = getVerticalStretchFactor( true );
+    if( row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) )
     {
-        QImage img( m_pRawImage,
-                    width,
-                    height,
-                    width * 3,
-                    QImage::Format_RGB888 );
+        SessionThumbnailLookAssistWorker::resolveThumbnailStretchFactors(
+            m_pMlvObject, *GET_RECEIPT( row ), &hStretch, &vStretch );
+    }
 
-        double hStretch = getHorizontalStretchFactor( true );
-        double vStretch = getVerticalStretchFactor( true );
-        if( row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) )
-        {
-            SessionThumbnailLookAssistWorker::resolveThumbnailStretchFactors(
-                m_pMlvObject, *GET_RECEIPT( row ), &hStretch, &vStretch );
-        }
+    QPixmap pic = QPixmap::fromImage( img.scaled(
+                        qMax( 1, qRound( width * hStretch ) ),
+                        qMax( 1, qRound( height * vStretch ) ),
+                        Qt::IgnoreAspectRatio,
+                        Qt::SmoothTransformation)
+                    );
 
-        QPixmap pic = QPixmap::fromImage( img.scaled(
-                            qMax( 1, qRound( width * hStretch ) ),
-                            qMax( 1, qRound( height * vStretch ) ),
-                            Qt::IgnoreAspectRatio,
-                            Qt::SmoothTransformation)
-                        );
-        if( kept && pic.isNull() ) return false;   // no memory for it: the icon that is there stays
-
-        pic.setDevicePixelRatio( devicePixelRatio() );
-        m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
-        if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
-        if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
-        return true;
-    },
-        [this, row]() { m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) ); } );
+    pic.setDevicePixelRatio( devicePixelRatio() );
+    m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+    if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
+    if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
 
     setPreviewMode();
-    return result;
 }
 
-// The frame that the icon of the open clip shows.
-int MainWindow::activeIconFrame() const
+void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
 {
-    return m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
-}
-
-kept_grade::IconDraw MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
-{
-    using kept_grade::IconDraw;
-    if( !targetReceipt || !m_fileLoaded || !m_pMlvObject ) return IconDraw::Failed;
-    if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return IconDraw::Failed;
+    if( !targetReceipt || !m_fileLoaded || !m_pMlvObject ) return;
+    if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return;
     ClipInformation *activeClip = GET_CLIP( SESSION_ACTIVE_CLIP_ROW );
-    if( !activeClip || activeClip->getReceipt() != targetReceipt ) return IconDraw::Failed;
-    return kept_grade::activeIcon( m_owedKeptIcon, automatedLookTarget(), look_assist_lifecycle::keepsEditedGrade( *targetReceipt ),
-        [this]( bool keptRule ) { return previewPicture( SESSION_ACTIVE_CLIP_ROW, activeIconFrame(), true, keptRule ); } );
-}
-
-// An icon is worth no wait: it is drawn if nothing works on the clip now, and left as it is otherwise.
-bool MainWindow::keptIconMayBeDrawn()
-{
-    return kept_grade::iconMayBeDrawn( m_nextClipAdmission, currentLookTimer().isValid(),
-                                       m_lookAssistWorkersInFlight.load( std::memory_order_acquire ), [this]()
-    {
-        return kept_grade::clipIsIdle( m_playbackPrepMutex, m_playbackPrepInFlight, m_playbackPrepPendingValid, [this]()
-        {
-            bool warmQueued = false;
-            return !m_pRenderThread || ( m_pRenderThread->isIdleNoWaitWithWarms( &warmQueued ) && !warmQueued );
-        } );
-    } );
-}
-
-// The clip was shown, or its receipt changed: its icon is owed from now on.
-void MainWindow::refreshKeptGradeThumbnail()
-{
-    if( keptGradeIsActive() ) m_owedKeptIcon.visit = automatedLookTarget();
-    drawOwedKeptIcon();
-}
-
-// For the visit that owes it, whatever the modes are now. A new grade that was asked for draws the icon itself when it lands.
-void MainWindow::drawOwedKeptIcon()
-{
-    // Not between two frames of a playback either. An open that runs meanwhile asks itself once it has ended.
-    kept_grade::owedIcon( m_owedKeptIcon, automatedLookTarget(),
-                          [this]() { return !ui->actionPlay->isChecked() && !kept_grade::gradeIsComing( *ACTIVE_RECEIPT,
-                                         ( m_lookAssistApplied.isApplied( ACTIVE_RECEIPT ) && m_lookAssistAsyncTarget != ACTIVE_RECEIPT )
-                                         || kept_grade::analysisEnded( m_owedKeptIcon, m_lookAssistDeferredGeneration,
-                                                m_lookAssistPump.sessionOpen() || m_lookAssistAsyncTarget == ACTIVE_RECEIPT ) )
-                                     && keptIconMayBeDrawn(); },
-                          [this]() { return refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT ); },
-                          [this]() { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( activeIconFrame() ) ) != 0; },
-                          [this]()
-    {
-        if( m_keptIconAskedAgain ) return;
-        m_keptIconAskedAgain = true;
-        QTimer::singleShot( 250, this, [this]()
-        {
-            m_keptIconAskedAgain = false;
-            if( m_owedKeptIcon.waits && loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon();
-        } );
-    } );
+    if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
+    const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
+    previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
 }
 
 void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
@@ -35119,11 +35066,7 @@ void MainWindow::renameActiveClip( void )
     const int reopenResult = openMlv( ACTIVE_CLIP->getPath() );
     m_frameChanged = false;
     // A refused reopen applies nothing to the empty object; the sliders were saved into this receipt above.
-    if( !clipOpenAbortedForPrep( reopenResult ) )
-    {
-        setSliders( ACTIVE_RECEIPT, false );
-        refreshKeptGradeThumbnail();
-    }
+    if( !clipOpenAbortedForPrep( reopenResult ) ) setSliders( ACTIVE_RECEIPT, false );
     if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );
 }
 
@@ -36088,7 +36031,6 @@ void MainWindow::exportHandler( void )
             setSliders( GET_RECEIPT( m_lastClipBeforeExport ), false );
         }
         SET_ACTIVE_CLIP_IDX( m_lastClipBeforeExport );
-        if( !reopenResult ) refreshKeptGradeThumbnail();
         if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( m_lastClipBeforeExport );
         //Unblock GUI
         setEnabled( true );
@@ -44342,7 +44284,6 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     m_dynamicRegradeReceipt = m_lookToggleRenderIdle ? ACTIVE_RECEIPT : nullptr;
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
-    QTimer::singleShot( 0, this, [this]() { if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } );
     ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): the switch regrades, so the kept label reads the click (sameGrade)
     labelFollowsActiveSliders( ACTIVE_RECEIPT );   // r17 (adversary r17 4fcae002 A1): the switch regrades this receipt's sliders
     updateLookLabel();
@@ -44691,8 +44632,6 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
-        // After the click: a new grade that it asks for comes first.
-        QTimer::singleShot( 0, this, [this]() { if( loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW ) ) drawOwedKeptIcon(); } );
         if( checked ) return;
         if( m_pProcessingObject )
         {
