@@ -141,6 +141,36 @@ TEST(ProcessEnd, ControlAPlainExitStaysBehindThatThread)
     ASSERT_FALSE(run.ended);
 }
 
+// Adversary 6229ba6a A1: a run that selects rows runs them, whatever it inherited and whatever else is on its command line.
+TEST(ProcessEnd, AnOrdinaryRunIsNeverTheChildOfARow)
+{
+    const QString row = QStringLiteral("HdrClipProbe.Control_OneFrameIsNotHdrAndIsNotRendered");
+    const QStringList select{ QStringLiteral("--gtest_filter=") + row };
+    const QStringList mixed{ QStringLiteral("--process-end-test-child"), QString::fromLatin1(kPlainExit) };
+    const char *const inherited[] = { kAsMain, kPlainExit };
+    const QStringList arguments[] = { select, mixed + select };
+    for (int i = 0; i < 2; ++i)
+    {
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QStringLiteral("MLVAPP_PROCESS_END_TEST_CHILD"), QString::fromLatin1(inherited[i]));
+        QProcess run;
+        run.setProcessEnvironment(environment);
+        run.setProcessChannelMode(QProcess::MergedChannels);
+        run.start(QCoreApplication::applicationFilePath(), arguments[i]);
+        const bool ended = run.waitForFinished(kStartLimitMs);
+        if (!ended)
+        {
+            run.kill();
+            run.waitForFinished();
+        }
+        const QByteArray text = run.readAll();
+        if (!ended || run.exitCode() != 0) std::printf("%s", text.constData());
+        ASSERT_TRUE(ended);
+        ASSERT_EQ(0, run.exitCode());
+        ASSERT_TRUE(text.contains("[PASS] " + row.toLatin1()));
+    }
+}
+
 #else
 
 int processEndTestChild() { return -1; }
