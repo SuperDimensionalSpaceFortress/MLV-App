@@ -27,7 +27,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 MAX_TRIALS = 3
@@ -70,6 +70,7 @@ KILL_TRIAL_ROWS_PS = (
 # holds now (call it with every listing); Read gives the ids it was ever seen to hold since Begin, and how many processes it took in since then
 # (TotalProcesses never goes down, so a child that came and went between two notes is counted and not seen). The count is read AFTER the ids.
 # A job that could not be made or entered, or ONE read of it that failed (adversary 38a3f043-A1), gives started = null, and then nothing is proven.
+# alive: the ids it held at the last read, without the harness: a process of the root that lives, whether or not a listing shows it.
 KILL_TRIAL_JOB_PS = (
     "try { Add-Type -ErrorAction Stop -TypeDefinition @'\n"
     "using System; using System.Collections.Generic; using System.Runtime.InteropServices;\n"
@@ -79,22 +80,23 @@ KILL_TRIAL_JOB_PS = (
     "  [DllImport(\"kernel32.dll\")] static extern IntPtr GetCurrentProcess();\n"
     "  [DllImport(\"kernel32.dll\")] static extern uint GetCurrentProcessId();\n"
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, byte[] data, int size, IntPtr returned);\n"
-    "  static IntPtr job; static int before = -1; static readonly long me = GetCurrentProcessId(); static readonly HashSet<long> seen = new HashSet<long>();\n"
+    "  static IntPtr job; static int before = -1; static readonly long me = GetCurrentProcessId(); static readonly HashSet<long> seen = new HashSet<long>(), alive = new HashSet<long>();\n"
     # JobObjectBasicAccountingInformation (1): TotalProcesses at 36. JobObjectBasicProcessIdList (3): two counts, then the ids, each as wide as a pointer
     "  static int Total() { var d = new byte[48]; return QueryInformationJobObject(job, 1, d, d.Length, IntPtr.Zero) ? BitConverter.ToInt32(d, 36) : -1; }\n"
-    "  public static long[] Ids() { int w = IntPtr.Size; var d = new byte[8 + w * 1024]; if (!QueryInformationJobObject(job, 3, d, d.Length, IntPtr.Zero)) return null;\n"
+    "  public static long[] Ids() { int w = IntPtr.Size; var d = new byte[8 + w * 1024]; if (!QueryInformationJobObject(job, 3, d, d.Length, IntPtr.Zero)) { before = -1; return null; }\n"
     "    var ids = new long[BitConverter.ToInt32(d, 4)]; for (int i = 0; i < ids.Length; i++) ids[i] = w == 8 ? BitConverter.ToInt64(d, 8 + w * i) : BitConverter.ToUInt32(d, 8 + w * i); return ids; }\n"
     "  public static void Begin() { job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); if (job == IntPtr.Zero || !AssignProcessToJobObject(job, GetCurrentProcess())) return;\n"
     "    var held = Ids(); if (held != null && held.Length == 1 && held[0] == me) before = Total(); }\n"
-    "  public static void Note() { if (before < 0) return; var held = Ids(); if (held == null) { before = -1; return; } foreach (long id in held) if (id != me) seen.Add(id); }\n"
+    "  public static void Note() { if (before < 0) return; var held = Ids(); if (held == null) return; alive.Clear(); foreach (long id in held) if (id != me) { seen.Add(id); alive.Add(id); } }\n"
     "  public static long[] Seen() { Note(); var ids = new long[seen.Count]; seen.CopyTo(ids); return ids; }\n"
+    "  public static long[] Alive() { var ids = new long[alive.Count]; alive.CopyTo(ids); return ids; }\n"
     "  public static int Started() { int now = before < 0 ? -1 : Total(); return now < 0 ? -1 : now - before; }\n"
     "}\n"
     "'@; [KillTrialJob]::Begin(); $global:killTrialJob = $true } catch { $global:killTrialJob = $false }\n"
     "function global:Save-KillTrialJob { if ($global:killTrialJob) { [KillTrialJob]::Note() } }\n"
     "function global:Read-KillTrialJob($RootId) {\n"
-    "    $pids = @(if ($global:killTrialJob) { [KillTrialJob]::Seen() }); $started = if ($global:killTrialJob) { [KillTrialJob]::Started() } else { -1 }\n"
-    "    [ordered]@{ harness = $PID; root = [int64]$RootId; started = $(if ($started -ge 0) { $started } else { $null }); pids = $pids }\n"
+    "    $pids = @(if ($global:killTrialJob) { [KillTrialJob]::Seen() }); $alive = @(if ($global:killTrialJob) { [KillTrialJob]::Alive() }); $started = if ($global:killTrialJob) { [KillTrialJob]::Started() } else { -1 }\n"
+    "    [ordered]@{ harness = $PID; root = [int64]$RootId; started = $(if ($started -ge 0) { $started } else { $null }); pids = $pids; alive = $alive }\n"
     "}\n")
 
 
@@ -117,6 +119,11 @@ class Survivor:
     @property
     def ran_before_the_root(self) -> bool:
         return self.created is not None and self.earlier == self.created and self.parent is not None and self.earlier_parent == self.parent
+
+    @property
+    def started_after_the_listing(self) -> bool:
+        """Its own creation time is known, and the earlier listing held no process on this pid, or one with another known creation time."""
+        return self.created is not None and (self.earlier_parent is None if self.earlier is None else self.earlier != self.created)
 
     def __str__(self) -> str:
         created = "unreadable" if self.created is None else (datetime(1, 1, 1) + timedelta(microseconds=self.created // 10)).isoformat() + "Z"
@@ -155,14 +162,16 @@ def survivors_from(rows: list[dict]) -> tuple[Survivor, ...]:
 
 
 def ran_outside_the_roots_job(row: Survivor, job: dict | None) -> bool:
-    """job is Read-KillTrialJob of the trial. True only when every process the job took in since before the root is known by its id, the root is one
+    """job is Read-KillTrialJob of the trial. True only for a process that started after the listing before the root, and only when every process the job took in since before the root is known by its id, the root is one
     of them, and this row's id is not: no process on that id was ever in the job, so it cannot descend from the root. One process that the job counted
     and nobody saw (a dead parent in between) leaves every row unproven, and so does a row on an id the job held at any time. The harness was in the
     job before the count began: among the ids it would stand in for one that nobody saw."""
-    if not isinstance(job, dict) or type(job.get("started")) is not int or not isinstance(job.get("pids"), list) or job.get("harness") is None:
+    if not isinstance(job, dict) or not all(isinstance(job.get(ids), list) for ids in ("pids", "alive")):
+        return False
+    if not all(type(number) is int for number in (job.get("started"), job.get("harness"), job.get("root"), *job["pids"])):
         return False
     held = set(job["pids"])
-    return job.get("root") in held and job["harness"] not in held and len(held) == job["started"] and row.pid not in held
+    return row.started_after_the_listing and job["root"] in held and job["harness"] not in held and len(held) == job["started"] and row.pid not in held
 
 
 def names_the_older_children(trial: KillTrial) -> bool:
@@ -252,20 +261,22 @@ class KillTrialRuleTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the job is read by pwsh on Windows")
     def test_a_job_with_one_failed_read_gives_no_count_and_a_child_that_nobody_saw_is_counted(self) -> None:
-        # adversary 38a3f043-A1. fail: which reads of the ids fail (1 = the one in Begin, 2 = the one with the listing, 3 = the last one)
+        # adversary 38a3f043-A1. fail: which read of the ids fails (1 = the one in Begin, 2 = the one with the listing, 3 = a caller's own, adversary
+        # 4b02cfee-A3, 4 = the last one)
         script = ""
-        for fail in range(4):
+        for fail in range(5):
             source = KILL_TRIAL_JOB_PS.replace("KillTrialJob", f"KillTrialJob{fail}")
-            self.assertEqual(source.count("public static long[] Ids() {"), 1)
-            script += source.replace("public static long[] Ids() {", f"static int reads; public static long[] Ids() {{ if (++reads == {fail}) return null;")
-            script += (f"Save-KillTrialJob{fail}; $i = [System.Diagnostics.ProcessStartInfo]::new(\"$env:SystemRoot\\System32\\cmd.exe\", '/d /c exit'); $i.UseShellExecute = $false; $i.CreateNoWindow = $true\n"
+            self.assertEqual((source.count("if (!QueryInformationJobObject(job, 3,"), source.count("static IntPtr job;")), (1, 1))
+            script += source.replace("if (!QueryInformationJobObject(job, 3,", f"if (++reads == {fail} || !QueryInformationJobObject(job, 3,").replace(
+                "static IntPtr job;", "static int reads; static IntPtr job;")
+            script += (f"Save-KillTrialJob{fail}; $null = [KillTrialJob{fail}]::Ids(); $i = [System.Diagnostics.ProcessStartInfo]::new(\"$env:SystemRoot\\System32\\cmd.exe\", '/d /c exit'); $i.UseShellExecute = $false; $i.CreateNoWindow = $true\n"
                        f"$c = [System.Diagnostics.Process]::Start($i); $c.WaitForExit(); [System.Threading.Thread]::Sleep(300); Read-KillTrialJob{fail} $c.Id | ConvertTo-Json -Compress\n")
         proc = subprocess.run([shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         good, *failed = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertGreater(good["started"], len(good["pids"]), f"the child came and went between two reads: {good}")
         self.assertFalse(ran_outside_the_roots_job(FOREIGN, good))
-        self.assertEqual([job["started"] for job in failed], [None] * 3, failed)
+        self.assertEqual([job["started"] for job in failed], [None] * 4, failed)
 
     @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the listing rows are read by pwsh on Windows")
     def test_the_names_for_the_message_cost_one_bounded_listing_however_many_survivors_lack_one(self) -> None:
@@ -326,7 +337,7 @@ class KillTrialRuleTests(unittest.TestCase):
                 self.assertEqual((got, ran), (None, 1), why)
 
     def test_only_a_job_whose_every_process_is_known_shows_that_a_row_never_descended_from_the_root(self) -> None:
-        job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9004]}
+        job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9004], "alive": []}
         self.assertTrue(ran_outside_the_roots_job(FOREIGN, job))
         for why, other in (("no job", None), ("the job was not read", {**job, "started": None}), ("one process was counted and never seen", {**job, "started": 3}),
                            ("the root was never in it", {**job, "root": 9008}), ("an empty job", {**job, "started": 0, "pids": []}),
@@ -334,13 +345,20 @@ class KillTrialRuleTests(unittest.TestCase):
                            # adversary 38a3f043-A1: root, a dead parent and a lost child were counted; the harness filled the place of the lost child
                            ("the harness is among the ids", {**job, "started": 3, "pids": [4096, 9000, 1408]}),
                            ("the harness is not known", {"root": 9000, "started": 3, "pids": [4096, 9000, 1408]}),
-                           ("a count that is no number", {**job, "started": True, "pids": [9000]}), ("no ids", {**job, "pids": None}), ("nothing read", {})):
+                           ("a count that is no number", {**job, "started": True, "pids": [9000]}), ("no ids", {**job, "pids": None}), ("nothing read", {}),
+                           ("an id that is no number", {**job, "pids": [9000, str(FOREIGN.pid)]}), ("an id that is a list", {**job, "pids": [9000, []]}),
+                           ("nobody knows who is alive", {**job, "alive": None})):
             with self.subTest(why=why):
                 self.assertFalse(ran_outside_the_roots_job(FOREIGN, other))
         for name in (None, "ping.exe", "conhost.exe"):
             with self.subTest(name=name):
-                row = Survivor(FOREIGN.pid, name, FOREIGN.parent, None, None, None)
-                self.assertTrue(ran_outside_the_roots_job(row, job), "neither the name nor the clock decides")
+                self.assertTrue(ran_outside_the_roots_job(replace(FOREIGN, name=name), job), "the name decides nothing")
+        # adversary 4b02cfee-A2: a process of the baseline whose creation time nobody could read is not a new one
+        for created, earlier, earlier_parent, new in ((None, None, None, False), (None, None, 1408, False), (FOREIGN.created, None, 1408, False),
+                                                      (FOREIGN.created, FOREIGN.created, 1408, False), (FOREIGN.created, OLD.created, 1408, True)):
+            with self.subTest(created=created, earlier=earlier, earlier_parent=earlier_parent):
+                row = replace(FOREIGN, created=created, earlier=earlier, earlier_parent=earlier_parent)
+                self.assertEqual(ran_outside_the_roots_job(row, job), new)
 
     def test_a_trial_with_another_fault_is_never_void(self) -> None:
         got, ran, why = self.settle(KillTrial((OLD,), fault="the kill threw"), GONE)
