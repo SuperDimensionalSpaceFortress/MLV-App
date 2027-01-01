@@ -8,6 +8,11 @@
 #include <QJsonDocument>
 
 #include <cstdio>
+#ifdef Q_OS_WIN
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 /* File-scope statics — no heap allocation needed.
  * s_logFile is opened/closed by init()/shutdown(). */
@@ -112,11 +117,17 @@ void BatchLogger::err(const QString &line)
 
 /* The bytes are made first and no text stream gets the line. A stream that finds no memory for a line keeps it and tries again in its
  * destructor or with the next line, where the caller cannot catch it (adversary b38d7bf4 A1, A2). Here a line for which there is no
- * memory is lost. A write to stderr may take a part; the loop ends when one takes nothing. The record sink gets what err() gives it.
- * The log stream writes first what it still holds; where it has failed, err() writes nothing more, and neither does this. */
+ * memory is lost. A write may take a part; each loop ends when one takes nothing. The record sink gets what err() gives it.
+ * The log stream writes first what it still holds; where it has failed, err() writes nothing more, and neither does this. The bytes go
+ * to the handle of the log file, not into the buffer of s_logFile: bytes that wait there make the flush of the next ordinary line
+ * fail with them, and then the stream drops every later line (adversary ca946e85 A1). */
 void BatchLogger::optionalWarning(const QString &line)
 {
     const QByteArray bytes = line.toUtf8();
+    QByteArray logBytes = bytes;
+#ifdef Q_OS_WIN
+    logBytes.replace( "\n", "\r\n" ); /* the log is a text file */
+#endif
     const size_t size = static_cast<size_t>( bytes.size() );
     size_t written = 0;
     while( written < size )
@@ -137,10 +148,17 @@ void BatchLogger::optionalWarning(const QString &line)
     if( s_logOpen )
     {
         s_logStream.flush();
-        if( s_logStream.status() == QTextStream::Ok )
+        const int file = s_logStream.status() == QTextStream::Ok && s_logFile.flush() ? s_logFile.handle() : -1;
+        qsizetype stored = 0;
+        while( file >= 0 && stored < logBytes.size() )
         {
-            s_logFile.write( bytes );
-            s_logFile.flush();
+#ifdef Q_OS_WIN
+            const qsizetype now = _write( file, logBytes.constData() + stored, static_cast<unsigned>( logBytes.size() - stored ) );
+#else
+            const qsizetype now = ::write( file, logBytes.constData() + stored, static_cast<size_t>( logBytes.size() - stored ) );
+#endif
+            if( now <= 0 ) break;
+            stored += now;
         }
     }
 }
