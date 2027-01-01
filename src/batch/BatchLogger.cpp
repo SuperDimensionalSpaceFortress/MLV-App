@@ -120,7 +120,8 @@ void BatchLogger::err(const QString &line)
  * memory is lost. A write may take a part; each loop ends when one takes nothing. The record sink gets what err() gives it.
  * The log stream writes first what it still holds; where it has failed, err() writes nothing more, and neither does this. The bytes go
  * to the handle of the log file, not into the buffer of s_logFile: bytes that wait there make the flush of the next ordinary line
- * fail with them, and then the stream drops every later line (adversary ca946e85 A1). */
+ * fail with them, and then the stream drops every later line (adversary ca946e85 A1). s_logFile is then told the new position: in a
+ * log that was opened again its next write goes back to the position it knows. */
 void BatchLogger::optionalWarning(const QString &line)
 {
     const QByteArray bytes = line.toUtf8();
@@ -160,6 +161,7 @@ void BatchLogger::optionalWarning(const QString &line)
             if( now <= 0 ) break;
             stored += now;
         }
+        if( !s_logFile.isSequential() ) s_logFile.seek( s_logFile.pos() + stored );
     }
 }
 
