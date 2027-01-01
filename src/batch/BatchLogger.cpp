@@ -6,6 +6,9 @@
 #include <QTextStream>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QStringEncoder>
+
+#include <cstdio>
 
 /* File-scope statics — no heap allocation needed.
  * s_logFile is opened/closed by init()/shutdown(). */
@@ -85,9 +88,11 @@ void BatchLogger::out(const QString &line)
 
 void BatchLogger::err(const QString &line)
 {
-    QTextStream e(stderr);
-    e << line;
-    e.flush();
+    /* The bytes first, as QTextStream makes them. A stream that finds no memory for them keeps the line and tries again, in its
+     * destructor or with the next line, where the caller cannot catch it (adversary b38d7bf4 A1, A2). Here the line is lost whole. */
+    const QByteArray bytes = QStringEncoder( QStringEncoder::Utf8 )( line );
+    std::fwrite( bytes.constData(), 1, static_cast<size_t>( bytes.size() ), stderr );
+    std::fflush( stderr );
 
     /* --progress-json: typed problems are events too (the help text and other stderr prose are not). r8 (adversary
      * 1b65e7a6 A4): so is a rendered clip's cancellation record, which is written to stderr.
@@ -103,8 +108,8 @@ void BatchLogger::err(const QString &line)
 
     if( s_logOpen )
     {
-        s_logStream << line;
-        s_logStream.flush();
+        s_logFile.write( bytes ); /* s_logStream holds nothing: out() flushes it after every line */
+        s_logFile.flush();
     }
 }
 
