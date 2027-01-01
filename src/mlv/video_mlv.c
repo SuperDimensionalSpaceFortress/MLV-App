@@ -6471,6 +6471,8 @@ static void mlv_phase4bv2_log_rejection(const char * reason)
     fflush(stderr);
 }
 
+static void mlv_reduced_recon_test_park(mlvObject_t * video, uint64_t frameIndex);
+
 /* Phase 4B-v3 (full XY pre-recon, optionally Y-cropped to 16-aligned):
  *
  * Runs pl_downsample_bayer_to_bayer_4x on (full_w, eff_h) where
@@ -6677,6 +6679,7 @@ static int mlv_render_scaled_rgb16_x2_full_xy_core(mlvObject_t * video,
     }
     const double downsample_ms = (mlv_stage_timing_now() - downsample_start) * 1000.0;
 
+    mlv_reduced_recon_test_park(video, frameIndex);
     const double llraw_start = mlv_stage_timing_now();
     mlv_pipeline_capture_set_current_frame(frameIndex);
     const size_t mid_bytes = (size_t)mid_pixels * sizeof(uint16_t);
@@ -7396,6 +7399,7 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
     const size_t mid_bytes = (size_t)mid_pixels * sizeof(uint16_t);
     mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
                                                            &x4_receipt_flags_snapshot);
+    mlv_reduced_recon_test_park(video, frameIndex);
     int llraw_ok = applyLLRawProcObject_with_dims(video, mid_bayer, mid_bytes,
                                                   mid_w, mid_h);
     mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
@@ -7472,6 +7476,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy_from_raw(mlvObject_t * video,
     }
     const double downsample_ms = (mlv_stage_timing_now() - downsample_start) * 1000.0;
 
+    mlv_reduced_recon_test_park(video, frameIndex);
     const double llraw_start = mlv_stage_timing_now();
     mlv_pipeline_capture_set_current_frame(frameIndex);
     const size_t mid_bytes = (size_t)mid_pixels * sizeof(uint16_t);
@@ -7860,6 +7865,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                             mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
                                                                                    &x4_receipt_flags_snapshot);
                         }
+                        mlv_reduced_recon_test_park(video, frameIndex);
                         int llraw_ok = applyLLRawProcObject_with_dims(video, mid_bayer, mid_bytes,
                                                                       mid_w, mid_h);
                         if (x4FullResFixesActive)
@@ -11435,6 +11441,90 @@ int mlvWaitForProcessed8PrefetchPausedBeforeStoreForTesting(mlvObject_t * video,
     const int paused = video->processed8_prefetch_test_paused_before_store ? 1 : 0;
     pthread_mutex_unlock(&video->processed8_prefetch_mutex);
     return paused;
+}
+
+void mlvSetReducedReconPauseForTesting(mlvObject_t * video,
+                                       int enabled,
+                                       uint64_t frameIndex)
+{
+    if (!video)
+    {
+        return;
+    }
+
+    pthread_mutex_lock(&video->processed8_prefetch_mutex);
+    video->reduced_recon_test_pause_frame = frameIndex;
+    if (enabled)
+    {
+        video->reduced_recon_test_release = 0;
+    }
+    __atomic_store_n(&video->reduced_recon_test_pause, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&video->processed8_prefetch_cond);
+    pthread_mutex_unlock(&video->processed8_prefetch_mutex);
+}
+
+int mlvWaitForReducedReconPausedForTesting(mlvObject_t * video,
+                                           uint32_t timeout_ms)
+{
+    if (!video)
+    {
+        return 0;
+    }
+
+    const double deadline_s = mlv_stage_timing_now() + (double)timeout_ms / 1000.0;
+    pthread_mutex_lock(&video->processed8_prefetch_mutex);
+    while (!video->reduced_recon_test_paused)
+    {
+        if (mlv_processed8_prefetch_wait_slice_locked(video, deadline_s) != 0)
+        {
+            break;
+        }
+    }
+    const int paused = video->reduced_recon_test_paused ? 1 : 0;
+    pthread_mutex_unlock(&video->processed8_prefetch_mutex);
+    return paused;
+}
+
+/* The park itself (see reduced_recon_test_pause in mlv_object.h). One relaxed
+ * load when the seam is not armed. */
+static void mlv_reduced_recon_test_park(mlvObject_t * video, uint64_t frameIndex)
+{
+    if (!__atomic_load_n(&video->reduced_recon_test_pause, __ATOMIC_RELAXED))
+    {
+        return;
+    }
+
+    pthread_mutex_lock(&video->processed8_prefetch_mutex);
+    if (video->reduced_recon_test_pause
+        && video->reduced_recon_test_pause_frame == frameIndex)
+    {
+        const uint32_t generation = video->processed8_prefetch_generation;
+        const double deadline_s = mlv_stage_timing_now() + 60.0;
+        int release = 1;
+        video->reduced_recon_test_paused_thread = pthread_self();
+        video->reduced_recon_test_paused = 1;
+        pthread_cond_broadcast(&video->processed8_prefetch_cond);
+        while (video->reduced_recon_test_pause)
+        {
+            if (video->processed8_prefetch_stop
+                || generation != video->processed8_prefetch_generation)
+            {
+                release = 3;
+                break;
+            }
+            if (mlv_processed8_prefetch_wait_slice_locked(video, deadline_s) != 0)
+            {
+                release = 2;
+                break;
+            }
+        }
+        /* One park per arming, whatever ended it. */
+        __atomic_store_n(&video->reduced_recon_test_pause, 0, __ATOMIC_RELEASE);
+        video->reduced_recon_test_paused = 0;
+        video->reduced_recon_test_release = release;
+        pthread_cond_broadcast(&video->processed8_prefetch_cond);
+    }
+    pthread_mutex_unlock(&video->processed8_prefetch_mutex);
 }
 
 int getMlvProcessed8PrefetchEnabledForTesting(const mlvObject_t * video)

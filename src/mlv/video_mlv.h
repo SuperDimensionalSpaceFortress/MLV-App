@@ -607,6 +607,11 @@ void mlvSetProcessed8PrefetchPrepareFailuresForTesting(mlvObject_t * video, int 
 void mlvSetProcessed8PrefetchPauseBeforeStoreForTesting(mlvObject_t * video, int enabled);
 int mlvWaitForProcessed8PrefetchPausedBeforeStoreForTesting(mlvObject_t * video,
                                                             uint32_t timeout_ms);
+/* Parks the thread that renders frameIndex of this object through a reduced route (x2/x4 from a corrected
+ * full-resolution frame, x4 X-only) just before its reduced llrawproc call. enabled = 0 releases it. A park also ends
+ * on prefetch stop, on a new prefetch generation and after 60 s. */
+void mlvSetReducedReconPauseForTesting(mlvObject_t * video, int enabled, uint64_t frameIndex);
+int mlvWaitForReducedReconPausedForTesting(mlvObject_t * video, uint32_t timeout_ms);
 
 /* Phase 4B-v2/v3/v4 telemetry — for parity tests and diagnostics. Returns the
  * path taken on the most recent v2 entry on the calling thread:

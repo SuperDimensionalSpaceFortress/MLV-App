@@ -319,6 +319,18 @@ typedef struct {
     uint32_t processed8_prefetch_test_wait_slice_ms;
     int64_t processed8_prefetch_test_wall_clock_skew_ns;
     int processed8_prefetch_test_slice_expiries;
+    /* Reduced-recon overlap seam. Production leaves it zero. A test arms it for
+     * ONE frame of this object: the thread that renders that frame through a
+     * reduced route parks just before its reduced llrawproc call, so the test
+     * can run another render of the same object in that interval. Written under
+     * processed8_prefetch_mutex; the park waits on processed8_prefetch_cond, so
+     * the parked thread holds no mutex. release is the reason the last park
+     * ended: 1 the test, 2 the time bound, 3 stop or a new prefetch generation. */
+    int reduced_recon_test_pause;
+    uint64_t reduced_recon_test_pause_frame;
+    int reduced_recon_test_paused;
+    int reduced_recon_test_release;
+    pthread_t reduced_recon_test_paused_thread;
     /* Phase E6: scaleFactor accompanying the most recent note_request. The
      * worker uses this to record the slot's `scale` lane (so render-thread
      * lookups at the same scale match) and to set

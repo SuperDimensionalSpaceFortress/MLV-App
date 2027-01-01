@@ -14666,6 +14666,351 @@ static int readProcessed8SliceExpiries(mlvObject_t * video)
     return expiries;
 }
 
+/* The four receipt settings that need full-resolution sensor coordinates, as
+ * every render of the object sees them. */
+struct CoordinateFixSettings
+{
+    int focus_pixels = -1;
+    int bad_pixels = -1;
+    int vertical_stripes = -1;
+    int pattern_noise = -1;
+
+    bool operator==(const CoordinateFixSettings & other) const
+    {
+        return focus_pixels == other.focus_pixels
+            && bad_pixels == other.bad_pixels
+            && vertical_stripes == other.vertical_stripes
+            && pattern_noise == other.pattern_noise;
+    }
+};
+
+static CoordinateFixSettings readCoordinateFixSettings(mlvObject_t * video)
+{
+    CoordinateFixSettings settings;
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    settings.focus_pixels = video->llrawproc->focus_pixels;
+    settings.bad_pixels = video->llrawproc->bad_pixels;
+    settings.vertical_stripes = video->llrawproc->vertical_stripes;
+    settings.pattern_noise = video->llrawproc->pattern_noise;
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+    return settings;
+}
+
+static std::string describeCoordinateFixSettings(const CoordinateFixSettings & settings)
+{
+    return "focus=" + std::to_string(settings.focus_pixels)
+        + " bad=" + std::to_string(settings.bad_pixels)
+        + " stripes=" + std::to_string(settings.vertical_stripes)
+        + " noise=" + std::to_string(settings.pattern_noise);
+}
+
+/* Releases a parked reduced render and waits for the prefetch worker on every
+ * exit path. Declare it after the fixture it guards. */
+class ScopedReducedReconPause
+{
+public:
+    explicit ScopedReducedReconPause(mlvObject_t * video) : m_video(video) {}
+    ~ScopedReducedReconPause()
+    {
+        mlvSetReducedReconPauseForTesting(m_video, 0, 0);
+        mlvWaitForProcessed8PrefetchIdleForTesting(m_video, 120000);
+    }
+    ScopedReducedReconPause(const ScopedReducedReconPause &) = delete;
+    ScopedReducedReconPause & operator=(const ScopedReducedReconPause &) = delete;
+
+private:
+    mlvObject_t * m_video;
+};
+
+struct ReducedReconPauseState
+{
+    bool paused = false;
+    bool on_prefetch_worker = false;
+    int release = 0;
+};
+
+static ReducedReconPauseState readReducedReconPauseState(mlvObject_t * video)
+{
+    ReducedReconPauseState state;
+    pthread_mutex_lock(&video->processed8_prefetch_mutex);
+    state.paused = video->reduced_recon_test_paused != 0;
+    state.release = video->reduced_recon_test_release;
+    state.on_prefetch_worker = video->processed8_prefetch_thread_started
+        && pthread_equal(video->reduced_recon_test_paused_thread,
+                         video->processed8_prefetch_thread);
+    pthread_mutex_unlock(&video->processed8_prefetch_mutex);
+    return state;
+}
+
+/* What one scale-4 to scale-1 history did, observed on the foreground thread. */
+struct ScaleFourToOneRun
+{
+    int full_w = 0;
+    int full_h = 0;
+    CoordinateFixSettings before;
+    CoordinateFixSettings during;
+    CoordinateFixSettings after;
+    ReducedReconPauseState pause_before_scale1;
+    ReducedReconPauseState pause_after_scale1;
+    ReducedReconPauseState pause_released;
+    int scale4_path = -1;
+    int scale4_recon_w = 0;
+    int scale4_recon_h = 0;
+    size_t scale4_squeezed_capacity = 0;
+    size_t scale4_pixel_capacity = 0;
+    const llrawprocWorkerState_t * scale4_worker = nullptr;
+    const llrawprocWorkerState_t * scale1_worker = nullptr;
+    int scale1_path = -1;
+    std::string scale1_fallback_reason;
+    int scale1_recon_w = 0;
+    int scale1_recon_h = 0;
+    int scale1_interp_method = -1;
+    int scale1_outcome = -1;
+    int scale1_render_failed = -1;
+    int scale1_gpu_used = -1;
+    int scale1_direct8 = -1;
+    int scale1_cache_hit = -1;
+    int scale1_prefetch_hit = -1;
+    dualiso_full20bit_scratch_t scale1_scratch = {};
+    int diso_pattern = 0;
+    int diso_auto_correction = 0;
+    int diso_black_delta = 0;
+    double diso_ev_correction = 0.0;
+    std::vector<uint8_t> scale1;
+};
+
+/* One fixture, one history: frame 0 at scale 4 until the processed8 cache
+ * serves it, then the prefetch worker's own scale-4 render of frame 1, then
+ * frame 0 at scale 1 on this thread. overlap = true renders scale 1 while the
+ * worker is parked just before its reduced recon; false waits for the worker
+ * first. The worker's requests before that are dropped by the prepare-failure
+ * seam, so the worker's frame-1 render is the only concurrent one and it does
+ * not race the foreground's scale-4 render. */
+static ScaleFourToOneRun runScaleFourToOneHistory(bool overlap)
+{
+    ScaleFourToOneRun run;
+    MlvPipelineFixture fixture;
+    QString error_message;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error_message));
+    ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"), &error_message));
+    fixture.receipt().setDualIso(1);
+    fixture.receipt().setDualIsoInterpolation(0);
+    fixture.receipt().setDualIsoAliasMap(1);
+    fixture.receipt().setDualIsoFrBlending(1);
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+
+    mlvObject_t * const video = fixture.video();
+    ScopedReducedReconPause pause_guard(video);
+    run.full_w = fixture.width();
+    run.full_h = fixture.height();
+    ASSERT_TRUE(getMlvFrames(video) >= 2);
+    ASSERT_TRUE(llrpHQDualIso(video));
+    run.before = readCoordinateFixSettings(video);
+
+    /* Warm up until frame 0 is served from the cache: the first render moves
+     * the llrawproc status words the state signature covers, which makes the
+     * next request a new prefetch generation. */
+    bool warm = false;
+    for (int attempt = 0; attempt < 4 && !warm; ++attempt)
+    {
+        mlvSetProcessed8PrefetchPrepareFailuresForTesting(video, 1);
+        const std::vector<uint8_t> scale4 = fixture.renderFrame8Scaled(0, 1, 4);
+        ASSERT_EQ(static_cast<std::size_t>(run.full_w / 4) * static_cast<std::size_t>(run.full_h / 4) * 3u,
+                  scale4.size());
+        ASSERT_EQ(0, mlvLastFrameRenderFailed());
+        warm = getMlvLastProcessed8CacheHit() != 0;
+        if (!warm)
+        {
+            dualiso_full20bit_timing_t timing = {};
+            llrpGetLastDualIsoFull20bitTiming(&timing);
+            run.scale4_path = mlv_phase4bv2_last_path_taken();
+            run.scale4_recon_w = timing.input_width;
+            run.scale4_recon_h = timing.input_height;
+        }
+        ASSERT_TRUE(waitForProcessed8PrefetchIdleOrHang(video));
+        ASSERT_EQ(0, video->processed8_prefetch_test_prepare_failures);
+    }
+    ASSERT_TRUE(warm);
+    run.scale4_worker = current_worker(fixture);
+    run.scale4_squeezed_capacity = run.scale4_worker->diso_full20bit_scratch.amaze_squeezed_capacity;
+    run.scale4_pixel_capacity = run.scale4_worker->diso_full20bit_scratch.amaze_pixel_capacity;
+
+    /* The request of this cache hit makes the worker render frame 1. */
+    if (overlap)
+    {
+        mlvSetReducedReconPauseForTesting(video, 1, 1);
+    }
+    (void)fixture.renderFrame8Scaled(0, 1, 4);
+    ASSERT_EQ(1, getMlvLastProcessed8CacheHit());
+    if (overlap)
+    {
+        ASSERT_TRUE(mlvWaitForReducedReconPausedForTesting(video, 60000));
+    }
+    else
+    {
+        ASSERT_TRUE(waitForProcessed8PrefetchIdleOrHang(video));
+        ASSERT_TRUE(has_processed_8bit_cache_slot(video, 1, 1));
+    }
+
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    run.diso_pattern = video->llrawproc->diso_pattern;
+    run.diso_auto_correction = video->llrawproc->diso_auto_correction;
+    run.diso_black_delta = video->llrawproc->diso_black_delta;
+    run.diso_ev_correction = video->llrawproc->diso_ev_correction;
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+    run.pause_before_scale1 = readReducedReconPauseState(video);
+    run.during = readCoordinateFixSettings(video);
+
+    llrpResetLastRunTimingForCurrentThread();
+    run.scale1 = fixture.renderFrame8Scaled(0, 1, 1);
+    run.pause_after_scale1 = readReducedReconPauseState(video);
+    run.scale1_path = mlv_phase4bv2_last_path_taken();
+    run.scale1_fallback_reason = mlv_phase4bv2_last_fallback_reason();
+    run.scale1_outcome = llrpGetLastDualIsoOutcome();
+    run.scale1_render_failed = mlvLastFrameRenderFailed();
+    run.scale1_gpu_used = llrpGpuPlaybackReconLastUsedForTesting();
+    run.scale1_direct8 = getMlvLastProcessed8DirectPathActive();
+    run.scale1_cache_hit = getMlvLastProcessed8CacheHit();
+    run.scale1_prefetch_hit = getMlvLastProcessed8PrefetchHit();
+    dualiso_full20bit_timing_t timing = {};
+    llrpGetLastDualIsoFull20bitTiming(&timing);
+    run.scale1_recon_w = timing.input_width;
+    run.scale1_recon_h = timing.input_height;
+    run.scale1_interp_method = timing.interp_method;
+    run.scale1_worker = current_worker(fixture);
+    run.scale1_scratch = run.scale1_worker->diso_full20bit_scratch; /* capacities only: the pointers die with the fixture */
+
+    mlvSetReducedReconPauseForTesting(video, 0, 0);
+    ASSERT_TRUE(waitForProcessed8PrefetchIdleOrHang(video));
+    run.pause_released = readReducedReconPauseState(video);
+    run.after = readCoordinateFixSettings(video);
+
+    std::printf("ScaleFourToOne %s: settings before{%s} during{%s} after{%s} x4 path=%d recon=%dx%d squeezed=%llu | "
+                "x1 path=%d reason=%s recon=%dx%d interp=%d outcome=%d gpu=%d direct8=%d cache=%d squeezed=%llu\n",
+                overlap ? "overlap" : "serialized",
+                describeCoordinateFixSettings(run.before).c_str(),
+                describeCoordinateFixSettings(run.during).c_str(),
+                describeCoordinateFixSettings(run.after).c_str(),
+                run.scale4_path, run.scale4_recon_w, run.scale4_recon_h,
+                static_cast<unsigned long long>(run.scale4_squeezed_capacity),
+                run.scale1_path, run.scale1_fallback_reason.c_str(),
+                run.scale1_recon_w, run.scale1_recon_h, run.scale1_interp_method, run.scale1_outcome,
+                run.scale1_gpu_used, run.scale1_direct8, run.scale1_cache_hit,
+                static_cast<unsigned long long>(run.scale1_scratch.amaze_squeezed_capacity));
+    std::fflush(stdout);
+    return run;
+}
+
+static void assertFullResolutionAmazeScaleOne(const ScaleFourToOneRun & run)
+{
+    const size_t full_rows = static_cast<size_t>(run.full_h);
+    const size_t full_plane_cells = full_rows * static_cast<size_t>(run.full_w + 16);
+    const size_t full_pixels = static_cast<size_t>(run.full_w) * static_cast<size_t>(run.full_h);
+
+    /* The scale-4 half of the history reconstructed a quarter per axis. */
+    ASSERT_EQ(3, run.scale4_path);
+    ASSERT_EQ(run.full_w / 4, run.scale4_recon_w);
+    ASSERT_EQ((run.full_h / 16) * 16 / 4, run.scale4_recon_h);
+    ASSERT_TRUE(run.scale4_squeezed_capacity < full_rows);
+    ASSERT_TRUE(run.scale4_pixel_capacity < full_pixels);
+
+    /* Scale 1 on the same worker: the full-size CPU AMaZE recon, no proxy. */
+    ASSERT_EQ(0, run.scale1_render_failed);
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), run.scale1_outcome);
+    ASSERT_EQ(0, run.scale1_path);
+    ASSERT_EQ(std::string("x1 half-res receipt incompatible"), run.scale1_fallback_reason);
+    ASSERT_EQ(run.full_w, run.scale1_recon_w);
+    ASSERT_EQ(run.full_h, run.scale1_recon_h);
+    ASSERT_EQ(static_cast<int>(DISOI_AMAZE), run.scale1_interp_method);
+    ASSERT_EQ(0, run.scale1_gpu_used);
+    ASSERT_EQ(0, run.scale1_cache_hit);
+    ASSERT_EQ(0, run.scale1_prefetch_hit);
+    ASSERT_TRUE(run.scale4_worker == run.scale1_worker);
+
+    const dualiso_full20bit_scratch_t & scratch = run.scale1_scratch;
+    ASSERT_TRUE(scratch.amaze_squeezed_capacity >= full_rows);
+    ASSERT_TRUE(scratch.amaze_rawData_row_capacity >= full_rows);
+    ASSERT_TRUE(scratch.amaze_red_row_capacity >= full_rows);
+    ASSERT_TRUE(scratch.amaze_green_row_capacity >= full_rows);
+    ASSERT_TRUE(scratch.amaze_blue_row_capacity >= full_rows);
+    ASSERT_TRUE(scratch.amaze_rawData_plane_cell_capacity >= full_plane_cells);
+    ASSERT_TRUE(scratch.amaze_red_plane_cell_capacity >= full_plane_cells);
+    ASSERT_TRUE(scratch.amaze_green_plane_cell_capacity >= full_plane_cells);
+    ASSERT_TRUE(scratch.amaze_blue_plane_cell_capacity >= full_plane_cells);
+    ASSERT_TRUE(scratch.amaze_gray_capacity >= full_pixels);
+    ASSERT_TRUE(scratch.amaze_edge_direction_capacity >= full_pixels);
+    ASSERT_TRUE(scratch.amaze_row_capacity >= full_rows);
+    ASSERT_TRUE(scratch.amaze_plane_cell_capacity >= full_plane_cells);
+    ASSERT_TRUE(scratch.amaze_pixel_capacity >= full_pixels);
+
+    /* A picture, not a cleared buffer. */
+    ASSERT_EQ(full_pixels * 3u, run.scale1.size());
+    const std::set<uint8_t> levels(run.scale1.begin(), run.scale1.end());
+    ASSERT_TRUE(levels.size() > 16);
+}
+
+/* CI-FLAKE-AMAZE-SCRATCH-GROWS-AFTER-SCALE-1: the scale-4 route runs the
+ * coordinate-sensitive fixes at full resolution and then reconstructs a reduced
+ * frame. While the prefetch worker does that for frame 1, a scale-1 render of
+ * the same object must still see the receipt's own settings: with focus-pixel
+ * correction on it may not take the half-resolution proxy. The worker is parked
+ * just before its reduced recon for the whole scale-1 render, so the overlap
+ * does not depend on timing. */
+TEST(DualIsoPipeline, HeadlessDualIsoAmazeScaleOneIgnoresOverlappingScaleFourPrefetch)
+{
+    ScopedPlaybackPathTestState playback_path_state;
+    for (const char * name : {
+             "MLVAPP_DISABLE_PHASE4BV2",
+             "MLVAPP_DISABLE_PHASE4BV3",
+             "MLVAPP_ENABLE_DUAL_ISO_FAST_X4_IN_HQ",
+             "MLVAPP_PLAYBACK_AGGRESSIVE_PREVIEW",
+             "MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH",
+             "MLVAPP_PROCESSED8_PREFETCH_INDIRECT",
+             "MLVAPP_DISABLE_HALFRES_X1_PROCESSING",
+             "MLVAPP_DISABLE_HALFRES_X1_PREVIEW" })
+    {
+        playbackPathTestUnsetEnv(name);
+    }
+    playbackPathTestSetEnv("MLVAPP_ENABLE_DUAL_ISO_X4_FULLRES_FIXES", "1");
+    playbackPathTestResetEnvCaches();
+    mlvSetPlaybackAggressivePreviewMode(0);
+    mlvSetPlaybackProxyLevel(-1);
+
+    const ScaleFourToOneRun reference = runScaleFourToOneHistory(false);
+    if ((reference.full_w % 4) != 0 || (reference.full_h % 4) != 0) {
+        return;
+    }
+    const ScaleFourToOneRun overlapped = runScaleFourToOneHistory(true);
+    std::printf("ScaleFourToOne: scale-1 bytes equal=%d\n", overlapped.scale1 == reference.scale1 ? 1 : 0);
+    std::fflush(stdout);
+
+    /* The serialized control: same history, worker idle. */
+    ASSERT_EQ(1, reference.before.focus_pixels);
+    ASSERT_TRUE(reference.during == reference.before);
+    ASSERT_TRUE(reference.after == reference.before);
+    assertFullResolutionAmazeScaleOne(reference);
+
+    /* The overlap was real: the prefetch worker sat parked from before the
+     * scale-1 render until after it, and the test released it. */
+    ASSERT_TRUE(overlapped.pause_before_scale1.paused);
+    ASSERT_TRUE(overlapped.pause_before_scale1.on_prefetch_worker);
+    ASSERT_TRUE(overlapped.pause_after_scale1.paused);
+    ASSERT_FALSE(overlapped.pause_released.paused);
+    ASSERT_EQ(1, overlapped.pause_released.release);
+
+    /* Both runs entered scale 1 with the same solved dual-ISO state. */
+    ASSERT_EQ(reference.diso_pattern, overlapped.diso_pattern);
+    ASSERT_EQ(reference.diso_auto_correction, overlapped.diso_auto_correction);
+    ASSERT_EQ(reference.diso_black_delta, overlapped.diso_black_delta);
+    ASSERT_TRUE(reference.diso_ev_correction == overlapped.diso_ev_correction);
+
+    ASSERT_TRUE(overlapped.before == reference.before);
+    ASSERT_TRUE(overlapped.during == overlapped.before);
+    assertFullResolutionAmazeScaleOne(overlapped);
+    ASSERT_TRUE(overlapped.scale1 == reference.scale1);
+    ASSERT_TRUE(overlapped.after == overlapped.before);
+}
+
 /* 2026-06-11: the prefetch worker learned the indirect processed16->8 render
  * for direct8-incompatible processing states (the default Auto Look Assist
  * preset is the common real-world case). Three contracts are pinned here:
