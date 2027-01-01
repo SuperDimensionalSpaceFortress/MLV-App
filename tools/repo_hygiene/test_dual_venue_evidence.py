@@ -6257,6 +6257,52 @@ def run_pwsh_json(script: str, **env: str):
         return proc, None
 
 
+def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> list[dict]:
+    """Overlap independent, read-only calls. Keep a fresh pwsh, environment and timeout per case."""
+    script = ("$s = $env:DVE_SPEC | ConvertFrom-Json\n"
+              f"({function} -Spec $s -LogText $env:DVE_LOG) | ConvertTo-Json -Compress")
+
+    def read(row: tuple[int, tuple[dict, str]]) -> dict:
+        index, (spec, log) = row
+        try:
+            proc, verdict = run_pwsh_json(script, DVE_SPEC=json.dumps(spec), DVE_LOG=log)
+            if proc.returncode or not isinstance(verdict, dict):
+                raise AssertionError(f"{function} exited {proc.returncode}: {proc.stdout}{proc.stderr}")
+            return verdict
+        except Exception as exc:
+            exc.add_note(f"{function} case {index}/{len(cases)}")
+            raise
+
+    # Same cap as run_pwsh_many. map preserves input order and propagates worker failures.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as pool:
+        return list(pool.map(read, enumerate(cases, 1)))
+
+
+class IsolatedEvidenceVerdictTests(unittest.TestCase):
+    def test_each_call_gets_its_own_inputs_and_returns_in_case_order(self) -> None:
+        cases = [({"leg": i}, f"line {i}\n") for i in range(9)]
+
+        def read(script, *, DVE_SPEC, DVE_LOG):
+            self.assertIn("Get-DvDueWakeDeliveryEvidence -Spec $s -LogText $env:DVE_LOG", script)
+            return subprocess.CompletedProcess([], 0), {"spec": json.loads(DVE_SPEC), "log": DVE_LOG}
+
+        with unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", side_effect=read) as run:
+            rows = isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases)
+        self.assertEqual(run.call_count, len(cases))
+        self.assertEqual(rows, [{"spec": spec, "log": log} for spec, log in cases])
+
+    def test_a_failed_or_missing_verdict_cannot_be_hidden_by_other_workers(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        bad = subprocess.CompletedProcess([], 1, "", "failed")
+        for failure in ((bad, {"blocks": True}), (ok, None), (ok, []),
+                        subprocess.TimeoutExpired("pwsh", 600), concurrent.futures.CancelledError()):
+            with self.subTest(failure=failure), unittest.mock.patch.object(
+                    sys.modules[__name__], "run_pwsh_json", side_effect=[(ok, {}), failure, (ok, {})]):
+                with self.assertRaises(type(failure) if isinstance(failure, Exception) else AssertionError) as raised:
+                    isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [({}, "line")] * 3)
+                self.assertRegex(raised.exception.__notes__[-1], r"Get-DvPrepConflatedMoveEvidence case [123]/3")
+
+
 def run_pwsh_evidence_cases(function: str, cases: list[tuple[dict, str]]) -> tuple[subprocess.CompletedProcess, list | None]:
     """One pwsh for a whole table of (spec, log) cases of a pure evidence reader (`function -Spec -LogText`), results in input order. The cases go through a
     UTF-8 JSON file (ASCII-escaped, so a surrogate-pair digit survives), not the environment, whose 32 KB limit a table can pass."""
@@ -21062,9 +21108,13 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
     def leg_wake(self, attr: str) -> str:
         return getattr(self, attr)
 
+    def leg_verdicts(self, log_for_wake):
+        cases = [(spec, log_for_wake(self.leg_wake(wake))) for _, spec, wake in self.LEG_WAKES]
+        verdicts = isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases)
+        return zip((leg for leg, _, _ in self.LEG_WAKES), verdicts, strict=True)
+
     def assert_every_leg_blocks(self, log_for_wake, token: str, **sub) -> None:
-        for leg, spec, wake in self.LEG_WAKES:
-            v = self.wake_verdict(log_for_wake(self.leg_wake(wake)), spec)
+        for leg, v in self.leg_verdicts(log_for_wake):
             with self.subTest(leg=leg, **sub):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
                 self.assertIn(token, v["reason"], v)
@@ -21178,8 +21228,7 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         for key in self.READ_KEYS:
             for shape in (key, key.upper() + "=1", key + " 1"):
                 build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, spec, wake in self.LEG_WAKES:
-                    v = self.wake_verdict(build(self.leg_wake(wake)), spec)
+                for leg, v in self.leg_verdicts(build):
                     with self.subTest(key=key, shape=shape, leg=leg):
                         self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
         # controls: the app's own lines still read (a sibling key such as x_fired= or rearmed= is not the key)
@@ -21216,8 +21265,7 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
             # (a ` (`-led tail is the Qt location suffix Get-DvLogRecordBodies strips by design, so it is not a shape of the record body)
             for shape in (f'"{key}=1"', f"[{key}=1]", f"'{key}=1'", f",{key}=1"):
                 build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, spec, wake in self.LEG_WAKES:
-                    v = self.wake_verdict(build(self.leg_wake(wake)), spec)
+                for leg, v in self.leg_verdicts(build):
                     with self.subTest(key=key, shape=shape, leg=leg):
                         self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
 
@@ -21268,8 +21316,7 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         for key in self.READ_KEYS:
             for shape in (f"({key}=1)", f"{k}{key}=1", f"{i}{key}=1", f"x{k}{key}=1"):
                 build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, spec, wake in self.LEG_WAKES:
-                    v = self.wake_verdict(build(self.leg_wake(wake)), spec)
+                for leg, v in self.leg_verdicts(build):
                     with self.subTest(key=key, shape=shape, leg=leg):
                         self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
         # controls: a readable Qt location on a same-session record or on the wake line is cut, so it names nothing; the legs still read
@@ -21545,21 +21592,23 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
                          ("session after the field, leading zero", lambda r: "playback_smoke.prep_route prep_conflated_move_active=0 session=03"))
 
     def test_a_numeric_spelling_of_the_measured_session_is_the_same_session(self) -> None:
-        for name, mangle in self.NUMERIC_SPELLINGS:
-            for spec, canonical, conflicting in ((self.ON, self.route("1"), self.route("0")), ({}, self.route("0"), self.route("1"))):
-                with self.subTest(case=name, spec=spec):
-                    v = self.verdict(spec, self.log(canonical, mangle(conflicting)))
-                    self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
-                    self.assertIn("unreadable", v["reason"])
+        cases = [(name, spec, self.log(canonical, mangle(conflicting)))
+                 for name, mangle in self.NUMERIC_SPELLINGS
+                 for spec, canonical, conflicting in ((self.ON, self.route("1"), self.route("0")), ({}, self.route("0"), self.route("1")))]
+        verdicts = isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [(spec, log) for _, spec, log in cases])
+        for (name, spec, _), v in zip(cases, verdicts, strict=True):
+            with self.subTest(case=name, spec=spec):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+                self.assertIn("unreadable", v["reason"])
 
     def test_a_numeric_spelling_alone_is_unreadable_for_every_leg(self) -> None:
-        for name, mangle in self.NUMERIC_SPELLINGS:
-            for spec in (self.ON, {}):
-                for value in ("0", "1"):
-                    with self.subTest(case=name, spec=spec, value=value):
-                        v = self.verdict(spec, self.log(mangle(self.route(value))))
-                        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
-                        self.assertIn("unreadable", v["reason"])
+        cases = [(name, spec, value, self.log(mangle(self.route(value))))
+                 for name, mangle in self.NUMERIC_SPELLINGS for spec in (self.ON, {}) for value in ("0", "1")]
+        verdicts = isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [(spec, log) for _, spec, _, log in cases])
+        for (name, spec, value, _), v in zip(cases, verdicts, strict=True):
+            with self.subTest(case=name, spec=spec, value=value):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+                self.assertIn("unreadable", v["reason"])
 
     def test_a_different_integer_is_another_session_in_every_spelling(self) -> None:
         # r14: only a whole-line CANONICAL record (a plain, optionally signed decimal session) is ever read as another session; see the test below for the rest.
