@@ -15,8 +15,10 @@ The reading place, `read_through`: every comment last changed before it has been
 - An answer that cannot be read, is cut or misses a page is UNKNOWN: the place does not move past it, and the number
   of open asks is printed as UNKNOWN, never as 0.
 - So is a second, not read before, whose changed comments fill a whole page (reason crowded-second). Numbered pages
-  could shift unseen while they are read, so they are not used. Later comments are still found, but the place stays
-  there until fewer than a page of its comments are left in that second.
+  could shift unseen while they are read, so they are not used. Later comments are still found: the place stays at
+  that second until fewer than a page of its comments are left in it, and a second cursor, `read_past`, keeps how
+  far the passes have read beyond it.
+- When GitHub's clock goes back behind the place, the place goes back too.
 - A comment of another repository is UNKNOWN too. After a rename --repo has to name the new one.
 
 One line per pass on stdout. Exit codes: 0 complete, 20 unknown, 3 refused (no record was changed), 2 bad arguments.
@@ -34,7 +36,8 @@ Not seen here: deleted comments (their rows stay), and the texts of pull-request
 Table `texts` holds every text read of a comment that ever asked or answered, so that an answer is judged by what stood
 when it was written. GitHub keeps no earlier texts: of a comment first read after an edit, the text of its writing
 time is stored as unknown (empty), and no ask is closed on a guess about it. A thread without an open ask leaves the
-state KEEP_DAYS after its last stored change, but not while the reading place stands before that change.
+state once its last change is KEEP_DAYS old and was stored that long ago, so every ask can be read for that long.
+Behind a full second the times `asked_at` of a note that became an ask can be its writing time.
 """
 from __future__ import annotations
 
@@ -60,7 +63,7 @@ MAX_CALLS = 20          # per pass; the next pass begins at the stored place, wh
 CALL_TIMEOUT_SEC = 45
 SETTLE_SEC = 120
 KEEP_DAYS = 90
-STATE_VERSION = 1
+STATE_VERSION = 2
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 SECOND = dt.timedelta(seconds=1)
 FIRST_START = dt.datetime(2008, 1, 1, tzinfo=dt.timezone.utc)   # there was no GitHub before
@@ -70,29 +73,37 @@ ASK_RE = re.compile(
     r"(\b(?:ack\s+or\s+distinguish|please\s+ack|ack/distinguish|ack\s+(?:required|requested|request)\b|"
     r"ack\s*:\s*(?:<\s*[a-z]|plan)|starting\s+with\s+\W{0,4}ack\b|"
     r"within\s+(?:5|five)\s+minutes|incident\s+observation|durable\s+repair\s+proposal|"
-    r"material\s+follow-up|real\s+coordination\s+follow-up|remedy\s+contract)|^\s{0,3}#{2,3}\s+grok\s+cos\s+asks?\b)",
+    r"material\s+follow-up|real\s+coordination\s+follow-up|remedy\s+contract)"
+    r"|^\s{0,3}#{2,3}[ \t]+[*_`]*grok[*_`]*[ \t]+[*_`]*cos[*_`]*[ \t]+[*_`]*asks?(?![\w-]))",   # a heading as it is shown
     re.IGNORECASE | re.MULTILINE,
 )
 QUOTE_RE = re.compile(r"[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*>")   # also inside a list item
-FENCE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
+FENCE_RE = re.compile(r"[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*(`{3,}|~{3,})(.*)")
+BLOCK_RE = re.compile(r"[ \t]*(?:#{1,6}[ \t]|[-*+][ \t]|[0-9]{1,9}[.)][ \t]|`{3}|~{3}|\||<)")   # starts a block of its own
 NO_ASK_HEADS = ("**Evidence packet", "**Review leg:", "## Adversary verdict:", "RED/GREEN ")
 # `ACK / ...` is how some replies start: no ask, and no answer, which starts `ACK:`. `ACK/DISTINGUISH ...` asks.
 REPLY_RE = re.compile(r"[\ufeff\s]*(?:ACK|DISTINGUISH)\s*(?::|/(?!\s*DISTINGUISH\b))")
 ANSWER_RE = re.compile(r"[\ufeff\s]*(ACK|DISTINGUISH):\s*\S")
-# an answer that opens as a delivery receipt, or says nothing but that it was received
+# an answer that opens as a delivery receipt
 RECEIPT_RE = re.compile(
-    r"[\ufeff\s]*\w+:\W*(?:(?:this|it)\s+is\s+)?(?:(?:only|just)\s+)?(?:(?:a|the)\s+)?(?:bare\s+)?delivery\s+receipt\b"
-    r"|[\ufeff\s]*\w+:(?:\W*\b(?:seen|received|noted|acknowledged|ack|ok|okay|got\s+it|thanks|thank\s+you|copy|roger|understood)\b)*\W*\Z",
-    re.IGNORECASE)
+    r"[\ufeff\s]*\w+:\W*(?:(?:this|it)\s+is\s+)?(?:(?:only|just)\s+)?(?:(?:a|the)\s+)?(?:bare\s+)?delivery\s+receipt\b", re.IGNORECASE)
+# or one made of these words only, which say it was received and no more
+RECEIPT_WORDS = frozenset(
+    "ack acknowledged all and ask clear comment copy do got have i it loud message noted ok okay received roger seen thank thanks "
+    "that the this understood we will you your".split())
 # or that calls itself only one, at the end of a clause and not where the words are spoken of
 ONLY_RECEIPT_RE = re.compile(r"\bdelivery\s+receipt\s+only\b(?=\s*(?:$|[.,;:!?)\]*_\u2013\u2014-]))", re.IGNORECASE)
 SPOKEN_OF_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d|`[^`\n]*`')
 GITHUB_LINK_RE = re.compile(
     r"(?:https?://[^\s<>()\[\]\"'`]+|(?<![\w./-])(?:www\.|api\.)?github\.com/[^\s<>()\[\]\"'`]+)", re.IGNORECASE)
+HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 LINK_ENTRY_RE = re.compile(r'\s*<[^<>]*>((?:\s*;\s*[\w-]+\s*=\s*(?:"[^"]*"|[^\s;,"]+))*)\s*(?:,|$)')
 LINK_PARAM_RE = re.compile(r';\s*([\w-]+)\s*=\s*(?:"([^"]*)"|([^\s;,"]+))')   # one by one, so a quoted value stays whole
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?")
 DELETED = "(deleted account)"   # no account can have that name
+# in a link: a comment of the feed (its number), or another kind of comment
+COMMENT_LINK_RE = re.compile(
+    r"issuecomment-([0-9]{1,18})(?![0-9])|/issues/comments/([0-9]{1,18})(?![0-9])|(?:issuecomment|discussion|pullrequestreview)[-_]|/comments/")
 CITED_LINK_RE = re.compile(r"(?<![\w-])issuecomment-([0-9]{1,18})(?!\w)")
 NUMBER_RE = re.compile(r"(?<!\w)[0-9]{1,18}(?!\w)")
 
@@ -113,13 +124,13 @@ SCHEMA = (
         PRIMARY KEY (repo, comment_id, from_at))""",
     "CREATE INDEX texts_thread ON texts (repo, thread)",
     # the newest version read of every comment, whatever it says, so that an older copy cannot bring an old text back;
-    # a row that the place has passed goes, because no answer of GitHub reaches back there
+    # a row that the reading has passed goes, because no answer of GitHub reaches back there
     """CREATE TABLE versions (
         repo TEXT NOT NULL, comment_id INTEGER NOT NULL, edited_at TEXT NOT NULL,
         PRIMARY KEY (repo, comment_id)) WITHOUT ROWID""",
     """CREATE TABLE places (
         repo TEXT PRIMARY KEY, start_at TEXT NOT NULL, read_through TEXT NOT NULL,
-        last_pass_at TEXT, last_status TEXT, last_reason TEXT)""",
+        last_pass_at TEXT, last_status TEXT, last_reason TEXT, read_past TEXT)""",
 )
 
 
@@ -160,25 +171,41 @@ def utc_now() -> dt.datetime:
 
 
 def iso(when: dt.datetime) -> str:
-    return when.strftime(TIME_FORMAT)
+    return when.astimezone(dt.timezone.utc).strftime(TIME_FORMAT)
 
 
 def parse_time(text: str) -> dt.datetime:
-    return dt.datetime.strptime(text, TIME_FORMAT).replace(tzinfo=dt.timezone.utc)
+    when = dt.datetime.strptime(text, TIME_FORMAT).replace(tzinfo=dt.timezone.utc)
+    if iso(when) != text:   # strptime also takes small letters and short numbers, which would not sort as stored
+        raise ValueError(f"time {text!r}")
+    return when
 
 
 def own_text(body: str) -> str:
-    """The body without what it quotes: `>` lines and fenced blocks. A fence that is never closed hides nothing."""
+    """The body without what it quotes: `>` lines, the lines that run on from them, and fenced blocks.
+
+    A fence that is never closed hides nothing.
+    """
     kept: list[str] = []
     fenced: list[str] = []
     fence = ""
+    quoting = False
     for line in body.split("\n"):
         mark = FENCE_RE.match(line)
         if fence:
             fenced.append(line)
             if mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
                 fence, fenced = "", []
-        elif mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
+            continue
+        quote = QUOTE_RE.match(line)
+        if quote:
+            quoting = bool(line[quote.end():].strip())
+            continue
+        # a plain line right after a quoted one is shown as part of the quote
+        quoting = quoting and bool(line.strip()) and not BLOCK_RE.match(line)
+        if quoting:
+            continue
+        if mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
             fence, fenced = mark.group(1), [line]
         else:
             kept.append(line)
@@ -199,6 +226,9 @@ def answer_kind(body: str) -> str | None:
     match = ANSWER_RE.match(body)
     own = own_text(body)
     if not match or RECEIPT_RE.match(own) or ONLY_RECEIPT_RE.search(SPOKEN_OF_RE.sub("it", own)):
+        return None
+    # a long number only names a comment
+    if all(word.lower() in RECEIPT_WORDS or (word.isdigit() and len(word) >= 9) for word in re.findall(r"\w+", own.partition(":")[2])):
         return None
     return match.group(1)
 
@@ -262,12 +292,16 @@ def parse_page(raw: bytes, repo: str, since: dt.datetime, size: int) -> Page:
         raise Unknown("answer-not-200", raw[:40])
     headers: dict[str, str] = {}
     for line in raw[:split.start()].decode("latin-1").splitlines()[1:]:
-        name, _, value = line.partition(":")
+        name, colon, value = line.partition(":")
+        if not colon or not HEADER_NAME_RE.fullmatch(name):
+            raise Unknown("answer-unreadable", f"header {line!r}")
         key = name.strip().lower()
         headers[key] = f"{headers[key]}, {value.strip()}" if key in headers else value.strip()
     try:
         # only the one form that names GMT: any other could be read as this host's time
         served = dt.datetime.strptime(headers["date"], "%a, %d %b %Y %H:%M:%S GMT").replace(tzinfo=dt.timezone.utc)
+        if "content-length" in headers and int(headers["content-length"]) != len(raw) - split.end():
+            raise ValueError("length")   # gh leaves it out when it unpacks an answer
         rows = json.loads(raw[split.end():].decode("utf-8"))
         if not isinstance(rows, list):
             raise ValueError("not a list")
@@ -311,14 +345,20 @@ def store_comment(conn: sqlite3.Connection, repo: str, c: Comment, seen: str, re
     followed = conn.execute("SELECT 1 FROM texts WHERE repo = ? AND comment_id = ?", key).fetchone()
     # read before and neither asked nor answered then, it does so since the edit
     read_before = newest is not None or read_from <= written < read_through
-    if advisor or kind or followed:
+    unknown_original = not read_before and written != edited   # first read after an edit: it may have asked when written
+    if advisor or kind or followed or unknown_original:
         texts = [(edited, advisor is not None, kind, c.body)]
-        if not read_before and written != edited:
-            texts.append((written, False, None, ""))   # first read after an edit: what it said when written is unknown
+        if unknown_original:
+            texts.append((written, False, None, ""))
+        # another text within the same second is an edit, whatever that second was: `original` goes
         conn.executemany(
             """INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (repo, comment_id, from_at) DO UPDATE SET asks = excluded.asks, kind = excluded.kind, body = excluded.body""",
+               ON CONFLICT (repo, comment_id, from_at) DO UPDATE SET
+                   original = texts.original AND texts.body = excluded.body, asks = excluded.asks, kind = excluded.kind, body = excluded.body""",
             [(*key, at, c.thread, c.author.lower(), at == written, asks, said, body, seen) for at, asks, said, body in texts])
+    # an account can be renamed; the name it has now is the one that counts
+    conn.execute("UPDATE texts SET author = ? WHERE repo = ? AND comment_id = ?", (c.author.lower(), *key))
+    conn.execute("UPDATE asks SET author = ? WHERE repo = ? AND comment_id = ?", (c.author, *key))
 
     known = conn.execute("SELECT edited_at, body, withdrawn_at FROM asks WHERE repo = ? AND comment_id = ?", key).fetchone()
     if known is None:
@@ -337,22 +377,23 @@ def store_comment(conn: sqlite3.Connection, repo: str, c: Comment, seen: str, re
 def cited_ids(body: str, asks: Container[int], repo: str) -> set[int]:
     """The comments an answer names: every linked one, every known ask, and a bare number that looks like an id.
 
-    No number in a link elsewhere counts. A link to a comment of another repository adds 0, which is no comment: the
-    answer is meant there, so it is not taken for one that names nothing.
+    What is quoted names nothing. Of a link only the comment it leads to counts. A link to a comment of another
+    repository, or to another kind of comment, adds 0, which is no comment: the answer is meant there, so it is not
+    taken for one that names nothing.
     """
     own = (f"github.com/{repo}/".lower(), f"api.github.com/repos/{repo}/".lower())
-    foreign: set[int] = set()
+    linked: set[int] = set()
 
-    def keep_own(link: re.Match) -> str:
+    def take(link: re.Match) -> str:
         address = re.sub(r"^https?://", "", link.group(0).lower())
-        if address.startswith(own):
-            return link.group(0)
-        if re.search(r"issuecomment-[0-9]|/issues/comments/[0-9]", address):
-            foreign.add(0)
+        comment = COMMENT_LINK_RE.search(address)
+        if comment:
+            number = comment.group(1) or comment.group(2)
+            linked.add(int(number) if number and address.startswith(own) else 0)
         return " "
 
-    body = GITHUB_LINK_RE.sub(keep_own, body)
-    return foreign | {int(n) for n in CITED_LINK_RE.findall(body)} | {
+    body = GITHUB_LINK_RE.sub(take, own_text(body))
+    return linked | {int(n) for n in CITED_LINK_RE.findall(body)} | {
         int(n) for n in NUMBER_RE.findall(body) if 9 <= len(n) <= 11 or int(n) in asks}
 
 
@@ -365,8 +406,8 @@ def assign_answers(conn: sqlite3.Connection, repo: str, thread: int, answer_logi
     for the others, and answers from then on those it did not name before. A comment that asks no longer answers.
 
     An empty original text is one that was never read. An answer first read after an edit may have been written as it
-    reads now: it takes no ask whose text was edited since, and when it names none, only an ask that stood alone both
-    then and at the edit. An ask whose first text is unknown may have stood, so an answer naming none is not given.
+    reads now: it takes no ask whose text was edited since, and when it names none it takes nothing. A comment whose
+    first text is unknown may have been asking, so another answer naming none is not given while it may have.
     """
     written = dict(conn.execute("SELECT comment_id, written_at FROM asks WHERE repo = ? AND thread = ?", (repo, thread)))
     if not written:
@@ -378,17 +419,12 @@ def assign_answers(conn: sqlite3.Connection, repo: str, thread: int, answer_logi
     asking: dict[int, dict[int, tuple[str, str]]] = {}   # ask -> its answers, first one first: id -> (time, seen)
     said: dict[int, tuple[str, str, set[int]]] = {}      # answer -> (kind, time of its last text, the comments named there)
     stands: dict[int, tuple[str, int]] = {}              # ask -> (time of its present text, whether that is the original)
-    unread: dict[int, tuple[str, dict[int, str] | None]] = {}   # original never read -> (its time, who stood then, if known)
-    unsure: set[int] = set()                             # asks that may have stood: original never read
-
-    def open_now() -> dict[int, str]:
-        return {ask: stands[ask][0] for ask, answers in asking.items() if not answers}
-
+    unread: dict[int, str] = {}                          # comment whose original was never read -> its writing time
+    unsure: set[int] = set()                             # the ones of these whose next text is still to come
     for number, at, original, author, asks, kind, body, seen in texts:
         if original and not body:
-            unread[number] = (at, None if unsure else open_now())
-            if number in written:
-                unsure.add(number)
+            unread[number] = at
+            unsure.add(number)   # also one that does not ask now: it may have
             continue
         unsure.discard(number)
         unknown = unread.pop(number, None)
@@ -408,11 +444,10 @@ def assign_answers(conn: sqlite3.Connection, repo: str, thread: int, answer_logi
             # An ask written after the last text cannot have been meant there, whatever that text says.
             mine = [ask for ask in asking if ask in named and (before is None or ask not in before[2] or before[1] < written[ask])]
             if unknown:
-                mine = [ask for ask in mine if stands[ask][1] or stands[ask][0] < unknown[0]]
-        elif before is None or before[2]:
-            standing = open_now()
-            sure = len(standing) == 1 and not unsure and (unknown is None or unknown[1] == standing)
-            mine = list(standing) if sure else []
+                mine = [ask for ask in mine if stands[ask][1] or stands[ask][0] < unknown]
+        elif not unknown and (before is None or before[2]):
+            standing = [ask for ask, answers in asking.items() if not answers]
+            mine = standing if len(standing) == 1 and not unsure else []
         else:
             mine = []
         for ask in mine:
@@ -425,18 +460,18 @@ def assign_answers(conn: sqlite3.Connection, repo: str, thread: int, answer_logi
                WHERE repo = ? AND comment_id = ?""", (*found, repo, ask))
 
 
-def forget_old(conn: sqlite3.Connection, repo: str, place: dt.datetime, settled: dt.datetime) -> None:
+def forget_old(conn: sqlite3.Connection, repo: str, read_up_to: dt.datetime, now: dt.datetime) -> None:
     """Keep the state bounded. An open ask is never forgotten, nor is anything in its thread.
 
-    `settled`: no copy GitHub answers from is older than that, so no older text of what changed before it can come back.
-    It can be later than the place, which a full second holds. A thread with a change behind the place is read again
-    in every pass, so forgetting it would report its asks as new each time: threads go by the place.
+    `read_up_to`: the place, or how far the reading got beyond a full second. A thread is kept for KEEP_DAYS from its
+    last change and from when that was stored, so that an ask read late can still be read from here.
     """
-    conn.execute("DELETE FROM versions WHERE repo = ? AND edited_at < ?", (repo, iso(max(place, settled) - SECOND)))
+    keep = dt.timedelta(days=KEEP_DAYS)
+    conn.execute("DELETE FROM versions WHERE repo = ? AND edited_at < ?", (repo, iso(read_up_to - SECOND)))
     old = conn.execute(
-        """SELECT thread FROM texts WHERE repo = ?1 GROUP BY thread HAVING MAX(from_at) < ?2 AND NOT EXISTS (
+        """SELECT thread FROM texts WHERE repo = ?1 GROUP BY thread HAVING MAX(from_at) < ?2 AND MAX(seen_at) < ?3 AND NOT EXISTS (
                SELECT 1 FROM asks WHERE asks.repo = ?1 AND asks.thread = texts.thread AND withdrawn_at IS NULL AND answer_comment_id IS NULL)""",
-        (repo, iso(min(place - SECOND, settled - dt.timedelta(days=KEEP_DAYS))))).fetchall()
+        (repo, iso(read_up_to - keep), iso(now - keep))).fetchall()
     for table in ("asks", "texts"):
         conn.executemany(f"DELETE FROM {table} WHERE repo = ? AND thread = ?", [(repo, thread) for (thread,) in old])
 
@@ -446,6 +481,7 @@ def assign_all(conn: sqlite3.Connection, repo: str, answer_logins: set[str]) -> 
     with transaction(conn):
         for (thread,) in conn.execute("SELECT DISTINCT thread FROM asks WHERE repo = ?", (repo,)).fetchall():
             assign_answers(conn, repo, thread, answer_logins)
+        conn.execute("UPDATE places SET last_status = 'unknown', last_reason = 'pass-not-finished' WHERE repo = ?", (repo,))
 
 
 def read_pass(
@@ -458,15 +494,21 @@ def read_pass(
     would shift the rest over the edge of a numbered page.
     """
     settle = dt.timedelta(seconds=settle_sec)
-    read_from, read_through = conn.execute("SELECT start_at, read_through FROM places WHERE repo = ?", (repo,)).fetchone()
+    read_from, read_through, read_past = conn.execute(
+        "SELECT start_at, read_through, read_past FROM places WHERE repo = ?", (repo,)).fetchone()
     start, place = parse_time(read_from), parse_time(read_through)
+    past = parse_time(read_past) if read_past else None   # read up to here, beyond a full second that holds the place
     at = read_up_to = place
     crowded: dt.datetime | None = None
     anchor: dt.datetime | None = None   # the last time of the page before, which the next one has to reach back to
-    for _ in range(max_calls):
+    for call in range(max_calls):
         since = at - SECOND   # so that it does not matter whether GitHub takes `since` as inclusive
         page = parse_page(fetch(since, per_page), repo, since, per_page)
         if place > page.served:
+            # GitHub's clock went back: so does the place, or what is written from now on would be passed over
+            with transaction(conn):
+                conn.execute("""UPDATE places SET read_through = ?, read_past = NULL, last_status = 'unknown',
+                                last_reason = 'pass-not-finished' WHERE repo = ?""", (iso(max(start, page.served - settle)), repo))
             raise Unknown("place-in-future", iso(place))
         if anchor is not None and not (page.comments and page.comments[0].edited <= anchor):
             # the named next page does not begin where the page before ended: rows can be missing
@@ -477,22 +519,29 @@ def read_pass(
             # The page ends where it began. With rows of two seconds it began one second early, and the next one holds
             # the later second whole; with rows of one second nobody can tell how many more that second has, which
             # matters only if that second has not been read already.
-            if page.comments[0].edited == last and last >= read_up_to:
-                crowded = crowded or last
             next_at, anchor = at + SECOND, None   # its request begins at `at`, so no later second is passed over
+            if page.comments[0].edited == last and last >= read_up_to and crowded is None:
+                crowded = last
+                if past:   # what lies between has been read: go on where the passes before had got to
+                    next_at = max(next_at, min(past, page.served - settle))
+        # forward as far as both clocks allow; back when GitHub's clock went back, but never before the start
         if crowded is None:
-            # forward as far as both clocks allow; back when GitHub's clock went back, but never before the start
             place = max(start, min(max(place, min(last or now, now - settle)), page.served - settle))
+        else:
+            past = max(start, min(max(past or at, min(last or now, now - settle)), page.served - settle))
+        if past and past <= place:
+            past = None
         with transaction(conn):
             for comment in page.comments:
                 if comment.edited >= start:
                     store_comment(conn, repo, comment, iso(now), read_from, read_through)
             for thread in {c.thread for c in page.comments}:
                 assign_answers(conn, repo, thread, answer_logins)
-            forget_old(conn, repo, place, page.served - settle)
+            if next_at is None or call == max_calls - 1:
+                forget_old(conn, repo, past or place, now)
             # the list changes with this page: no earlier `complete` may stand beside it until the pass says so again
-            conn.execute("UPDATE places SET read_through = ?, last_status = 'unknown', last_reason = 'pass-not-finished' WHERE repo = ?",
-                         (iso(place), repo))
+            conn.execute("""UPDATE places SET read_through = ?, read_past = ?, last_status = 'unknown',
+                            last_reason = 'pass-not-finished' WHERE repo = ?""", (iso(place), past and iso(past), repo))
         if next_at is None:
             if crowded is not None:
                 raise Unknown("crowded-second", iso(crowded))
@@ -642,8 +691,8 @@ def main(argv: list[str] | None = None, sleep: Callable[[float], None] = time.sl
         print(f"ADVISOR_RECEIVER status=unknown reason=state-failed new=UNKNOWN open=UNKNOWN detail={ascii(str(exc)[:200])}", flush=True)
         return 20
     except KeyboardInterrupt:
-        if code is not None:   # stopped in the pause after a pass
-            return 0
+        if code is not None:   # stopped in the pause after a pass: its result stands
+            return code
         print("ADVISOR_RECEIVER status=unknown reason=interrupted new=UNKNOWN open=UNKNOWN", flush=True)
         return 20
     finally:

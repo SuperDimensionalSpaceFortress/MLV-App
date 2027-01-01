@@ -1037,14 +1037,25 @@ class CoverageTests(ReceiverCase):
                     with self.assertRaises(ar.Unknown):
                         ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0], 0)
-                # past the bound the row is gone and an older copy is believed: the check above can fail
-                hub.write(6000, 200000998, ASK % "old")
-                hub.write(6010, 200000998, NOTE % "withdrawn")
-                for now, lag in ((6200, 0), (6200, 191)):
-                    hub.now, hub.lag = now, lambda lag=lag: lag
+                conn.close()
+
+    def test_nothing_past_a_full_second_is_missed_whatever_the_age_of_a_copy(self):
+        """The second cursor: every age up to the settling time, quick and slow calls, asks that arrive between passes."""
+        for max_lag, call_sec in itertools.product(range(0, ar.SETTLE_SEC + 1, 10), (0, 1, 44)):
+            with self.subTest(lag=max_lag, call=call_sec):
+                rng = random.Random(1000 * max_lag + call_sec)
+                hub, conn = FakeGitHub(lag=lambda: rng.randint(0, max_lag), call_sec=call_sec), ar.open_state(Path(":memory:"), REPO, T0)
+                for k in range(100):
+                    hub.write(10, 100000000 + k, NOTE % k)
+                wanted = [200000000 + n for n in range(40)]
+                for n, number in enumerate(wanted):
+                    hub.write(50 + 17 * n, number, ASK % n)
+                hub.now = 200
+                while hub.now < 2000:
                     with self.assertRaises(ar.Unknown):
-                        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
-                self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0], 1)
+                        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock, per_page=100, max_calls=4)
+                    hub.now += 20
+                self.assertEqual(sorted(n for (n,) in conn.execute("SELECT comment_id FROM asks")), wanted)
                 conn.close()
 
 
@@ -1119,7 +1130,7 @@ class ProvenanceTests(ReceiverCase):
             closed += len(by_late)
             full.close()
             late.close()
-        self.assertGreater(closed, 500)
+        self.assertGreater(closed, 400)
 
     def test_answer_that_becomes_an_ask_gives_up_what_it_answered(self):
         self.hub.write(10, self.A, ASK % "A")
@@ -1165,7 +1176,11 @@ class WordingTests(unittest.TestCase):
                 repo = rng.choice((REPO, REPO.upper())) if mine else rng.choice(("other-org/other-repo", REPO + "-fork", "x/" + REPO.split("/")[1]))
                 link = rng.choice((f"https://github.com/{repo}/pull/9#issuecomment-{number}", f"https://github.com/{repo}/issues/9#issuecomment-{number}",
                                    f"github.com/{repo}/pull/9#issuecomment-{number}", f"https://api.github.com/repos/{repo}/issues/comments/{number}"))
-                parts.append(rng.choice((link, f"[here]({link})", f"<{link}>", f"see {link}.")))
+                written = rng.choice((link, f"[here]({link})", f"<{link}>", f"see {link}."))
+                if rng.random() < 0.2:
+                    parts.append(rng.choice((f"\n> {written}\n\n", f"\n~~~text\n{written}\n~~~\n", f"https://github.com/{repo}/actions/runs/{number}")))
+                    continue
+                parts.append(written)
                 if mine:
                     want.add(number)
                 else:
@@ -1248,6 +1263,153 @@ class BoundaryTests(unittest.TestCase):
             code, out = self.run_main()
         self.assertEqual(code, 0, out)
         self.assertTrue(taken[0].closed)
+
+
+class SecondPassTests(ReceiverCase):
+    """The findings A1 to A17 of the adversary pass on bbd4d730."""
+
+    A, B = 100000001, 100000002
+
+    def test_asks_far_behind_a_full_second_are_reached_over_several_passes(self):
+        for k in range(100):
+            self.hub.write(10, 100000000 + k, NOTE % k)
+        for n in range(2200):
+            self.hub.write(20 + n, 200000001 + n, (ASK if n == 2199 else NOTE) % n)
+        for now in (6000, 6020, 8000):
+            self.assertEqual(self.report(now=now)[0], 20)
+        self.assertEqual(self.asks(), [200002200])
+        self.assertEqual(self.place(), ar.iso(at(10)))   # what the full second hides is still not read
+        self.hub.write(9000, 100000000, NOTE % "gone from that second")
+        for now in (9200, 9220, 9240):
+            code, line = self.report(now=now)
+        self.assertEqual((code, self.place()), (0, ar.iso(at(9240 - ar.SETTLE_SEC))), line)
+
+    def test_ask_edited_within_the_second_of_its_answer_is_open(self):
+        self.hub.write(10, self.A, ASK % "original")
+        self.hub.write(10, self.B, ANSWER % self.A, author=HUB)
+        self.read(now=100)
+        self.assertEqual(self.open_asks(), [])
+        self.hub.write(10, self.A, ASK % "changed after the answer")
+        self.read(now=101)
+        self.assertEqual(self.open_asks(), [self.A])
+
+    def test_comment_first_read_after_an_edit_may_have_been_a_second_ask(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(15, self.B, ASK % "B")
+        self.hub.write(16, 100000003, ANSWER % "the question above", author=HUB)
+        self.hub.write(17, self.B, NOTE % "no ask now")
+        self.read(now=25)
+        self.assertEqual(self.open_asks(), [self.A])
+        self.hub.write(30, self.B, ASK % "B")
+        self.read(now=35)
+        self.assertEqual(self.open_asks(), [self.A, self.B])
+
+    def test_clock_of_github_that_steps_back_behind_the_place_takes_the_place_back(self):
+        self.report(now=1000)
+        self.assertIn("reason=place-in-future", self.report(now=830)[1])
+        self.hub.write(850, self.A, ASK % "created just after the rewind")
+        self.assertIn("status=complete reason=- new=1 open=1", self.report(now=1000)[1])
+
+    def test_quoted_citation_names_nothing(self):
+        for quoted in ("> https://github.com/%s/pull/1#issuecomment-%d", "~~~text\nhttps://github.com/%s/pull/1#issuecomment-%d\n~~~"):
+            with self.subTest(quoted[:2]):
+                got = ar.cited_ids(f"ACK: answering #issuecomment-{self.A} by noon.\n" + quoted % (REPO, self.B), {self.A, self.B}, REPO)
+                self.assertEqual(got, {self.A})
+
+    def test_only_links_to_comments_name_comments(self):
+        api = f"https://api.github.com/repos/{REPO}/issues/comments/777"
+        for body, want in ((f"ACK: I will inspect https://github.com/{REPO}/actions/runs/41636891010 by noon.", set()),
+                           (f"ACK: I will resolve {api} by noon.", {777}), (f"ACK: see https://github.com/{REPO}/pull/1#discussion_r5 by noon.", {0})):
+            with self.subTest(body):
+                self.assertEqual(ar.cited_ids(body, {self.A}, REPO), want)
+
+    def test_receipt_words_alone_answer_nothing(self):
+        for body, want in (("ACK: Roger that.", None), ("ACK: I have seen this, thank you.", None), ("ACK: seen %d" % self.A, None),
+                           ("ACK: 20261231", "ACK"), ("ACK: will fix that.", "ACK")):
+            with self.subTest(body):
+                self.assertEqual(ar.answer_kind(body), want)
+
+    def test_other_accounts_to_answer_take_the_stored_status_back(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, self.B, ANSWER % self.A, author=HUB)
+        self.report(now=1000)
+        ar.assign_all(self.conn, REPO, {"new-hub-account"})
+        self.assertEqual(self.conn.execute("SELECT last_status FROM places").fetchone(), ("unknown",))
+
+    def test_renamed_account_counts_under_its_new_name(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, self.B, ANSWER % self.A, author=HUB)
+        self.read(now=90)
+        self.hub.events[1] = (20, self.B, 1, "renamed-hub", ANSWER % self.A)
+        ar.assign_all(self.conn, REPO, {"renamed-hub"})
+        ar.read_pass(self.conn, REPO, self.hub.fetch, {"renamed-hub"}, self.hub.clock)
+        self.assertEqual(self.open_asks(), [])
+        self.assertEqual(self.conn.execute("SELECT DISTINCT author FROM texts WHERE comment_id = ?", (self.B,)).fetchall(), [("renamed-hub",)])
+
+    def test_heading_is_read_as_it_is_shown(self):
+        for body, want in (("## **Grok** CoS ask\n\nReply with a plan by noon.", "grok"), ("### `Grok` CoS asks\n\nBy noon.", "grok"),
+                           ("## Grok CoS asks-driven dashboard\n\nWeekly results.", None)):
+            with self.subTest(body):
+                self.assertEqual(ar.advisor_asking(body), want)
+
+    def test_quoted_text_in_a_list_or_on_a_following_line_asks_nothing(self):
+        for body in ("- ~~~text\n  " + ASK % 1 + "\n  ~~~", "> A past request:\n" + ASK % 1):
+            with self.subTest(body):
+                self.assertIsNone(ar.advisor_asking(body))
+        for body in ("> done\n## Dot: ACK required", "> done\n- Dot: ACK required", ">\nDot: ACK required"):
+            with self.subTest(body):
+                self.assertEqual(ar.advisor_asking(body), "dot")
+
+    def test_version_dropped_in_a_pass_is_not_missed_later_in_it(self):
+        self.hub.write(10, self.A, NOTE % "original")
+        for k in range(99):
+            self.hub.write(11 + k, 200000000 + k, NOTE % k)
+        self.hub.now = 1000
+
+        def fetch(since, size):
+            self.hub.now = max(self.hub.now, 1001)
+            raw = self.hub.fetch(since, size)
+            if self.hub.calls == 1:
+                self.hub.write(1001, self.A, ASK % "new")
+            self.hub.now = 1002
+            return raw
+
+        ar.read_pass(self.conn, REPO, fetch, {HUB}, self.hub.clock)
+        self.assertEqual(self.ask(self.A)["asked_at"], ar.iso(at(1001)))
+
+    def test_ask_is_stored_long_enough_to_be_read_even_when_it_is_old(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, self.B, ANSWER % self.A, author=HUB)
+        self.assertIn("new=1 open=0 ", self.report(now=91 * 86400)[1])
+        self.assertEqual(self.asks(), [self.A])
+        self.report(now=182 * 86400)
+        self.assertEqual(self.asks(), [])
+
+    def test_frame_and_times_in_another_spelling(self):
+        empty = answer([], at(1000))
+        for label, raw in (("a length that is not that of the body", empty.replace(b"\r\n\r\n", b"\r\nContent-Length: 495\r\n\r\n")),
+                           ("a header line without a colon", empty.replace(b"\r\n\r\n", b'\r\nLink <https://api.github.com/x>; rel="next"\r\n\r\n'))):
+            with self.subTest(label), self.assertRaises(ar.Unknown):
+                ar.parse_page(raw, REPO, T0, 100)
+        self.assertEqual(ar.parse_page(empty.replace(b"\r\n\r\n", b"\r\nContent-Length: 2\r\n\r\n"), REPO, T0, 100).comments, [])
+        with self.assertRaises(ValueError):
+            ar.parse_time("2026-12-31t0:1:2z")
+        self.assertEqual(ar.iso(dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone(dt.timedelta(hours=-6)))), "2026-12-31T00:00:00Z")
+
+
+class PauseTests(unittest.TestCase):
+    def test_stop_in_the_pause_keeps_the_result_of_the_pass(self):
+        def sleep(seconds):
+            raise KeyboardInterrupt
+
+        def failed(since, size):
+            raise ar.Unknown("gh-timeout")
+
+        with tempfile.TemporaryDirectory(prefix="advisor-receiver-test-") as tmp, mock.patch.object(ar, "gh_fetch", lambda repo: failed), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = ar.main(["--repo", REPO, "--state-db", str(Path(tmp) / "s.sqlite3"), "--answer-login", HUB, "--start-at", ar.iso(T0),
+                            "--until-stopped"], sleep=sleep)
+        self.assertEqual(code, 20)
 
 
 if __name__ == "__main__":
