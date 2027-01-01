@@ -185,9 +185,9 @@ void warnPartialKept( const QString &partialPath )
 /* Removes the partial output and answers the path when it is gone, an empty string when it was not removed, so a
  * RENDER_CANCELLED receipt never names a file it left behind (r3, r2 adversary A9 on 40efaff7). A partial that was still there
  * at the last look (held open elsewhere) is named in a WARNING line instead (warnPartialKept). A caller that gives kept gets true
- * there and no line: the failed exits write their own error first and that line after it, so a stderr that nobody reads and that
- * has room for the error still takes it (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r1 1). When nothing is left to remove
- * and this run already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
+ * there and no line: the exits write their own error or receipt first and that line after it, so a stderr that nobody reads and
+ * that has room for their line still takes it (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r1 1, adversary A2 on 4f75bca8).
+ * When nothing is left to remove and this run already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
  * encoder created no replacement, so the receipt must not say none (r8 adversary A2 on 9221e0ac). Its answer describes
  * the moment it ran, so it is called right where the receipt line is written, never earlier (r15).
  * RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (sol r4): on Windows a program that has the file open without delete sharing (a virus
@@ -259,11 +259,13 @@ int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExpo
                                   const QString &partialPath, bool stalePartialRemoved = false,
                                   bool encoderRan = false)
 {
-    const QString partialRemoved = encoderRan ? removeRenderedPartial( partialPath, stalePartialRemoved )
+    bool kept = false;
+    const QString partialRemoved = encoderRan ? removeRenderedPartial( partialPath, stalePartialRemoved, &kept )
                                               : checkRenderedPartial( partialPath, stalePartialRemoved );
     BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=0/%2 partial_removed=%3\n")
         .arg(baseName, QString::number(framesToExport),
              partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+    if( kept ) warnPartialKept( partialPath );
     return 4;
 }
 
@@ -1682,10 +1684,12 @@ int BatchRunner::exportRenderedVideoFile(
 
     auto cancelAfterEncode = [&]() {
         failedExitStep( [&]() {
-            const QString partialRemoved = removeRenderedPartial( partialPath );
+            bool kept = false;
+            const QString partialRemoved = removeRenderedPartial( partialPath, false, &kept );
             BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
                 .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                      partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+            if( kept ) warnPartialKept( partialPath );
         } );
         return 4;
     };
@@ -1693,10 +1697,12 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( reconstructionFailed )
     {
-        const QString removed = removeRenderedPartial( partialPath );
+        bool kept = false;
+        const QString removed = removeRenderedPartial( partialPath, false, &kept );
         BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=%1 frames=%2/%3 partial_removed=%4\n")
             .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                  removed.isEmpty() ? QStringLiteral("none") : removed));
+        if( kept ) warnPartialKept( partialPath );
         return 4;
     }
 
