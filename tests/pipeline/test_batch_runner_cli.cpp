@@ -3996,8 +3996,8 @@ TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWhoseExitLineCannotBeMadeIsStill
     failedStartThatLosesLines(BeforeLoop::Nothing, LinesLost::LaterLines, 1, 2);
 }
 
-/* A2 of the pass on 3f21c018: a cancel during the failed start takes the cancel exit. Its removal and its line are one step, so a
- * kept-file warning that cannot be made takes the line with it. */
+/* A2 of the pass on 3f21c018: a cancel during the failed start takes the cancel exit. Its removal, its line and the kept-file warning
+ * after it are one step, so a line that cannot be made takes the warning with it. */
 TEST(BatchRunnerCli, ScalePoolStart_ACancelledFailedStartWhoseLineCannotBeMadeKeepsItsExit)
 {
     if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
@@ -4262,31 +4262,45 @@ TEST(BatchRunnerCli, APartialThatIsGoneIsNotNamedAsKept)
     ASSERT_EQ(0, wrong);
 }
 
-/* The two older exits that name the removal in their own record, with a file whose holder removes it as the bound is reached: the look
- * after the bound changed neither the exit code nor the record (none: this run removed nothing), so both stay what they were. */
+/* The two older exits that name the removal in their own record, with a file that stays and with one whose holder removes it as the
+ * bound is reached: the exit code and the record (none: this run removed nothing) are what they were. Adversary A2 on 4f75bca8: with no
+ * look after the bound the warning also comes for the second file, so the record is written first, and a stderr that nobody reads and
+ * that has room for it still takes it. All four are printed first. */
 TEST(BatchRunnerCli, AnOlderExitWhosePartialGoesAtTheBoundKeepsItsRecord)
 {
     if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    struct Seen { bool held; int exitCode; int finals; int partials; int expectedPartials; QStringList record; bool complete; int kept; bool recordFirst; };
+    std::vector<Seen> runs;
     for( const bool cancelToo : { false, true } )
+    for( const qint64 deletedAt : { -1, 2000 } )
     {
         FakeRemoval removal;
         removal.releaseAt = -1;
-        removal.deletedAt = 2000;
+        removal.deletedAt = deletedAt;
         removal.cancelToo = cancelToo;
         const PlainExport r = exportPlainClip(2, -1, false, &removal);
-        const QStringList record = linesStartingWith(r.log, cancelToo ? QStringLiteral("[BATCH] RENDER_CANCELLED plain ")
-                                                                      : QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain "));
-        std::printf("[RENDER-FAILURE] gone at the bound cancel=%d: held=%d exit=%d finals=%d partials=%d records=%d fake_ms=%lld\n",
-                    cancelToo ? 1 : 0, removal.heldPath.isEmpty() ? 0 : 1, r.exitCode, r.finals, r.partials, static_cast<int>(record.size()),
-                    static_cast<long long>(removal.now));
-        ASSERT_FALSE(removal.heldPath.isEmpty());
-        ASSERT_EQ(4, r.exitCode);
-        ASSERT_EQ(0, r.finals);
-        ASSERT_EQ(0, r.partials);
-        ASSERT_EQ(1, static_cast<int>(record.size()));
-        ASSERT_TRUE(record.first().trimmed().endsWith(QStringLiteral(" frames=1/3 partial_removed=none")));
-        ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+        const QString start = cancelToo ? QStringLiteral("[BATCH] RENDER_CANCELLED plain ") : QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain ");
+        const int keptAt = static_cast<int>(r.log.indexOf(kKeptLine));
+        runs.push_back({ !removal.heldPath.isEmpty(), r.exitCode, r.finals, r.partials, deletedAt < 0 ? 1 : 0, linesStartingWith(r.log, start),
+                         r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")),
+                         static_cast<int>(r.log.count(kKeptLine)), keptAt < 0 || r.log.indexOf(start) < keptAt });
+        const Seen &s = runs.back();
+        std::printf("[RENDER-FAILURE] older exit cancel=%d deleted_at=%lld: held=%d exit=%d finals=%d partials=%d records=%d kept_lines=%d "
+                    "record_first=%d fake_ms=%lld\n", cancelToo ? 1 : 0, static_cast<long long>(deletedAt), s.held ? 1 : 0, s.exitCode, s.finals,
+                    s.partials, static_cast<int>(s.record.size()), s.kept, s.recordFirst ? 1 : 0, static_cast<long long>(removal.now));
     }
+    for( const Seen &s : runs )
+    {
+        ASSERT_TRUE(s.held);
+        ASSERT_EQ(4, s.exitCode);
+        ASSERT_EQ(0, s.finals);
+        ASSERT_EQ(s.expectedPartials, s.partials);
+        ASSERT_EQ(1, static_cast<int>(s.record.size()));
+        ASSERT_TRUE(s.record.first().trimmed().endsWith(QStringLiteral(" frames=1/3 partial_removed=none")));
+        ASSERT_TRUE(s.complete);
+    }
+    for( const Seen &s : runs ) ASSERT_TRUE(s.recordFirst);
+    for( const Seen &s : runs ) ASSERT_EQ(1, s.kept);
 }
 
 /* The same with the real clock, once: the waits are real and they end. The file is let go after 10 s, so a loop that does not

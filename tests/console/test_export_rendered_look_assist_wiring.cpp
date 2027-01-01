@@ -137,7 +137,7 @@ TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachP
     ASSERT_TRUE(body.contains(QStringLiteral("submitted=as-master")));
     ASSERT_FALSE(body.contains(QStringLiteral("written=as-master")));
     ASSERT_TRUE(body.contains(QStringLiteral("constintframeBad=mlvFrameIsKnownBad(mlvObject,frameIndex);")));
-    ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);")) > cancel);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){boolkept=false;constQStringremoved=removeRenderedPartial(partialPath,false,&kept);")) > cancel);
     ASSERT_FALSE(cdngBody().contains(QStringLiteral("receiptPrepareForcedHqRender(")));
 }
 
@@ -486,7 +486,7 @@ bool exitIsAlwaysCompiled(const QString & source, const QString & exit)
     findExit(source, exit, &from, &to);
     const int function = source.indexOf(QStringLiteral("int BatchRunner::exportRenderedVideoFile("));
     if (from < 0 || function < 0 || from < function) return false;
-    static const QRegularExpression conditional(QStringLiteral("^[ \\t]*#[ \\t]*(if|ifdef|ifndef|endif)\\b"), QRegularExpression::MultilineOption);
+    static const QRegularExpression conditional(QStringLiteral("^[ \\t]*(?:#|%:)[ \\t]*(if|ifdef|ifndef|endif)\\b"), QRegularExpression::MultilineOption);
     int open = 0;
     QRegularExpressionMatchIterator it = conditional.globalMatch(source.left(to));
     while (it.hasNext()) {
@@ -726,6 +726,7 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
         struct Dead { int at; QString before; QString after; };
         for (const Dead & dead : { Dead{ from, QStringLiteral("\n#if 0\n"), end }, Dead{ inside, QStringLiteral("\n#if 0\n"), end },
                                    Dead{ from, QStringLiteral("\n  # ifdef MLVAPP_NO_BUILD_SETS_THIS\n"), end },
+                                   Dead{ from, QStringLiteral("\n%:if 0\n;"), QStringLiteral("\n%:endif\n") }, // `%:` is another spelling of `#`
                                    Dead{ from, QStringLiteral("\n#if 1\n#else\n"), end }, Dead{ from, QStringLiteral("if( false ) "), QString() },
                                    Dead{ from, QStringLiteral("if( false ) { "), QStringLiteral(" }") } }) {
             QString changed = source;
@@ -741,21 +742,34 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     ASSERT_EQ(1, encodeExit);
     ASSERT_EQ(1, framesExit);
     ASSERT_EQ(4, compiled);
-    ASSERT_EQ(4 * 6, refused);
+    ASSERT_EQ(4 * 7, refused);
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
+        "if(reconstructionFailed){boolkept=false;constQStringremoved=removeRenderedPartial(partialPath,false,&kept);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("removed.isEmpty()?QStringLiteral(\"none\"):removed));if(kept)warnPartialKept(partialPath);return4;}")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "constQStringpartialRemoved=removeRenderedPartial(partialPath);"
+        "constQStringpartialRemoved=removeRenderedPartial(partialPath,false,&kept);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
-    // The cancelled exit removes first, then writes its line.
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
+        "partialRemoved.isEmpty()?QStringLiteral(\"none\"):partialRemoved));if(kept)warnPartialKept(partialPath);});return4;")));
+    // The cancelled exit removes first, then writes its line, and then the kept-file warning (adversary A2 on 4f75bca8).
     const QString cancelled = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedCancelledBeforeEncode(")));
     ASSERT_TRUE(cancelled.startsWith(QStringLiteral(
         "intrenderedCancelledBeforeEncode(constQString&baseName,uint32_tframesToExport,"
         "constQString&partialPath,boolstalePartialRemoved=false,boolencoderRan=false){"
-        "constQStringpartialRemoved=encoderRan?removeRenderedPartial(partialPath,stalePartialRemoved)"
+        "boolkept=false;constQStringpartialRemoved=encoderRan?removeRenderedPartial(partialPath,stalePartialRemoved,&kept)"
         ":checkRenderedPartial(partialPath,stalePartialRemoved);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
+    ASSERT_TRUE(cancelled.endsWith(QStringLiteral(
+        "partialRemoved.isEmpty()?QStringLiteral(\"none\"):partialRemoved));if(kept)warnPartialKept(partialPath);return4;}")));
+    // The removal asks for the time before each look and each try but the first, and looks nowhere else (sol r1 3, adversary A4 on
+    // 4f75bca8: a look whose answer nobody uses changes nothing that a row can see).
+    const QString loop = collapseSpaces(batchRunnerFunction(QStringLiteral("QString removeRenderedPartial(")));
+    ASSERT_EQ(1, countOccurrences(loop, QStringLiteral(
+        "for(;;){if(QFile::remove(partialPath))returnpartialPath;if(timeLeft()<=0)break;"
+        "if(!QFileInfo::exists(partialPath))returnstalePartialRemoved?partialPath:QString();constqint64left=timeLeft();if(left<=0)break;"
+        "s_partialRemovalClock->sleepMs(static_cast<int>(qBound(qint64(1),left-1,kPartialRemovalStepMs)));if(timeLeft()<=0)break;}"
+        "if(kept)*kept=true;elsewarnPartialKept(partialPath);returnQString();}")));
     // The failure exit hands the path and flag to both cancelled samples, and removes after its own line on a failure,
     // only when its encoder ran (r15, adversary A1 on 828afe38).
     const QString preEncode = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit(")));
@@ -782,7 +796,7 @@ TEST(ExportRenderedLookAssistWiring, PartialRemovedReflectsTheRemoval)
     const QString body = renderedBody();
     // The loop's own cancel names only what its removal answered. r15: the three earlier exits after the stale-partial
     // removal pass the path to the exit helpers, which remove it there (NoExitNamesThePartialFromTheEarlierRemovalAlone).
-    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath );")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath, false, &kept );")));
     ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderedCancelledBeforeEncode( baseName, framesToExport, partialPath )")));
     ASSERT_EQ(0, countOccurrences(collapseSpaces(body), QStringLiteral(".arg(framesToExport).arg(partialPath)")));
 }
