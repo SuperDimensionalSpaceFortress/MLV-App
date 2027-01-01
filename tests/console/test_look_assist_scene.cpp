@@ -266,7 +266,8 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
     ASSERT_TRUE( core.count( QStringLiteral("open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled()") ) == 2 );
-    ASSERT_TRUE( core.contains( QStringLiteral("&& !mlvLookAssistEvidenceEnabled())\n    {\n        if(!load_mapp") ) );
+    ASSERT_TRUE( core.contains( QStringLiteral("&& !mlvLookAssistEvidenceEnabled())\n    {\n        const int mapp_status = ") ) );
+    ASSERT_TRUE( core.count( QStringLiteral("load_mapp(video)") ) == 1 );
     ASSERT_TRUE( gui.contains( QStringLiteral("QStringLiteral(\"clip\"), QFileInfo( clipPath ).absoluteFilePath()") ) );
     const int refuse = batch.indexOf( QStringLiteral("if( exportDigest.isEmpty()") );
     ASSERT_TRUE( refuse > 0 && batch.indexOf( QStringLiteral("return 4;"), refuse )
