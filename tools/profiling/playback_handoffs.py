@@ -384,10 +384,12 @@ def records(raw, marker=MARKER, side=None, places=None):
 
 
 def check_nonce(fields, record, nonce, reason):
-    """Both checkers bind a record to its launch here. The app keeps the letter case of the nonce, so another case is another run."""
+    """Both checkers bind a record to its launch here. The app keeps the letter case of the nonce, so another case is another run. It
+    writes the nonce last in each record that has one, so a field after it is not the app's."""
     found = fields.get("run_nonce")
     require(found == nonce, f"{reason}: run_nonce of playback_smoke.{record} is {'missing' if found is None else ascii(found)[:80]}, "
                             f"expected {ascii(nonce)}")
+    require(list(fields)[-1] == "run_nonce", f"{reason}: run_nonce is not the last field of playback_smoke.{record}")
 
 
 def thousandths(value):
