@@ -1893,8 +1893,8 @@ TEST(LookAssistAnalysisPumpWiring, AnExportWhoseMeasurementThrewIsAFailedJob)
     ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]() { logInteractionEvent(" ) ) );
     ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]() { QMessageBox::warning(" ) ) );
     // No writer starts in front of it. What the flag then does to the script and to the last message: AFailedRenderEndsTheBatch*.
-    const int writer = handler.indexOf( QStringLiteral( "startExport" ) );
-    ASSERT_TRUE( writer > over );
+    for( const char *writer : { "startExportCdng(", "startExportAVFoundation(", "startExportMlv(", "startExportPipe(" } )
+        ASSERT_TRUE( handler.indexOf( QLatin1String( writer ) ) > over );
 }
 
 // The evidence of a rendered export is two lines. The first one was written before the second one was made, so without memory for the
