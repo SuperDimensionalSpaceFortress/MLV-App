@@ -139,7 +139,16 @@ namespace
 class BatchRenderCancelScope
 {
 public:
-    static void reset() { g_batchRenderCancelRequested = 0; }
+    static void reset()
+    {
+        g_batchRenderCancelRequested = 0;
+        s_clipCancelled = false;
+    }
+
+    /* Whether a clip ended with RENDER_CANCELLED. The flag alone does not say so: a signal can also come while a clip fails
+     * on its own (adversary 572fb638 A1). */
+    static void noteClipCancelled() { s_clipCancelled = true; }
+    static bool clipCancelled() { return s_clipCancelled; }
 
     BatchRenderCancelScope()
     {
@@ -161,7 +170,10 @@ public:
 private:
     void (*m_previousInt)(int)  = SIG_ERR;
     void (*m_previousTerm)(int) = SIG_ERR;
+    static bool s_clipCancelled;
 };
+
+bool BatchRenderCancelScope::s_clipCancelled = false;
 
 qint64 partialRemovalNowMs()
 {
@@ -255,6 +267,7 @@ int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExpo
     BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=0/%2 partial_removed=%3\n")
         .arg(baseName, QString::number(framesToExport),
              partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+    BatchRenderCancelScope::noteClipCancelled();
     return 4;
 }
 
@@ -1672,6 +1685,7 @@ int BatchRunner::exportRenderedVideoFile(
     freeProcessingObject( processingObject );
 
     auto cancelAfterEncode = [&]() {
+        BatchRenderCancelScope::noteClipCancelled();
         failedExitStep( [&]() {
             const QString partialRemoved = removeRenderedPartial( partialPath );
             BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
@@ -2621,10 +2635,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 lastFailureExit = clipExit;
             }
 
-            /* --skip-errors goes on after a failure, never after a cancel. A cancel that comes after the last clip was
-             * published cuts nothing. */
+            /* --skip-errors goes on after a failure, never after a cancel. A cancel that comes when the last clip was
+             * already published, or while it fails on its own, cuts nothing. */
             const bool cancelStopsRun = BatchRenderCancelScope::cancelled()
-                                     && ( clipExit != 0 || clipIndex + 1 < clipCount );
+                                     && ( BatchRenderCancelScope::clipCancelled() || clipIndex + 1 < clipCount );
             if( cancelStopsRun )
             {
                 cancelledRun = true;

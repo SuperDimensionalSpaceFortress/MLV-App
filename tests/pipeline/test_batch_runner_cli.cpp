@@ -4537,15 +4537,19 @@ TEST(BatchRunnerCli, CancelledBatch_ACancelAfterAClipsLastCheckIsNotLost)
     }
 }
 
-/* R3: the last clip is cancelled while it renders. No clip is left to start, and the exit still says cancelled, not failed. */
+/* R3: the last clip is cancelled before its encoder starts, or while it renders. No clip is left to start, and the exit still says
+ * cancelled, not failed. */
 TEST(BatchRunnerCli, CancelledBatch_ACancelledLastClipIsNotAnOrdinaryFailure)
 {
-    const CancelledBatch r = runCancelledBatch({ QStringLiteral("a"), QStringLiteral("b") }, true,
-                                               QStringLiteral("[BATCH] RENDER_PROGRESS b frames=1/3"));
-    assertEndedByTheCancel(r, 0);
-    ASSERT_EQ(2, static_cast<int>(r.starts.size()));
-    ASSERT_EQ(std::string("a"), r.published.toStdString());
-    ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 ")));
+    for( const QString &at : { QStringLiteral("[BATCH] RENDER_START b "), QStringLiteral("[BATCH] RENDER_PROGRESS b frames=1/3") } )
+    {
+        const CancelledBatch r = runCancelledBatch({ QStringLiteral("a"), QStringLiteral("b") }, true, at);
+        assertEndedByTheCancel(r, 0);
+        ASSERT_EQ(1, r.lines(QStringLiteral("[BATCH] RENDER_CANCELLED b ")));
+        ASSERT_EQ(2, static_cast<int>(r.starts.size()));
+        ASSERT_EQ(std::string("a"), r.published.toStdString());
+        ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 ")));
+    }
 }
 
 /* adversary 572fb638 A1: the last clip fails on its own, and the signal comes while that failure is written. The cancel cut nothing,
