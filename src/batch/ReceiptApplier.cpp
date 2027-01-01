@@ -1118,6 +1118,18 @@ static RecoveryModel readRecoveryModel( const std::function<bool()> &expired )
     return RecoveryModel::parse( QJsonDocument::fromJson( data ).object() );
 }
 
+// A clone, and the flag of a thread whose analysis may not write what clips share. Both are given back on every way out, also when an
+// allocation fails.
+using AnalysisClone = std::unique_ptr<processingObject_t, decltype(&processingFreeClone)>;
+struct ReadOnlyAnalysis
+{
+    const int previous = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+    ReadOnlyAnalysis() = default;
+    ~ReadOnlyAnalysis() { llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previous ); }
+    ReadOnlyAnalysis( const ReadOnlyAnalysis & ) = delete;
+    ReadOnlyAnalysis &operator=( const ReadOnlyAnalysis & ) = delete;
+};
+
 static RecoveryIlluminant measureRecoveryLight( mlvObject_t *video, processingObject_t *processing,
                                                 int frame, int scale, int count,
                                                     const std::function<bool()> &expired )
@@ -1421,7 +1433,7 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
     const int height = mlvObject->RAWI.yRes / downscaleFactor;
     if( width <= 0 || height <= 0 ) return false;
 
-    processingObject_t *displayClone = processingCloneForAnalysis( mlvObject->processing );
+    const AnalysisClone displayClone( processingCloneForAnalysis( mlvObject->processing ), processingFreeClone );
     if( !displayClone ) return false;
 
     mlv_processed_thumbnail_settings_t displaySettings;
@@ -1447,11 +1459,7 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
 
     for( int s = 0; s < 3; ++s )
     {
-        if( cancelled && cancelled() )
-        {
-            processingFreeClone( displayClone );
-            return false;
-        }
+        if( cancelled && cancelled() ) return false;
         int sampleFrame = analysisFrame;
         if( totalFrames > 1 )
         {
@@ -1464,7 +1472,7 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
                 sampleFrame,
                 downscaleFactor,
                 qMax( 1, cpuCores ),
-                displayClone,
+                displayClone.get(),
                 &displaySettings,
                 reinterpret_cast<unsigned char *>( displayThumb.data() ) ) )
         {
@@ -1484,7 +1492,6 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
         }
         if( totalFrames <= 1 ) break;
     }
-    processingFreeClone( displayClone );
 
     if( validSamples ) *validSamples = valid > 0 ? valid : renderedCount;
     if( renderedCount <= 0 ) return false;
@@ -2338,25 +2345,20 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                 *outStats = LookAssistStats();
                 return false;
             }
-            processingObject_t *clone = processingCloneForAnalysis( processingObject );
+            const AnalysisClone clone( processingCloneForAnalysis( processingObject ), processingFreeClone );
             if( !clone ) return false;
             ReceiptSettings probeReceipt = *receipt;
             probeReceipt.setExposure( qBound( -400, testExposure, 400 ) );
-            if( !applyLookAssistGradeToProcessing( &probeReceipt, clone ) )
-            {
-                processingFreeClone( clone );
-                return false;
-            }
-            processingSetWhiteBalance( clone, testTemperature, testTint / 10.0 );
+            if( !applyLookAssistGradeToProcessing( &probeReceipt, clone.get() ) ) return false;
+            processingSetWhiteBalance( clone.get(), testTemperature, testTint / 10.0 );
             QByteArray postThumb;
             postThumb.resize( colorWidth * colorHeight * 3 );
             mlv_processed_thumbnail_settings_t postSettings;
             memset( &postSettings, 0, sizeof( postSettings ) );
             postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
             const int rendered = !timedOut() && get_area_average_downscale_thumnail_with_processing_cachefree(
-                mlvObject, frameIndex, colorDownscaleFactor, 1, clone, &postSettings,
+                mlvObject, frameIndex, colorDownscaleFactor, 1, clone.get(), &postSettings,
                 reinterpret_cast<unsigned char *>( postThumb.data() ) );
-            processingFreeClone( clone );
             if( !rendered )
             {
                 *outStats = LookAssistStats();
@@ -2813,7 +2815,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Do not combine external corrections from separately opened files.
     if( darkMode == 1 && ( externalFile.isEmpty() || !parallelMlvObjects.empty() ) ) return false;
 
-    processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
+    // The caller's own thread can do all of this work, so an allocation that fails ends it with an exception. What it holds has a guard.
+    const AnalysisClone ownClone( processingCloneForAnalysis( baseProcessing ), processingFreeClone );
+    processingObject_t *const clone = ownClone.get();
     if( !clone ) return false;
 
     const auto settings = dynamicLookAssistMeterSettings( anchorKeyframe );
@@ -2821,7 +2825,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     std::vector<unsigned char> thumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
     const int cores = qMax( 1, cpuCores );
     const bool rotated180 = ( baseProcessing->transformation == TR_ROT180 );
-    const int prevReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+    const ReadOnlyAnalysis readOnly;
 
     // RGB can be returned after a correction failed. Verify the mode and
     // outcome on each decoder thread, including Fast and the patch solve.
@@ -3001,10 +3005,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
         std::atomic<int> completedCount{ 0 };
         std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
+        std::vector<AnalysisClone> ownExtraClones;   // freed after the team below has been joined
+        ownExtraClones.reserve( workerMlvs.size() );
         extraClones[0] = clone;
         for( size_t w = 1; w < workerMlvs.size(); ++w )
         {
-            extraClones[w] = processingCloneForAnalysis( baseProcessing );
+            ownExtraClones.emplace_back( processingCloneForAnalysis( baseProcessing ), processingFreeClone );
+            extraClones[w] = ownExtraClones.back().get();
         }
         // Assign one real frame to each live clone before the shared queue.
         // Hold the copy-only anchor until last and retain original output order.
@@ -3022,7 +3029,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             mlvObject_t *wMlv = workerMlvs[w];
             processingObject_t *wProc = extraClones[w];
             const AnalysisIoScope workerIo( isCancelled );
-            const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+            const ReadOnlyAnalysis workerReadOnly;
             std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
             size_t cursor = first;
             while( cursor < order.size() && !cancelled.load( std::memory_order_acquire ) )
@@ -3038,7 +3045,6 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                     progressCallback( done, totalSamples );
                 }
             }
-            llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( wPrevRo );
         };
         struct Team   // a started thread is joined on every way out
         {
@@ -3072,14 +3078,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         team.join();
         if( workersStarted ) *workersStarted = static_cast<int>( workers );
         if( workersSampled ) *workersSampled = static_cast<int>( std::count( metered.begin(), metered.end(), 1 ) );
-        for( size_t w = 1; w < workerMlvs.size(); ++w )
-        {
-            if( extraClones[w] ) processingFreeClone( extraClones[w] );
-        }
     }
-
-    llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
-    processingFreeClone( clone );
 
     // Asked once more after the last decode: a sample that ended too late gives no curve.
     if( stopped() || missingCorrection.load( std::memory_order_relaxed ) ) return false;
