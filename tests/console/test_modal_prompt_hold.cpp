@@ -744,10 +744,12 @@ TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLea
     // One place writes the day, and it writes the day it is given: the clock can have passed midnight since the answer.
     ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "setValue( \"lastUpdateCheck\"" ) ) ), 1 );
     const QString record = functionText( source, QStringLiteral( "static void recordUpdateCheck( const QDate &day )" ) );
-    // Only over a day it may replace, which is the rule that test_updater_async.cpp drives.
-    const int replaced = record.indexOf( QStringLiteral( "if( StartupUpdateCheck::recordsDay( day, set.value( \"lastUpdateCheck\" ).toString(), QDate::currentDate() ) )" ) );
+    // Only over a day it may replace, which is the rule that test_updater_async.cpp drives. The stored day is read in a
+    // statement of its own, before today's date is taken: two arguments of one call have no order.
+    const int stored = record.indexOf( QStringLiteral( "const QString recorded = set.value( \"lastUpdateCheck\" ).toString();" ) );
+    const int replaced = record.indexOf( QStringLiteral( "if( StartupUpdateCheck::recordsDay( day, recorded, QDate::currentDate() ) )" ) );
     const int written = record.indexOf( QStringLiteral( "set.setValue( \"lastUpdateCheck\", day.toString() );" ) );
-    ASSERT_TRUE( replaced >= 0 && written > replaced );
+    ASSERT_TRUE( stored >= 0 && replaced > stored && written > replaced );
 
     const QString shared = functionText( source, QStringLiteral( "void MainWindow::showUpdateDialog(" ) );
     const int opened = shared.indexOf( QStringLiteral( "m_startupCheck.dialogOpened();" ) );
@@ -766,6 +768,59 @@ TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLea
 
     const QString armed = functionText( source, QStringLiteral( "void MainWindow::armStartupUpdateCheck(" ) );
     ASSERT_TRUE( armed.contains( QStringLiteral( "if( m_startupCheck.mayRun( ticket ) ) updateCheck();" ) ) );
+}
+
+// GUI-SMOKE-SKIPS-UPDATE-CHECK-1: StartupUpdateCheck::atLaunch is driven in test_updater_async.cpp. Here: MainWindow
+// asks it, with what main() set up, and nothing else arms a check at a start.
+TEST(ModalPromptHoldWiring, OnlyTheLaunchDecisionArmsTheStartupCheckAndAnAutomatedRunSaysSoInTheLog)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_startupCheck.atLaunch( StartupUpdateCheck::automatedRun( automation_settings::isolated() )," ) ) ), 1 );
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_startupCheck.schedule(" ) ) ), 0 );
+    // The launch, and the dialog that superseded a check still owed.
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "armStartupUpdateCheck();" ) ) ), 2 );
+    ASSERT_TRUE( source.contains( QStringLiteral( "if( launch == StartupUpdateCheck::Launch::Due ) armStartupUpdateCheck();" ) ) );
+    // As at a start before this card, the stored day is read before today's date is taken. Both in one argument list have
+    // no order, and a read that runs past midnight would then be compared with yesterday.
+    const int stored = source.indexOf( QStringLiteral( "const QString recorded = set.value( \"lastUpdateCheck\", QString( \"\" ) ).toString();" ) );
+    const int asked = source.indexOf( QStringLiteral( "recorded, QDate::currentDate() );" ), stored );
+    ASSERT_TRUE( stored >= 0 && asked > stored );
+    ASSERT_TRUE( source.contains( QStringLiteral( "if( launch == StartupUpdateCheck::Launch::AutomatedRun )\n        qInfo().noquote() << \"startup_update_check.skipped reason=automated_run\";" ) ) );
+    // The menu's check does not ask what kind of run this is.
+    for( const char *function : { "void MainWindow::on_actionCheckForUpdates_triggered(", "void MainWindow::showUpdateDialog(" } )
+    {
+        const QString body = functionText( source, QString::fromLatin1( function ) );
+        ASSERT_TRUE( !body.isEmpty() );
+        ASSERT_FALSE( body.contains( QStringLiteral( "isolated" ) ) );
+        ASSERT_FALSE( body.contains( QStringLiteral( "isAutomationPlaybackSession" ) ) );
+    }
+}
+
+// The runs a script starts, as main() names them. Each gets the run-scoped store, which is what atLaunch reads.
+TEST(ModalPromptHoldWiring, EveryRunThatAScriptStartsIsMarkedBeforeTheWindowIsBuilt)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/main.cpp" ) );
+    const QString body = functionText( source, QStringLiteral( "int main(int argc, char *argv[])" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    for( const char *run : { "hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)", "|| hasReceiptParityFlag(argc, argv)",
+                             "qEnvironmentVariableIntValue(\"MLVAPP_AUTOPLAY_SECONDS\") > 0;", "qEnvironmentVariable(\"MLVAPP_AUTO_SESSION_SMOKE_DIR\")" } )
+        ASSERT_TRUE( body.contains( QString::fromLatin1( run ) ) );
+    const int marked = body.indexOf( QStringLiteral( "if (automationRun || autoSessionSmoke)" ) );
+    const int isolated = body.indexOf( QStringLiteral( "automation_settings::isolate(" ) );
+    ASSERT_TRUE( marked >= 0 && isolated > marked && body.indexOf( QStringLiteral( "MainWindow w(argc, argv);" ) ) > isolated );
+
+    // The parity word is read before the application takes its options, and handed over only on the way to the ordinary
+    // window: after every mode has returned, before that window is built.
+    const int firstRead = body.indexOf( QStringLiteral( "const bool parityWordBeforeQt = hasReceiptParityFlag(argc, argv);" ) );
+    const int application = body.indexOf( QStringLiteral( "MyApplication a(argc, argv);" ) );
+    const int parityRun = body.indexOf( QStringLiteral( "return runReceiptParity(a);" ) );
+    const int handedOver = body.indexOf( QStringLiteral( "StartupUpdateCheck::beforeOrdinaryWindow(parityWordBeforeQt," ) );
+    ASSERT_TRUE( firstRead >= 0 && application > firstRead );
+    ASSERT_TRUE( parityRun > application && handedOver > parityRun );
+    // The mode itself is dispatched on what Qt left, not on the first read.
+    const int dispatch = body.indexOf( QStringLiteral( "if (hasReceiptParityFlag(argc, argv))" ), application );
+    ASSERT_TRUE( dispatch > application && parityRun > dispatch );
+    ASSERT_TRUE( body.indexOf( QStringLiteral( "MainWindow w(argc, argv);" ) ) > handedOver );
 }
 
 TEST(ModalPromptHoldWiring, TheStartupResultIsHandedToTheUpdateDialog)
