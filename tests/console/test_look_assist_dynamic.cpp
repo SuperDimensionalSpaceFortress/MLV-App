@@ -1406,14 +1406,14 @@ ReceiptSettings refusedReceipt()
 // A model of setReceipt() with Look Assist and Dynamic on: the keys it leaves in the active receipt with this dark frame on screen.
 QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int mode = 1, const QString &name = kDarkFrame, bool rawFixes = true)
 {
-    const int savedMode = receipt.darkFrameEnabled();
+    const bool savedUse = look_assist_lifecycle::usesExternalDarkFrame(receipt);
     const QString savedName = receipt.darkFrameFileName();
     const QString savedDigest = receipt.darkFrameDigest();
     receipt.setRawFixesEnabled(rawFixes);
     receipt.setDarkFrameDigest(loadedDigest);
     receipt.setDarkFrameFileName(name);
     receipt.setDarkFrameEnabled(mode);
-    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedMode, savedName, savedDigest);
+    const bool active = !look_assist_lifecycle::curveOfAnotherDarkFrame(receipt, savedUse, savedName, savedDigest);
     return export_receipt::serializedDynamicKeyframesForSetReceipt(
         true, true, active, active ? receipt.lookAssistKeyframes() : QString());
 }
@@ -1569,15 +1569,15 @@ TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOn
     ASSERT_TRUE(from > 0 && end > from);
     const QString body = window.mid(from, end - from);
     const int detached = body.indexOf(QStringLiteral("if( m_slidersDetachedFromReceipt ) return;"));
-    const int mode = body.indexOf(QStringLiteral("const int savedDarkMode = receipt->darkFrameEnabled();"));
+    const int use = body.indexOf(QStringLiteral("const bool savedDarkUse = look_assist_lifecycle::usesExternalDarkFrame( *receipt );"));
     const int name = body.indexOf(QStringLiteral("const QString savedDarkName = receipt->darkFrameFileName();"));
     const int digest = body.indexOf(QStringLiteral("const QString savedDarkDigest = receipt->darkFrameDigest();"));
     const int capture = body.indexOf(QStringLiteral("captureReceiptControls( receipt );"));
-    ASSERT_TRUE(detached > 0 && mode > detached && name > detached && digest > detached);
-    ASSERT_TRUE(capture > mode && capture > name && capture > digest);
+    ASSERT_TRUE(detached > 0 && use > detached && name > detached && digest > detached);
+    ASSERT_TRUE(capture > use &&capture > name && capture > digest);
     const int drop = body.indexOf(QStringLiteral(
         "if( receipt == m_activeDynamicLookReceipt "
-        "&& look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkMode, savedDarkName, savedDarkDigest ) ) "
+        "&& look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkUse, savedDarkName, savedDarkDigest ) ) "
         "{ m_activeDynamicLookCurve.keyframes.clear(); m_activeDynamicLookReceipt = nullptr;"));
     const int match = body.indexOf(QStringLiteral("const bool activeCurveMatchesReceipt ="));
     const int keys = body.indexOf(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt("));

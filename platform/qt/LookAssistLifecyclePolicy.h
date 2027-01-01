@@ -950,14 +950,21 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
     return selectedFlavorName;
 }
 
+/*! Whether the receipt uses its external dark frame. With raw fixes off no dark frame is used, whatever the receipt names. */
+template<class Receipt>
+inline bool usesExternalDarkFrame( Receipt &r )
+{
+    return r.rawFixesEnabled() && r.darkFrameEnabled() == 1;
+}
+
 /*! Asked by setReceipt() after it has saved the controls. The Dynamic keys count as measured with the external dark frame that the receipt
  *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and no grade has landed,
  *  as after an open that refused it, the receipt must not name the new picture over the old keys: the next open and batch could take them
  *  as measured with it. Once a grade has landed, the keys are not judged here. Another file name is taken as the user's own choice.
  *  White space or capital letters in a digest are no other picture. One that is missing, could not be read or is damaged decides
- *  nothing, nor does one in a receipt that did not use the external dark frame (savedMode). */
+ *  nothing, nor does one in a receipt that did not use the external dark frame (savedUse). */
 template<class Receipt>
-inline bool curveOfAnotherDarkFrame( Receipt &r, int savedMode, const QString &savedName, const QString &savedDigest )
+inline bool curveOfAnotherDarkFrame( Receipt &r, bool savedUse, const QString &savedName, const QString &savedDigest )
 {
     // The 64 hexadecimal digits, or nothing. fromHex() alone skips a strange character and pads an odd number of digits.
     const auto wholeDigest = []( const QString &text ) {
@@ -966,7 +973,7 @@ inline bool curveOfAnotherDarkFrame( Receipt &r, int savedMode, const QString &s
     };
     const QByteArray before = wholeDigest( savedDigest );
     const QByteArray now = wholeDigest( r.darkFrameDigest() );
-    return savedMode == 1 && r.darkFrameEnabled() == 1 && !r.lookAssistGradeLanded()
+    return savedUse && usesExternalDarkFrame( r ) && !r.lookAssistGradeLanded()
         && r.darkFrameFileName() == savedName
         && !before.isEmpty() && !now.isEmpty() && before != now;
 }
