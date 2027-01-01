@@ -205,10 +205,14 @@ class ScriptCase(unittest.TestCase):
             output += self.bash([shell_path(worker)], variables or {}, self.root / "home")[1]
         return output
 
-    def run_all(self, variables):
+    def launch(self, variables):
+        """A script that stops with an error can leave every file alone too, so only a start without one proves a row."""
         code, output = self.run_script(variables)
         self.assertEqual(0, code, output)
-        return output + self.run_workers()
+        return output
+
+    def run_all(self, variables):
+        return self.launch(variables) + self.run_workers()
 
     def assert_unchanged(self, before, *paths):
         after = tree(*paths)
@@ -267,7 +271,7 @@ class BranchRows:
 
     def test_a_worker_does_not_follow_the_output_folder_of_a_later_export(self):
         new = self.frames("NEW")
-        self.run_script(self.export_ends("sequence", ["NEW"], [new]))
+        self.launch(self.export_ends("sequence", ["NEW"], [new]))
         self.set_output(self.root / "another")
         foreign = self.frames("NEW")
         before = tree(foreign)
@@ -305,7 +309,7 @@ class BranchRows:
         folder = self.finished_movie("CLIP1")
         (folder / "CLIP1.MOV").unlink()
         write(self.out / "CLIP1.MOV", "movie")
-        self.run_script(self.export_ends("plain", ["CLIP1"]))
+        self.launch(self.export_ends("plain", ["CLIP1"]))
         self.run_workers(worker_variables)
         self.assert_holds(folder / "CLIP1.MOV", "movie")
         self.assertNotEqual(b"finished frame 1", (folder / "000001.tiff").read_bytes())
@@ -322,7 +326,7 @@ class BranchRows:
     def test_a_movie_that_goes_back_does_not_replace_a_newer_one(self):
         write(self.out / "OLD.A.MOV", "movie")
         write(self.out / "OLD" / "OTHER.MOV", "older movie")
-        self.run_script(self.export_ends("plain", ["CLIP3"]))
+        self.launch(self.export_ends("plain", ["CLIP3"]))
         write(self.out / "OTHER.MOV", "newer movie")
         self.run_workers()
         self.assert_holds(self.out / "OLD.A.MOV", "movie")
@@ -331,7 +335,7 @@ class BranchRows:
 
     def movie_stays_when(self, program, text):
         write(self.out / "CLIP1.MOV", "movie")
-        self.run_script(self.export_ends("plain", ["CLIP1"]))
+        self.launch(self.export_ends("plain", ["CLIP1"]))
         self.program(self.root / "stubs" / program, text)
         before = tree(self.out / "CLIP1.MOV")
         self.run_workers()
@@ -345,6 +349,33 @@ class BranchRows:
     def test_a_movie_stays_when_its_folder_cannot_be_opened(self):
         self.movie_stays_when("mkdir", "#!/bin/bash\nexit 0\n")
 
+    def test_a_movie_goes_only_into_the_folder_beside_it(self):
+        older = self.frames("CLIP1", folder=self.root / "elsewhere")
+        before = tree(older)
+        self.movie_export({"CDPATH": shell_path(older.parent)})
+        self.assert_unchanged(before, older)
+
+    # The output folder is a link here, because a folder in use cannot be renamed everywhere. Another folder takes its place
+    # just before the movie moves.
+    def test_a_movie_comes_from_the_output_folder_that_the_worker_opened(self):
+        link, second = self.root / "link", self.root / "second"
+        write(self.out / "CLIP1.MOV", "first export")
+        write(second / "CLIP1.MOV", "second export")
+        write(second / "CLIP1" / "CLIP1_000001.tiff", "finished")
+        self.bash(["-c", 'ln -s "$1" "$2"', "-", shell_path(self.out), shell_path(link)], {}, self.root)
+        variables = self.export_ends("plain", ["CLIP1"])
+        write(self.handoff / "output_folder.txt", shell_path(link))
+        self.launch(variables)
+        self.program(self.root / "stubs" / "mv", """#!/bin/bash
+if ! [ -e "@T@/replaced" ]; then echo > "@T@/replaced"; rm "@T@/link"; ln -s "@T@/second" "@T@/link"; fi
+exec /usr/bin/mv "$@"
+""")
+        before = tree(second)
+        self.run_workers()
+        self.assertTrue((self.root / "replaced").exists())
+        self.assert_unchanged(before, second)
+        self.assert_holds(self.out / "CLIP1" / "CLIP1.MOV", "first export")
+
     def test_a_worker_of_a_movie_export_ignores_the_variables_it_is_started_with(self):
         older = self.frames("OLD1")
         before = tree(older)
@@ -355,7 +386,7 @@ class BranchRows:
         new = self.frames("NEW")
         write(self.out / "CLIP1.MOV", "movie")
         before = tree(self.out / "CLIP1.MOV")
-        self.run_script(self.export_ends("sequence", ["NEW"], [new]))
+        self.launch(self.export_ends("sequence", ["NEW"], [new]))
         self.run_workers({"MLVAPP_EXPORT_KIND": "plain", "MLVAPP_TIFF_FOLDERS": ""})
         self.assert_unchanged(before, self.out / "CLIP1.MOV")
         self.assert_worked_on(new)
@@ -367,7 +398,7 @@ class BranchRows:
         for path in kept:
             write(path, "loose")
         before = tree(*kept)
-        self.run_script(self.export_ends("sequence", ["NEW"], [new]))
+        self.launch(self.export_ends("sequence", ["NEW"], [new]))
         new.rename(self.root / "moved away")
         self.run_workers()
         self.assert_unchanged(before, *kept)
@@ -481,7 +512,7 @@ class EnfuseAverageRows(RefusalRow, ScriptCase):
         older = self.frames("OLD1")
         new = self.frames("MY CLIP.1")
         before = tree(older)
-        self.run_script(self.export_ends("sequence", ["MY CLIP.1"], [new]))
+        self.launch(self.export_ends("sequence", ["MY CLIP.1"], [new]))
         self.run_workers({"MLVAPP_EXPORT_KIND": "plain", "MLVAPP_TIFF_FOLDERS": shell_path(older)})
         self.assert_unchanged(before, older)
         self.assert_holds(self.out / "MY CLIP.1.tiff", "enfused\n")

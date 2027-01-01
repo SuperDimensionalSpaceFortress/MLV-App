@@ -19,7 +19,7 @@
 
 #Scripts for testing purposes
 #The app starts this script after an export. To run it by hand on the MOV files in the folder of the last export, type
-#MLVAPP_EXPORT_KIND=plain bash HDR_MOV.command in a terminal. Hit enter when prompted
+#MLVAPP_EXPORT_KIND=plain bash HDR_MOV.command in a terminal. Answer Y or N when prompted
 
 #!/bin/bash
 #the app says what it exported. The files in /tmp/mlvapp_path can already belong to a later export
@@ -134,10 +134,11 @@ folder="${item%%.*}"
 case "$item" in
 ''|*[/[:space:]\*\?\[\\]*) ;;
 *)
-#a folder that cannot be listed can hold tif files. The movie moves last, when the folder is open
-if cd "$out" && { ! [ -e "$folder" ] || { older="$(find "$folder/" -maxdepth 1 -iname '*.tif')" && [ -z "$older" ]; }; }
+#a folder that cannot be listed can hold tif files. The movie moves only when the folder can be opened. ./ keeps cd out of
+#CDPATH. -P resolves a link once, so all of it stays in one output folder, also when the link gets another target
+if cd -P "$out" && { ! [ -e "./$folder" ] || { older="$(find "./$folder/" -maxdepth 1 -iname '*.tif')" && [ -z "$older" ]; }; }
 then
-mkdir -p "$folder" && cd "$folder" && mv "$out/$item" . && return 0
+mkdir -p "./$folder" && (cd "./$folder") && mv "./$item" "./$folder/" && cd "./$folder" && return 0
 fi
 ;;
 esac
