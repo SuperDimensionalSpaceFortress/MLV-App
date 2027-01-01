@@ -4649,8 +4649,9 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOnceOnEachRoute)
     ASSERT_EQ(std::string(kAnomalyLine), video.lines.first().toStdString());
 }
 
-/* Each job entry that opens an anomalous clip gives its own line, in order, also for one source under two names; the sound clip between
- * them gives none. The sound clip is raw 48x100, so that one encoder stand-in fits all three. */
+/* Each job entry that opens an anomalous clip gives its own line, also for one source under two output names; the sound clip between
+ * them gives none. The line has the name of the route's FILE record before it: the output name on the CinemaDNG route, the source's
+ * name on the rendered one (adversary 66a936db A1). The sound clip is raw 48x100, so that one encoder stand-in fits all three. */
 TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOncePerJobEntry)
 {
     QTemporaryDir dir;
@@ -4679,11 +4680,18 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOncePerJobEntry)
             BatchContext::setJob(job);
             exitCode = BatchRunner::run(narrow, out);
         }
-        QStringList lines;
-        for( const QString &line : linesStartingWith(readText(log), QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) ) lines << line.trimmed();
+        QStringList lines; /* the FILE records and the warnings, as they stand in the log */
+        for( const QString &line : readText(log).split(QLatin1Char('\n')) )
+            if( line.startsWith(QStringLiteral("[BATCH] FILE ")) || line.startsWith(QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) )
+                lines << line.trimmed();
+        const QStringList names = rendered ? QStringList{ QStringLiteral("narrow"), QStringLiteral("sound"), QStringLiteral("narrow") }
+                                           : QStringList{ QStringLiteral("first"), QStringLiteral("between"), QStringLiteral("again") };
         QStringList expected;
-        for( const QString &name : { job.clips.at(0).outputName, job.clips.at(2).outputName } )
-            expected << QString::fromLatin1(kAnomalyLine).replace(QStringLiteral(" plain "), QStringLiteral(" %1 ").arg(name));
+        for( int i = 0; i < 3; ++i )
+        {
+            expected << QStringLiteral("[BATCH] FILE %1 frames=3").arg(names.at(i));
+            if( i != 1 ) expected << QString::fromLatin1(kAnomalyLine).replace(QStringLiteral(" plain "), QStringLiteral(" %1 ").arg(names.at(i)));
+        }
         ASSERT_EQ(0, exitCode);
         ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), lines.join(QLatin1Char('\n')).toStdString());
     }
