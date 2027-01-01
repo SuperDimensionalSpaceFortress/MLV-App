@@ -458,14 +458,14 @@ TEST(LookAssistAnalysisPump, TheProgressGoesAlsoWhenTheSettingsDoNotGoBack)
     for( int throws = 0; throws <= 3; ++throws )
     {
         bool progress = true, overlay = true, escaped = false, back = false;
-        int tries = 0;
+        int tries = 0, toldAgain = 0;
         try
         {
             look_assist_lifecycle::endAfterAnalysisException( [&]() { progress = false; }, [&]() { overlay = false; }, [&]()
             {
                 if( ++tries <= throws ) throw std::bad_alloc();
                 back = true;
-            } );
+            }, [&]() { ++toldAgain; if( throws == 3 ) throw std::bad_alloc(); } );
         }
         catch( ... ) { escaped = true; }
         ASSERT_FALSE( escaped );
@@ -473,17 +473,59 @@ TEST(LookAssistAnalysisPump, TheProgressGoesAlsoWhenTheSettingsDoNotGoBack)
         ASSERT_FALSE( overlay );
         ASSERT_EQ( throws < 2, back );
         ASSERT_EQ( throws == 0 ? 1 : 2, tries );
+        ASSERT_EQ( throws == 0 ? 0 : 1, toldAgain );
     }
     // And each of the three runs when another one throws.
+    const auto tell = []() {};
     bool overlay = true, back = false;
-    look_assist_lifecycle::endAfterAnalysisException( []() { throw std::bad_alloc(); }, [&overlay]() { overlay = false; }, [&back]() { back = true; } );
+    look_assist_lifecycle::endAfterAnalysisException( []() { throw std::bad_alloc(); }, [&overlay]() { overlay = false; }, [&back]() { back = true; }, tell );
     ASSERT_FALSE( overlay );
     ASSERT_TRUE( back );
     bool progress = true;
     back = false;
-    look_assist_lifecycle::endAfterAnalysisException( [&progress]() { progress = false; }, []() { throw std::bad_alloc(); }, [&back]() { back = true; } );
+    look_assist_lifecycle::endAfterAnalysisException( [&progress]() { progress = false; }, []() { throw std::bad_alloc(); }, [&back]() { back = true; }, tell );
     ASSERT_FALSE( progress );
     ASSERT_TRUE( back );
+}
+
+// A slider tells the clip about a value only when the value changes. Three of them go back, and telling the clip throws at every place
+// where it can, once and at each pair of two places. The clip never ends with another value than its slider shows, and after one throw
+// every setting is back.
+TEST(LookAssistAnalysisPump, TheClipFollowsASliderThatMovedInATryThatThrew)
+{
+    const int kSettings = 3, kBaseline = 2048, kMoved = 2040;
+    for( int first = 0; first <= kSettings; ++first )   // 0: nothing throws
+    {
+        for( int second = first; second <= kSettings; ++second )   // the same place: only one throw
+        {
+            std::vector<int> slider( kSettings, kMoved ), clip( kSettings, kMoved );
+            int told = 0;
+            const auto tell = [&]( int i )
+            {
+                ++told;
+                if( told == first || told == second ) throw std::bad_alloc();
+                clip[i] = slider[i];
+            };
+            look_assist_lifecycle::putBackWithTwoTries( [&]()
+            {
+                for( int i = 0; i < kSettings; ++i )
+                {
+                    if( slider[i] == kBaseline ) continue;
+                    slider[i] = kBaseline;
+                    tell( i );
+                }
+            }, [&]()
+            {
+                for( int i = 0; i < kSettings; ++i ) look_assist_lifecycle::deliver( [&]() { tell( i ); } );
+            } );
+            const bool twoThrows = first > 0 && second > first;
+            for( int i = 0; i < kSettings; ++i )
+            {
+                ASSERT_EQ( slider[i], clip[i] );
+                ASSERT_TRUE( twoThrows || clip[i] == kBaseline );
+            }
+        }
+    }
 }
 
 // A graded thumbnail and its mark, with a throw at each place where one can happen: the mark finds no memory, the picture does not get in,
@@ -1820,13 +1862,15 @@ bool undoIsWired( const QString &source )
         "if( callFailed && !receipt->lookAssistGradeLanded() ) m_lastLookAssistDiagnosticsValid = false;" ) );
     const int decide = undo.indexOf( QStringLiteral( "look_assist_lifecycle::undoAfterAnalysisException( callFailed, "
         "receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) ) return;" ) );
-    const int restore = undo.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ) );
-    const int captured = undo.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ) );
-    const int overlay = undo.indexOf( QStringLiteral( "hideAutoPlayNextFullscreenOverlay();" ) );
-    const int progress = undo.indexOf( QStringLiteral( "clearLookAssistProgress();" ) );
-    const int log = undo.indexOf( QStringLiteral( "\"look_assist.apply.skip\"" ) );
-    return withdraw > 0 && decide > withdraw && overlay > decide && restore > overlay && captured > restore && progress > captured && log > progress
-        && undo.contains( QStringLiteral( "\"reason=analysis_exception\"" ) );
+    // Putting the settings back takes memory, and so does the record. The caller behind it ends the session of the pump, so neither lets
+    // an exception out, and both progress displays are gone before.
+    const int guarded = undo.indexOf( QStringLiteral( "look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, "
+        "[this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]() {" ) );
+    const int restore = undo.indexOf( QStringLiteral( "if( !receipt->lookAssistBaselineValid() ) return; restoreLookAssistBaseline( receipt );" ) );
+    const int captured = undo.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt ); }, [this]() { tellBaselineSettingsAgain(); } );" ) );
+    const int log = undo.indexOf( QStringLiteral( "try { logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), "
+        "QStringLiteral(\"reason=analysis_exception\") ); } catch( ... ) {}" ) );
+    return withdraw > 0 && decide > withdraw && guarded > decide && restore > guarded && captured > restore && log > captured;
 }
 
 } // namespace
@@ -1836,7 +1880,8 @@ TEST(LookAssistAnalysisPumpWiring, AnApplyWhoseMeasurementThrewIsUndoneAtItsThre
     const QString source = mainWindowSource().simplified();
     ASSERT_TRUE( undoIsWired( source ) );
     const int undoAt = source.indexOf( QStringLiteral( "void MainWindow::undoLookAssistAfterAnalysisException(" ) );
-    for( const char *step : { "m_lastLookAssistDiagnosticsValid = false;", "restoreLookAssistBaseline( receipt );", "look_assist_lifecycle::baselineCaptured( *receipt );", "hideAutoPlayNextFullscreenOverlay();", "clearLookAssistProgress();" } )
+    for( const char *step : { "m_lastLookAssistDiagnosticsValid = false;", "restoreLookAssistBaseline( receipt );", "look_assist_lifecycle::baselineCaptured( *receipt );", "hideAutoPlayNextFullscreenOverlay();", "clearLookAssistProgress();",
+             "tellBaselineSettingsAgain();", "look_assist_lifecycle::endAfterAnalysisException(", "catch( ... ) {}" } )
     {
         QString without = source;
         without.remove( without.indexOf( QString::fromLatin1( step ), undoAt ), static_cast<int>( std::strlen( step ) ) );
@@ -1944,6 +1989,7 @@ bool aSearchThatThrewHasOneRecord( const QString &source )
     const int guarded = branch.indexOf( QStringLiteral( "look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, "
         "[this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]() { restoreLookAssistBaseline( receipt );" ) );
     if( guarded < 0 || restored < guarded || undone < restored || branch.count( record ) != 1 ) return false;
+    if( branch.indexOf( QStringLiteral( "}, [this]() { tellBaselineSettingsAgain(); } ); m_lookAssistFailedCallsSeen = " ) ) < restored ) return false;
     if( branch.indexOf( QStringLiteral( "try { " ) + record + QStringLiteral( " } catch( ... ) {}" ) ) < undone ) return false;
     // The undo asks for a failed call that is not marked, before anything else. It holds the second record, and the third is for a
     // thread that threw, which queues no landing.
@@ -1960,7 +2006,7 @@ TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWritesOneRecordForEachOfItsTh
     ASSERT_TRUE( aSearchThatThrewHasOneRecord( source ) );
     const int search = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
     for( const char *step : { "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();",
-             "look_assist_lifecycle::endAfterAnalysisException(",
+             "look_assist_lifecycle::endAfterAnalysisException(", "tellBaselineSettingsAgain();",
              "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" } )
     {
         QString without = source;
@@ -2008,6 +2054,7 @@ TEST(LookAssistAnalysisPumpWiring, TheEndOfAnAnalysisThreadIsPutOffWhileOneIsCou
         "[this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]() { restoreLookAssistBaseline( receipt );" ), asks );
     ASSERT_TRUE( later > 0 && asks > later && ends > asks );
     ASSERT_EQ( 1, static_cast<int>( finish.count( QStringLiteral( "restoreLookAssistBaseline(" ) ) ) );
+    ASSERT_TRUE( finish.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt ); }, [this]() { tellBaselineSettingsAgain(); } );" ), ends ) > ends );
     // Without the memory to come back, the clip does not stay in progress.
     const int lost = finish.lastIndexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
     ASSERT_TRUE( lost > ends && finish.indexOf( QStringLiteral( "clearLookAssistProgress();" ), lost ) > lost );
@@ -2032,8 +2079,9 @@ TEST(LookAssistAnalysisPumpWiring, AnEditDoesNotKeepWhatAFailedApplyHadMoved)
     ASSERT_TRUE( finish.contains( QStringLiteral( "return m_movedByApply.isFrom( generation, receipt, m_clipOpenGeneration ) && m_fileLoaded "
         "&& SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT;" ) ) );
     ASSERT_TRUE( finish.contains( QStringLiteral( "if( !current() ) { if( !threw || !editedSince() ) return; // Two tries, as for the whole baseline. "
-        "const auto putBack = [this, receipt]() { putBackSettingsMovedByApply( receipt ); }; "
-        "if( !look_assist_lifecycle::deliver( putBack ) ) look_assist_lifecycle::deliver( putBack ); return; }" ) ) );
+        "The second one skips a setting that the first one has moved already. "
+        "look_assist_lifecycle::putBackWithTwoTries( [this, receipt]() { putBackSettingsMovedByApply( receipt ); }, "
+        "[this]() { tellBaselineSettingsAgain(); } ); return; }" ) ) );
 
     const QString back = functionBody( source, QStringLiteral( "void MainWindow::putBackSettingsMovedByApply(" ) ).simplified();
     ASSERT_TRUE( back.contains( QStringLiteral( "if( m_slidersDetachedFromReceipt || !receipt->lookAssistBaselineValid() || receipt->lookAssistGradeLanded() ) return;" ) ) );
@@ -2047,6 +2095,31 @@ TEST(LookAssistAnalysisPumpWiring, AnEditDoesNotKeepWhatAFailedApplyHadMoved)
     // A choice of the chroma smoothing since then is not the apply's any more.
     ASSERT_TRUE( functionBody( source, QStringLiteral( "void MainWindow::toolButtonChromaSmoothChanged(" ) ).contains(
         QStringLiteral( "m_movedByApply.chromaSmooth = -1;" ) ) );
+}
+
+// What is told again after a try that threw is everything that goes back. The names come from the text of the two functions that move the
+// sliders, so a slider that is added there and not here fails this row.
+TEST(LookAssistAnalysisPumpWiring, EverySettingThatGoesBackIsToldAgain)
+{
+    const QString source = mainWindowSource();
+    const QString tell = functionBody( source, QStringLiteral( "void MainWindow::tellBaselineSettingsAgain(" ) ).simplified();
+    ASSERT_TRUE( tell.contains( QStringLiteral( "ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );" ) ) );
+    ASSERT_TRUE( tell.contains( QStringLiteral( "deliver( [slider]() { emit slider->valueChanged( slider->value() ); } );" ) ) );
+    ASSERT_TRUE( tell.contains( QStringLiteral( "deliver( [this]() { toolButtonChromaSmoothChanged(); } );" ) ) );
+    int moved = 0;
+    for( const char *signature : { "void MainWindow::restoreLookAssistBaseline(", "void MainWindow::setRawLevelSliders(" } )
+    {
+        const QStringList parts = functionBody( source, QString::fromLatin1( signature ) ).split( QStringLiteral( "->setValue(" ) );
+        ASSERT_TRUE( parts.size() > 1 );
+        for( int i = 0; i + 1 < parts.size(); ++i )
+        {
+            const QString name = parts[i].mid( parts[i].lastIndexOf( QStringLiteral( "ui->" ) ) );
+            ASSERT_TRUE( name.startsWith( QStringLiteral( "ui->horizontalSlider" ) ) );
+            ASSERT_TRUE( tell.contains( name + QLatin1Char( ',' ) ) || tell.contains( name + QStringLiteral( " }" ) ) );
+            ++moved;
+        }
+    }
+    ASSERT_EQ( 12, moved );   // eight of the grade, and black and white in both orders
 }
 
 // The export of a clip with a moving look measures a curve when its apply left none. An apply that threw is over, so nothing is measured.
