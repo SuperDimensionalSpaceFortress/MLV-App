@@ -1,7 +1,7 @@
 """Skips that depend on the MACHINE must not hide a test from a required Windows check.
 
 CI-MQ-SELF-HOSTED-RUNNERS-1 r3 (sol r2 blocker 3 and its sibling sweep). The nine Windows jobs of
-.github/workflows/tests.yml can run on a self-hosted machine. Many tests skip when the machine lacks
+.github/workflows/tests.yml are prepared for a self-hosted machine. Many tests skip when the machine lacks
 something: a drive letter, a symlink privilege, 8.3 names, node on PATH. A hosted Windows runner has
 all of it, so those tests run there; a self-hosted runner without it would skip them and the required
 check would stay green with fewer tests.
