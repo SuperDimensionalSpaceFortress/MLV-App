@@ -70,16 +70,58 @@ public:
             curve.append( QLatin1Char('?') );
         return true;
     }
+    // The texts of the default curves. To compare with one takes no second ReceiptSettings and no memory.
+    static QLatin1String defaultGradationCurve()
+    {
+        return QLatin1String( "1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;" );
+    }
+    static QLatin1String defaultHueCurve() { return QLatin1String( "0;0;1;0;" ); }
+    // CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: the one check of a curve text, for the widgets of the player and for the
+    // batch. An empty text is the default curve. False = broken: the text becomes the default curve, so a widget never
+    // keeps the curve of another clip, and the batch refuses the receipt.
+    static bool usableGradation( QString &curve )
+    {
+        const bool empty = curve.trimmed().isEmpty();
+        if( !empty && normalizeGradation( curve ) ) return true;
+        curve = defaultGradationCurve();
+        return empty;
+    }
+    // Only the text before the first '?' counts. Fewer than two points are no curve: the default.
+    // Each point is judged alone: the rule that x values grow belongs to the gradation's spline, not to a hue curve.
+    // A usable text keeps every character, because the readers take a blank after the last ';' as one more point (0,0).
+    static bool usableHueCurve( QString &curve )
+    {
+        const QString line = curve.section( QLatin1Char('?'), 0, 0 );
+        QStringList numbers = line.split( QLatin1Char(';') );
+        int points = 0;
+        if( numbers.last().trimmed().isEmpty() )   // what follows the last ';', or an empty line
+        {
+            if( !numbers.last().isEmpty() ) points = 1;
+            numbers.removeLast();
+        }
+        points += numbers.size() / 2;
+        bool usable = numbers.size() % 2 == 0;
+        for( int i = 0; usable && i < numbers.size(); i += 2 )
+            usable = validGradationChannel( numbers.at( i ) + QLatin1Char(';') + numbers.at( i + 1 ) + QLatin1Char(';') );
+        curve = usable && points >= 2 ? line : QString( defaultHueCurve() );
+        return usable;
+    }
     void setGradationCurve( QString curve )
     {
-        if( curve.endsWith( QLatin1Char('?') ) && curve.count( QLatin1Char('?') ) == 3 )
+        if( curve.trimmed().isEmpty() ) usableGradation( curve );
+        else if( curve.endsWith( QLatin1Char('?') ) && curve.count( QLatin1Char('?') ) == 3 )
             normalizeGradation( curve );
         m_gradationCurve = curve;
     }
-    void setHueVsHue( QString curve ){m_hueVsHue = curve;}
-    void setHueVsSaturation( QString curve ){m_hueVsSat = curve;}
-    void setHueVsLuminance( QString curve ){m_hueVsLuma = curve;}
-    void setLumaVsSaturation( QString curve ){m_lumaVsSat = curve;}
+    // An empty text is the default curve. A broken one stays as it is, so the batch can refuse it.
+    static QString hueCurveOrDefault( const QString &curve )
+    {
+        return curve.trimmed().isEmpty() ? QString( defaultHueCurve() ) : curve;
+    }
+    void setHueVsHue( QString curve ){m_hueVsHue = hueCurveOrDefault( curve );}
+    void setHueVsSaturation( QString curve ){m_hueVsSat = hueCurveOrDefault( curve );}
+    void setHueVsLuminance( QString curve ){m_hueVsLuma = hueCurveOrDefault( curve );}
+    void setLumaVsSaturation( QString curve ){m_lumaVsSat = hueCurveOrDefault( curve );}
 
     void setGradientEnabled( bool on ){m_isGradientEnabled = on;}
     void setGradientExposure( int value ){m_gradientExposure = value;}

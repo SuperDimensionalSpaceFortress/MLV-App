@@ -43,6 +43,7 @@ private:
     bool m_lastPoint;
     bool *m_pFrameChanged;
     bool m_LoadAll;
+    bool m_loadDefault;   // setConfiguration loads the default curve
     bool m_drawOnly;
     uint8_t m_activeLine;
     uint16_t m_size;
@@ -60,6 +61,7 @@ protected:
     void resizeEvent(QResizeEvent* event);
     void paintLine(QVector<QPointF> line , QPainter *pPainter, QColor color, bool active, uint8_t channel);
     void initLine(QVector<QPointF> *line);
+    bool linesAreDefault() const;
     void movePoint(qreal x, qreal y, bool release );
     QVector<QPointF> * getActiveLinePointer();
 };
