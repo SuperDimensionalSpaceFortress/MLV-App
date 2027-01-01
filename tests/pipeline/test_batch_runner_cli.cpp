@@ -4660,6 +4660,20 @@ TEST(BatchRunnerCli, CancelledBatch_ACancelBesideTheLastClipsOwnFailureIsThatFai
     ASSERT_EQ(std::string(), first.published.toStdString());
 }
 
+/* adversary 284a5c30 A2: without --skip-errors the first clip's own failure ends the run. The signal that comes while that failure is
+ * written keeps no clip from starting, so the run is the failed one, not a cancelled one. */
+TEST(BatchRunnerCli, CancelledBatch_ACancelBesideAFatalFailureIsThatFailure)
+{
+    const CancelledBatch r = runCancelledBatch({ QStringLiteral("a"), QStringLiteral("b") }, false,
+                                               QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=a "),
+                                               QStringLiteral("a"));
+    ASSERT_EQ(4, r.exitCode); /* the clip's own code */
+    assertNotCancelled(r);
+    ASSERT_EQ(0, r.lines(QStringLiteral("[BATCH] RENDER_CANCELLED ")));
+    ASSERT_EQ(1, static_cast<int>(r.starts.size()));
+    ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=0 failed=1 ")));
+}
+
 /* Guard: an ordinary failure still goes on under --skip-errors and still ends with 1. A folder at the first clip's output name makes
  * the publishing rename fail. */
 TEST(BatchRunnerCli, CancelledBatch_AnOrdinaryFailureStillSkipsToTheNextClip)
