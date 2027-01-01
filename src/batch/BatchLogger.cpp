@@ -74,7 +74,7 @@ static void recordFailedStreams()
         for( const batch_console_guard::Trace &trace : batch_console_guard::takeTraces() )
             again = recordFailedStream(QString::fromLatin1(trace.line.c_str()), trace.stream, lastResort) || again;
         if( !again ) return;
-        batch_console_guard::settle(); /* that record went to a console stream */
+        batch_console_guard::settle( true ); /* that record went to a console stream, and nothing else keeps it */
     }
 }
 

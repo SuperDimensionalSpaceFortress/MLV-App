@@ -470,7 +470,11 @@ static void exitWithBatchParent()
     if( !ok || parent <= 1 ) return;
     /* r6 (adversary b5b3d699 A3): this worker leads its own group, so the pool's stop and the watch below end its encoder
      * with it. A worker that cannot is not started: its encoder could outlive a stop. */
-    if( ::setpgid( 0, 0 ) != 0 ) ::_exit( 131 );
+    if( ::setpgid( 0, 0 ) != 0 )
+    {
+        BatchLogger::finishConsole(); /* _exit runs no exit handler */
+        ::_exit( 131 );
+    }
     std::thread( [parent]() {
         for( ;; )
         {
@@ -485,7 +489,7 @@ static void exitWithBatchParent()
     if( lockPath.isEmpty() || !takeBatchWorkerLock( lockPath, parent ) )
     {
         QTextStream(stderr) << "batch worker lock unavailable; export not started\n";
-        BatchLogger::finishConsole(); /* _exit runs no exit handler */
+        BatchLogger::finishConsole();
         ::_exit( 131 );
     }
 #endif

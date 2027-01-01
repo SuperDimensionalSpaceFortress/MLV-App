@@ -30,6 +30,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -155,8 +158,15 @@ Native openNull()
     return h == INVALID_HANDLE_VALUE ? kNoNative : h;
 }
 int descriptorOf( FILE *file ) { return _fileno( file ); }
-bool setPipeSignal( Native, bool ) { return true; } /* there is no such signal */
-bool pipeSignal( Native ) { return false; }
+bool withoutPipeSignal( Native ) { return true; } /* there is no such signal */
+void forwardEarly( Native ) {}
+/* Out of handles is not a state a process gets to here, so there is no second way as on POSIX. */
+void putNullUnder( int fd )
+{
+    const Native nothing = openNull();
+    if( nothing != kNoNative ) putUnder( fd, nothing );
+    closeNative( nothing );
+}
 #else
 typedef int Native;
 const Native kNoNative = -1;
@@ -184,7 +194,7 @@ bool writeLocal( Native fd, const char *data, std::size_t size )
 /* bytes taken, 0 no room now, -1 reader gone, -2 another error. Called on the writer thread only. Cancellation is on for
  * exactly the two calls that can wait, and nothing with a destructor is alive in this frame or its caller's: macOS ends a
  * cancelled thread without unwinding it. SIGPIPE is blocked in this thread, so a gone reader is EPIPE; the signal stays
- * pending on the thread and goes with it. (macOS: setPipeSignal.) */
+ * pending on the thread and goes with it. (macOS: withoutPipeSignal.) */
 long writeDestination( Native fd, const char *data, std::size_t size )
 {
     int before = 0;
@@ -218,14 +228,13 @@ bool samePipe( int a, int b )
 
 Native duplicatePrivate( int fd ) { return ::fcntl( fd, F_DUPFD_CLOEXEC, 3 ); }
 
-/* Whether a write to this pipe without a reader raises SIGPIPE. Only macOS can say so per pipe, and only there it is
- * needed: its kernel sends the signal to the process, and a thread's mask does not hold it back. */
+/* A write to this pipe without a reader raises no SIGPIPE. Only macOS can say so per pipe, and only there it is needed: its
+ * kernel sends the signal to the process, and a thread's mask does not hold it back. Never put back: every process that
+ * inherited the pipe has the same flag, and another batch run may still be writing to it. */
 #ifdef F_SETNOSIGPIPE
-bool setPipeSignal( Native fd, bool raised ) { return ::fcntl( fd, F_SETNOSIGPIPE, raised ? 0 : 1 ) != -1; }
-bool pipeSignal( Native fd ) { return ::fcntl( fd, F_GETNOSIGPIPE ) <= 0; }
+bool withoutPipeSignal( Native fd ) { return ::fcntl( fd, F_SETNOSIGPIPE, 1 ) != -1; }
 #else
-bool setPipeSignal( Native, bool ) { return true; }
-bool pipeSignal( Native ) { return false; } /* nothing to put back */
+bool withoutPipeSignal( Native ) { return true; }
 #endif
 
 bool makeLocalPipe( Native *readEnd, Native *writeEnd )
@@ -249,6 +258,21 @@ bool putUnder( int fd, Native source )
 }
 
 Native openNull() { return ::open( "/dev/null", O_WRONLY | O_CLOEXEC ); }
+
+/* Also in a process that has no descriptor left: fd gives up its own number then. Closed is the worst it can be. */
+void putNullUnder( int fd )
+{
+    Native nothing = openNull();
+    if( nothing == kNoNative || !putUnder( fd, nothing ) )
+    {
+        closeNative( nothing );
+        ::close( fd );
+        nothing = ::open( "/dev/null", O_WRONLY );
+        if( nothing == fd || nothing == kNoNative ) return;
+        putUnder( fd, nothing );
+    }
+    closeNative( nothing );
+}
 int descriptorOf( FILE *file ) { return fileno( file ); }
 
 void blockSignalsInThisThread()
@@ -265,15 +289,38 @@ void blockSignalsInThisThread()
 DestinationWriteFn s_destinationWrite = nullptr;
 bool s_failSetup = false;
 
-/* holdEarlyStderr(): the reader's pipe, and the read end of the local pipe that is under stderr instead. Constants at load
- * time, so no initialiser can set them back. */
+/* holdEarlyStderr(): the reader's pipe, and the file in memory that is under stderr instead. Constants at load time, so no
+ * initialiser can set them back. */
 Native s_earlyDestination = kNoNative;
-Native s_earlyRead = kNoNative;
+Native s_earlyText = kNoNative;
+
+#ifndef _WIN32
+/* What came before main() goes into the local pipe, from where the last call stopped. */
+off_t s_earlyAt = 0;
+void forwardEarly( Native localWrite )
+{
+    char data[512]; /* PIPE_BUF is at least this */
+    while( s_earlyText != kNoNative )
+    {
+        const ssize_t got = ::pread( s_earlyText, data, sizeof data, s_earlyAt );
+        if( got < 0 && errno == EINTR ) continue;
+        if( got <= 0 || !writeLocal( localWrite, data, static_cast<std::size_t>( got ) ) ) return;
+        s_earlyAt += got;
+    }
+}
+#endif
 
 struct Mirror;
 void drainerMain( Mirror *m );
 void writerMain( Mirror *m );
 enum class Role { Drainer, Writer };
+
+/* A thread's own reference to its mirror. It is given back by leave(), also when the writer thread was cancelled. */
+struct ThreadStart
+{
+    std::shared_ptr<Mirror> mirror;
+    Role role;
+};
 
 struct Mirror
 {
@@ -306,8 +353,10 @@ struct Mirror
     bool drainerDone = false;
     bool writerDone = false;
     bool writerAbandoned = false;
+    bool inAttempt = false; /* the writer decided to write, and the result is not accounted for yet */
 
 #ifdef _WIN32
+    ThreadStart *writerStart = nullptr; /* the writer thread's, until it ends */
     HANDLE drainer = nullptr;
     HANDLE writer = nullptr;
 #else
@@ -316,7 +365,6 @@ struct Mirror
 #endif
     bool drainerStarted = false;
     bool writerStarted = false;
-    bool signalToRestore = false; /* setPipeSignal was called on the reader's pipe */
 
     Mirror() { std::memset( token, 0, sizeof token ); }
     Mirror( const Mirror & ) = delete;
@@ -451,6 +499,16 @@ struct Mirror
             if( reason != Reason::None ) abortWriter();
             changed.wait_until( lock, std::min( deadline, Clock::now() + Ms( 5 ) ), [this] { return writerDone; } );
         }
+#ifdef _WIN32
+        /* Nothing to cancel in all that time: the thread is held up between the decision to write and the write, and would
+         * still write when the reader is back. So it ends here, as the end of the process would end it. In an attempt it owns
+         * no lock and no memory: this mutex is ours, and WriteFile takes the thread's own buffer. */
+        if( writerDone || !inAttempt || reason == Reason::None || !TerminateThread( writer, 0 ) ) return;
+        if( WaitForSingleObject( writer, kWriterAbortMs ) != WAIT_OBJECT_0 ) return; /* in a driver: abandoned */
+        writerDone = true;
+        delete writerStart; /* never the last reference: the caller holds one */
+        writerStart = nullptr;
+#endif
     }
 
     /* The writer thread ends. Bounded: a write that cannot be given up is left behind with its own reference to this
@@ -464,13 +522,6 @@ struct Mirror
         writerStarted = false;
         lock.unlock();
         reap( writer, !writerAbandoned );
-        if( !writerAbandoned ) restoreSignal();
-    }
-
-    void restoreSignal()
-    {
-        if( signalToRestore ) setPipeSignal( destination, true );
-        signalToRestore = false;
     }
 
     void endDrainer()
@@ -494,13 +545,6 @@ struct Mirror
 #else
     static void reap( pthread_t, bool ) {} /* created detached: nothing to collect */
 #endif
-};
-
-/* A thread's own reference to its mirror. It is given back by leave(), also when the writer thread was cancelled. */
-struct ThreadStart
-{
-    std::shared_ptr<Mirror> mirror;
-    Role role;
 };
 
 void leave( void *argument )
@@ -527,8 +571,10 @@ unsigned __stdcall threadMain( void *argument )
 bool startThread( const std::shared_ptr<Mirror> &mirror, Role role )
 {
     ThreadStart *start = new ThreadStart{ mirror, role };
+    std::lock_guard<std::mutex> lock( mirror->mutex );
     const uintptr_t thread = _beginthreadex( nullptr, 0, &threadMain, start, 0, nullptr );
     if( !thread ) { delete start; return false; }
+    if( role == Role::Writer ) mirror->writerStart = start;
     ( role == Role::Writer ? mirror->writer : mirror->drainer ) = reinterpret_cast<HANDLE>( thread );
     return true;
 }
@@ -606,6 +652,7 @@ bool startAttempt( Mirror *m )
     std::lock_guard<std::mutex> lock( m->mutex );
     if( m->reason != Reason::None ) return false;
     ++m->attempts;
+    m->inAttempt = true;
     return true;
 }
 
@@ -613,6 +660,7 @@ bool startAttempt( Mirror *m )
 bool account( Mirror *m, long result )
 {
     std::lock_guard<std::mutex> lock( m->mutex );
+    m->inAttempt = false;
     if( result > 0 )
     {
         const std::size_t taken = std::min( static_cast<std::size_t>( result ), m->inFlight );
@@ -691,24 +739,17 @@ void makeToken( char *token )
 
 bool setUp( const std::shared_ptr<Mirror> &m, int firstFd, int secondFd )
 {
-    if( m->hasStderr && s_earlyDestination != kNoNative )
-    {
-        std::swap( m->destination, s_earlyDestination );
-        std::swap( m->localRead, s_earlyRead );
-        m->localWrite = duplicatePrivate( firstFd );
-        if( s_failSetup || m->localWrite == kNoNative ) return false;
-    }
-    else
-    {
-        m->destination = duplicatePrivate( firstFd );
-        if( m->destination == kNoNative || s_failSetup || !makeLocalPipe( &m->localRead, &m->localWrite ) ) return false;
-    }
+    const bool early = m->hasStderr && s_earlyDestination != kNoNative;
+    if( early ) std::swap( m->destination, s_earlyDestination );
+    else m->destination = duplicatePrivate( firstFd );
+    if( m->destination == kNoNative || s_failSetup || !makeLocalPipe( &m->localRead, &m->localWrite ) ) return false;
     makeToken( m->token );
-    m->signalToRestore = pipeSignal( m->destination );
-    if( !setPipeSignal( m->destination, false ) ) { m->signalToRestore = false; return false; }
+    if( !withoutPipeSignal( m->destination ) ) return false;
     m->drainerStarted = startThread( m, Role::Drainer );
     m->writerStarted = m->drainerStarted && startThread( m, Role::Writer );
+    if( early && m->writerStarted ) forwardEarly( m->localWrite );
     bool ok = m->writerStarted && putUnder( firstFd, m->localWrite );
+    if( early && ok ) forwardEarly( m->localWrite ); /* what another thread wrote meanwhile */
     if( ok && secondFd >= 0 && !putUnder( secondFd, m->localWrite ) )
     {
         putUnder( firstFd, m->destination );
@@ -720,7 +761,6 @@ bool setUp( const std::shared_ptr<Mirror> &m, int firstFd, int secondFd )
         m->finished = true;
     }
     m->endWriter();
-    m->restoreSignal(); /* when the writer was never started */
     m->endDrainer();
     return false;
 }
@@ -738,12 +778,12 @@ void flushStdio()
     std::fflush( stderr );
 }
 
-/* Locked. */
-void settleAll( Guard &g )
+/* Locked. `last`: nothing is written after this that would need time of its own. */
+void settleAll( Guard &g, bool last )
 {
     if( g.mirrors.empty() ) return;
     const Clock::time_point from = Clock::now();
-    const Clock::time_point deadline = from + g.budget * 4 / 5;
+    const Clock::time_point deadline = from + ( last ? g.budget : g.budget * 4 / 5 );
     const auto setDeadline = [&g]( Clock::time_point when )
     {
         for( const std::shared_ptr<Mirror> &m : g.mirrors )
@@ -772,7 +812,7 @@ void settleAll( Guard &g )
 /* Locked. */
 void finishAll( Guard &g )
 {
-    settleAll( g );
+    settleAll( g, true );
     for( const std::shared_ptr<Mirror> &m : g.mirrors )
     {
         {
@@ -796,7 +836,7 @@ void install()
     const int out = descriptorOf( stdout );
     const int err = descriptorOf( stderr );
     const bool outPipe = isPipe( out );
-    const bool errPipe = isPipe( err );
+    const bool errPipe = s_earlyDestination != kNoNative || isPipe( err );
     if( !outPipe && !errPipe ) return;
     flushStdio();
 #ifdef _WIN32
@@ -821,11 +861,11 @@ void install()
         /* No local pipe or no thread. Left as it is, the pipe could still end or stop the run, so the null device takes its
          * place. */
         if( m ) m->reason = Reason::SetupFailed; /* its threads, if one was started, have been ended */
-        const Native nothing = openNull();
-        if( nothing != kNoNative ) putUnder( isErr ? err : out, nothing );
-        if( nothing != kNoNative && shared ) putUnder( out, nothing );
-        closeNative( nothing );
+        putNullUnder( isErr ? err : out );
+        if( shared ) putNullUnder( out );
     }
+    closeNative( s_earlyText );
+    s_earlyText = kNoNative;
 }
 
 void holdEarlyStderr()
@@ -833,22 +873,15 @@ void holdEarlyStderr()
 #ifdef __linux__
     if( !isPipe( STDERR_FILENO ) ) return;
     const Native destination = duplicatePrivate( STDERR_FILENO );
-    Native readEnd = kNoNative;
-    Native writeEnd = kNoNative;
-    if( destination != kNoNative && makeLocalPipe( &readEnd, &writeEnd ) )
+    const Native text = ::memfd_create( "batch-early-stderr", MFD_CLOEXEC );
+    if( destination != kNoNative && text > STDERR_FILENO && putUnder( STDERR_FILENO, text ) )
     {
-        ::fcntl( writeEnd, F_SETPIPE_SZ, 1 << 20 ); /* 64 KiB when that is refused */
-        if( putUnder( STDERR_FILENO, writeEnd ) )
-        {
-            closeNative( writeEnd );
-            s_earlyDestination = destination;
-            s_earlyRead = readEnd;
-            return;
-        }
+        s_earlyDestination = destination;
+        s_earlyText = text;
+        return;
     }
     closeNative( destination );
-    closeNative( readEnd );
-    closeNative( writeEnd );
+    closeNative( text );
 #endif
 }
 
@@ -859,11 +892,11 @@ bool installed()
     return g.installed;
 }
 
-void settle()
+void settle( bool last )
 {
     Guard &g = guard();
     std::lock_guard<std::mutex> lock( g.mutex );
-    settleAll( g );
+    settleAll( g, last );
 }
 
 bool healthy( Stream stream )

@@ -15,13 +15,13 @@
  * pipe is changed. Files, terminals and the null device are left exactly as they are.
  *
  * One exception, macOS only: there a write to a pipe without a reader signals the process, not the writing thread, so the
- * thread's mask does not help. While the writer thread runs, the reader's pipe has F_SETNOSIGPIPE; the earlier value is put
- * back when that thread has ended.
+ * thread's mask does not help. The reader's pipe gets F_SETNOSIGPIPE and keeps it: the flag belongs to everyone who
+ * inherited the pipe, and another batch run may still be writing to it when this one ends.
  *
  * A stream that cannot be delivered is retired once: no further write to its reader is started (on Windows a write that was
- * already decided on is given up until it ends), the process goes on, and takeTraces() gives one line that says so. When the
- * local pipe or a thread cannot be made, the stream goes to the null device and is retired the same way, stdout too: the run
- * is worth more than its console. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
+ * already decided on is cancelled, or its thread is ended), the process goes on, and takeTraces() gives one line that says
+ * so. When the local pipe or a thread cannot be made, the stream goes to the null device and is retired the same way, stdout
+ * too: the run is worth more than its console. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
 
 #include <cstddef>
 #include <string>
@@ -37,7 +37,7 @@ constexpr std::size_t kFifoBytes = 262144;
 constexpr int kRoomWaitMs = 250;
 constexpr std::size_t kRoomRefillBytes = 16384;
 /* All waiting for readers at the end of the run, both streams and every settle() together. One settle() may use four fifths
- * of what is left of it, so a healthy reader still gets what is written after a stuck one used its share. */
+ * of what is left of it, so a healthy reader still gets what is written after a stuck one used its share; the last one all. */
 constexpr int kFinalDrainMs = 500;
 /* Extra wait, per stream, for a writer thread that was told to give up a blocked write. */
 constexpr int kWriterAbortMs = 100;
@@ -50,13 +50,14 @@ void install();
 bool installed();
 
 /* Linux, before any library is initialised (main.cpp): a shared library can write to stderr before main() runs, Qt Multimedia
- * does when a sound library is missing. Puts a local pipe under stderr that nobody reads yet, up to 1 MiB of text fits, and
- * install() takes it over with what is in it. System calls only: no C++ library, no threads. */
+ * does when a sound library is missing. Puts a file in memory under stderr, which takes any amount without a reader, and
+ * install() passes on what is in it. System calls only: no C++ library, no threads. */
 void holdEarlyStderr();
 
 /* Flushes stdio and waits, within kFinalDrainMs for the whole run, until the readers have what was written. A stream that
- * is not through by then is retired (backpressure). Always returns. */
-void settle();
+ * is not through by then is retired (backpressure). Always returns. `last`: what was written is the last that matters, so it
+ * may use all the time that is left. */
+void settle( bool last = false );
 
 /* False once the stream was retired or could not be set up. True for a stream that is not guarded. */
 bool healthy( Stream stream );
