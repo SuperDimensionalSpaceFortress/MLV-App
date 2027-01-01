@@ -19,7 +19,10 @@
 #include "../../src/processing/playback_downsample.h"
 
 #include <QByteArray>
-#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QString>
+#include <QTemporaryDir>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -29,6 +32,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iomanip>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -788,34 +793,61 @@ TEST(DualIsoRowPattern, ReaderStartsAGbrgFrameInTheSameRowsAsTheProbe)
 
 namespace {
 
-// Map mode reads its pixels from a file named after the camera and the raw size, in the working directory. The camera number is made
-// from the process number, so that two runs in one folder do not take each other's file away, and it is not one of a Canon camera
-// (0x80000000 and up).
+// Goes to another working directory, and back.
+struct WorkingDirectory
+{
+    explicit WorkingDirectory(const QString & path) { ASSERT_TRUE(QDir::setCurrent(path)); }
+    ~WorkingDirectory() { QDir::setCurrent(old); }
+    WorkingDirectory(const WorkingDirectory &) = delete;
+    WorkingDirectory & operator=(const WorkingDirectory &) = delete;
+    const QString old = QDir::currentPath();
+};
+
+QString mapFileName(const mlvObject_t * video)
+{
+    return QString::asprintf("%x_%ix%i.bpm", static_cast<unsigned>(video->IDNT.cameraModel), kSize, kSize);
+}
+
+void writeFile(const QString & path, const QByteArray & text)
+{
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(text.size(), file.write(text));
+}
+
+// Map mode reads its pixels from a file in the working directory, named after the camera and the raw size. While this object lives, the
+// working directory is a new folder of its own, so no other map file is read, overwritten or removed.
 struct BadPixelMapFile
 {
-    BadPixelMapFile(mlvObject_t * object, const char * pixels) : video(object), old(object->IDNT.cameraModel)
+    BadPixelMapFile(const mlvObject_t * video, const QByteArray & pixels)
     {
-        const uint32_t camera = 0x40000000u | (static_cast<uint32_t>(QCoreApplication::applicationPid()) & 0x3FFFFFFFu);
-        std::snprintf(name, sizeof(name), "%x_%ix%i.bpm", camera, kSize, kSize);
-        FILE * const file = std::fopen(name, "w");
-        ASSERT_TRUE(file != nullptr);
-        std::fputs(pixels, file);
-        std::fclose(file);
-        video->IDNT.cameraModel = camera;
+        ASSERT_TRUE(folder.isValid());
+        writeFile(folder.filePath(mapFileName(video)), pixels);
+        inFolder.reset(new WorkingDirectory(folder.path()));
     }
-    ~BadPixelMapFile()
-    {
-        video->IDNT.cameraModel = old;
-        std::remove(name);
-    }
-    BadPixelMapFile(const BadPixelMapFile &) = delete;
-    BadPixelMapFile & operator=(const BadPixelMapFile &) = delete;
-    mlvObject_t * const video;
-    const uint32_t old;
-    char name[64];
+    QTemporaryDir folder;
+    std::unique_ptr<WorkingDirectory> inFolder;  // left before the folder is removed
 };
 
 }  // namespace
+
+// The next row writes a map file. One that is there already belongs to somebody else and stays as it is.
+TEST(DualIsoRowPattern, MapFileOfARowLeavesAnotherMapFileAlone)
+{
+    const Clip clip;
+    const QTemporaryDir other;
+    ASSERT_TRUE(other.isValid());
+    const WorkingDirectory inOther(other.path());
+    writeFile(mapFileName(clip.video), "12 34\n");
+    {
+        const BadPixelMapFile map(clip.video, "40 40\n");
+        ASSERT_TRUE(QDir::current() != QDir(other.path()));
+    }
+    ASSERT_TRUE(QDir::current() == QDir(other.path()));
+    QFile file(mapFileName(clip.video));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    ASSERT_EQ(std::string("12 34\n"), file.readAll().toStdString());
+}
 
 // The reader runs the raw corrections and the resolver once more on the open clip. Two frames in a row are drawn with and without
 // that pass between them, for the four ways to correct bad pixels: off, one search per clip, one search per frame, a map from a
@@ -840,6 +872,7 @@ TEST(DualIsoRowPattern, ReaderPassBetweenTwoFramesChangesNothingInTheSecond)
         const dualiso_full20bit_timing_t t = lastTiming();
         const llrawprocObject_t * const l = clip.video->llrawproc;
         std::ostringstream text;
+        text << std::setprecision(17);
         text << "initial " << t.pattern_initial << " resolved " << t.pattern_resolved << " source " << t.pattern_source << " result "
              << t.pattern_result << " probe " << t.phase_probe_attempted << t.phase_probe_succeeded << t.phase_probe_decisive
              << t.phase_probe_redetected << " cached " << t.phase_cached_pattern << " implied " << t.phase_implied_pattern
@@ -848,6 +881,13 @@ TEST(DualIsoRowPattern, ReaderPassBetweenTwoFramesChangesNothingInTheSecond)
              << l->bad_pixel_map.count;
         return text.str();
     };
+    {   // a small step of a match value shows in the text
+        const Clip clip;
+        clip.video->llrawproc->diso_ev_correction = -1.0000001;
+        const std::string before = answers(clip);
+        clip.video->llrawproc->diso_ev_correction = -1.0000002;
+        ASSERT_TRUE(before != answers(clip));
+    }
 
     std::vector<uint16_t> uncorrected, uncorrectedSecond;
     for (const int mode : {0, 1, 2, 3})
@@ -924,11 +964,18 @@ TEST(DualIsoRowPattern, ReaderDetectorWithoutItsBufferIsNotAFrameWithoutAPattern
 #ifdef _WIN32   // the seam of curve_engine_faults.cpp
     const Clip clip;
     const readers::ResolverInput input = inputOf(clip, flatTextured(3));
+    for (const bool tooSmall : {false, true})  // no buffer yet; one that has to grow, which the product keeps when it can not
     {
-        readers::Scratch fresh;  // no histograms yet
+        readers::Scratch scratch;
+        if (tooSmall)
+        {
+            scratch.own.identify_histograms = static_cast<int *>(std::malloc(sizeof(int)));
+            ASSERT_TRUE(scratch.own.identify_histograms != nullptr);
+            scratch.own.identify_histogram_capacity = 1;
+        }
         const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::ScratchBuffer, 1,
                                                          4 * 16384 * sizeof(int));
-        ASSERT_EQ(-2, readers::detectorPattern(input, fresh));
+        ASSERT_EQ(-2, readers::detectorPattern(input, scratch));
         ASSERT_TRUE(refusal.refused());
     }
     readers::Scratch scratch;

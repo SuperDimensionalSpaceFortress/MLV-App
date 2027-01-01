@@ -183,8 +183,9 @@ inline int detectorPattern(const ResolverInput & input, Scratch & scratch)
     if (!holdsWholeFrame(input)) return -2;
     const dualiso_full20bit_timing_t timing = askResolver(input, 0, scratch);
     if (timing.pattern_source != DUALISO_FULL20_PATTERN_SOURCE_FRESH_AUTO) return -2;
-    // The timing of a detector that could not run is that of one that names no pattern. The buffer it asks for first tells them apart.
-    if (!scratch.own.identify_histograms) return -2;
+    // The timing of a detector that could not run is that of one that names no pattern. The size of the buffer it asks for first tells
+    // them apart: a buffer that could not be made or could not grow is smaller than the four histograms.
+    if (scratch.own.identify_histogram_capacity < size_t{4} * 16384) return -2;
     return timing.pattern_resolved < 0 ? -timing.pattern_resolved - 1 : -1;
 }
 
