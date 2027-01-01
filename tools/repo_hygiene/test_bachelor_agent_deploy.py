@@ -73,6 +73,13 @@ def venue_task_xml(agent: str, command: str = WRAPPER_EXE, args: str | None = No
             % (escape(command), escape(args)))
 
 
+def other_instance_pid(pid: int) -> int:
+    """A task-instance pid that is NOT the live process <pid>, for a row whose scheduler names some other instance. Never a fixed number:
+    Windows can give a fixed one (a multiple of 4) to the very process the row started. A Windows pid is a multiple of 4, so pid + 1 is no
+    process at all there; elsewhere it differs from <pid> by construction, which is all the comparison reads."""
+    return pid + 1
+
+
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest().upper()
 
@@ -1045,8 +1052,10 @@ class DeployBachelorAgent(unittest.TestCase):
         pid, start = self.live_agent()
         self.write_beat(pid, start)
         xml = self._task_xml_for_agent()
-        for label, pids, needle in (("other-instance", (4200,), "not heartbeat pid=%d" % pid), ("no-instance", (), "0 running instance"),
-                                    ("two-instances", (pid, 4200), "2 running instance")):
+        other = other_instance_pid(pid)   # the story's "4200": a number that cannot be the live agent's own pid
+        self.assertNotEqual(other, pid, "the other instance is not the live agent")
+        for label, pids, needle in (("other-instance", (other,), "not heartbeat pid=%d" % pid), ("no-instance", (), "0 running instance"),
+                                    ("two-instances", (pid, other), "2 running instance")):
             r = self.run_deploy("-RestartMode", "when-idle", "-TaskXmlFile", str(xml), "-TaskPidsFile", str(self.task_pids(*pids, name=label)))
             self.assertEqual(r.returncode, 16, label + r.stdout + r.stderr)
             self.assertIn("DEPLOY_REFUSED_RESTART_HOST", r.stdout)
@@ -1070,14 +1079,16 @@ class DeployBachelorAgent(unittest.TestCase):
 
     def test_p7a2_the_replacement_must_be_the_tasks_new_instance(self) -> None:
         pid, s = self._sleeper()
+        other = other_instance_pid(pid)
+        self.assertNotEqual(other, pid, "the other instance is not the sleeper")
         body = (
-            "$a='%s'; $s='%s'; $sp=%d;"
+            "$a='%s'; $s='%s'; $sp=%d; $op=%d;"
             "function B($p,$st,$sc){ [pscustomobject]@{pid=$p;host=$env:COMPUTERNAME;start=$st;agentScript=$sc;ageSec=1} };"
             "'instance='+(Test-NewHeartbeatIsLiveAgent -Beat (B $sp $s $a) -AgentScript $a -TaskPids @($sp));"
-            "'other-instance='+(Test-NewHeartbeatIsLiveAgent -Beat (B $sp $s $a) -AgentScript $a -TaskPids @(4200));"
+            "'other-instance='+(Test-NewHeartbeatIsLiveAgent -Beat (B $sp $s $a) -AgentScript $a -TaskPids @($op));"
             "'no-instance='+(Test-NewHeartbeatIsLiveAgent -Beat (B $sp $s $a) -AgentScript $a -TaskPids @());"
             "'not-asked='+(Test-NewHeartbeatIsLiveAgent -Beat (B $sp $s $a) -AgentScript $a)"
-        ) % (psq(self.venue / AGENT_NAME), s, pid)
+        ) % (psq(self.venue / AGENT_NAME), s, pid, other)
         r = self._dot_source(body)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.stdout.split(), ["instance=True", "other-instance=False", "no-instance=False", "not-asked=True"], r.stdout + r.stderr)

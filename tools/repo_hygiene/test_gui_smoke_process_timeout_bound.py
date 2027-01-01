@@ -52,6 +52,26 @@ def run_ps(body: str, **extra_env: str) -> dict:
     return json.loads(line)
 
 
+# The watch's clock as a value the row sets (the seam of TheDeadlineIsReachedWithUnderOneMsOfItLeft._scripted), and a step that ends only when the
+# probe it started has been collected. A row then reads what the watch decides at the times IT chose, however slow the host is: on a real clock a
+# fixed count of polls, or a fixed end, can pass before the probe has answered. Step-Watch is true when any of its polls returned a stall verdict.
+_SCRIPTED_WATCH_CLOCK = r"""
+$global:WatchNowMs = [double]0
+& (Get-Module gui-smoke-process-boundary) {
+    function script:Get-GuiSmokeSinceLaunchMs { param([Nullable[int64]]$LaunchTimestamp = $null) return $global:WatchNowMs }
+}
+function Step-Watch($Watch, [double]$AtMs, [long]$DeadlineMs = 0) {
+    $global:WatchNowMs = $AtMs
+    $stalled = $false
+    do {
+        if (Test-GuiSmokeLogProgressStalled -Watch $Watch -DeadlineMs $DeadlineMs) { $stalled = $true }
+        if ($null -ne $Watch.Pending -and -not $Watch.Pending.Finished.WaitOne(30000)) { throw 'the log probe did not finish within 30 s' }
+    } while ($null -ne $Watch.Pending)
+    $stalled
+}
+"""
+
+
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
 class ReportedTimeoutIsTheWholeBudget(unittest.TestCase):
     def test_timeout_receipt_names_the_whole_budget_not_the_final_remainder(self) -> None:
@@ -506,18 +526,24 @@ class NewLogAnnouncedMidRunIsASignOfLife(unittest.TestCase):
     life while an unchanged delayed read gave a whole second window."""
 
     def test_a_fresh_log_announced_mid_run_restarts_the_quiet_clock_at_its_announcement(self) -> None:
-        out = run_ps(r"""
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'freshannounce'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 Set-Content -LiteralPath (Join-Path $dir 'mlvapp-a.log') -Value ('x' * 100) -NoNewline
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1000 -ProbeOpenDelayMs 30000 -ProbeWaitMs 300
-# an armed watch whose app log (a) has been quiet for longer than the window, as after a stall the watchdog has not yet judged (-2 r1: P is set to now)
-$w.Files['mlvapp-a.log'] = [int64]100; $w.Armed = $true; $w.LastProgressMs = Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $w.LaunchTimestamp
-Start-Sleep -Milliseconds 1500
-$quietBefore = [int]((Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $w.LaunchTimestamp) - $w.LastProgressMs)
+# an armed watch whose app log (a) has been quiet for longer than the window, as after a stall the watchdog has not yet judged (-2 r1: P is set to 0)
+$w.Files['mlvapp-a.log'] = [int64]100; $w.Armed = $true; $w.LastProgressMs = [double]0
+$global:WatchNowMs = [double]1500
+$quietBefore = [int]($global:WatchNowMs - $w.LastProgressMs)
 Set-Content -LiteralPath (Join-Path $dir 'mlvapp-b.log') -Value ('y' * 100) -NoNewline
-$stalledAtAnnouncement = [bool](Test-GuiSmokeLogProgressStalled -Watch $w)
-$quietAfter = [int]((Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $w.LaunchTimestamp) - $w.LastProgressMs)
-$known = @($w.Files.Keys) -contains 'mlvapp-b.log'
+# poll until the probe has announced b: its open never returns, so the step cannot wait for the probe to finish, and a slow host can need
+# several polls. The verdict judged is the one of the poll that received the announcement.
+$sw = [Diagnostics.Stopwatch]::StartNew()
+do {
+    $stalledAtAnnouncement = [bool](Test-GuiSmokeLogProgressStalled -Watch $w)
+    $known = @($w.Files.Keys) -contains 'mlvapp-b.log'
+    if (-not $known) { Start-Sleep -Milliseconds 50 }
+} while (-not $known -and $sw.ElapsedMilliseconds -lt 30000)
+$quietAfter = [int]($global:WatchNowMs - $w.LastProgressMs)
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ stalledAtAnnouncement = $stalledAtAnnouncement; quietBefore = $quietBefore; quietAfter = $quietAfter; known = $known } | ConvertTo-Json -Compress
 """)
@@ -1486,18 +1512,16 @@ $logRoot = $env:GS_TMP
     def test_after_the_first_growth_a_stopped_log_is_judged_on_the_leg_window_not_the_load_window(self) -> None:
         # scaled: load window 30 s, leg window 600 ms. The app writes its first line (arms), writes again (the load is over), then stops.
         # -2 r1: the load ends on the `gui_smoke.` marker that growth carries (the incident's gui_smoke.foreground_request line), not on any growth
-        out = run_ps(r"""
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'loadspent'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value ('x' * 100)
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 600 -LoadWindowMs 30000 -ProbeWaitMs 2000
-$arm = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
-Start-Sleep -Milliseconds 900
-$quietLoad = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
+$arm = [bool](Step-Watch $w 0 60000)
+$quietLoad = [bool](Step-Watch $w 900 60000)
 Add-Content -LiteralPath $log -Value '[2026-11-19T10:00:04.000Z] [info] [0x1a2b] gui_smoke.foreground_request requested=1 verified=1 (MainWindow.cpp:10277)'
-$grew = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
-Start-Sleep -Milliseconds 900
-$stalled = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
+$grew = [bool](Step-Watch $w 1000 60000)
+$stalled = [bool](Step-Watch $w 1900 60000)
 $active = [int64]$w.ActiveWindowMs
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ arm = $arm; quietLoad = $quietLoad; grew = $grew; stalled = $stalled; active = $active } | ConvertTo-Json -Compress
@@ -1672,32 +1696,61 @@ class TheLoadAllowanceEndsOnTheGuiSmokeMarker(unittest.TestCase):
     once openMlvSet returns), and LOADED from then on (one-way)."""
 
     def test_a_start_up_growth_does_not_end_the_load_allowance(self) -> None:
-        # scaled: W = 1500, WL = 6000; the log exists, grows once about 0.5 s after arming, then stays silent; judged at about 3 s since launch
-        out = run_ps(r"""
+        # scaled: W = 1500, WL = 6000; the log exists, grows once 0.5 s after arming, then stays silent; judged at 3 s since launch, after the short
+        # window (0.5 s + W) has run out. The clock is scripted and each step waits for its probe: on a real clock a slow host wrote or read the
+        # growth too late for any poll before the 3 s end (CI: "16 not greater than 16").
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'startupgrowth'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value 'Qt start-up line' -NoNewline
-$launch = [Diagnostics.Stopwatch]::GetTimestamp()
-$since = { [double]([Diagnostics.Stopwatch]::GetTimestamp() - $launch) * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LoadWindowMs 6000 -ProbeWaitMs 300
-$stalledAt = -1; $armedAt = -1; $grownAt = -1
-while ((& $since) -lt 3000 -and $stalledAt -lt 0) {
-    if (Test-GuiSmokeLogProgressStalled -Watch $w) { $stalledAt = [int](& $since) }
-    if ($w.Armed -and $armedAt -lt 0) { $armedAt = [int](& $since) }
-    if ($armedAt -ge 0 -and $grownAt -lt 0 -and (& $since) -ge $armedAt + 500) { Add-Content -LiteralPath $log -Value 'a start-up growth line'; $grownAt = [int](& $since) }
-    Start-Sleep -Milliseconds 100
-}
+$atArm = [bool](Step-Watch $w 0)
+$armed = [bool]$w.Armed
+Add-Content -LiteralPath $log -Value 'a start-up growth line'
+$atGrowth = [bool](Step-Watch $w 500)
 $credited = [int64]$w.Files['mlvapp-1.log']
+$progressMs = [double]$w.LastProgressMs
+$judged = [bool](Step-Watch $w 3000)
 Stop-GuiSmokeLogProgressWatch -Watch $w
-[pscustomobject]@{ stalledAt = $stalledAt; armedAt = $armedAt; grownAt = $grownAt; credited = $credited; phase = $w.Phase; expiry = $w.ExpiryMs } | ConvertTo-Json -Compress
+[pscustomobject]@{ atArm = $atArm; armed = $armed; atGrowth = $atGrowth; credited = $credited; progressMs = $progressMs; judged = $judged
+    phase = $w.Phase; expiry = $w.ExpiryMs } | ConvertTo-Json -Compress
 """)
-        self.assertGreaterEqual(out["armedAt"], 0)
-        self.assertGreaterEqual(out["grownAt"], 0)
+        self.assertTrue(out["armed"])
         self.assertGreater(out["credited"], len("Qt start-up line"), "the growth was credited")
-        self.assertEqual(-1, out["stalledAt"], "a start-up growth with no gui_smoke. line ended the load allowance: stalled at %s ms since launch, %s ms after the growth"
-                         % (out["stalledAt"], out["stalledAt"] - out["grownAt"]))
+        self.assertEqual(500, out["progressMs"], "the credited growth is progress at the poll that saw it")
+        self.assertEqual([False, False, False], [out["atArm"], out["atGrowth"], out["judged"]],
+                         "a start-up growth with no gui_smoke. line ended the load allowance: stalled at arming / at the growth / 2500 ms after it")
         self.assertEqual("LOADING", out["phase"])
-        self.assertGreaterEqual(out["expiry"], 6000 - 50, "while loading E is never below min(L, WL)")
+        self.assertEqual(6000, out["expiry"], "while loading E is never below min(L, WL)")
+
+    def test_the_start_up_growth_verdict_does_not_depend_on_how_long_a_probe_takes(self) -> None:
+        # the timing input of a step is how long its probe takes: swept from 0 to three times the 300 ms probe wait, on both sides of it. The same
+        # growth is credited at the same time and the load allowance runs out at exactly WL whatever the probe cost.
+        delays = (0, 150, 250, 300, 350, 600, 900)
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
+$rows = foreach ($delay in %s) {
+    $dir = Join-Path $env:GS_TMP ('slowprobe' + $delay); New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $log = Join-Path $dir 'mlvapp-1.log'
+    Set-Content -LiteralPath $log -Value 'Qt start-up line' -NoNewline
+    $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LoadWindowMs 6000 -ProbeDelayMs $delay -ProbeWaitMs 300
+    $v = @(Step-Watch $w 0)
+    Add-Content -LiteralPath $log -Value 'a start-up growth line' -NoNewline
+    $v += Step-Watch $w 500
+    $credited = [int64]$w.Files['mlvapp-1.log']; $progressMs = [double]$w.LastProgressMs
+    $v += Step-Watch $w 3000
+    $v += Step-Watch $w 5999
+    $v += Step-Watch $w 6000
+    Stop-GuiSmokeLogProgressWatch -Watch $w
+    [pscustomobject]@{ delay = $delay; verdicts = $v; credited = $credited; progressMs = $progressMs }
+}
+[pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
+""" % ", ".join(str(d) for d in delays))
+        self.assertEqual(list(delays), [row["delay"] for row in out["rows"]])
+        for row in out["rows"]:
+            with self.subTest(probe_delay_ms=row["delay"]):
+                self.assertEqual(len("Qt start-up linea start-up growth line"), row["credited"])
+                self.assertEqual(500, row["progressMs"])
+                self.assertEqual([False, False, False, False, True], row["verdicts"], "arm, growth, 3000, 5999, 6000 = WL")
 
     def test_the_gui_smoke_marker_switches_the_watch_to_loaded_and_the_leg_window(self) -> None:
         out = run_ps(r"""
@@ -1773,20 +1826,19 @@ class AWindowThatCannotRunOutByTheLimitMakesNoSilenceVerdict(unittest.TestCase):
     def test_a_loaded_log_that_keeps_growing_past_the_limit_is_never_stalled(self) -> None:
         # W = 1500, L = 3000, D = 4000; the app is LOADED and logs a record about every 200 ms until 3.9 s since launch (W leaves room for a probe that
         # starts slowly: a credited gap of a whole window would be a real stall)
-        out = run_ps(r"""
+        # the clock is scripted (a record every 200 ms of it, 0 to 3800) and each step waits for its probe: on a real clock a slow host could reach
+        # the end of the loop with no growth credited late enough, or leave a whole window between two credits
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'growingatlimit'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value '[2026-11-19T10:00:00.000Z] [info] [0x1a2b] interaction_trace event=gui_smoke.playback_policy mode=realtime (MainWindow.cpp:9879)'
-$launch = [Diagnostics.Stopwatch]::GetTimestamp()
-$since = { [double]([Diagnostics.Stopwatch]::GetTimestamp() - $launch) * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
-$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LimitMs 3000 -LaunchTimestamp $launch -ProbeWaitMs 1000
+$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LimitMs 3000 -ProbeWaitMs 1000
 $stalledAt = -1; $lastP = -1; $noneSeen = $false; $n = 0
-while ((& $since) -lt 3900 -and $stalledAt -lt 0) {
+for ($at = 0; $at -lt 3900 -and $stalledAt -lt 0; $at += 200) {
     $n++
     Add-Content -LiteralPath $log -Value ('[2026-11-19T10:00:01.000Z] [info] [0x1a2b] frame {0} presented (MainWindow.cpp:1)' -f $n)
-    if (Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 4000) { $stalledAt = [int](& $since); $lastP = [int]$w.LastProgressMs }
+    if (Step-Watch $w $at 4000) { $stalledAt = $at; $lastP = [int]$w.LastProgressMs }
     if ($w.Armed -and [double]$w.ExpiryMs -lt 0) { $noneSeen = $true }
-    Start-Sleep -Milliseconds 200
 }
 $phase = [string]$w.Phase
 Stop-GuiSmokeLogProgressWatch -Watch $w
@@ -1820,26 +1872,25 @@ class AStallReportsTheSilenceThatRanOutNotTheLoadAllowance(unittest.TestCase):
     window in force is E - P."""
 
     def test_a_loading_stall_reports_wl_minus_p_and_the_boundary_prose_carries_it(self) -> None:
-        # scaled: W = 800, WL = 3000; the log arms at once, grows (no marker) at about 1 s, then stays silent; E = WL = 3000, silence about 2000 ms
-        out = run_ps(r"""
+        # scaled: W = 800, WL = 3000; the log arms at 0, grows (no marker) at 1 s, then stays silent; E = WL = 3000, silence 2000 ms. The clock is
+        # scripted and each step waits for its probe: on a real clock a growth credited after 2.2 s moved E past WL.
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'loadingstall'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value '[2026-11-19T10:00:00.000Z] [info] [0x1a2b] Qt start-up (main.cpp:1)'
-$launch = [Diagnostics.Stopwatch]::GetTimestamp()
-$since = { [double]([Diagnostics.Stopwatch]::GetTimestamp() - $launch) * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
-$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 800 -LoadWindowMs 3000 -LimitMs 30000 -LaunchTimestamp $launch -ProbeWaitMs 1000
-$stalled = $false; $grown = $false
-while ((& $since) -lt 6000 -and -not $stalled) {
-    if (-not $grown -and (& $since) -ge 1000) { Add-Content -LiteralPath $log -Value '[2026-11-19T10:00:01.000Z] [info] [0x1a2b] a start-up growth (main.cpp:2)'; $grown = $true }
-    $stalled = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 32000)
-    Start-Sleep -Milliseconds 50
-}
+$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 800 -LoadWindowMs 3000 -LimitMs 30000 -ProbeWaitMs 1000
+$early = [bool](Step-Watch $w 0 32000)
+Add-Content -LiteralPath $log -Value '[2026-11-19T10:00:01.000Z] [info] [0x1a2b] a start-up growth (main.cpp:2)'
+$early = [bool](Step-Watch $w 1000 32000) -or $early
+$early = [bool](Step-Watch $w 2999 32000) -or $early
+$stalled = [bool](Step-Watch $w 3000 32000)
 $s = New-Stub ('& "' + $env:GS_PWSH + '" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"')
 $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -StandardErrorTask $s.e -TimeoutMs 5000 -NoProgressStalled -NoProgressWindowMs ([int64]$w.ActiveWindowMs)
 Stop-GuiSmokeLogProgressWatch -Watch $w
-[pscustomobject]@{ stalled = $stalled; phase = $w.Phase; p = $w.LastProgressMs; expiry = $w.ExpiryMs; active = [int64]$w.ActiveWindowMs; window = $r.noProgressWindowMs
+[pscustomobject]@{ stalled = $stalled; early = $early; phase = $w.Phase; p = $w.LastProgressMs; expiry = $w.ExpiryMs; active = [int64]$w.ActiveWindowMs; window = $r.noProgressWindowMs
     failures = @($r.failures) } | ConvertTo-Json -Compress -Depth 4
 """)
+        self.assertFalse(out["early"], "no stall verdict before E = WL")
         self.assertTrue(out["stalled"])
         self.assertEqual("LOADING", out["phase"])
         self.assertEqual(3000, out["expiry"], "E = WL while the allowance from the launch is the later end")
