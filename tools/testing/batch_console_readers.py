@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 
 POSIX = os.name == "posix"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ROW_SECONDS = 20.0  # an app start on a hosted runner; a blocked row is ended here
 ERROR = "[BATCH] ERROR: --input and --output are required.\n\n"
 TRACE = "[BATCH] WARNING STREAM_DISABLED "
@@ -115,7 +116,7 @@ class Run:
         extra = {"preexec_fn": before_exec, "restore_signals": False} if POSIX else {}
         started = time.monotonic()
         child = subprocess.Popen([app, *arguments], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env,
-                                 cwd=root, **extra)
+                                 cwd=root, creationflags=_NO_WINDOW, **extra)
         for writer in {stdout, stderr}:
             os.close(writer)
         self.timed_out = False

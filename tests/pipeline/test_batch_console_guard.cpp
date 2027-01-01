@@ -21,6 +21,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 
 #include <algorithm>
@@ -661,28 +662,15 @@ QList<QJsonObject> eventsOf(const QByteArray &out)
 struct Fault { Reads reads; const char *trace; };
 const Fault kFaults[] = { { Reads::Gone, "stream=stderr reason=broken_pipe" }, { Reads::Stuck, "stream=stderr reason=backpressure" } };
 
-QByteArray withoutTimes(const QByteArray &log)
-{
-    QByteArray rest;
-    for( const QByteArray &line : log.split('\n') )
-    {
-        QByteArrayList words;
-        for( const QByteArray &word : line.split(' ') )
-            if( !word.startsWith("elapsed=") && !word.startsWith("total_elapsed=") && !word.startsWith("input=") && !word.startsWith("output=")
-             && !word.startsWith("out=") && !word.startsWith("path=") && !word.contains("mlvapp-partial") ) words << word;
-        rest += words.join(' ') + '\n';
-    }
-    return rest;
-}
-
 /* one export into the row's folder */
-struct Exported { ConsoleRun run; QByteArray bytes; int finals = 0; int others = 0; };
+struct Exported { ConsoleRun run; QString folder; /* its random name */ QByteArray bytes; int finals = 0; int others = 0; };
 Exported exportWith(const char *scenario, Reads err, bool json)
 {
     Row row;
     row.err = err;
     row.json = json;
     Exported e;
+    e.folder = QFileInfo(row.dir.path()).fileName();
     e.run = row.run(scenario, 30);
     QDirIterator it(QDir(row.dir.path()).filePath(QStringLiteral("out")), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
     while( it.hasNext() )
@@ -694,6 +682,28 @@ Exported exportWith(const char *scenario, Reads err, bool json)
         if( f.open(QIODevice::ReadOnly) ) e.bytes = f.readAll();
     }
     return e;
+}
+
+/* The same records in the same order. The folder's random name, the partial file's and every number (times, sizes) may differ;
+ * the rows assert the counts that matter by themselves. */
+void assertSameRecords(const Exported &control, const Exported &e)
+{
+    const auto records = [](const Exported &of) {
+        QString text = QString::fromUtf8(of.run.log);
+        text.replace(of.folder, QStringLiteral("<folder>"));
+        text.replace(QRegularExpression(QStringLiteral("[^\\s\"/\\\\]*mlvapp-partial[^\\s\"/\\\\]*")), QStringLiteral("<partial>"));
+        text.replace(QRegularExpression(QStringLiteral("\\d+(\\.\\d+)?")), QStringLiteral("#"));
+        return text.split(QLatin1Char('\n'));
+    };
+    const QStringList expected = records(control);
+    const QStringList found = records(e);
+    for( qsizetype i = 0; i < std::max(expected.size(), found.size()); ++i )
+        if( expected.value(i) != found.value(i) )
+        {
+            std::printf("[BATCH-CONSOLE] record %d differs\n  control: %s\n  faulted: %s\n", static_cast<int>(i),
+                        expected.value(i).toUtf8().constData(), found.value(i).toUtf8().constData());
+            ASSERT_TRUE(expected.value(i) == found.value(i));
+        }
 }
 
 } // namespace
@@ -986,7 +996,7 @@ TEST(BatchConsoleGuard, AGeneratedExportIsTheSameFile)
             ASSERT_TRUE(e.bytes == control.bytes);
             ASSERT_EQ(1, static_cast<int>(e.run.log.count("[BATCH] DONE plain exported=3 skipped=0 ")));
             ASSERT_EQ(1, static_cast<int>(e.run.log.count("[BATCH] COMPLETE files=1 succeeded=1 failed=0 ")));
-            ASSERT_TRUE(withoutTimes(e.run.log) == withoutTimes(control.run.log));
+            assertSameRecords(control, e);
             assertOneTrace(e.run, fault.trace);
             if( json ) ASSERT_EQ(eventsOf(control.run.out).size(), eventsOf(e.run.out).size());
         }
@@ -1010,7 +1020,7 @@ TEST(BatchConsoleGuard, AFailedGeneratedExportFailsTheSameWay)
             ASSERT_EQ(control.others, e.others);
             ASSERT_EQ(1, static_cast<int>(e.run.log.count("[BATCH] ERROR: RENDER_FRAME_FAILED clip=plain frame=1")));
             ASSERT_EQ(1, static_cast<int>(e.run.log.count("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
-            ASSERT_TRUE(withoutTimes(e.run.log) == withoutTimes(control.run.log));
+            assertSameRecords(control, e);
             assertOneTrace(e.run, fault.trace);
             if( json ) ASSERT_EQ(eventsOf(control.run.out).size(), eventsOf(e.run.out).size());
         }
@@ -1032,7 +1042,7 @@ TEST(BatchConsoleGuard, AnInterruptedGeneratedExportEndsTheSameWay)
         ASSERT_EQ(control.run.code, e.run.code);
         ASSERT_EQ(0, e.finals);
         ASSERT_EQ(control.others, e.others);
-        ASSERT_TRUE(withoutTimes(e.run.log) == withoutTimes(control.run.log));
+        assertSameRecords(control, e);
         assertOneTrace(e.run, fault.trace);
     }
 }
