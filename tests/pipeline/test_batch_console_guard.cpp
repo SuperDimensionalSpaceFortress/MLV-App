@@ -194,19 +194,6 @@ long partialWrite(batch_console_guard::Stream stream, const char *data, std::siz
     return static_cast<long>(part);
 }
 
-/* stderr's reader takes nothing; stdout's takes nothing in the first 78 ms, of the 90 that are left for it then */
-std::chrono::steady_clock::time_point s_stdoutOpens;
-long lateStdoutWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
-{
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if( stream == batch_console_guard::Stream::Stderr ) return 0;
-    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-    if( s_stdoutOpens == std::chrono::steady_clock::time_point() ) s_stdoutOpens = now + std::chrono::milliseconds(78);
-    if( now < s_stdoutOpens ) return 0;
-    s_taken.append(data, size);
-    return static_cast<long>(size);
-}
-
 /* stderr's reader takes nothing; stdout's is healthy and needs 30 ms for a write */
 long slowStdoutWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
 {
@@ -404,7 +391,6 @@ int batchConsoleTestChild(int argc, char **argv)
         batch_console_guard::setDestinationWriteForTest(&partialWrite);
     }
     if( scenario == QStringLiteral("slow-stdout") ) batch_console_guard::setDestinationWriteForTest(&slowStdoutWrite);
-    if( scenario == QStringLiteral("late-stdout") ) batch_console_guard::setDestinationWriteForTest(&lateStdoutWrite);
     BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
     CrashForensics::install(argc, argv);
 
@@ -421,7 +407,7 @@ int batchConsoleTestChild(int argc, char **argv)
     BatchLogger::init(log);
     if( scenario == QStringLiteral("engine") ) return childEngine();
     if( scenario == QStringLiteral("children") ) return childWithChildren(argc, argv, folder);
-    if( scenario == QStringLiteral("slow-stdout") || scenario == QStringLiteral("late-stdout") )
+    if( scenario == QStringLiteral("slow-stdout") )
     {
         BatchLogger::err(QString::fromLatin1(kError));
         BatchLogger::shutdown();
@@ -940,23 +926,6 @@ TEST(BatchConsoleGuard, TheRecordHasTimeToReachASlowerReader)
     ASSERT_TRUE(r.result.startsWith("kept " + QByteArray(kTrace) + "stream=stderr reason=backpressure ") && r.result.count('\n') == 1);
 }
 
-/* The record nobody else can keep may use all that is left of the readers' 450 ms. 12 ms are little on a busy machine: one of five. */
-TEST(BatchConsoleGuard, TheLastRecordMayUseAllTheTimeThatIsLeft)
-{
-    bool kept = false;
-    for( int i = 0; i < 5 && !kept; ++i )
-    {
-        Row row;
-        row.withLog = false;
-        row.noForensics = true;
-        const ConsoleRun r = row.run("late-stdout", 5);
-        ASSERT_TRUE(r.ended);
-        ASSERT_EQ(2, r.code);
-        kept = r.result.startsWith("kept " + QByteArray(kTrace) + "stream=stderr reason=backpressure ") && r.result.count('\n') == 1;
-    }
-    ASSERT_TRUE(kept);
-}
-
 /* 2>&1: one reader for both streams, one guard, one record. */
 TEST(BatchConsoleGuard, TwoStreamsOnOnePipeFailAsOne)
 {
@@ -1061,7 +1030,7 @@ TEST(BatchConsoleGuard, TheErrorThatFitsIsDeliveredBeforeTheWarningBlocks)
         ASSERT_EQ(errorEnd + 38, static_cast<int>(r.result.size()));
         ASSERT_EQ(1, static_cast<int>(r.traces.size()));
         ASSERT_TRUE(r.traces.first() == (error ? "stream=stderr reason=write_error undelivered_bytes=142"
-                                                : "stream=stderr reason=backpressure undelivered_bytes=0 unconfirmed_bytes=142"));
+                                                : "stream=stderr reason=backpressure undelivered_bytes=142"));
     }
 }
 

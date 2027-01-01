@@ -10,7 +10,7 @@ process that has no descriptor left.
 * ``full``: the pipe is filled until it takes nothing more, set back to blocking, and its reader stays open and never reads.
 * ``read``: a healthy reader.
 
-The parent never holds a write end while the app runs, drains only the streams of healthy readers, and has the only
+The parent never holds a pipe's write end while the app runs, drains only the streams of healthy readers, and has the only
 deadline that counts: a row that passes it is RED, and the app's whole process group is ended and reaped. The app's
 SIGPIPE disposition is set between fork and exec (POSIX): ``default`` and ``ignored`` are separate rows, because an
 ignored signal proves nothing about the default one.
@@ -187,6 +187,21 @@ def full_pipe() -> tuple[int, int]:
     return reader, writer
 
 
+def full_terminal() -> tuple[int, int]:
+    """POSIX: a terminal whose other side is open and never read, and which takes no more bytes. Its write end is blocking again."""
+    other_side, terminal = os.openpty()
+    os.set_blocking(terminal, False)
+    quiet = 0
+    while quiet < 4:  # the kernel moves what was written to the other side a little later, and has room again then
+        try:
+            quiet = 0 if os.write(terminal, b"\0" * 64) else quiet + 1
+        except BlockingIOError:
+            quiet += 1
+            time.sleep(0.05)
+    os.set_blocking(terminal, True)
+    return other_side, terminal
+
+
 def where_it_waits(pid: int) -> str:
     """Linux: each thread's name and the system call it is in, as the kernel says them. Empty elsewhere."""
     threads = []
@@ -218,8 +233,9 @@ class Reader(threading.Thread):
 
 
 class Run:
-    """One start of the app. ``out`` and ``err`` are gone, full or read; ``err`` also same (one pipe for both streams) or
-    read-end (the read end of stdout's pipe: a descriptor that takes no output)."""
+    """One start of the app. ``out`` and ``err`` are gone, full or read, or a full terminal (``terminal``, POSIX) or a file
+    (``file``); ``err`` also same (one pipe for both streams) or read-end (the read end of stdout's pipe: a descriptor that takes
+    no output)."""
 
     def __init__(self, app: str, arguments: list[str], root: Path, *, out: str = "read", err: str = "read",
                  sigpipe: str = "default", environment: dict[str, str] | None = None, leads_session: bool = False,
@@ -237,6 +253,13 @@ class Run:
         readers: dict[str, Reader] = {}
 
         def end(kind: str, name: str) -> int:
+            if kind == "file":
+                return os.open(root / f"{name}.txt", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            if kind == "terminal":
+                other_side, terminal = full_terminal()
+                # the one write end that stays open here: macOS makes the last one that is closed wait for the reader
+                kept.extend((other_side, os.dup(terminal)))
+                return terminal
             reader, writer = full_pipe() if kind == "full" else os.pipe()
             if kind == "gone":
                 os.close(reader)
@@ -281,6 +304,9 @@ class Run:
         for reader in kept:
             os.close(reader)
         text = {name: reader.data.decode("utf-8", "replace").replace("\r\n", "\n") for name, reader in readers.items()}
+        for name in ("out", "err"):
+            if (root / f"{name}.txt").is_file():
+                text[name] = (root / f"{name}.txt").read_text("utf-8", "replace")
         self.out, self.err = text.get("out", ""), text.get("err", "")
 
     def file_traces(self) -> list[str]:
@@ -399,6 +425,20 @@ class Rows:
                 problems.append("the other stream did not get the record, which nothing else kept")
             self.row(f"rotating log is {name}", run, problems)
 
+    def no_file_at_all(self) -> None:
+        """No log and no rotating log. The other stream gets the record only when it cannot wait for a reader: a file does, a terminal
+        or a pipe that nobody reads does not stop the run."""
+        for kind, reason in (("gone", "broken_pipe"), ("full", "backpressure")):
+            for out in ("terminal", "file", "full") if POSIX else ("file", "full"):
+                name = f"no file at all, stderr {kind}, stdout {out}"
+                run, _, _ = self.start(name, ["--batch"], err=kind, out=out,
+                                       environment={"MLVAPP_CRASH_FORENSICS_LOG_DIR": str(Path(__file__).resolve())})
+                problems = [] if run.code == 2 and not run.timed_out else ["did not end with 2"]
+                record = TRACE + f"stream=stderr reason={reason} "
+                if out == "file" and (run.out.count(record) != 1 or run.out.count("\n") != 1):
+                    problems.append("stdout, a file, does not hold the one record")
+                self.row(name, run, problems)
+
     def refused_start(self) -> None:
         """POSIX: a batch start with a word of the GUI modes is refused on the hub host before anything else, and says so. The words
         are the feature probe, which the app answers without playing anything, also where nothing refuses it."""
@@ -499,6 +539,7 @@ class Rows:
         folder.mkdir()
         self.check("log is a folder stderr gone", ["--batch", "--log", str(folder)], 2, log_body=None, err="gone",
                    trace="stream=stderr reason=broken_pipe")
+        self.no_file_at_all()
         if POSIX:
             lock = {"MLVAPP_BATCH_PARENT_PID": str(os.getpid()), "MLVAPP_BATCH_WORKER_LOCK": "/no/such/folder/w.lock"}
             self.check("worker lock exit stderr gone", ["--batch"], 131, log_body=None, err="gone", environment=lock,

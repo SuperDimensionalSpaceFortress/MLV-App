@@ -1,13 +1,17 @@
 /* BATCH-LOGGER-STDERR-READER-GONE-1: the waits of the console guard, on a clock that only these rows move.
  *
- * The guard's own source is compiled here a second time, under another namespace and with the clock and the wait below. No
- * thread is started: while the guard waits, the row plays its drainer threads, its writer threads and the two readers, each
- * of them at an exact time. So every combination of the sweeps is the same on every machine, and costs no real time. */
+ * The guard's own source and the logger's are compiled here a second time, under other names and with the clock and the wait
+ * below. No thread is started: while the guard waits, the row plays its drainer threads, its writer threads and the two readers,
+ * each of them at an exact time. So every combination of the sweeps is the same on every machine, and costs no real time. */
 #define BATCH_CONSOLE_GUARD_OWN_CLOCK
 #define batch_console_guard batch_console_guard_on_a_test_clock
 #define batchConsoleGuardThreadMain batchConsoleGuardThreadMainOnATestClock
+#define BatchLogger BatchLoggerOnATestClock
 
 #include "../common/minitest.h"
+
+#include <QTemporaryDir>
+#include <QTextStream>
 
 #include <chrono>
 #include <condition_variable>
@@ -45,13 +49,23 @@ bool waitUntil( std::condition_variable &, std::unique_lock<std::mutex> &lock, C
     return true;
 }
 
+/* What the two sources take for stdout and stderr: this process's own, or what a row puts there (Standard). */
+std::FILE *s_standard[2] = { stdout, stderr };
+
 } // namespace
 } // namespace batch_console_guard
 
+#undef stdout
+#undef stderr
+#define stdout batch_console_guard::s_standard[0]
+#define stderr batch_console_guard::s_standard[1]
+
 /* By a macro, because qmake reads the include lines: a source that another one includes by its name is no object of its own any
- * more, and then the test program does not link. So make does not see either that this file needs a new build after that one. */
+ * more, and then the test program does not link. So make does not see either that this file needs a new build after these two. */
 #define GUARD_SOURCE "../../src/batch/BatchConsoleGuard.cpp"
+#define LOGGER_SOURCE "../../src/batch/BatchLogger.cpp"
 #include GUARD_SOURCE
+#include LOGGER_SOURCE
 
 #ifndef _WIN32
 #include <sys/ioctl.h>
@@ -286,6 +300,93 @@ std::string cutoffRow( const CutoffRow &row )
     return wrong;
 }
 
+/* ---- the record of a failed stream, when no file can keep it: BatchLogger::shutdown() ---- */
+
+/* A file, or the write end of a pipe, as stdout or stderr of the two sources for as long as this lives. */
+struct Standard
+{
+    std::FILE *&place;
+    std::FILE *const before;
+    Standard( bool isErr, std::FILE *file ) : place( s_standard[isErr ? 1 : 0] ), before( place )
+    {
+        if( !file ) throw std::runtime_error( "no stand-in for a console stream" );
+        place = file;
+    }
+    ~Standard() { std::fclose( place ); place = before; }
+    Standard( const Standard & ) = delete;
+    Standard &operator=( const Standard & ) = delete;
+};
+
+std::FILE *fileOn( Native writeEnd )
+{
+#ifdef _WIN32
+    HANDLE copy = nullptr;
+    const HANDLE self = GetCurrentProcess();
+    if( !DuplicateHandle( self, writeEnd, self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS ) ) return nullptr;
+    return _fdopen( _open_osfhandle( reinterpret_cast<intptr_t>( copy ), _O_BINARY ), "wb" );
+#else
+    return ::fdopen( duplicatePrivate( writeEnd ), "w" );
+#endif
+}
+
+/* One stream has a line for a reader that takes nothing. What reaches the other stream's reader, which takes everything from
+ * `opens` ms on, is returned in `got`. */
+void endWithAStuckReader( Mirror &stuck, Mirror *other, int opens, std::string *got )
+{
+    s_next = [&stuck, other, opens, got]( Clock::time_point until )
+    {
+        for( Mirror *const m : { &stuck, other } )
+        {
+            if( !m || !localPipeHasBytes( *m ) ) continue;
+            char data[16384];
+            const long read = readLocal( m->localRead, data, sizeof data );
+            m->absorb( data, static_cast<std::size_t>( read ) );
+            return;
+        }
+        if( !other || other->size == 0 || other->writerStops() ) { Clock::s_now = until; return; }
+        if( Clock::now() < at( opens ) ) { Clock::s_now = std::min( until, at( opens ) ); return; }
+        char data[kWriteBytes];
+        const std::size_t bytes = takeForReader( other, data );
+        if( bytes == 0 || !startAttempt( other ) ) return;
+        account( other, static_cast<long>( bytes ) );
+        got->append( data, bytes );
+    };
+    if( !writeLocal( stuck.localWrite, "one line\n", 9 ) ) throw std::runtime_error( "no local write" );
+    BatchLogger::shutdown();
+}
+
+std::string recordOf( bool failedIsErr )
+{
+    return std::string( "[BATCH] WARNING STREAM_DISABLED stream=" ) + ( failedIsErr ? "stderr" : "stdout" ) + " reason=backpressure undelivered_bytes=9\n";
+}
+
+/* The first wait ends at 360 ms. Of the readers' 450 ms 90 are left then, and the other stream's reader opens `late` ms into
+ * them. Returns what is wrong. */
+std::string lastRecordRow( bool failedIsErr, int late )
+{
+    const int readers = kFinalDrainMs - kMarkerMs;
+    Clock::s_now = at( 0 );
+    Guard &g = guard();
+    g.installed = true;
+    g.mirrors = { stream( failedIsErr ), stream( !failedIsErr ) };
+    g.budget = Ms( kFinalDrainMs );
+    std::string got;
+    {
+        const Standard standard( !failedIsErr, fileOn( g.mirrors[1]->localWrite ) );
+        endWithAStuckReader( *g.mirrors[0], g.mirrors[1].get(), readers * 4 / 5 + late, &got );
+    }
+    const bool inTime = readers * 4 / 5 + late < readers;
+    const bool kept = g.mirrors[1]->reason == Reason::None;
+    const int ended = msOf( Clock::now().time_since_epoch() );
+    std::string wrong;
+    if( kept != inTime ) wrong += kept ? "the other stream was kept too long; " : "the other stream was given up too early; ";
+    if( got != ( inTime ? recordOf( failedIsErr ) : std::string() ) ) wrong += "the reader got: " + got + "; ";
+    if( ended > kFinalDrainMs ) wrong += "waited " + std::to_string( ended ) + " ms; ";
+    g.mirrors.clear();
+    g.installed = false;
+    return wrong;
+}
+
 /* prints the first few, fails on any */
 void report( const char *sweep, int points, const std::vector<std::string> &wrong )
 {
@@ -358,4 +459,99 @@ TEST(BatchConsoleGuardTiming, TheEndOfARunWaitsOnceAndClaimsOnlyWhatItSaw)
                                        + " held=" + std::to_string( held + besides ) + ": " + problem );
                 }
     report( "end", points, wrong );
+}
+
+/* The record nobody else can keep may use all that is left of the readers' 450 ms, and not one ms more. */
+TEST(BatchConsoleGuardTiming, TheLastRecordMayUseAllTheTimeThatIsLeft)
+{
+    using namespace batch_console_guard;
+    int points = 0;
+    std::vector<std::string> wrong;
+    for( const bool failedIsErr : { true, false } )
+        for( int late = 0; late <= 140; ++late )
+        {
+            ++points;
+            const std::string problem = lastRecordRow( failedIsErr, late );
+            if( !problem.empty() )
+                wrong.push_back( std::string( "failed=" ) + ( failedIsErr ? "stderr" : "stdout" ) + " late=" + std::to_string( late ) + ": " + problem );
+        }
+    report( "last record", points, wrong );
+}
+
+/* That record goes to no stream that could wait for its reader. Without a guard only a file cannot: a pipe stands here for a
+ * terminal, which no guard covers and which waits as well when nobody reads it. */
+TEST(BatchConsoleGuardTiming, TheLastRecordGoesToNoStreamThatCanWait)
+{
+    using namespace batch_console_guard;
+    const QTemporaryDir folder;
+    std::vector<std::string> wrong;
+    for( const bool failedIsErr : { true, false } )
+        for( const bool file : { false, true } )
+        {
+            Clock::s_now = at( 0 );
+            Guard &g = guard();
+            g.installed = true;
+            g.mirrors = { stream( failedIsErr ) };
+            g.budget = Ms( kFinalDrainMs );
+            const std::shared_ptr<Mirror> ends = stream( !failedIsErr ); /* only its pipe is used */
+            const std::string path = folder.filePath( failedIsErr ? "out.txt" : "err.txt" ).toStdString();
+            {
+                const Standard standard( !failedIsErr, file ? std::fopen( path.c_str(), "wb" ) : fileOn( ends->localWrite ) );
+                endWithAStuckReader( *g.mirrors[0], nullptr, 0, nullptr );
+            }
+            g.mirrors.clear();
+            g.installed = false;
+            std::string got( 1000, '\0' );
+            if( file )
+            {
+                std::FILE *const written = std::fopen( path.c_str(), "rb" );
+                ASSERT_TRUE( written != nullptr );
+                got.resize( std::fread( &got[0], 1, got.size(), written ) );
+                std::fclose( written );
+            }
+            else got.resize( localPipeHasBytes( *ends ) ? static_cast<std::size_t>( readLocal( ends->localRead, &got[0], got.size() ) ) : 0 );
+            if( got != ( file ? recordOf( failedIsErr ) : std::string() ) )
+                wrong.push_back( std::string( "failed=" ) + ( failedIsErr ? "stderr" : "stdout" ) + ( file ? ", the file got: " : ", the other one got: " ) + got );
+        }
+    report( "where the last record goes", 4, wrong );
+}
+
+/* When a stream is given up, its bytes are lost, or nobody knows: only a write that was under way then and never said what was
+ * taken leaves the second. */
+TEST(BatchConsoleGuardTiming, OnlyAWriteWithoutAnAnswerLeavesBytesUnconfirmed)
+{
+    using namespace batch_console_guard;
+    struct Case { const char *name; bool started; bool answered; long answer; unsigned long long delivered, undelivered, unconfirmed; };
+    const Case cases[] = {
+        { "taken from the FIFO, no write started", false, false, 0, 0, 5, 0 },
+        { "a write without an answer", true, false, 0, 0, 3, 2 },
+        { "a write that was cancelled (-3)", true, true, -3, 0, 3, 2 },
+        { "a write that found no room", true, true, 0, 0, 5, 0 },
+        { "a write that took a part", true, true, 1, 1, 4, 0 },
+        { "a write that took everything", true, true, 2, 2, 3, 0 },
+        { "a write that failed, reader gone", true, true, -1, 0, 5, 0 },
+        { "a write that failed", true, true, -2, 0, 5, 0 },
+    };
+    std::vector<std::string> wrong;
+    for( const Case &c : cases )
+    {
+        const std::shared_ptr<Mirror> m = stream( true );
+        {
+            std::unique_lock<std::mutex> lock( m->mutex );
+            m->push( lock, "x\nab\n", 5 );
+        }
+        char data[kWriteBytes];
+        ASSERT_EQ( 2, static_cast<int>( takeForReader( m.get(), data ) ) );
+        if( c.started ) ASSERT_TRUE( startAttempt( m.get() ) );
+        {
+            std::lock_guard<std::mutex> lock( m->mutex );
+            m->retire( Reason::Backpressure );
+        }
+        if( c.answered ) ASSERT_FALSE( account( m.get(), c.answer ) );
+        if( !c.started ) ASSERT_FALSE( startAttempt( m.get() ) );
+        if( m->delivered != c.delivered || m->undelivered != c.undelivered || m->unconfirmed != c.unconfirmed )
+            wrong.push_back( std::string( c.name ) + ": delivered " + std::to_string( m->delivered ) + ", undelivered " + std::to_string( m->undelivered )
+                           + ", unconfirmed " + std::to_string( m->unconfirmed ) );
+    }
+    report( "counts", static_cast<int>( sizeof cases / sizeof cases[0] ), wrong );
 }
