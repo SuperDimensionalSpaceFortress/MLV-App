@@ -41,7 +41,16 @@ typedef struct {
     size_t count;
     size_t capacity;
     pixel_xy * pixels;
+    /* 1 when memory ran out while this map was loaded, generated or searched
+     * for, or its file is there and could not be read: pixels may be missing
+     * from it, whatever the status and count say, and the next pass builds it
+     * again. Not set for a camera without a map or when no bad pixel was found. */
+    int build_failed;
 } pixel_map;
+
+/* Tests only: the nth allocation from now for a map under construction fails,
+ * once (1 = the next one); 0 disarms. */
+void pixelprocFailMapAllocationForTesting(int nth);
 
 /* initialize LUTs */
 int * get_raw2ev(int black);

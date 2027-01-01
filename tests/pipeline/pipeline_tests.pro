@@ -182,6 +182,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_parallel.cpp \
     $$REPO_ROOT/tests/pipeline/test_cpu_dualiso_preview_scale.cpp \
     $$REPO_ROOT/tests/pipeline/test_gpu_dualiso_preview_scale.cpp \
+    $$REPO_ROOT/tests/pipeline/test_reduced_recon_receipt_settings.cpp \
     $$REPO_ROOT/tests/pipeline/test_debayered16_recon_reuse.cpp \
     $$REPO_ROOT/tests/pipeline/test_debayered16_honour_scale.cpp \
     $$REPO_ROOT/tests/pipeline/test_playback_hq_avir_quality.cpp \

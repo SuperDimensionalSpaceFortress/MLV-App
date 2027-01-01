@@ -432,19 +432,33 @@ enum pattern { PATTERN_NONE = 0,
 enum video_mode { MV_NONE, MV_720,   MV_1080,   MV_1080CROP,   MV_ZOOM,   MV_CROPREC,
                            MV_720_U, MV_1080_U, MV_1080CROP_U, MV_ZOOM_U, MV_CROPREC_U };
 
+static int g_map_allocation_to_fail_for_testing = 0;
+
+void pixelprocFailMapAllocationForTesting(int nth)
+{
+    g_map_allocation_to_fail_for_testing = nth;
+}
+
+static int map_allocation_fails_for_testing(void)
+{
+    return g_map_allocation_to_fail_for_testing > 0 && --g_map_allocation_to_fail_for_testing == 0;
+}
+
 static int add_pixel_to_map(pixel_map * map, int x, int y)
 {
     if(!map->capacity)
     {
         map->capacity = 50;
         if(!map->type) map->capacity = 25000;
-        map->pixels = malloc(sizeof(pixel_xy) * map->capacity);
+        map->pixels = map_allocation_fails_for_testing() ? NULL : malloc(sizeof(pixel_xy) * map->capacity);
         if(!map->pixels) goto malloc_error;
     }
     else if(map->count >= map->capacity)
     {
         map->capacity *= 2;
-        pixel_xy * pixels = realloc(map->pixels, sizeof(pixel_xy) * map->capacity);
+        pixel_xy * pixels = map_allocation_fails_for_testing()
+            ? NULL
+            : realloc(map->pixels, sizeof(pixel_xy) * map->capacity);
         if(!pixels) goto malloc_error;
         map->pixels = pixels;
     }
@@ -458,6 +472,7 @@ malloc_error:
 #ifndef STDOUT_SILENT
     err_printf("malloc error\n");
 #endif
+    map->build_failed = 1;
     map->count = 0;
     map->capacity = 0;
     if(map->pixels) free(map->pixels);
@@ -482,7 +497,12 @@ static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, in
     char file_name[1024];
     sprintf(file_name, "%x_%ix%i%s", camera_id, raw_width, raw_height, file_ext);
     FILE* f = fopen(file_name, "r");
-    if(!f) return 0;
+    if(!f)
+    {
+        /* there is a map file, and it cannot be read */
+        if(errno != ENOENT) map->build_failed = 1;
+        return 0;
+    }
     
     uint32_t cam_id = 0x0;
     if(fscanf(f, "#FPM%*[ ]%X%*[^\n]", &cam_id) != 1)
@@ -503,6 +523,7 @@ static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, in
         }
     }
 
+    if(ferror(f)) map->build_failed = 1;
 #ifndef STDOUT_SILENT
     printf("\nUsing %s pixel map: '%s'\n"FMT_SIZE" pixels loaded\n", map_type, file_name, map->count);
 #endif
@@ -1333,6 +1354,7 @@ void prepare_focus_pixel_map(pixel_map * focus_pixel_map,
     {
         return;
     }
+    if(focus_pixel_map->build_failed) reset_fpm_status(focus_pixel_map, fpm_status); // start again
 
 fpm_check:
     // fpm_status: 0 = not loaded, 1 = not exists (generate), 2 = loaded/generated (interpolate), 3 = no focus pixel map is generated (unsupported camera)
@@ -1530,6 +1552,7 @@ int prepare_bad_pixel_map(pixel_map * bad_pixel_map,
 #endif
         return 0;
     }
+    if(bad_pixel_map->build_failed) reset_bpm_status(bad_pixel_map, bpm_status); // start again
 
 bpm_check:
     // bpm_status: 0 = no bad pixel data (init), 1 = auto modes (search), 2 = loaded/found/picked (interpolate), 3 = no bad pixels found (bypass)
@@ -1720,6 +1743,7 @@ void reset_fpm_status(pixel_map * focus_pixel_map, int * fpm_status)
 {
     if( !focus_pixel_map ) return;
     *fpm_status = 0;
+    focus_pixel_map->build_failed = 0;
     focus_pixel_map->count = 0;
     focus_pixel_map->capacity = 0;
     if(focus_pixel_map->pixels)
@@ -1733,6 +1757,7 @@ void reset_bpm_status(pixel_map * bad_pixel_map, int * bpm_status)
 {
     if( !bad_pixel_map ) return;
     *bpm_status = 0;
+    bad_pixel_map->build_failed = 0;
     bad_pixel_map->count = 0;
     bad_pixel_map->capacity = 0;
     if(bad_pixel_map->pixels)
