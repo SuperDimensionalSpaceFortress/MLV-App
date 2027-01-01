@@ -48,6 +48,8 @@ struct Scratch
 // decoded: xRes * yRes samples of getMlvRawFrameUint16. Runs the product's raw corrections, then its range scaling for
 // lossless clips with a restricted range, then drops the first row of a GBRG frame. false = no resolver sees this frame: the
 // raw fixes are off or failed, the range can not be scaled, or the colour order is not a known one.
+// One frame differs from the render: with the bad-pixel search on every frame, the product ends the search after a frame whose
+// finished picture has no bad pixel. Called after that render, this leaves the bad pixels of that one frame as they are.
 inline bool resolverInput(mlvObject_t * video, const uint16_t * decoded, ResolverInput * input)
 {
     const int width = video->RAWI.xRes;
