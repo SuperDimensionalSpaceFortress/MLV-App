@@ -309,6 +309,13 @@ class BranchRows:
         self.assertNotEqual(b"finished frame 1", (folder / "000001.tiff").read_bytes())
         self.assert_worked_on(folder)
 
+    # The movie of test_a_movie_export_works_on_its_movie is one of the export and stays in its folder.
+    def test_a_movie_that_is_not_of_this_export_goes_back(self):
+        write(self.out / "OLD.A.MOV", "movie")
+        self.run_all(self.export_ends("plain", ["CLIP3"]))
+        self.assert_holds(self.out / "OLD.A.MOV", "movie")
+        self.assert_worked_on(self.out / "OLD")
+
     def test_a_worker_of_a_movie_export_ignores_the_variables_it_is_started_with(self):
         older = self.frames("OLD1")
         before = tree(older)
@@ -324,15 +331,18 @@ class BranchRows:
         self.assert_unchanged(before, self.out / "CLIP1.MOV")
         self.assert_worked_on(new)
 
-    def test_a_folder_that_is_gone_does_not_send_a_worker_into_the_output_folder(self):
+    # Terminal starts a worker in the home folder, so that is the other folder where it could go on.
+    def test_a_folder_that_is_gone_does_not_send_a_worker_into_another_folder(self):
         new = self.frames("NEW")
-        write(self.out / "loose.tif", "loose")
-        before = tree(self.out / "loose.tif")
+        kept = [self.out / "loose.tif", self.root / "home" / "loose.tif"]
+        for path in kept:
+            write(path, "loose")
+        before = tree(*kept)
         self.run_script(self.export_ends("sequence", ["NEW"], [new]))
         new.rename(self.root / "moved away")
         self.run_workers()
-        self.assert_unchanged(before, self.out / "loose.tif")
-        self.assertNotIn(shell_path(self.out), self.folders_of_ffmpeg())
+        self.assert_unchanged(before, *kept)
+        self.assertEqual(set(), self.folders_of_ffmpeg())
 
     def test_a_movie_name_with_a_space_is_refused_and_logged(self):
         write(self.out / "MY CLIP.MOV", "movie")
