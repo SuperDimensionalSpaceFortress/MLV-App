@@ -4382,6 +4382,7 @@ struct CancelledBatch
     int partials = 0;
     int raises = 0;
     int strays = 0; /* signals that met the test's own handler: raised outside the product's scope */
+    QString oldOutput; /* what is in the file that stood at an output name before the run */
     QStringList cancelEvents; /* the messages of the BATCH_CANCELLED warning events */
     QString complete;
     int lines(const QString &prefix) const { return static_cast<int>(linesStartingWith(log, prefix).size()); }
@@ -4413,6 +4414,18 @@ void cancelAtTheRecord(const QString &record)
     raiseIfThisIsTheLine(record);
 }
 
+/* No log line comes between a clip's last check and the rename that publishes it. "PUBLISH <clip>" stands for that moment. */
+void cancelAtThePublish(const QString &finalPath)
+{
+    raiseIfThisIsTheLine(QStringLiteral("PUBLISH ") + QFileInfo(finalPath).completeBaseName());
+}
+
+struct CancelAtThePublishScope
+{
+    CancelAtThePublishScope() { BatchRunner::setBeforePublishForTests(&cancelAtThePublish); }
+    ~CancelAtThePublishScope() { BatchRunner::setBeforePublishForTests(nullptr); }
+};
+
 /* Without it a signal outside the product's scope would end the test process. */
 struct StrayCancelScope
 {
@@ -4425,8 +4438,12 @@ struct StrayCancelScope
     ~StrayCancelScope() { if( previous != SIG_ERR ) std::signal(SIGINT, previous); }
 };
 
-/* One rendered run over a folder that holds only these clips. blockedOutput: a folder stands at the output name of that clip. */
-CancelledBatch runCancelledBatch(const QStringList &clips, bool skipErrors, const QString &cancelAt, const QString &blockedOutput = QString())
+const char kOldOutput[] = "the output of an earlier run";
+
+/* One rendered run over a folder that holds only these clips. blockedOutput: a folder stands at the output name of that clip.
+ * oldOutput: a file with kOldOutput stands there. */
+CancelledBatch runCancelledBatch(const QStringList &clips, bool skipErrors, const QString &cancelAt, const QString &blockedOutput = QString(),
+                                 const QString &oldOutput = QString())
 {
     CancelledBatch r;
     QTemporaryDir in;
@@ -4443,12 +4460,19 @@ CancelledBatch runCancelledBatch(const QStringList &clips, bool skipErrors, cons
     ASSERT_TRUE(QDir().mkpath(out) && writePlainReceipt(receipt));
     const QString blocked = QDir(out).filePath(blockedOutput + QStringLiteral(".mp4"));
     if( !blockedOutput.isEmpty() ) ASSERT_TRUE(QDir().mkpath(blocked));
+    const QString old = QDir(out).filePath(oldOutput + QStringLiteral(".mp4"));
+    if( !oldOutput.isEmpty() )
+    {
+        QFile f(old);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly) && f.write(kOldOutput) > 0);
+    }
     s_cancelAt = cancelAt;
     s_cancelRaises = 0;
     {
         StrayCancelScope stray;
         BatchCliScope scope(log);
         EncoderStandInScope standIn;
+        CancelAtThePublishScope publish;
         BatchLogger::setProgressSink(&cancelAtTheLine, &cancelAtTheRecord); /* the scope takes them off */
         useRenderedH264(QCoreApplication::applicationFilePath());
         BatchContext::setReceiptPath(receipt);
@@ -4464,6 +4488,7 @@ CancelledBatch runCancelledBatch(const QStringList &clips, bool skipErrors, cons
     for( const QFileInfo &file : QDir(out).entryInfoList(QDir::Files | QDir::Hidden, QDir::Name) )
         if( !file.fileName().contains(QStringLiteral("mlvapp-partial")) ) published << file.completeBaseName();
     r.published = published.join(QLatin1Char(' '));
+    if( !oldOutput.isEmpty() ) r.oldOutput = readText(old);
     for( const QJsonObject &o : s_events )
     {
         const QString message = o.value(QStringLiteral("message")).toString();
@@ -4550,6 +4575,66 @@ TEST(BatchRunnerCli, CancelledBatch_ACancelledLastClipIsNotAnOrdinaryFailure)
         ASSERT_EQ(std::string("a"), r.published.toStdString());
         ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 ")));
     }
+}
+
+/* sol r2 1: the signal comes after the last clip's checks, when only the rename is left. The clip is cancelled, not published: its
+ * partial goes, and a file that an earlier run left at its output name stays. */
+TEST(BatchRunnerCli, CancelledBatch_ACancelJustBeforeTheLastClipIsPublishedCounts)
+{
+    for( const bool skipErrors : { false, true } )
+    {
+        for( const QString &old : { QString(), QStringLiteral("b") } )
+        {
+            const CancelledBatch r = runCancelledBatch({ QStringLiteral("a"), QStringLiteral("b") }, skipErrors,
+                                                       QStringLiteral("PUBLISH b"), QString(), old);
+            assertEndedByTheCancel(r, 0);
+            ASSERT_EQ(1, r.lines(QStringLiteral("[BATCH] RENDER_CANCELLED b frames=3/3 partial_removed=")));
+            ASSERT_EQ(0, r.lines(QStringLiteral("[BATCH] RENDER_CANCELLED b frames=3/3 partial_removed=none")));
+            ASSERT_FALSE(r.log.contains(QStringLiteral("could not publish")));
+            ASSERT_EQ(0, r.lines(QStringLiteral("[BATCH] DONE b ")));
+            ASSERT_EQ(std::string(old.isEmpty() ? "a" : "a b"), r.published.toStdString());
+            ASSERT_EQ(std::string(old.isEmpty() ? "" : kOldOutput), r.oldOutput.toStdString());
+            ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 ")));
+        }
+    }
+}
+
+/* The same for a clip in the middle, and for a run with one clip, which has no BATCH_CANCELLED line. */
+TEST(BatchRunnerCli, CancelledBatch_ACancelJustBeforeAClipIsPublishedCounts)
+{
+    for( const bool skipErrors : { false, true } )
+    {
+        const CancelledBatch r = runCancelledBatch({ QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c") }, skipErrors,
+                                                   QStringLiteral("PUBLISH b"), QString(), QStringLiteral("b"));
+        assertEndedByTheCancel(r, 1);
+        ASSERT_EQ(1, r.lines(QStringLiteral("[BATCH] RENDER_CANCELLED b frames=3/3 ")));
+        ASSERT_EQ(2, static_cast<int>(r.starts.size()));
+        ASSERT_EQ(std::string("a b"), r.published.toStdString());
+        ASSERT_EQ(std::string(kOldOutput), r.oldOutput.toStdString());
+        ASSERT_TRUE(r.complete.startsWith(QStringLiteral("[BATCH] COMPLETE files=3 succeeded=1 failed=1 ")));
+
+        const CancelledBatch one = runCancelledBatch({ QStringLiteral("a") }, skipErrors, QStringLiteral("PUBLISH a"));
+        ASSERT_EQ(4, one.exitCode);
+        assertNotCancelled(one);
+        ASSERT_EQ(1, one.lines(QStringLiteral("[BATCH] RENDER_CANCELLED a frames=3/3 ")));
+        ASSERT_EQ(std::string(), one.published.toStdString());
+    }
+}
+
+/* Guard: the question before the rename belongs to a run. A file published outside one is not refused for the cancel of a run that ended. */
+TEST(BatchRunnerCli, CancelledBatch_APublishOutsideARunIsNotAsked)
+{
+    cancelTheFirstOfThree();
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString partialPath = QDir(dir.path()).filePath(QStringLiteral("a.mlvapp-partial-4242-1.mp4"));
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("a.mp4"));
+    {
+        QFile f(partialPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly) && f.write("whole") == 5);
+    }
+    ASSERT_TRUE(BatchRunner::publishRenderedOutput(partialPath, finalPath));
+    ASSERT_EQ(std::string("whole"), readText(finalPath).toStdString());
 }
 
 /* adversary 572fb638 A1: the last clip fails on its own, and the signal comes while that failure is written. The cancel cut nothing,

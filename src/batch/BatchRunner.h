@@ -86,6 +86,10 @@ public:
     /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
      * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
+    /* BATCH-CANCEL-SKIP-ERRORS-STARTS-NEXT-CLIP-1 r3: called with the final path when only the rename is left, so a test can
+     * raise a signal there. */
+    using BeforePublishForTests = void (*)(const QString &finalPath);
+    static void setBeforePublishForTests( BeforePublishForTests fn );
     /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: the clock of the partial's removal (removeRenderedPartial), and a way to call
      * that removal alone, for tests. nowMs is read once before the first try, once after every failed try and once after
      * every wait. A null clock is the real one again; the caller keeps the clock alive while it is set. */

@@ -1072,6 +1072,13 @@ void BatchRunner::logClipFailure( const QString &clip, const ProcessResult &res 
                      QString::number( res.elapsedSeconds, 'f', 1 ) ));
 }
 
+static BatchRunner::BeforePublishForTests s_beforePublishForTests = nullptr;
+
+void BatchRunner::setBeforePublishForTests( BeforePublishForTests fn )
+{
+    s_beforePublishForTests = fn;
+}
+
 bool BatchRunner::publishRenderedOutput( const QString &partialPath, const QString &finalPath )
 {
     /* adversary 86382f40 A4: one replacing rename, never remove-then-rename: a stop between the two, or a rename that
@@ -1089,9 +1096,15 @@ bool BatchRunner::publishRenderedOutput( const QString &partialPath, const QStri
     const std::wstring from = longPath( partialPath );
     const std::wstring to = longPath( finalPath );
     if( from.empty() || to.empty() ) return false;
+#else
+    const QByteArray from = QFile::encodeName( partialPath );
+    const QByteArray to = QFile::encodeName( finalPath );
+#endif
+    if( s_beforePublishForTests ) s_beforePublishForTests( finalPath );
+#ifdef Q_OS_WIN
     return MoveFileExW( from.c_str(), to.c_str(), 0x1ul /* MOVEFILE_REPLACE_EXISTING */ | 0x8ul /* WRITE_THROUGH */ ) != 0;
 #else
-    return std::rename( QFile::encodeName( partialPath ).constData(), QFile::encodeName( finalPath ).constData() ) == 0;
+    return std::rename( from.constData(), to.constData() ) == 0;
 #endif
 }
 
