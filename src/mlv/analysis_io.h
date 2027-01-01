@@ -21,6 +21,9 @@ typedef struct {
 
 mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next);
 int mlvAnalysisStopped(void);
+/* What this thread's last mlvAnalysisStopped() returned. Does not call the
+ * budget: after a failed read it tells a stop from a read error. */
+int mlvAnalysisStopSeen(void);
 /* Whether this thread has a budget. Does not call it. */
 int mlvAnalysisBudgeted(void);
 

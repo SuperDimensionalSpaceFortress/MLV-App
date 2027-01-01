@@ -651,10 +651,12 @@ extern "C" int videoMlvPrintForTest(const char *format, ...)
 }
 
 // A print can block (a full pipe that nobody reads), so a frame read that the stop ended must not print on its way to the
-// unlock of the file. The first payload class is the packed frame.
+// unlock of the file. The first payload class is the packed frame. The answer that ended the read counts: a budget that says
+// stop only once (oneAnswer) gives the same result.
 TEST(LookAssistFixtureScene, AFrameReadEndedByAStopPrintsNothingAndFreesTheFile)
 {
     for (const uint32_t payloadClass : kPayloadClasses)
+    for (const bool oneAnswer : { false, true })
     {
         PayloadClip clip;
         ASSERT_TRUE(clip.open(payloadClass));
@@ -665,13 +667,14 @@ TEST(LookAssistFixtureScene, AFrameReadEndedByAStopPrintsNothingAndFreesTheFile)
         prints.onPrint = [&] { if (!clip.mutexIsFree()) ++printedUnderTheMutex; };
         {
             ReceiptApplier::AnalysisIoScope stop([&] {
-                if (stoppedAt < 0 && ftell(clip.file) >= start + long(kOneMiB)) stoppedAt = ftell(clip.file);
+                if (stoppedAt >= 0) return !oneAnswer;
+                if (ftell(clip.file) >= start + long(kOneMiB)) stoppedAt = ftell(clip.file);
                 return stoppedAt >= 0;
             });
             ASSERT_TRUE(getMlvRawFrameUint16Uncached(clip.video.get(), 0, clip.pixels.data()) != 0);
         }
-        std::fprintf(stderr, "[STOPPED-READ] class=0x%x pieces=%ld lines=%d under_mutex=%d first=%s\n", payloadClass,
-                     (stoppedAt - start) / long(kOneMiB), int(prints.lines.size()), printedUnderTheMutex,
+        std::fprintf(stderr, "[STOPPED-READ] class=0x%x one_answer=%d pieces=%ld lines=%d under_mutex=%d first=%s\n",
+                     payloadClass, int(oneAnswer), (stoppedAt - start) / long(kOneMiB), int(prints.lines.size()), printedUnderTheMutex,
                      prints.lines.empty() ? "-\n" : prints.lines.front().c_str());
         ASSERT_EQ(start + long(kOneMiB), stoppedAt);   // one whole piece was read, then the stop was seen
         ASSERT_EQ(0, printedUnderTheMutex);
@@ -682,11 +685,13 @@ TEST(LookAssistFixtureScene, AFrameReadEndedByAStopPrintsNothingAndFreesTheFile)
 }
 
 // The counterpart, and a guard: it passes on the code before the change too. A file that ends inside the second piece is a
-// real read error and is printed once, with a budget that never stops and without one.
+// real read error: it is printed once and marks the frame bad, without a budget, with a budget that never stops, and with one
+// that stops at the second ask after the end of the file. The last one fails when the print asks the budget again.
 TEST(LookAssistFixtureScene, AFrameReadThatHitsTheEndOfTheFileStillPrintsOnce)
 {
+    enum Budget { None, NeverStops, StopsAtTheSecondAskAfterTheEnd };
     for (const uint32_t payloadClass : kPayloadClasses)
-        for (const bool budgeted : { true, false })
+        for (const Budget kind : { None, NeverStops, StopsAtTheSecondAskAfterTheEnd })
         {
             PayloadClip clip;
             ASSERT_TRUE(clip.open(payloadClass));
@@ -694,8 +699,12 @@ TEST(LookAssistFixtureScene, AFrameReadThatHitsTheEndOfTheFileStillPrintsOnce)
             clip.video->video_index[0].frame_offset = uint64_t(ftell(clip.file)) - (kOneMiB + kOneMiB / 2);
             EnginePrints prints;
             {
-                ReceiptApplier::AnalysisIoScope budget(
-                    budgeted ? std::function<bool()>([] { return false; }) : std::function<bool()>());
+                int asksAfterTheEnd = 0;
+                std::function<bool()> stopped;
+                if (kind == NeverStops) stopped = [] { return false; };
+                if (kind == StopsAtTheSecondAskAfterTheEnd)
+                    stopped = [&] { return feof(clip.file) && ++asksAfterTheEnd >= 2; };
+                ReceiptApplier::AnalysisIoScope budget(stopped);
                 ASSERT_TRUE(getMlvRawFrameUint16Uncached(clip.video.get(), 0, clip.pixels.data()) != 0);
             }
             ASSERT_EQ(size_t(1), prints.lines.size());

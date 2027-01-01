@@ -164,7 +164,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     if(ret != 0)
     {
 #ifndef STDOUT_SILENT
-        if (!mlvAnalysisStopped()) printf("DF: %s\n", err_msg);
+        if (!mlvAnalysisStopSeen()) printf("DF: %s\n", err_msg);
 #endif
         if(error_message != NULL) strcpy(error_message, err_msg);
         df_unload(&df_mlv);
@@ -224,7 +224,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     {
         sprintf(err_msg, "Could not read dark frame from the file:\n\n%s", video->llrawproc->dark_frame_filename);
 #ifndef STDOUT_SILENT
-        if (!mlvAnalysisStopped()) printf("DF: %s\n", err_msg);
+        if (!mlvAnalysisStopSeen()) printf("DF: %s\n", err_msg);
 #endif
         if(error_message != NULL) strcpy(error_message, err_msg);
         free(df_packed_buf);
@@ -301,7 +301,7 @@ static int df_load_int(mlvObject_t * video)
     if ( mlvAnalysisRead(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
     {
 #ifndef STDOUT_SILENT
-        if (!mlvAnalysisStopped()) printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);
+        if (!mlvAnalysisStopSeen()) printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);
 #endif
         free(df_packed_buf);
         return 1;

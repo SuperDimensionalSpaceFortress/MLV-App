@@ -447,7 +447,7 @@ void readMlvAudioData(mlvObject_t * video)
     if (!fread_err || !mlv_audio_buffer || mlv_audio_size == 0)
     {
 #ifndef STDOUT_SILENT
-        if (!fread_err && !mlvAnalysisStopped()) printf("Audio frame data read error");
+        if (!fread_err && !mlvAnalysisStopSeen()) printf("Audio frame data read error");
 #endif
         free(mlv_audio_buffer);
         video->audio_data = NULL;

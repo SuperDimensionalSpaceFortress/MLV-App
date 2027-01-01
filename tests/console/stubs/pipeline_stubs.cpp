@@ -17,10 +17,17 @@ extern "C" {
 extern "C" {
 
 static thread_local mlvAnalysisBudget_t analysisBudget{};
+static thread_local int analysisStopSeen = 0;
 
 int mlvAnalysisStopped(void)
 {
-    return analysisBudget.stop && analysisBudget.stop(analysisBudget.context);
+    analysisStopSeen = analysisBudget.stop && analysisBudget.stop(analysisBudget.context);
+    return analysisStopSeen;
+}
+
+int mlvAnalysisStopSeen(void)
+{
+    return analysisStopSeen;
 }
 
 int mlvAnalysisBudgeted(void)
@@ -32,6 +39,7 @@ mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next)
 {
     const auto prior = analysisBudget;
     analysisBudget = next;
+    analysisStopSeen = 0;
     return prior;
 }
 

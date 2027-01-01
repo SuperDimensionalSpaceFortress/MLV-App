@@ -54,17 +54,25 @@
 #define ROR32(v,a) ((v) >> (a) | (v) << (32-(a)))
 
 static MLV_STAGE_THREAD_LOCAL mlvAnalysisBudget_t analysis_budget;
+static MLV_STAGE_THREAD_LOCAL int analysis_stop_seen;
 
 mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next)
 {
     const mlvAnalysisBudget_t prior = analysis_budget;
     analysis_budget = next;
+    analysis_stop_seen = 0;
     return prior;
 }
 
 int mlvAnalysisStopped(void)
 {
-    return analysis_budget.stop && analysis_budget.stop(analysis_budget.context);
+    analysis_stop_seen = analysis_budget.stop && analysis_budget.stop(analysis_budget.context);
+    return analysis_stop_seen;
+}
+
+int mlvAnalysisStopSeen(void)
+{
+    return analysis_stop_seen;
 }
 
 int mlvAnalysisBudgeted(void)
@@ -260,8 +268,9 @@ static uint64_t file_get_pos(FILE *stream)
 #else
 #define DEBUG(CODE)
 #endif
-/* A read that the analysis budget stopped is no read error: nothing is printed for it. */
-#define DEBUG_READ_ERROR(CODE) DEBUG( if (!mlvAnalysisStopped()) { CODE } )
+/* A read that the analysis budget stopped is no read error: nothing is printed for it. The budget is not asked again, so the
+ * print never changes what a later ask answers. */
+#define DEBUG_READ_ERROR(CODE) DEBUG( if (!mlvAnalysisStopSeen()) { CODE } )
 
 #ifdef __WIN32
 #define FMT_SIZE "%u"
