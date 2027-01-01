@@ -1790,6 +1790,49 @@ TEST(DualIsoPixelDecision, ARecordThatWasCutShortIsNoRecord)
     ASSERT_EQ( 0, accepted );
 }
 
+/* r23: the decision whether a resume leaves finished frames as they are, for every combination of its four inputs, and the one place that asks it.
+ * The rows BatchRunnerCli.DisoMatch* run the exports, and a row of DualIsoPixelCheckPipeline holds the decision against the pixels. */
+TEST(DualIsoPixelDecision, AResumeCreditsNoFrameOfAClipThatThisExportFoundWithAnAutomaticPattern)
+{
+    using batch_resume::FinishedFrames;
+    struct Row { const char *name; bool found; bool merged; bool automatic; FinishedFrames want; };
+    for( const Row &row : {
+             Row{ "found by this export, automatic pattern", true, true, true, FinishedFrames::RowPhaseUnknown },
+             Row{ "found by this export, picked pattern or Auto Detect Every Frame", true, true, false, FinishedFrames::Continue },
+             Row{ "found by this export, the recorded frames are copied", true, false, true, FinishedFrames::Continue },
+             Row{ "found by this export, copied, picked pattern", true, false, false, FinishedFrames::Continue },
+             Row{ "held by the receipt, automatic pattern", false, true, true, FinishedFrames::Continue },
+             Row{ "held by the receipt, picked pattern or Auto Detect Every Frame", false, true, false, FinishedFrames::Continue },
+             Row{ "Off, or a clip without Dual ISO", false, false, true, FinishedFrames::Continue },
+             Row{ "Off, picked pattern", false, false, false, FinishedFrames::Continue } } )
+    {
+        const bool right = batch_resume::finishedFrames( row.found, row.merged, row.automatic, true ) == row.want;
+        if( !right ) std::printf( "    wrong: %s\n", row.name );
+        ASSERT_TRUE( right );
+        // another record, or none: no credit, whatever the clip is
+        ASSERT_TRUE( batch_resume::finishedFrames( row.found, row.merged, row.automatic, false ) == FinishedFrames::OtherRecord );
+    }
+
+    // The export asks this function once, before the first credit, with these inputs. Each later place asks only whether the record still counts.
+    const QString batch = repoText( "src/batch/BatchRunner.cpp" ).simplified();
+    const auto at = [&batch]( const char *text ) { return batch.indexOf( QString::fromLatin1( text ) ); };
+    const qsizetype before = at( "const int pixelCheckOfTheReceipt = receipt->dualIsoPixelCheck(); "
+                                 "ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );" );
+    const qsizetype found = at( "const bool foundByThisExport = pixelCheckOfTheReceipt != dualisopixels::Found "
+                                "&& receipt->dualIsoPixelCheck() == dualisopixels::Found;" );
+    const qsizetype asked = at( "const batch_resume::FinishedFrames finished = batch_resume::finishedFrames( foundByThisExport, forcedClipIsMerged, "
+                                "forcedMatch.pattern == 0, !priorRecord.empty() && priorRecord == levelsRecord );" );
+    const qsizetype used = at( "if( finished != batch_resume::FinishedFrames::OtherRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) ) { "
+                               "if( finished == batch_resume::FinishedFrames::RowPhaseUnknown ) { priorRecord = \"row-phase-unknown\";" );
+    const qsizetype complete = at( "if( resumeAllPresent ) { if( !priorRecord.empty() && priorRecord == levelsRecord ) {" );
+    const qsizetype cutIn = at( "batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );" );
+    const qsizetype current = at( "levelsRecordCurrent = !priorRecord.empty() && priorRecord == levelsRecord;" );
+    ASSERT_TRUE( before >= 0 && before < found && found < asked && asked < used && used < complete && complete < cutIn && cutIn < current );
+    ASSERT_EQ( 1, static_cast<int>( batch.count( QStringLiteral( "finishedFrames(" ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( batch.count( QStringLiteral( "foundByThisExport" ) ) ) );
+    ASSERT_EQ( 3, static_cast<int>( batch.count( QStringLiteral( "priorRecord == levelsRecord" ) ) ) );
+}
+
 /* A found clip, saved at every moment. What its receipt holds is what the user chose, and automatic otherwise. */
 TEST(DualIsoPixelDecision, AFoundClipIsSavedWithTheChoiceOfTheUserOnly)
 {

@@ -3062,22 +3062,19 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         /* r17b (adversary 9d33bd0c A1) + r18 (Codex K6): before crediting any existing DNGs under a matching record,
          * confirm every credited frame carries the expected IFD0 BlackLevel/WhiteLevel pair (catches 1-frame wrong
          * DNGs, uniformly wrong prefixes, and mixed frames). */
-        /* AUTO-DISO-PIXEL-RESCUE-1 r22: with an automatic pattern, a frame too weak to show its row phase takes the phase of the frame merged
-         * before it (dualiso.c). A resume skips those frames and the record does not hold their phase, so a clip that this export found gets
-         * no credit, not even for a complete set: it can come from exports of two ranges. Each frame of a fixed pattern or of "Auto Detect
-         * Every Frame" decides alone. A receipt that already holds the forced mode keeps its credit, as on master. */
-        bool rowPhaseUnknown = false;
+        const batch_resume::FinishedFrames finished = batch_resume::finishedFrames(
+            foundByThisExport, forcedClipIsMerged, forcedMatch.pattern == 0, !priorRecord.empty() && priorRecord == levelsRecord );
         const auto levelsChanged = [&]
         {
-            if( rowPhaseUnknown ) return QStringLiteral("no reason=dual_iso_row_phase_of_finished_frames_unknown");
+            if( finished == batch_resume::FinishedFrames::RowPhaseUnknown )
+                return QStringLiteral("no reason=dual_iso_row_phase_of_finished_frames_unknown");
             return priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs");
         };
-        if( !priorRecord.empty() && priorRecord == levelsRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
+        if( finished != batch_resume::FinishedFrames::OtherRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
         {
-            if( foundByThisExport && forcedClipIsMerged && forcedMatch.pattern == 0 )
+            if( finished == batch_resume::FinishedFrames::RowPhaseUnknown )
             {
-                rowPhaseUnknown = true;
-                priorRecord = "row-phase-unknown";
+                priorRecord = "row-phase-unknown";   /* no record of an attempt: nothing below credits a frame */
             }
             else if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
                                        &frozenExpectedBlack, &frozenExpectedWhite ) )

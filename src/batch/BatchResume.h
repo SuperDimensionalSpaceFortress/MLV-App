@@ -149,6 +149,21 @@ inline std::string recordOfMergedClip( const std::string &record, int mergedMode
     return "merged " + record + " match=" + match + " end";
 }
 
+/* AUTO-DISO-PIXEL-RESCUE-1: whether a resume may leave the finished frames of a clip as they are. foundByThisExport: the receipt did not hold
+ * the forced mode, this export found the clip by its pixels. merged: the writer merges the frames. automaticPattern: no row pattern was picked.
+ * recordMatches: the record beside the frames names exactly what this attempt writes.
+ * With an automatic pattern a frame too weak to show its row phase takes the phase of the frame merged before it (dualiso.c). A resume skips the
+ * finished frames and the record does not hold their phase, so such a clip is written again from its first frame, also when every frame is
+ * there: a complete set can come from exports of two ranges. A picked pattern and "Auto Detect Every Frame" need no other frame. A receipt that
+ * already holds the forced mode keeps its credit, as on master. */
+enum class FinishedFrames { Continue, OtherRecord, RowPhaseUnknown };
+inline FinishedFrames finishedFrames( bool foundByThisExport, bool merged, bool automaticPattern, bool recordMatches )
+{
+    if( !recordMatches ) return FinishedFrames::OtherRecord;
+    if( foundByThisExport && merged && automaticPattern ) return FinishedFrames::RowPhaseUnknown;
+    return FinishedFrames::Continue;
+}
+
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
  * digest dngPropertiesAtPublish ("" when absent). The writer re-reads that file for EVERY frame (dng_fill_header), so no
  * digest taken around the export proves which levels each frame got: a change restored before the endpoint digest, or a

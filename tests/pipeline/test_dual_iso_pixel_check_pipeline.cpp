@@ -720,6 +720,53 @@ TEST(DualIsoPixelCheckPipeline, TheDecoderTheSeedAndTheRecordHaveTheSameMatch)
     ASSERT_EQ( matches.size(), decoderOf.size() );
 }
 
+// r23 (sol key on 89dee155, blocker 1): bright rows 0 and 1 in frame 0, rows 2 and 3 in the frames after it, and frame 3 is flat. The check looks
+// at the frames 2, 5, 8, 11 and 14, so it finds the clip. The writer prepares itself with frame 0 and then merges the frames in their order. A
+// resume that credits the first three frames goes from frame 0 to frame 3, and frame 3 is merged with the other rows. Where the pattern is
+// picked, found in each frame, or nothing is merged, both ways give one picture. The decision about the credit is held against the pixels.
+TEST(DualIsoPixelCheckPipeline, AResumeLosesThePhaseThatAFlatFrameTakesFromTheFrameBefore)
+{
+    const Scene scene = []( uint32_t f, int x, int y ) { return f == 3 ? 2452.0 : dualRows( x, y, f == 0 ? 0 : 2 ); };
+    struct Merge { int outcome; int pattern; std::vector<uint16_t> pixels; batch_resume::FinishedFrames credit; };
+    const auto lastOf = [&scene]( ReceiptSettings receipt, const std::vector<uint32_t> &frames )
+    {
+        MadeUpClip clip( scene, 17 );
+        const int before = receipt.dualIsoPixelCheck();
+        clip.open( receipt );
+        Merge m{};
+        for( const uint32_t f : frames ) m.outcome = clip.run( f, m.pixels );
+        m.pattern = clip.video()->llrawproc->diso_pattern;
+        m.credit = batch_resume::finishedFrames( before != dualisopixels::Found && receipt.dualIsoPixelCheck() == dualisopixels::Found,
+                                                 llrpGetDualIsoMode( clip.video() ) != DISO_OFF,
+                                                 dualisopixels::forcedMatchOf( receipt ).pattern == 0, true );
+        return m;
+    };
+    ReceiptSettings picked = shownFind();
+    picked.setDualIsoPattern( 1 );
+    ReceiptSettings everyFrame = shownFind();
+    everyFrame.setDualIsoPattern( 5 );
+    ReceiptSettings off = shownFind();
+    off.setDualIso( 0 );
+    struct Row { const char *name; ReceiptSettings receipt; bool found; };
+    for( const Row &row : { Row{ "found by this export", ReceiptSettings(), true }, Row{ "pattern 1", picked, false },
+                            Row{ "Auto Detect Every Frame", everyFrame, false }, Row{ "Off", off, false } } )
+    {
+        const Merge whole = lastOf( row.receipt, { 0, 0, 1, 2, 3 } );
+        const Merge resumed = lastOf( row.receipt, { 0, 3 } );
+        int other = 0;
+        for( size_t i = 0; i < whole.pixels.size(); ++i ) other += whole.pixels[i] != resumed.pixels[i];
+        std::printf( "    %s: frame 3 with pattern %d in one go and %d after a resume, outcome %d and %d, %d of %d pixels differ\n", row.name,
+                     whole.pattern, resumed.pattern, whole.outcome, resumed.outcome, other, static_cast<int>( whole.pixels.size() ) );
+        ASSERT_EQ( whole.outcome, resumed.outcome );
+        ASSERT_EQ( row.found, other > 0 );
+        ASSERT_TRUE( whole.credit == ( row.found ? batch_resume::FinishedFrames::RowPhaseUnknown : batch_resume::FinishedFrames::Continue ) );
+        if( !row.found ) continue;
+        ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), whole.outcome );
+        ASSERT_EQ( -3, whole.pattern );
+        ASSERT_EQ( -1, resumed.pattern );
+    }
+}
+
 // r15: a forced clip with an explicit EV and an automatic black delta. A CDNG export calls applyToMlv alone, a rendered batch export also
 // receiptPrepareForcedHqRender. Until r14 the first one merged with black delta 0 and the second one with the matched value. This is an
 // export from the first frame on. With a later cut-in the CDNG export still matches frame 0, as on master for a Force On clip: a resumed
