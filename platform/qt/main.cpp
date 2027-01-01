@@ -2060,6 +2060,8 @@ int main(int argc, char *argv[])
     const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)
         || hasReceiptParityFlag(argc, argv)
         || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
+    // The application removes its options and their values from argv. Kept from before it: see beforeOrdinaryWindow().
+    const bool parityWordBeforeQt = hasReceiptParityFlag(argc, argv);
     // HUB-VM-NO-LOCAL-PLAYBACK-1: refused before the run-scoped settings store, CrashForensics or any window exists.
     // r3: every start that constructs a MainWindow is guarded, the ordinary GUI launch included; only the headless
     // --batch / --trim-mlv entries (with no automation request) skip the check.
@@ -2271,6 +2273,9 @@ int main(int argc, char *argv[])
     }
 
     /* Normal GUI mode — unchanged */
+    // A parity word that Qt took as an option's value ends here: for the update check this is a user's start.
+    StartupUpdateCheck::beforeOrdinaryWindow(parityWordBeforeQt,
+        autoSessionSmoke || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0);
     MainWindow w(argc, argv);
     w.show();
 
