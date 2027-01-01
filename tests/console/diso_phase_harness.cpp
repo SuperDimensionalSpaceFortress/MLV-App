@@ -53,8 +53,9 @@ static const char * const kColumnHelp =
     "say nothing about this frame: the samples of an earlier frame; when it is the first one, zeros, so that g0..g3 are\n"
     "minus the black level and truth is 0 only because all four are equal; a lossless frame that broke off on the way\n"
     "has left its own first part there too.\n"
-    "stderr counts the frames with nothing to read, and the frames on which the resolver answers differently here than in\n"
-    "the render. A frame that agrees gave the same answers, which does not prove the same samples.\n"
+    "stderr counts the frames with nothing to read, the other frames whose detector column is -2, and the frames on which\n"
+    "the resolver answers differently here than in the render. A frame that agrees gave the same answers, which does not\n"
+    "prove the same samples.\n"
     "Reading a frame runs the raw corrections and the resolver a second time on the open clip. That replaces what the\n"
     "product keeps of its last run (outcome, output levels, timings, counters, bad-pixel map state and more; see\n"
     "tests/common/dual_iso_row_readers.h). The columns of the render are taken before it. It must not change the picture\n"
@@ -233,7 +234,7 @@ int main(int argc, char ** argv)
     std::vector<uint16_t> rgb((size_t)w * h * 3);
     fprintf(out, "idx,cam_frame,g0,g1,g2,g3,truth,truth_margin,initial,resolved,source,probe_ok,probe_decisive,implied,redetected,resolved_matches_truth,out_row_alt,out_group_spread,out_mean,out_fnv1a,%s\n",
             dual_iso_row_readers::csvHeader().c_str());
-    unsigned frames_read = 0, frames_not_read = 0, reading_differs = 0;
+    unsigned frames_read = 0, frames_not_read = 0, reading_differs = 0, detector_not_read = 0;
     dual_iso_row_readers::Scratch reader_scratch;
     for (uint64_t i = start; i < start + count && i < frames; i++)
     {
@@ -262,6 +263,7 @@ int main(int argc, char ** argv)
         {
             frames_read++;
             reading_differs += !reader.agrees;
+            detector_not_read += reader.readings.detector == -2;
         }
         fprintf(out, "%llu,%u,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%016llx,%s\n",
                 (unsigned long long)i, (unsigned)video->video_index[i].frame_number,
@@ -273,8 +275,9 @@ int main(int argc, char ** argv)
                 dual_iso_row_readers::csvValues(reader.readings).c_str());
         fflush(out);
     }
-    fprintf(stderr, "reader input: the resolver answers differently on %u of %u frames, %u frames not read%s\n", reading_differs,
-            frames_read, frames_not_read, reading_differs ? "; do not use the last nine columns" : "");
+    fprintf(stderr, "reader input: the resolver answers differently on %u of %u frames, %u frames not read, "
+                    "detector not read on %u of the %u%s\n", reading_differs, frames_read, frames_not_read, detector_not_read,
+            frames_read, reading_differs ? "; do not use the last nine columns" : "");
     if (out != stdout) fclose(out);
     freeMlvObject(video);
     freeProcessingObject(processing);
