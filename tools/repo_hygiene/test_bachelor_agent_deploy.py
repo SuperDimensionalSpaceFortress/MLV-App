@@ -80,6 +80,10 @@ def other_instance_pid(pid: int) -> int:
     return pid + 1
 
 
+# A live stand-in process for a row: it ends when this test process does and never by itself, however long the row is held
+UNTIL_THIS_PROCESS_EXITS = [PWSH, "-NoProfile", "-Command", "Wait-Process -Id %d" % os.getpid()]
+
+
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest().upper()
 
@@ -565,7 +569,7 @@ class DeployBachelorAgent(unittest.TestCase):
 
     def _sleeper(self):
         """A live process that is not the deployer (the deployer is never its own replacement); returns (pid, utc start text)."""
-        me = subprocess.Popen([PWSH, "-NoProfile", "-Command", "Start-Sleep -Seconds 120"])
+        me = subprocess.Popen(UNTIL_THIS_PROCESS_EXITS)
         self.addCleanup(lambda: (me.kill(), me.wait()))
         start = subprocess.run(
             [PWSH, "-NoProfile", "-Command", "(Get-Process -Id %d).StartTime.ToUniversalTime().ToString('o')" % me.pid],
@@ -1523,7 +1527,7 @@ class DeployBachelorAgent(unittest.TestCase):
         # stays listed as a zombie (state Z) and Get-Process still returns it, so the "agent is gone" wait ran out before the gate each
         # test exercises. A process that is killed and not yet collected is not alive on either host: every liveness probe goes through
         # Get-LiveProcess. (Same body on both OSes; no skip.)
-        p = subprocess.Popen([PWSH, "-NoProfile", "-Command", "Start-Sleep -Seconds 120"])
+        p = subprocess.Popen(UNTIL_THIS_PROCESS_EXITS)
         self.addCleanup(lambda: (p.kill(), p.wait()))
         start = self.start_of(p.pid)
         body = (
