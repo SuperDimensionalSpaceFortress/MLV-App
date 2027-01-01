@@ -150,6 +150,12 @@ bool BatchJobStore::load( QString *error )
         /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
         q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0 || wasRunning;
         q.gpuExport = o.value( QStringLiteral("gpuExport") ).toBool( false );
+        /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a key that is missing or has another type is no warning, never an error */
+        const QJsonArray savedWarnings = o.value( QStringLiteral("warnings") ).toArray();
+        for( const QJsonValue &text : savedWarnings )
+            if( !text.toString().isEmpty() ) addWarning( &q, text.toString() );
+        const double savedCount = qBound( 0.0, o.value( QStringLiteral("warningCount") ).toDouble( 0.0 ), 1e9 );
+        q.warningCount = qMax( q.warningCount, static_cast<int>( savedCount ) );
         readable.append( qMakePair( q, value ) );
     }
     QHash<QString, int> uses; /* r8 pass 8 A1: an id two entries share names one document, so neither is listed */
@@ -187,6 +193,11 @@ bool BatchJobStore::save( QString *error ) const
         o.insert( QStringLiteral("message"), q.message );
         o.insert( QStringLiteral("outputClaimed"), q.outputClaimed ); /* sol r8b A3 */
         o.insert( QStringLiteral("gpuExport"), q.gpuExport );
+        if( q.warningCount > 0 ) /* an entry without warnings stays as it was before these keys */
+        {
+            o.insert( QStringLiteral("warnings"), QJsonArray::fromStringList( q.warnings ) );
+            o.insert( QStringLiteral("warningCount"), q.warningCount );
+        }
         jobs.append( o );
     }
     for( const QJsonValue &kept : m_unreadable ) jobs.append( kept ); /* sol r6 A4 */
@@ -335,6 +346,8 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->exitCode = -1;
     job->message.clear();
     job->gpuFallbackReason.clear();
+    job->warnings.clear();
+    job->warningCount = 0;
 }
 
 namespace {
@@ -386,6 +399,14 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             return true;
         }
         return false;
+    }
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a warning changes no state, no count and not the message */
+    if( kind == QLatin1String("warning") )
+    {
+        const QString text = event.value( QStringLiteral("message") ).toString().trimmed();
+        if( text.isEmpty() ) return false;
+        addWarning( job, text );
+        return true;
     }
     /* sol r4b A7: a job can export one clip twice (two output names), and both exports report the clip's
      * name. The child exports its clips one after another and opens each with a FILE event, so progress is
@@ -533,14 +554,50 @@ void BatchJobStore::settleUncommitted( QueuedJob *job )
     if( changed || !job->clipDone.isEmpty() ) refreshTotals( job );
 }
 
+void BatchJobStore::addWarning( QueuedJob *job, const QString &text )
+{
+    const QString kept = text.size() <= kMaxWarningChars
+        ? text : text.left( 300 ) + QStringLiteral("...") + text.right( kMaxWarningChars - 303 );
+    ++job->warningCount;
+    if( job->warnings.contains( kept ) ) return;
+    if( job->warnings.size() >= kMaxWarnings ) job->warnings.removeLast();
+    job->warnings.append( kept );
+}
+
+namespace {
+
+QString warningCountText( int count )
+{
+    return QString::number( count ) + ( count == 1 ? QStringLiteral(" warning") : QStringLiteral(" warnings") );
+}
+
+/* A warning on one line of the panel: a path may hold a line break (POSIX). */
+QString onOneLine( QString text )
+{
+    text.replace( QStringLiteral("\r\n"), QStringLiteral(" ") );
+    for( const ushort lineBreak : { 0x000A, 0x000D, 0x2028, 0x2029 } ) text.replace( QChar( lineBreak ), QLatin1Char(' ') );
+    return text;
+}
+
+} // namespace
+
 QString BatchJobStore::rowText( const QueuedJob &job )
 {
-    return job.message;
+    if( job.warningCount <= 0 ) return job.message;
+    QString text = warningCountText( job.warningCount );
+    /* a queue file can hold a count without a text */
+    if( !job.warnings.isEmpty() ) text += QStringLiteral(": ") + onOneLine( job.warnings.last() );
+    return job.message.isEmpty() ? text : job.message + QStringLiteral(" | ") + text;
 }
 
 QString BatchJobStore::rowToolTip( const QueuedJob &job )
 {
-    return job.message;
+    if( job.warningCount <= 0 ) return job.message;
+    QString text = job.message.isEmpty() ? QString() : job.message + QLatin1Char('\n');
+    text += warningCountText( job.warningCount ) + QStringLiteral(", different texts kept: ")
+          + QString::number( job.warnings.size() );
+    for( const QString &warning : job.warnings ) text += QLatin1Char('\n') + onOneLine( warning );
+    return text;
 }
 
 qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )

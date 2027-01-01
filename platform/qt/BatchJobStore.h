@@ -19,6 +19,7 @@
 #include <QMap>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 
 enum class QueuedJobState { Queued, Running, Paused, Done, Failed, Cancelled };
 
@@ -42,6 +43,11 @@ struct QueuedJob
     /* IN-APP-BATCH-GPU-EXPORT-GATE-1: asked for GPU export. It is used only while a GPU export proof is valid
      * for this machine (BatchManager::gpuExportAllowed); otherwise the job runs on the CPU. */
     bool gpuExport = false;
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: what the child of this run warned about. Persisted, never part of message
+     * (a good end clears that, a failed one reads its reason from it). warnings holds the first different texts and the
+     * newest (BatchJobStore::addWarning); warningCount counts every warning. Both are cleared by resetRun. */
+    QStringList warnings;
+    int warningCount = 0;
 
     /* Run-local (not persisted): per-clip counts, the rate window, and any CPU fallback reason of the current child. */
     QString gpuFallbackReason;
@@ -69,6 +75,9 @@ class BatchJobStore
 {
 public:
     static constexpr const char *kSchema = "mlvapp.batch-queue/1";
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a job keeps at most this many different warning texts, each this long */
+    static constexpr int kMaxWarnings = 4;
+    static constexpr int kMaxWarningChars = 1000;
 
     explicit BatchJobStore( const QString &directory );
 
@@ -120,7 +129,11 @@ public:
      * job's totals follow. Settled clips keep their counts. */
     static void settleUncommitted( QueuedJob *job );
 
-    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the text of a job's Message cell in the panel, and its tooltip. */
+    /* Count one warning and keep its text if it is new: the first different texts stay and the last place holds the
+     * newest. A long text is cut in its middle, because a path with its file name stands at the end. */
+    static void addWarning( QueuedJob *job, const QString &text );
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the text of a job's Message cell in the panel, and its tooltip: the
+     * message, then the warnings if there are any. */
     static QString rowText( const QueuedJob &job );
     static QString rowToolTip( const QueuedJob &job );
 
