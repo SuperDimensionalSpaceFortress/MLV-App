@@ -11,6 +11,10 @@ root started, with the same process id AND the same creation time (and the same 
 that is what tells a reused id apart). A process that ran before the root cannot descend from it. A void trial
 is run again with a new root, at most MAX_TRIALS in all; MAX_TRIALS void trials fail. Any other survivor fails at once, with no second trial.
 
+CI-FLAKE-REAL-ROOT-FOREIGN-NEW-ORPHAN-1: the same holds for a process that STARTED after that listing and that the stop cannot place (a possible
+orphan: no live parent), when it is shown that it never descended from the root (run 53158407866: a Windows Defender update and its conhost.exe).
+The fact is the kernel's job membership, never a name or a clock: see KILL_TRIAL_JOB_PS and ran_outside_the_roots_job. No such fact: no void trial.
+
 Users: test_venue_package_ffmpeg_layout, test_dual_venue_export_leg, test_venue_chain_runner. Import the names, never copy the rule.
 """
 from __future__ import annotations
@@ -61,6 +65,38 @@ KILL_TRIAL_ROWS_PS = (
     "}\n")
 
 
+# The harness enters a job object of its own before the root starts, so the root and everything that descends from it is in that job from birth: a
+# child is in its parent's job, and this job allows no breakaway. Begin notes what the job counts and holds before the root; Note adds the ids it
+# holds now (call it with every listing); Read gives the ids it was ever seen to hold since Begin, and how many processes it took in since then
+# (TotalProcesses never goes down, so a child that came and went between two notes is counted and not seen). The count is read AFTER the ids.
+# A job that could not be made, entered or read gives started = null, and then nothing is proven.
+KILL_TRIAL_JOB_PS = (
+    "try { Add-Type -ErrorAction Stop -TypeDefinition @'\n"
+    "using System; using System.Collections.Generic; using System.Runtime.InteropServices;\n"
+    "public static class KillTrialJob {\n"
+    "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);\n"
+    "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);\n"
+    "  [DllImport(\"kernel32.dll\")] static extern IntPtr GetCurrentProcess();\n"
+    "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, byte[] data, int size, IntPtr returned);\n"
+    "  static IntPtr job; static int before = -1; static readonly HashSet<long> own = new HashSet<long>(), seen = new HashSet<long>();\n"
+    # JobObjectBasicAccountingInformation (1): TotalProcesses at 36. JobObjectBasicProcessIdList (3): two counts, then the ids
+    "  static int Total() { var d = new byte[48]; return QueryInformationJobObject(job, 1, d, d.Length, IntPtr.Zero) ? BitConverter.ToInt32(d, 36) : -1; }\n"
+    "  public static long[] Ids() { var d = new byte[8 + 8 * 1024]; if (!QueryInformationJobObject(job, 3, d, d.Length, IntPtr.Zero)) return new long[0];\n"
+    "    var ids = new long[BitConverter.ToInt32(d, 4)]; for (int i = 0; i < ids.Length; i++) ids[i] = BitConverter.ToInt64(d, 8 + 8 * i); return ids; }\n"
+    "  public static void Begin() { job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); if (job == IntPtr.Zero || !AssignProcessToJobObject(job, GetCurrentProcess())) return;\n"
+    "    own.UnionWith(Ids()); before = Total(); }\n"
+    "  public static void Note() { if (before >= 0) foreach (long id in Ids()) if (!own.Contains(id)) seen.Add(id); }\n"
+    "  public static long[] Seen() { Note(); var ids = new long[seen.Count]; seen.CopyTo(ids); return ids; }\n"
+    "  public static int Started() { int now = before < 0 ? -1 : Total(); return now < 0 ? -1 : now - before; }\n"
+    "}\n"
+    "'@; [KillTrialJob]::Begin(); $global:killTrialJob = $true } catch { $global:killTrialJob = $false }\n"
+    "function global:Save-KillTrialJob { if ($global:killTrialJob) { [KillTrialJob]::Note() } }\n"
+    "function global:Read-KillTrialJob($RootId) {\n"
+    "    $pids = @(if ($global:killTrialJob) { [KillTrialJob]::Seen() }); $started = if ($global:killTrialJob) { [KillTrialJob]::Started() } else { -1 }\n"
+    "    [ordered]@{ root = [int64]$RootId; started = $(if ($started -ge 0) { $started } else { $null }); pids = $pids }\n"
+    "}\n")
+
+
 # The older processes that the callers' injection seams put on a root's id. Windows process ids are multiples of 4, so none of these is ever a real one.
 OLDER_CHILD_PIDS = (900001, 900002, 900003, 900005)
 
@@ -94,24 +130,37 @@ class Survivor:
 
 @dataclass(frozen=True)
 class KillTrial:
-    """One real root, killed once. fault: anything besides the named survivors that kept the stop unconfirmed (never void with one)."""
+    """One real root, killed once. fault: anything besides the named survivors that kept the stop unconfirmed (never void with one). foreign: new
+    processes that the stop could not place and that are shown never to have descended from the root."""
 
     survivors: tuple[Survivor, ...]
     fault: str = ""
     result: dict = field(default_factory=dict)
+    foreign: tuple[Survivor, ...] = ()
 
     @property
     def is_void(self) -> bool:
-        return bool(self.survivors) and not self.fault and all(s.ran_before_the_root for s in self.survivors)
+        return bool(self.survivors or self.foreign) and not self.fault and all(s.ran_before_the_root for s in self.survivors)
 
     def __str__(self) -> str:
         rows = "".join(f"\n    {s}" for s in self.survivors) or " none"
-        return f"fault={self.fault or 'none'}; survivors:{rows}\n  result: {self.result}"
+        foreign = "".join(f"\n    {s}" for s in self.foreign)
+        return f"fault={self.fault or 'none'}; survivors:{rows}" + (f"\n  never in the root's job:{foreign}" if foreign else "") + f"\n  result: {self.result}"
 
 
 def survivors_from(rows: list[dict]) -> tuple[Survivor, ...]:
     """The Get-KillTrialRows rows of one trial, as read from its JSON."""
     return tuple(Survivor(r["pid"], r["name"], r["parent"], r["created"], r["earlier"], r["earlier_parent"]) for r in rows)
+
+
+def ran_outside_the_roots_job(row: Survivor, job: dict | None) -> bool:
+    """job is Read-KillTrialJob of the trial. True only when every process the job took in since before the root is known by its id, the root is one
+    of them, and this row's id is not: no process on that id was ever in the job, so it cannot descend from the root. One process that the job counted
+    and nobody saw (a dead parent in between) leaves every row unproven, and so does a row on an id the job held at any time."""
+    if not job or job["started"] is None:
+        return False
+    held = set(job["pids"])
+    return job["root"] in held and len(held) == job["started"] and row.pid not in held
 
 
 def names_the_older_children(trial: KillTrial) -> bool:
@@ -121,22 +170,24 @@ def names_the_older_children(trial: KillTrial) -> bool:
 
 
 def first_valid_trial(run: Callable[[int], KillTrial]) -> KillTrial:
-    """run(trial number, from 1) starts a new root and stops it. Returns the first trial that named no survivor, for its caller to judge."""
+    """run(trial number, from 1) starts a new root and stops it. Returns the first trial that named no survivor and no foreign process, for its caller
+    to judge."""
     void: list[KillTrial] = []
     for number in range(1, MAX_TRIALS + 1):
         trial = run(number)
-        if not trial.survivors:
+        if not trial.survivors and not trial.foreign:
             return trial
         if not trial.is_void:
-            raise AssertionError(f"trial {number} of a real kill left a survivor that is not shown to be older than its root: {trial}")
+            raise AssertionError(f"trial {number} of a real kill left a process that is not shown to be older than its root or never to have been in the root's job: {trial}")
         void.append(trial)
         print(f"REAL_ROOT_KILL_TRIAL_VOID trial={number}/{MAX_TRIALS} {trial}", file=sys.stderr, flush=True)
-    raise AssertionError(f"all {MAX_TRIALS} trials of a real kill were void (every survivor was older than its root):" + "".join(f"\n  {t}" for t in void))
+    raise AssertionError(f"all {MAX_TRIALS} trials of a real kill were void (every process they left was older than its root or never in the root's job):" + "".join(f"\n  {t}" for t in void))
 
 
 OLD = Survivor(7860, "svchost.exe", 5120, 639_000_000_000_000_010, 639_000_000_000_000_010, 5120)
 OTHER_OLD = Survivor(7908, "conhost.exe", 5120, 639_000_000_000_000_020, 639_000_000_000_000_020, 5120)
 REAL = Survivor(6440, "pwsh.exe", 5120, 639_000_000_900_000_000, None, None)
+FOREIGN = Survivor(5580, "AM_Delta_Patch.exe", 1408, 639_000_000_900_000_000, None, None)
 GONE = KillTrial(())
 
 
@@ -240,6 +291,33 @@ class KillTrialRuleTests(unittest.TestCase):
             with self.subTest(earlier_parent=parent):
                 got, ran, _ = self.settle(KillTrial(survivors_from([{**row, "earlier_parent": parent}])), GONE)
                 self.assertEqual((got, ran), (None, 1))
+
+    def test_foreign_new_processes_void_a_trial_and_three_such_trials_fail_with_their_names(self) -> None:
+        for void in (KillTrial((), foreign=(FOREIGN,)), KillTrial((OLD,), foreign=(FOREIGN,))):
+            with self.subTest(survivors=len(void.survivors)):
+                self.assertEqual(self.settle(void, GONE), (GONE, 2, ""))
+                got, ran, why = self.settle(void, void, void)
+                self.assertEqual((got, ran), (None, 3))
+                self.assertEqual(why.count("pid=5580 name=AM_Delta_Patch.exe parent=1408 created="), 3, why)
+
+    def test_a_foreign_process_never_hides_a_real_survivor_or_a_fault(self) -> None:
+        for trial in (KillTrial((REAL,), foreign=(FOREIGN,)), KillTrial((OLD, REAL), foreign=(FOREIGN,)), KillTrial((), "the kill threw", foreign=(FOREIGN,))):
+            with self.subTest(survivors=[s.pid for s in trial.survivors], fault=trial.fault):
+                got, ran, why = self.settle(trial, GONE)
+                self.assertEqual((got, ran), (None, 1), why)
+
+    def test_only_a_job_whose_every_process_is_known_shows_that_a_row_never_descended_from_the_root(self) -> None:
+        job = {"root": 9000, "started": 2, "pids": [9000, 9004]}
+        self.assertTrue(ran_outside_the_roots_job(FOREIGN, job))
+        for why, other in (("no job", None), ("the job was not read", {**job, "started": None}), ("one process was counted and never seen", {**job, "started": 3}),
+                           ("the root was never in it", {**job, "root": 9008}), ("an empty job", {**job, "started": 0, "pids": []}),
+                           ("the row's id was in it", {**job, "started": 3, "pids": [9000, 9004, FOREIGN.pid]})):
+            with self.subTest(why=why):
+                self.assertFalse(ran_outside_the_roots_job(FOREIGN, other))
+        for name in (None, "ping.exe", "conhost.exe"):
+            with self.subTest(name=name):
+                row = Survivor(FOREIGN.pid, name, FOREIGN.parent, None, None, None)
+                self.assertTrue(ran_outside_the_roots_job(row, job), "neither the name nor the clock decides")
 
     def test_a_trial_with_another_fault_is_never_void(self) -> None:
         got, ran, why = self.settle(KillTrial((OLD,), fault="the kill threw"), GONE)
