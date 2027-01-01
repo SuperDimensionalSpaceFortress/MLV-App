@@ -279,7 +279,8 @@ bool putUnder( int fd, Native source )
 
 Native openNull() { return ::open( "/dev/null", O_WRONLY | O_CLOEXEC ); }
 
-/* Also in a process that has no descriptor left: fd gives up its own number then. Closed is the worst it can be. */
+/* Also in a process that has no descriptor left: fd gives up its own number then. Without a null device a folder opened for
+ * reading stands in: a write to it is an error at once, and no other file can get the number. */
 void putNullUnder( int fd )
 {
     Native nothing = openNull();
@@ -288,6 +289,7 @@ void putNullUnder( int fd )
         closeNative( nothing );
         ::close( fd );
         nothing = ::open( "/dev/null", O_WRONLY );
+        if( nothing == kNoNative ) nothing = ::open( "/", O_RDONLY );
         if( nothing == fd || nothing == kNoNative ) return;
         putUnder( fd, nothing );
     }
@@ -456,6 +458,7 @@ struct Mirror
     {
         while( bytes > 0 )
         {
+            if( !writerStops() && Clock::now() >= settleDeadline ) retire( Reason::Backpressure );
             if( writerStops() ) { undelivered += bytes; return; }
             const std::size_t room = kFifoBytes - size;
             if( room == 0 )
@@ -529,15 +532,23 @@ struct Mirror
         return waitUntil( changed, lock, deadline, [this] { return tokensPending == 0 || drainerDone; } ) && tokensPending == 0;
     }
 
-    /* After sendMarker(). A marker that does not come back says that text may still be in the local pipe: such a stream is not
-     * called delivered, it is retired. */
-    void settle( Clock::time_point deadline, Clock::time_point markerDeadline )
+    /* After sendMarker(). What the reader does not have at the deadline it does not get any more; push() refuses it what comes
+     * later while settleAll() waits. */
+    void awaitReader( Clock::time_point deadline )
+    {
+        std::unique_lock<std::mutex> lock( mutex );
+        const auto isThrough = [this] { return size == 0 && inFlight == 0; };
+        waitUntil( changed, lock, deadline, [&] { return writerStops() || ( ( tokensPending == 0 || drainerDone ) && isThrough() ); } );
+        if( !writerStops() && !isThrough() ) retire( Reason::Backpressure );
+    }
+
+    /* After awaitReader() of every stream. A marker that does not come back says that text may still be in the local pipe: such
+     * a stream is not called delivered, it is retired. */
+    void settle( Clock::time_point markerDeadline )
     {
         std::unique_lock<std::mutex> lock( mutex );
         markerSeen = markerSent && awaitMarker( lock, markerDeadline );
-        if( writerStops() ) return;
-        if( !markerSeen || !waitUntil( changed, lock, deadline, [this] { return writerStops() || ( size == 0 && inFlight == 0 ); } ) )
-            retire( Reason::Backpressure );
+        if( !markerSeen && !writerStops() ) retire( Reason::Backpressure );
     }
 
     /* Locked on entry and exit. Waits kWriterAbortMs for the writer thread to end. */
@@ -854,7 +865,8 @@ void settleAll( Guard &g, bool last )
     setDeadline( deadline );
     flushStdio(); /* into the local pipes: the drainers empty them, by the deadline at the latest */
     for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->markerSent = m->sendMarker(); /* all of them before the first wait */
-    for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->settle( deadline, deadline + forMarkers );
+    for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->awaitReader( deadline ); /* all of them before a wait beyond it */
+    for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->settle( deadline + forMarkers );
     setDeadline( Clock::time_point::max() );
     g.budget -= std::min<Clock::duration>( g.budget, Clock::now() - from );
     for( const std::shared_ptr<Mirror> &m : g.mirrors )
@@ -918,6 +930,7 @@ void install()
         /* No local pipe or no thread. Left as it is, the pipe could still end or stop the run, so the null device takes its
          * place. */
         if( m ) m->reason = Reason::SetupFailed; /* its threads, if one was started, have been ended */
+        if( s_early[isErr ? 1 : 0].failed ) continue; /* holdEarlyOutput() did that, and libraries have opened files since */
         putNullUnder( isErr ? err : out );
         if( shared ) putNullUnder( out );
     }
