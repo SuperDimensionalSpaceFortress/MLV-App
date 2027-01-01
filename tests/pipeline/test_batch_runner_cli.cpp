@@ -3412,7 +3412,8 @@ struct FakeRemovalScope
         clock.sleepMs = [](int ms) {
             ++s_fakeRemoval->waits;
             s_fakeRemoval->waited = true;
-            s_fakeRemoval->advance(ms + s_fakeRemoval->overshootMs);
+            const qint64 uncounted = s_fakeRemoval->looks ? s_fakeRemoval->lookMs : 0; /* a look that no read followed took its time too */
+            s_fakeRemoval->advance(uncounted + ms + s_fakeRemoval->overshootMs);
         };
         BatchRunner::setPartialRemovalClockForTests(&clock);
     }
