@@ -102,6 +102,15 @@ inline QByteArray withoutPixel( const QByteArray &bytes, const Pixel &pixel )
     return rest;
 }
 
+//Read the whole map
+inline bool readMap( const QString &path, QByteArray *bytes )
+{
+    QFile file( path );
+    file.open( QIODevice::ReadOnly );
+    *bytes = file.readAll();
+    return true;
+}
+
 //Add a line to the map. False when it could not be saved; the file then holds its old bytes.
 inline bool appendLine( QFile &file, const QByteArray &line )
 {

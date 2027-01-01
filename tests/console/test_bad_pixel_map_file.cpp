@@ -9,11 +9,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <system_error>
 
@@ -92,7 +94,7 @@ public:
 };
 
 #ifndef Q_OS_WIN
-// A second copy of the app adds its pixel between the look at the size and the write
+// Another program adds its pixel between the look at the size and the write
 class SecondWriterFile : public QFile
 {
 public:
@@ -107,6 +109,33 @@ protected:
     }
 };
 #endif
+
+// A second copy of the app changes the same map right before this copy opens it or writes to it
+class SecondCopyFile : public QFile
+{
+public:
+    enum When { BeforeOpen, BeforeWrite };
+    SecondCopyFile(const QString &path, When when, bool diskFull, const std::function<bool()> &secondCopy)
+        : QFile(path), m_when(when), m_diskFull(diskFull), m_secondCopy(secondCopy) {}
+    bool secondCopySaved = false;
+    bool open(OpenMode mode) override
+    {
+        if (m_when == BeforeOpen) secondCopySaved = m_secondCopy();
+        return QFile::open(mode);
+    }
+protected:
+    qint64 writeData(const char *data, qint64 length) override
+    {
+        if (m_when == BeforeWrite) secondCopySaved = m_secondCopy();
+        if (!m_diskFull) return QFile::writeData(data, length);
+        QFile::writeData(data, qMin(qint64(3), length));
+        return -1;
+    }
+private:
+    When m_when;
+    bool m_diskFull;
+    std::function<bool()> m_secondCopy;
+};
 
 // Gives the permissions back also when an assertion throws
 class ReadOnlyGuard
@@ -439,7 +468,10 @@ TEST(BadPixelMapFile, R12_HandlerUsesTheHelper)
     ASSERT_FALSE(crosses.contains(QStringLiteral("at( 0 )")));
     ASSERT_FALSE(crosses.contains(QStringLiteral("at( 1 )")));
     ASSERT_FALSE(crosses.contains(QStringLiteral("split(")));
+    ASSERT_TRUE(crosses.contains(QStringLiteral("bad_pixel_map_file::readMap( fileName, &bytes );")));
     const QString included = functionBody(source, QStringLiteral("bool BadPixelFileHandler::isPixelIncluded("));
+    ASSERT_TRUE(included.contains(QStringLiteral("*readable = bad_pixel_map_file::readMap( fileName, &bytes );")));
+    ASSERT_FALSE(included.contains(QStringLiteral("exists()")));
     ASSERT_TRUE(included.contains(QStringLiteral("return bad_pixel_map_file::containsPixel( bytes, { xCor, yCor } );")));
     const QString add = functionBody(source, QStringLiteral("bool BadPixelFileHandler::addPixel("));
     ASSERT_TRUE(add.contains(QStringLiteral("return bad_pixel_map_file::appendLine( file, getPixelLine( xCor, yCor ).toLatin1() );")));
@@ -451,18 +483,20 @@ TEST(BadPixelMapFile, R12_PickerTellsAFailedSaveLast)
 {
     const QString picked = functionBody(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")),
                                         QStringLiteral("void MainWindow::badPixelPicked( int x, int y )"));
-    const auto included = picked.indexOf(QStringLiteral("const bool included = BadPixelFileHandler::isPixelIncluded( m_pMlvObject, x, y );"));
-    const auto saved = picked.indexOf(QStringLiteral("const bool saved = included"));
+    const auto included = picked.indexOf(QStringLiteral("const bool included = BadPixelFileHandler::isPixelIncluded( m_pMlvObject, x, y, &readable );"));
+    // A map that cannot be read is not changed: nobody knows whether the pixel is in it
+    const auto saved = picked.indexOf(QStringLiteral("const bool saved = readable && ( included"));
     ASSERT_TRUE(included >= 0);
     ASSERT_TRUE(saved > included);
     ASSERT_TRUE(picked.indexOf(QStringLiteral("? BadPixelFileHandler::removePixel( m_pMlvObject, x, y )"), saved) > saved);
-    ASSERT_TRUE(picked.indexOf(QStringLiteral(": BadPixelFileHandler::addPixel( m_pMlvObject, x, y );"), saved) > saved);
+    ASSERT_TRUE(picked.indexOf(QStringLiteral(": BadPixelFileHandler::addPixel( m_pMlvObject, x, y ) );"), saved) > saved);
     const auto refreshed = picked.lastIndexOf(QStringLiteral("m_frameChanged = true;"));
     const auto failed = picked.indexOf(QStringLiteral("if( !saved )"));
     const auto message = picked.indexOf(QStringLiteral("QMessageBox::critical("));
     ASSERT_TRUE(refreshed > saved);
     ASSERT_TRUE(failed > refreshed);
     ASSERT_TRUE(message > failed);
+    ASSERT_TRUE(picked.indexOf(QStringLiteral("!readable ? tr( \"The bad pixel map was not changed, because\\n%1\\ncould not be read.\" )"), message) > message);
     ASSERT_TRUE(picked.count(QStringLiteral("QMessageBox::")) == 1);
     // Nothing follows the message: its statement ends the block, and the block ends the function
     const auto end = picked.indexOf(QStringLiteral(");\n    }\n}\n"), message);
@@ -474,6 +508,10 @@ TEST(BadPixelMapFile, R12_PlacesInTheMapAreNotCutTo32Bits)
 {
     // A map of 2 GiB is too large for a test. An int place would turn negative there, and the walk would never end.
     ASSERT_EQ(sizeof(qint64), sizeof(bad_pixel_map_file::lineEnd(QByteArray(), 0)));
+    // Both walks over the lines, as text
+    const QString header = readRepoFile(QStringLiteral("platform/qt/BadPixelMapFile.h"));
+    ASSERT_TRUE(header.count(QStringLiteral("for( qint64 from = 0, to = 0; from < bytes.size(); from = to )")) == 2);
+    ASSERT_TRUE(header.count(QStringLiteral("lineEnd( bytes, from )")) == 2);
 }
 
 // ---- 13: every short line against an independent reading of the rule
@@ -515,3 +553,110 @@ TEST(BadPixelMapFile, R13_EveryShortLineFollowsTheRule)
     }
     ASSERT_TRUE(pixelLines > 100);
 }
+
+// ---- 14: two copies of the app change the same map. What a copy was told is saved must be in the map.
+
+TEST(BadPixelMapFile, R14_FailedAddKeepsThePixelOfASecondCopy)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    writeFile(path, "50 60\n");
+    bool otherSaved = false;
+    {
+        SecondCopyFile file(path, SecondCopyFile::BeforeWrite, true, [&] { return append(path, "70 80\n"); });
+        ASSERT_FALSE(bad_pixel_map_file::appendLine(file, "12 34\n"));
+        otherSaved = file.secondCopySaved;
+    }
+    ASSERT_EQ(show(QByteArray(otherSaved ? "50 60\n70 80\n" : "50 60\n")), show(readFile(path)));
+    ASSERT_TRUE(append(path, "70 80\n")); // the map is free again
+}
+
+TEST(BadPixelMapFile, R14_FailedFirstAddKeepsTheMapOfASecondCopy)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    bool otherSaved = false;
+    {
+        SecondCopyFile file(path, SecondCopyFile::BeforeOpen, true, [&] { return append(path, "70 80\n"); });
+        ASSERT_FALSE(bad_pixel_map_file::appendLine(file, "12 34\n"));
+        otherSaved = file.secondCopySaved;
+    }
+    ASSERT_TRUE(entries(dir) == (otherSaved ? QStringList{ "map.bpm" } : QStringList()));
+    if (otherSaved) ASSERT_EQ(show(QByteArray("70 80\n")), show(readFile(path)));
+}
+
+// On Windows also green without the lock: a file that is open there cannot be replaced
+TEST(BadPixelMapFile, R14_AddIsInTheMapWhenASecondCopyRemoves)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    writeFile(path, "50 60\n12 34\n");
+    bool otherSaved = false;
+    {
+        SecondCopyFile file(path, SecondCopyFile::BeforeWrite, false,
+                            [&] { return bad_pixel_map_file::removePixel(path, kPick); });
+        ASSERT_TRUE(bad_pixel_map_file::appendLine(file, "70 80\n"));
+        otherSaved = file.secondCopySaved;
+    }
+    ASSERT_EQ(show(QByteArray(otherSaved ? "50 60\n70 80\n" : "50 60\n12 34\n70 80\n")), show(readFile(path)));
+}
+
+TEST(BadPixelMapFile, R14_NothingChangesWhileASecondCopyHoldsTheMap)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QByteArray map("50 60\n12 34\n");
+    writeFile(path, map);
+    QLockFile other(path + ".lock");
+    other.setStaleLockTime(0);
+    ASSERT_TRUE(other.tryLock(0));
+    const bool added = append(path, "70 80\n");
+    const QByteArray afterAdd = readFile(path);
+    const bool removed = bad_pixel_map_file::removePixel(path, kPick);
+    const QByteArray afterRemoval = readFile(path);
+    other.unlock();
+    ASSERT_EQ(show(map), show(afterAdd));
+    ASSERT_EQ(show(map), show(afterRemoval));
+    ASSERT_FALSE(added);
+    ASSERT_FALSE(removed);
+    ASSERT_TRUE(append(path, "70 80\n"));
+    ASSERT_TRUE(bad_pixel_map_file::removePixel(path, kPick));
+    ASSERT_EQ(show(QByteArray("50 60\n70 80\n")), show(readFile(path)));
+    ASSERT_TRUE(entries(dir) == QStringList{ "map.bpm" });
+}
+
+// ---- 15: a map that cannot be read is not an empty map
+
+TEST(BadPixelMapFile, R15_NoMapIsAnEmptyMap)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QByteArray bytes("old");
+    ASSERT_TRUE(bad_pixel_map_file::readMap(dir.filePath("map.bpm"), &bytes));
+    ASSERT_EQ(std::string(), show(bytes));
+    ASSERT_TRUE(entries(dir).isEmpty());
+}
+
+#ifdef Q_OS_WIN
+TEST(BadPixelMapFile, R15_HeldMapIsReportedAsNotRead)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QByteArray map("12 34\n");
+    writeFile(path, map);
+    const HANDLE handle = CreateFileW(QDir::toNativeSeparators(path).toStdWString().c_str(), GENERIC_READ, 0, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_TRUE(handle != INVALID_HANDLE_VALUE);
+    QByteArray bytes;
+    const bool readWhileHeld = bad_pixel_map_file::readMap(path, &bytes);
+    CloseHandle(handle);
+    ASSERT_FALSE(readWhileHeld);
+    ASSERT_TRUE(bad_pixel_map_file::readMap(path, &bytes));
+    ASSERT_EQ(show(map), show(bytes));
+}
+#endif

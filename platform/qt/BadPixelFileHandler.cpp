@@ -68,10 +68,8 @@ bool BadPixelFileHandler::isPixelIncluded(mlvObject_t *pMlvObject, uint32_t x, u
     uint32_t xCor = getRealX( pMlvObject, x );
     uint32_t yCor = getRealY( pMlvObject, y );
 
-    QFile file( fileName );
-    file.open( QIODevice::ReadOnly );
-    const QByteArray bytes = file.readAll();
-    file.close();
+    QByteArray bytes;
+    bad_pixel_map_file::readMap( fileName, &bytes );
 
     return bad_pixel_map_file::containsPixel( bytes, { xCor, yCor } );
 }
@@ -89,10 +87,8 @@ void BadPixelFileHandler::crossesPrepareAll(mlvObject_t *pMlvObject, QVector<Cro
     QString fileName = getFileName( pMlvObject );
     if( !QFileInfo( fileName ).exists() ) return;
 
-    QFile file( fileName );
-    file.open( QIODevice::ReadOnly );
-    const QByteArray bytes = file.readAll();
-    file.close();
+    QByteArray bytes;
+    bad_pixel_map_file::readMap( fileName, &bytes );
 
     const QVector<bad_pixel_map_file::Pixel> pixels = bad_pixel_map_file::pixels( bytes );
     for( const bad_pixel_map_file::Pixel &pixel : pixels )
