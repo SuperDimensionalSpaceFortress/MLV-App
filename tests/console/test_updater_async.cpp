@@ -1,4 +1,5 @@
 #include "../common/minitest.h"
+#include "../../platform/qt/HubHostPlaybackGuard.h"
 #include "../../platform/qt/ModalPromptHold.h"
 #include "../../platform/qt/PromptGates.h"
 #include "../../platform/qt/SyncDownloadWaiter.h"
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <functional>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1699,8 +1701,9 @@ struct ManualOutcome {
 };
 
 // One manual check with the startup check armed, in MainWindow's order of calls. The dialog is stood in for by the
-// checker it owns; closing the dialog cancels that checker, whatever it has reported.
-ManualOutcome runManualCheck(ManualEnd end)
+// checker it owns; closing the dialog cancels that checker, whatever it has reported. In an automated run the launch
+// arms nothing.
+ManualOutcome runManualCheck(ManualEnd end, bool automationRun = false)
 {
     UpdaterFakeNetworkManager nam;
     Updater dialogUpdater(nullptr,
@@ -1708,7 +1711,7 @@ ManualOutcome runManualCheck(ManualEnd end)
                           QStringLiteral("1.0.0"),
                           &nam);
     StartupUpdateCheck startup;
-    startup.schedule();
+    startup.atLaunch(automationRun, true, QString(), QDate(2026, 12, 29));
     const quint64 armed = startup.ticket();
     ManualOutcome outcome;
 
@@ -1743,6 +1746,118 @@ TEST(StartupUpdateCheck, OnlyAManualCheckThatSucceededStandsInForTheStartupCheck
         ASSERT_FALSE(outcome.runsOverTheDialog);
         ASSERT_FALSE(outcome.oldTicketRuns);
     }
+}
+
+// GUI-SMOKE-SKIPS-UPDATE-CHECK-1: an automated run has nobody to answer, and a measured leg must not depend on the
+// network or on the day.
+TEST(StartupUpdateCheck, AnAutomatedRunArmsNoCheckWhateverThePreferenceAndTheStoredDaySay)
+{
+    const QDate today(2026, 12, 29);
+    for (const bool preferenceOn : {true, false}) {
+        for (const QString &recorded : {QString(), today.addDays(-1).toString(), today.toString(),
+                                        today.addDays(1).toString(), QStringLiteral("not a day")}) {
+            StartupUpdateCheck startup;
+            ASSERT_TRUE(startup.atLaunch(true, preferenceOn, recorded, today) == StartupUpdateCheck::Launch::AutomatedRun);
+            ASSERT_FALSE(startup.owed());
+            ASSERT_FALSE(startup.mayRun(startup.ticket()));
+        }
+    }
+}
+
+TEST(StartupUpdateCheck, ANormalStartArmsTheCheckOnce)
+{
+    const QDate today(2026, 12, 29);
+    for (const QString &recorded : {QString(), today.addDays(-1).toString(), today.addDays(1).toString(),
+                                    QStringLiteral("not a day")}) {
+        StartupUpdateCheck startup;
+        ASSERT_TRUE(startup.atLaunch(false, true, recorded, today) == StartupUpdateCheck::Launch::Due);
+        ASSERT_TRUE(startup.mayRun(startup.ticket()));
+        // Once answered it is not owed again, so nothing arms it a second time.
+        startup.answered(true);
+        ASSERT_FALSE(startup.owed());
+    }
+    StartupUpdateCheck checkedToday;
+    ASSERT_TRUE(checkedToday.atLaunch(false, true, today.toString(), today) == StartupUpdateCheck::Launch::NotDue);
+    ASSERT_FALSE(checkedToday.owed());
+}
+
+TEST(StartupUpdateCheck, ThePreferenceSwitchedOffStillWins)
+{
+    const QDate today(2026, 12, 29);
+    StartupUpdateCheck startup;
+    ASSERT_TRUE(startup.atLaunch(false, false, QString(), today) == StartupUpdateCheck::Launch::NotDue);
+    ASSERT_FALSE(startup.owed());
+}
+
+// The menu's check is the user's own: it runs and records its day in every kind of run, and in an automated one it
+// leaves no startup check behind it.
+TEST(StartupUpdateCheck, AManualCheckInAnAutomatedRunWorksAndStartsNoStartupCheck)
+{
+    for (const ManualEnd end : {ManualEnd::Failed, ManualEnd::ClosedEarly, ManualEnd::Succeeded, ManualEnd::UpToDate}) {
+        const bool succeeded = end == ManualEnd::Succeeded || end == ManualEnd::UpToDate;
+        const ManualOutcome outcome = runManualCheck(end, true);
+        ASSERT_EQ(outcome.dayRecorded, succeeded);
+        ASSERT_FALSE(outcome.startupCanStillRun);
+        ASSERT_FALSE(outcome.runsOverTheDialog);
+    }
+}
+
+// GUI-SMOKE-SKIPS-UPDATE-CHECK-1 r2 (adversary f70e2c4f A1, A2, A3): which words Qt takes as option values is Qt's to say,
+// so no list of its options decides. main() reads the parity word before the application is built. Which window the run then
+// reaches is Qt's doing, and only a real Qt start shows that. These rows give each command line to that first read.
+TEST(StartupUpdateCheck, TheFirstReadSeesTheParityWordWhateverStandsBeforeIt)
+{
+    const char *clip = "tests/fixtures/clips/tiny_dual_iso.mlv";
+    const char *receipt = "tests/fixtures/receipts/tiny_dual_iso_preview.marxml";
+    std::vector<std::vector<const char *>> starts = {
+        // A1, both directions: Qt takes -reverse out before it reads option values.
+        {"MLVApp.exe", "-stylesheet", "-reverse", "--receipt-parity"},
+        {"MLVApp.exe", "-stylesheet", "-reverse", "-stylesheet", "--receipt-parity", "--input", clip, "--receipt", receipt,
+         "--output", "C:/Temp/parity-r1-new.json"},
+        // A2: Qt options outside any list r1 had.
+        {"MLVApp.exe", "-qmljsdebugger", "--receipt-parity"},
+        {"MLVApp", "-name", "--receipt-parity"},
+        {"MLVApp", "-visual", "--receipt-parity"},
+    };
+    // A3: words that only the XCB plugin takes, on a start that uses another one.
+    for (const char *word : {"-title", "-display", "-geometry", "-icon"})
+        starts.push_back({"MLVApp", "--output", word, "--receipt-parity", "--input", clip, "--receipt", receipt});
+
+    std::string missed;
+    for (const auto &start : starts) {
+        if (!hub_host_playback_guard::receiptParityRequested(static_cast<int>(start.size()), start.data()))
+            missed += std::string(start[1]) + " " + start[2] + " " + start[3 < start.size() ? 3 : 2] + "; ";
+    }
+    ASSERT_EQ(std::string(), missed);
+}
+
+// The two ends such a start can have. The parity window: main() marked nothing, so the run-scoped store alone says
+// automated. The ordinary window: Qt had taken the word, so the check treats it as a user's start, unless a hook
+// (MLVAPP_AUTOPLAY_SECONDS, MLVAPP_AUTO_SESSION_SMOKE_DIR) asked for automation.
+TEST(StartupUpdateCheck, AParityWordThatQtTookLeavesANormalStart)
+{
+    const QDate today(2026, 12, 29);
+    const struct { bool word; bool hook; bool runScopedStore; bool automated; } rows[] = {
+        {true, false, true, false},   // Qt took the word
+        {true, true, true, true},     // and a hook asked too
+        {false, true, true, true},    // a hook alone
+        {false, false, true, true},   // a mode window: main() marked nothing
+        {false, false, false, false}, // a user's ordinary start
+    };
+    ASSERT_TRUE(StartupUpdateCheck::automatedRun(true)); // nothing is marked until main() marks it
+    std::string wrong;
+    for (const auto &row : rows) {
+        StartupUpdateCheck::beforeOrdinaryWindow(row.word, row.hook);
+        StartupUpdateCheck startup;
+        const StartupUpdateCheck::Launch launch =
+            startup.atLaunch(StartupUpdateCheck::automatedRun(row.runScopedStore), true, QString(), today);
+        const StartupUpdateCheck::Launch expected =
+            row.automated ? StartupUpdateCheck::Launch::AutomatedRun : StartupUpdateCheck::Launch::Due;
+        if (launch != expected || startup.owed() == row.automated)
+            wrong += std::to_string(row.word) + std::to_string(row.hook) + std::to_string(row.runScopedStore) + "; ";
+    }
+    StartupUpdateCheck::beforeOrdinaryWindow(false, false);
+    ASSERT_EQ(std::string(), wrong);
 }
 
 TEST(StartupUpdateCheck, WithNoStartupCheckArmedAFailedManualCheckStartsNone)

@@ -108,6 +108,13 @@ struct LookAssistPreset
     int pivot = 75;
     int shadows = 0;
     int highlights = 0;
+    // The ETTR sky recovery laid over the two sliders above (false for every other frame): its targets, and what the sliders
+    // held without it. lookAssistApplyFlavorDeltas reads them, so a flavor laid over later does not undo the recovery.
+    bool ettrSkyRecovery = false;
+    int ettrSkyTargetShadows = 0;
+    int ettrSkyTargetHighlights = 0;
+    int shadowsWithoutEttrSky = 0;
+    int highlightsWithoutEttrSky = 0;
     int vibrance = 0;
     int temperatureDelta = 0;
     int tintDelta = 0;
@@ -277,6 +284,39 @@ LookAssistScene classifyLookAssistScene( const LookAssistStats &stats );
 bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
                                const LookAssistStats *colorStats = nullptr,
                                const LookAssistStats *displayStats = nullptr );
+
+/* True for a frame underexposed on purpose to protect a bright sky (ETTR): dark mid-tones under bright, unclipped
+ * highlights. Never for Night, ArtificialLights, a window-lit interior, a high-key frame, a floor-lifted or flat-noise
+ * thumbnail, or a recorded EV100 below 11. The luma is the display meter's when its median is not 0, else the RAW
+ * thumbnail's: 16 < median <= 72, 190 <= p99 <= 245, p95 - median >= 80, no clipping (clipHigh and aboveVideoWhite <= 0.002,
+ * channelClipHigh <= 0.005, on both). Then either
+ *   B: p95 >= 140 (a broad sky), or
+ *   A: median <= 40, the recorded EV100 or its f/1.0 bound is at least 11, AND daylightPictureEvidence.
+ * The bound is used only here; it does not open lookAssistExposureIsDaylightBright. resolveLookAssistScene asks for picture
+ * evidence only behind that gate, so today a clip with a bound and no recorded aperture does not reach A. */
+bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
+                                        const LookAssistStats &stats,
+                                        const LookAssistStats *displayStats = nullptr,
+                                        bool floorLiftedNight = false,
+                                        bool flatNoiseFloor = false,
+                                        bool highKeyScene = false );
+
+struct LookAssistEttrSkyRecovery
+{
+    bool applied = false;
+    int targetHighlights = 0;   // -35 .. -50
+    int targetShadows = 0;      // +16 .. +30
+};
+
+/* The recovery of such a frame, stronger the darker its mid-tones are; applied = false for every other frame.
+ * presetForLookAssistScene lays it after the flavor and uses each target only where the preset does not already pull harder:
+ * it never lowers shadows and never raises highlights. In BrightSun it uses min( targetShadows, 6 ), that scene's own cap. */
+LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
+                                                            const LookAssistStats &stats,
+                                                            const LookAssistStats *displayStats = nullptr,
+                                                            bool floorLiftedNight = false,
+                                                            bool flatNoiseFloor = false,
+                                                            bool highKeyScene = false );
 
 /* Render the processed thumbnail at an absolute exposure (stops) and return its statistics. */
 typedef std::function<bool( double exposureStops, LookAssistStats *processedStats )> LookAssistRenderFn;
@@ -873,6 +913,7 @@ LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, Lo
  * are NEVER touched, and Classic is a no-op. presetForLookAssistScene ends in this very function, so a caller that
  * must measure pictures on the Classic preset first (the GUI's white-balance walk renders the picture, so the walk
  * must not see the grade) and lay the flavor over afterwards gets exactly the preset the one call would have made.
+ * That holds with an ETTR sky recovery too: the row is added to the sliders without it, then the recovery is laid again.
  * Each flavor lays its own row, lookAssistFlavorDeltasForScene (Vision50d's includes lookAssistVision50dVibranceDelta()),
  * before the clamp; the colour grades of Film, Vision50d and Alexa are the gradation curves below. */
 void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scene, LookAssistFlavor flavor );

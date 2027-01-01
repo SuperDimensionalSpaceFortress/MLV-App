@@ -19,6 +19,7 @@
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
 #include "ExportReceiptClone.h"
+#include "HdrClipProbe.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
 #include <QScopeGuard>
@@ -2382,7 +2383,8 @@ static QString mlvAppUpdateReleasesUrl()
 static void recordUpdateCheck( const QDate &day )
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    if( StartupUpdateCheck::recordsDay( day, set.value( "lastUpdateCheck" ).toString(), QDate::currentDate() ) )
+    const QString recorded = set.value( "lastUpdateCheck" ).toString();
+    if( StartupUpdateCheck::recordsDay( day, recorded, QDate::currentDate() ) )
         set.setValue( "lastUpdateCheck", day.toString() );
 }
 
@@ -3212,14 +3214,16 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
         }
     }
 
-    //Update check, if autocheck enabled, once a day
+    //Update check, if autocheck enabled, once a day; never in an automated run (StartupUpdateCheck::atLaunch)
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    QString date = set.value( "lastUpdateCheck", QString( "" ) ).toString();
-    if( ui->actionAutoCheckForUpdates->isChecked() && date != QDate::currentDate().toString() )
-    {
-        m_startupCheck.schedule();
-        armStartupUpdateCheck();
-    }
+    // Read first: today's date is taken after the stored day, also when the read runs past midnight.
+    const QString recorded = set.value( "lastUpdateCheck", QString( "" ) ).toString();
+    const StartupUpdateCheck::Launch launch = m_startupCheck.atLaunch( StartupUpdateCheck::automatedRun( automation_settings::isolated() ),
+                                                                      ui->actionAutoCheckForUpdates->isChecked(),
+                                                                      recorded, QDate::currentDate() );
+    if( launch == StartupUpdateCheck::Launch::Due ) armStartupUpdateCheck();
+    if( launch == StartupUpdateCheck::Launch::AutomatedRun )
+        qInfo().noquote() << "startup_update_check.skipped reason=automated_run";
 
     //Temp invisible
     ui->label_GammaText->setVisible( false );
@@ -17399,39 +17403,8 @@ void MainWindow::startExportPipe(QString fileName)
     }
 
     //HDR detection check
-    bool isHdrClip = false;
-    if( m_hdrExport && ( getMlvFrames( m_pMlvObject ) >= 2 ) )
-    {
-        //Buffer
-        uint32_t frameSize = getMlvWidth( m_pMlvObject ) * getMlvHeight( m_pMlvObject ) * 3;
-        uint16_t * imgBuffer;
-        imgBuffer = ( uint16_t* )malloc( frameSize * sizeof( uint16_t ) );
-
-        //Take 2 pics from the middle of the clip
-        uint8_t frameNum = getMlvFrames( m_pMlvObject ) / 2 - 1;
-
-        //Get 1st picture, and lock render thread... there can only be one!
-        m_pRenderThread->lock();
-        getMlvProcessedFrame16( m_pMlvObject, frameNum, imgBuffer, QThread::idealThreadCount() );
-        m_pRenderThread->unlock();
-        double average1 = 0;
-        for( uint32_t i = 0; i < frameSize; i++ ) average1 += imgBuffer[i];
-
-        //Get 2nd picture, and lock render thread... there can only be one!
-        m_pRenderThread->lock();
-        getMlvProcessedFrame16( m_pMlvObject, frameNum+1, imgBuffer, QThread::idealThreadCount() );
-        m_pRenderThread->unlock();
-        double average2 = 0;
-        for( uint32_t i = 0; i < frameSize; i++ ) average2 += imgBuffer[i];
-
-        //Compare pictures
-        if( average2 == 0 ) average2 = 1;
-        double quot = average1 / average2;
-        if( quot > 1.3 || quot < 0.7 ) isHdrClip = true;
-        //qDebug() << average1 << average2 << quot;
-
-        free( imgBuffer );
-    }
+    const bool isHdrClip = m_hdrExport
+        && hdr_clip_probe::clipIsHdr( m_pMlvObject, *m_pRenderThread, QThread::idealThreadCount() );
 
     //Solving the . and , problem at fps in the command
     QLocale locale = QLocale(QLocale::English, QLocale::UnitedKingdom);
@@ -28638,14 +28611,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
-    job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
-    if( job.requireDarkFrame )
-    {
-        job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
-        if( !job.receipt.darkFrameDigest().isEmpty()
-            && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
-            job.expectedDarkFrame.clear();
-    }
+    DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
     const auto sampledDarkFrame = job.expectedDarkFrame;
     const bool requireDarkFrame = job.requireDarkFrame;
     const auto sampledSourceStamp = job.expectedSourceStamp;
@@ -28654,13 +28620,15 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto launchCalibration = job.calibration;
     const auto launchDarkFrame = job.liveDarkFrame;
     // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the sampler works in a child process, so that its decoding is not in the process
-    // that presents (DynamicLookAssistProcess.h). A clip the child cannot take, and any failure, is sampled here instead.
+    // that presents (DynamicLookAssistProcess.h). While Play is on, that process gives way to playback, unless it is silent for
+    // long. A clip the child cannot take, and any failure, is sampled here instead, and that sampling does not give way.
     DynamicLookAssistSampler::IsolatedSampler childSampler;
 #ifdef Q_OS_WIN
     childSampler = DynamicLookAssistProcess::childSampler(
         m_pMlvObject,
         job.expectedSourceStamp,
-        &MainWindow::lookAssistSamplerReceiptXml );
+        &MainWindow::lookAssistSamplerReceiptXml,
+        DynamicLookAssistProcess::yieldingTo( m_playingForLookAssistSampler ) );
 #endif
     m_dynamicLookAssistSampler.start(
         std::move( job ),
@@ -42603,6 +42571,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
 {
     if( checked ) m_sessionPlayOrigin.started();
     m_sessionThumbnailLookAssistWorker.setPaused( checked );
+    m_playingForLookAssistSampler->store( checked );
     if( checked && !m_dynamicLookAssistSampler.isSamplingInFlight() )
     {
         clearLookAssistProgress();
