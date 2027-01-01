@@ -1065,11 +1065,10 @@ TEST(McrawDecoderThrow, AQueuedCleanupThatFindsNoMemoryToComeBackWithIsGivenUp)
                 catch( ... ) { escaped = true; }
                 thrown = fails.thrown();
             }
-            const auto held = inASession ? pump.endSession().size() : 0;
+            if( inASession ) pump.endSession();
             ASSERT_FALSE( escaped );
             ASSERT_EQ( 0, ran );
             ASSERT_EQ( thrown ? 1 : 0, lost );
-            ASSERT_EQ( inASession && !thrown ? 1 : 0, static_cast<int>( held ) );
             if( !thrown ) break;
             ++refused;
         }

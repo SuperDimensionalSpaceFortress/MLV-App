@@ -321,7 +321,8 @@ TEST(LookAssistAnalysisPump, AQueuedCleanupRunsOnceAtTheFirstQuestionThatFindsNo
     }
 }
 
-// Another analysis can open while the cleanup waits. Its session holds the cleanup back, and it comes back at the landing.
+// Another analysis can open while the cleanup waits. It waits for the end of that session too, and by itself: the window gives the work
+// that a session held out again with memory that it has to find, outside of every guard, so the cleanup is not among that work.
 TEST(LookAssistAnalysisPump, AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits)
 {
     QObject window;
@@ -334,9 +335,13 @@ TEST(LookAssistAnalysisPump, AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits
     busy = false;
     pump.call( []() { sleepMs( 100 ); } );
     ASSERT_EQ( 0, ran );
-    const auto held = pump.endSession();
-    ASSERT_EQ( 1, static_cast<int>( held.size() ) );
-    for( const auto &work : held ) work();
+    const int held = static_cast<int>( pump.endSession().size() );
+    QElapsedTimer clock;
+    clock.start();
+    while( !ran && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+    sleepMs( 2 * AnalysisPump::kTurnWaitMs );
+    QCoreApplication::processEvents();
+    ASSERT_EQ( 0, held );
     ASSERT_EQ( 1, ran );
     ASSERT_EQ( 0, ranInTheSession );
 }
@@ -1110,7 +1115,7 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     const int end = source.indexOf( QStringLiteral( "}, Qt::QueuedConnection );" ), expiry );
     ASSERT_TRUE( end > expiry );
     ASSERT_TRUE( source.mid( expiry, end - expiry ).contains( QStringLiteral( "endAsyncLookAssistWithoutResult( dispatchGeneration, receipt, threw );" ) ) );
-    // runWhenIdle holds it while a session is open, as runOrHold does (AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits).
+    // runWhenIdle keeps it out of an open session, as runOrHold does (AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits).
     const QString cleanup = functionBody( source, QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) );
     const int current = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() == generation && m_lookAssistAsyncTarget == receipt;" ) );
     const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runWhenIdle( this," ) );
@@ -1839,15 +1844,32 @@ TEST(LookAssistAnalysisPumpWiring, AnExportMeasuresNoCurveAfterAnApplyThatThrew)
     const int before = handler.indexOf( QStringLiteral( "const auto failedCallsBefore = m_lookAssistPump.failedCalls();" ) );
     const int apply = handler.indexOf( QStringLiteral( "setSliders( m_exportQueue.first(), false );" ) );
     const int sampled = handler.indexOf( QStringLiteral(
-        "const bool sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore && ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
+        "sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore && ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
     ASSERT_TRUE( before > 0 && apply > before && sampled > apply );
     ASSERT_EQ( 1, static_cast<int>( handler.count( QStringLiteral( "sampleDynamicLookAssistCurve(" ) ) ) );
     // The apply of an export can have measured a curve itself, after its grade landed and not in the pump. A throw in it counts as well.
     const QString landed = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
-    const int first = landed.indexOf( QStringLiteral(
-        "const ReceiptApplier::DecoderThrow decoder; const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
+    // It is called straight from the window's own thread, so an exception of its own code ends in the guard and counts too.
+    const int first = landed.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder; bool sampledOk = false; "
+        "// Not in the pump, so what it throws ends here. const bool ended = look_assist_lifecycle::deliver( [&]() "
+        "{ sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
     ASSERT_TRUE( first > 0 );
-    ASSERT_TRUE( landed.mid( first, 700 ).contains( QStringLiteral( "if( decoder.threw() ) m_lookAssistPump.noteFailedCall();" ) ) );
+    ASSERT_TRUE( landed.mid( first, 800 ).contains( QStringLiteral(
+        "&& !sampledCurve.isEmpty(); } ); if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();" ) ) );
+}
+
+// The picture of a thumbnail can find no memory in the window, and the app goes on now. The clip counts as one with a graded picture
+// only when it has it. The window is not built here, so this reads its text.
+TEST(LookAssistAnalysisPumpWiring, AThumbnailCountsAsGradedOnlyWhenItsPictureIsThere)
+{
+    const QString source = mainWindowSource().simplified();
+    const int landing = source.indexOf( QStringLiteral( "m_sessionThumbnailLookAssistWorker.setCallback(" ) );
+    const int landed = source.indexOf( QStringLiteral(
+        "if( targetReceipt->lookAssistGradeLanded() ) { m_preGradedThumbnailClips.insert( result.clipPtrKey ); return; }" ), landing );
+    const int picture = source.indexOf( QStringLiteral( "QIcon( pic ), Qt::DecorationRole );" ), landed );
+    const int counted = source.indexOf( QStringLiteral( "m_preGradedThumbnailClips.insert( result.clipPtrKey );" ), picture );
+    ASSERT_TRUE( landing > 0 && landed > landing && picture > landed && counted > picture );
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "m_preGradedThumbnailClips.insert(" ) ) ) );
 }
 
 // On master such a throw ended the app. The export went on instead, wrote a file with the look of the baseline, ran the script and said
@@ -1856,8 +1878,10 @@ TEST(LookAssistAnalysisPumpWiring, AnExportMeasuresNoCurveAfterAnApplyThatThrew)
 TEST(LookAssistAnalysisPumpWiring, AnExportWhoseMeasurementThrewIsAFailedJob)
 {
     const QString handler = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::exportHandler(" ) ).simplified();
-    const int measured = handler.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder; const bool sampledOk = " ) );
-    const int counted = handler.indexOf( QStringLiteral( "&& !exportCurve.isEmpty(); if( decoder.threw() ) m_lookAssistPump.noteFailedCall();" ), measured );
+    const int measured = handler.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder; bool sampledOk = false; "
+        "// Not in the pump, so what it throws ends here. const bool ended = look_assist_lifecycle::deliver( [&]()" ) );
+    const int counted = handler.indexOf( QStringLiteral(
+        "&& !exportCurve.isEmpty(); } ); if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();" ), measured );
     const int failed = handler.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() != failedCallsBefore ) { m_exportRenderFailed = true;" ), counted );
     ASSERT_TRUE( measured > 0 && counted > measured && failed > counted );
     const int over = handler.indexOf( QStringLiteral( "emit exportReady(); return; }" ), failed );
@@ -1865,8 +1889,9 @@ TEST(LookAssistAnalysisPumpWiring, AnExportWhoseMeasurementThrewIsAFailedJob)
     const QString branch = handler.mid( failed, over - failed );
     ASSERT_TRUE( branch.contains( QStringLiteral( "reason=analysis_exception" ) ) );
     ASSERT_TRUE( branch.contains( QStringLiteral( "was not exported: the Look Assist analysis of the clip failed." ) ) );
-    // The message takes memory and is guarded, so the next job has its turn either way.
-    ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]()" ) ) );
+    // The record and the message take memory. Each has a guard, so a lost record leaves the message, and the next job has its turn.
+    ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]() { logInteractionEvent(" ) ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]() { QMessageBox::warning(" ) ) );
     // No writer starts in front of it. What the flag then does to the script and to the last message: AFailedRenderEndsTheBatch*.
     const int writer = handler.indexOf( QStringLiteral( "startExport" ) );
     ASSERT_TRUE( writer > over );
