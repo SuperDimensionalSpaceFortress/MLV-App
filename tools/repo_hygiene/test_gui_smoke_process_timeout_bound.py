@@ -72,8 +72,13 @@ def run_ps(body: str, scripted_steps: int = 0, **extra_env: str) -> dict:
                         beats = beat.stat().st_size if beat.exists() else 0
                         if beats != seen:
                             seen, seen_at = beats, time.monotonic()
-                        elif now - seen_at >= 180 and proc.poll() is None:   # one that has ended is collected on the next turn
-                            raise
+                        elif now - seen_at >= 180:
+                            # a script can end between any look and the kill: kill first (nothing to one that has ended), then judge its exit
+                            proc.kill()
+                            stdout, stderr = proc.communicate(timeout=60)
+                            if proc.returncode == 0:
+                                break
+                            raise subprocess.TimeoutExpired("pwsh", 180)
             except BaseException:
                 proc.kill()
                 raise
@@ -83,18 +88,18 @@ def run_ps(body: str, scripted_steps: int = 0, **extra_env: str) -> dict:
     return json.loads(line)
 
 
-# The one bound every fixture wait on a probe takes. $Poll is true once what it waits for is there. The wait gives up only when a poll made
-# AFTER 30 s had already passed still finds nothing, so a result that is there is never rejected for being late, however long the host held the
-# caller and wherever it held it. No wait requested here or by $Poll is longer than 50 ms (the module's probe wait is set to that by each user),
-# so a caller that is released late does not sit out a long wait chosen before the hold.
+# The one bound every fixture wait on a probe takes. $Poll is true once what it waits for is there. The wait gives up only on a poll that began
+# AFTER 30 s had passed, found nothing and took under 1 s: one the caller was held through for longer says nothing about what is there now, so it
+# is made again. No wait requested here or by $Poll is longer than 50 ms (the module's probe wait is set to that by each user), so a caller that
+# is released late does not sit out a long wait chosen before the hold.
 _BOUNDED_FIXTURE_WAIT = r"""
 function Get-StepClockMs { [double][Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
 function Wait-ForFixture([scriptblock]$Poll, [string]$Failure) {
     $giveUpAt = (Get-StepClockMs) + 30000
     while ($true) {
-        $late = (Get-StepClockMs) -ge $giveUpAt
+        $polledAt = Get-StepClockMs
         if (& $Poll) { return }
-        if ($late) { throw $Failure }
+        if ($polledAt -ge $giveUpAt -and (Get-StepClockMs) - $polledAt -lt 1000) { throw $Failure }
         Start-Sleep -Milliseconds 50
     }
 }
@@ -103,7 +108,7 @@ function Wait-ForFixture([scriptblock]$Poll, [string]$Failure) {
 # The watch's clock as a value the row sets (the seam of TheDeadlineIsReachedWithUnderOneMsOfItLeft._scripted), and a step that ends only when the
 # probe it started has been collected. A row then reads what the watch decides at the times IT chose, however slow the host is: on a real clock a
 # fixed count of polls, or a fixed end, can pass before the probe has answered. Step-Watch is true when any of its polls returned a stall verdict.
-# A step fails only when its probe is still unfinished at a poll made 30 s or more after the step started (Wait-ForFixture).
+# A step fails only when its probe is still unfinished at a poll begun 30 s or more after the step started (Wait-ForFixture).
 _SCRIPTED_WATCH_CLOCK = _BOUNDED_FIXTURE_WAIT + r"""
 $global:WatchNowMs = [double]0
 $global:StepsRun = 0
@@ -118,11 +123,13 @@ function Step-Watch($Watch, [double]$AtMs, [long]$DeadlineMs = 0) {
     $got = @{ stalled = $false }
     $moduleWaitMs = [int]$Watch.ProbeWaitMs
     $Watch.ProbeWaitMs = [Math]::Min($moduleWaitMs, 50)
-    Wait-ForFixture -Failure 'the log probe did not finish within 30 s of the step start' -Poll {
-        if (Test-GuiSmokeLogProgressStalled -Watch $Watch -DeadlineMs $DeadlineMs) { $got.stalled = $true }
-        $null -eq $Watch.Pending
+    try {
+        Wait-ForFixture -Failure 'the log probe did not finish within 30 s of the step start' -Poll {
+            if (Test-GuiSmokeLogProgressStalled -Watch $Watch -DeadlineMs $DeadlineMs) { $got.stalled = $true }
+            $null -eq $Watch.Pending
+        }
     }
-    $Watch.ProbeWaitMs = $moduleWaitMs
+    finally { $Watch.ProbeWaitMs = $moduleWaitMs }
     $got.stalled
 }
 """
@@ -148,9 +155,6 @@ class _FakeChild:
     def __exit__(self, *_: object) -> None:
         return None
 
-    def poll(self) -> int | None:
-        return 0 if self.now >= self.end else None
-
     def _advance(self, until: float) -> None:
         started = sum(1 for b in self.beats if self.now < b <= until)
         if started:
@@ -169,6 +173,8 @@ class _FakeChild:
         return self.now
 
     def communicate(self, timeout: float) -> tuple:
+        if self.returncode is not None:
+            return "{}", ""
         until = max(self.now, min(self.end, self.now + timeout + self._hold_in("communicate")))
         self._advance(until)
         if until < self.end:
@@ -177,7 +183,11 @@ class _FakeChild:
         return "{}", ""
 
     def kill(self) -> None:
-        self.killed = True
+        # a parent held on its way to the kill; a child that has ended by then keeps its own exit code
+        self._advance(self.now + self._hold_in("kill"))
+        if self.returncode is None:
+            self.killed = self.now < self.end
+            self.returncode = 1 if self.killed else 0
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
@@ -725,20 +735,27 @@ if ($env:GS_PREWAIT) { [void]$process.WaitForExit(30000) }
 # r16 (sol r15 B1): GS_SETUP_MS is runner setup time spent between the launch and the wait region (the app keeps running)
 if ($env:GS_SETUP_MS) { Start-Sleep -Milliseconds ([int]$env:GS_SETUP_MS) }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-. ([scriptblock]::Create($env:GS_WAIT))
+# every wait the region asks the app for is noted on its way in: a bound on what is ASKED holds however long the host holds the caller
+$global:Waits = [System.Collections.Generic.List[int]]::new()
+function Note-Wait([int]$Ms) { $global:Waits.Add($Ms); $Ms }
+$noted = [regex]::Replace($env:GS_WAIT, '\$process\.WaitForExit\((\$\w+)\)', '$$process.WaitForExit((Note-Wait $1))')
+$unnotedSites = [regex]::Matches($noted, '\.WaitForExit\((?!\(Note-Wait )').Count
+. ([scriptblock]::Create($noted))
 $waitedMs = [int]$sw.ElapsedMilliseconds
 $alive = -not $process.HasExited
 if ($alive) { $process.Kill($true) }
 [pscustomobject]@{ hardLimitMs = $hardLimitMs; waitedMs = $waitedMs; timedOut = [bool]$processBoundary.timedOut; outcome = [string]$processBoundary.outcome
     timeoutMs = [int]$processBoundary.timeoutMs; exitCode = [int]$processBoundary.exitCode; alive = $alive; samples = $hostLoadDuringSamples.Count
     loopEndMs = [int]$hostLoadSampleLoopElapsedMs; expiryMs = $noProgressWatch.ExpiryMs; armed = [bool]$noProgressWatch.Armed
-    lastAliveMs = [double]$lastAliveMs; finalWaitMs = [int]$processBoundary.finalWaitMs
+    lastAliveMs = [double]$lastAliveMs; finalWaitMs = [int]$processBoundary.finalWaitMs; unnotedSites = $unnotedSites
+    longestWaitMs = [int]($global:Waits | Measure-Object -Maximum).Maximum
     lastSampleMs = Get-Variable -Name hostLoadLastSampleAtMs -ValueOnly -ErrorAction SilentlyContinue } | ConvertTo-Json -Compress
 """
 
 _NEVER_EXITS_NO_LOG = _UNTIL_CALLER_EXITS
-_NEVER_EXITS_GROWING_LOG = ("while (Get-Process -Id $env:GS_CALLER_PID -ErrorAction SilentlyContinue) "
-                            "{ Add-Content -LiteralPath $env:GS_LOG -Value 'tick'; Start-Sleep -Milliseconds 500 }")
+# the caller is looked up once and then held as a process, so a pid taken over after it ended is not mistaken for it
+_NEVER_EXITS_GROWING_LOG = ("$caller = Get-Process -Id $env:GS_CALLER_PID; "
+                            "do { Add-Content -LiteralPath $env:GS_LOG -Value 'tick' } while (-not $caller.WaitForExit(500))")
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
@@ -754,7 +771,10 @@ class LegDerivedHardDeadline(unittest.TestCase):
 
     def _assert_ended_at_the_leg_deadline(self, out: dict) -> None:
         # the observed behaviour first: the stub never exits while its caller runs, so only a leg-derived deadline can end it. Read on the launch
-        # clock, never as a wall-time cap, which a held host breaks: no wait that saw the app running began at or after D, and none was added after it
+        # clock, never as a wall-time cap, which a held host breaks: no wait that saw the app running was chosen at or after D, none asked for more
+        # than one chunk (W = 1000 gives 250 ms), and none was added after the deadline
+        self.assertEqual(0, out["unnotedSites"], "a wait in the region escaped the note")
+        self.assertLessEqual(out["longestWaitMs"], 250, "a wait longer than one chunk can run past the deadline")
         self.assertLess(out["lastAliveMs"], 3000, "the process outlived the leg-derived deadline: the job timeout is still its only bound")
         self.assertEqual(0, out["finalWaitMs"], "the deadline was reached: the finalize starts no wait of its own")
         self.assertTrue(out["timedOut"], "the process is ended at the leg-derived deadline, not left to the one-hour job timeout")
@@ -809,6 +829,27 @@ class LegDerivedHardDeadline(unittest.TestCase):
         self.assertIsNotNone(out["lastSampleMs"], "the sampling branch ran")
         # a host held from the launch past D leaves no chunk to sample after; an app seen running a whole interval after the last tick was sampled
         self.assertTrue(out["samples"] >= 1 or out["lastAliveMs"] < out["lastSampleMs"] + 500, "no sample was taken at a due tick: " + repr(out))
+
+    def test_the_log_writing_stand_in_ends_with_its_caller_even_when_the_pid_is_taken_over(self) -> None:
+        # the stand-in's lookup of its caller answers the caller once and another live process from then on, as after the pid has been reused: it
+        # must still end when the caller does, so it may look the pid up only once
+        out = run_ps(r"""
+$env:GS_LOG = Join-Path $env:GS_TMP 'writer.log'
+$caller = New-Stub 'Wait-Process -Id $env:GS_CALLER_PID'
+$other = New-Stub 'Wait-Process -Id $env:GS_CALLER_PID'
+$env:GS_CALLER_PID = [string]$caller.p.Id
+$shim = '$script:n = 0; function Get-Process { param($Id) $pick = if ($script:n++ -eq 0) { $Id } else { ' + $other.p.Id + ' }; Microsoft.PowerShell.Management\Get-Process -Id $pick -ErrorAction SilentlyContinue }; '
+$writer = New-Stub ($shim + $env:GS_STUB)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while (-not (Test-Path -LiteralPath $env:GS_LOG) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 50 }
+$wrote = Test-Path -LiteralPath $env:GS_LOG
+$caller.p.Kill($true)
+$ended = $writer.p.WaitForExit(30000)
+foreach ($s in $writer, $other) { if (-not $s.p.HasExited) { $s.p.Kill($true) } }
+[pscustomobject]@{ wrote = $wrote; ended = $ended } | ConvertTo-Json -Compress
+""", GS_STUB=_NEVER_EXITS_GROWING_LOG)
+        self.assertTrue(out["wrote"], "the stand-in wrote while its caller ran")
+        self.assertTrue(out["ended"], "the stand-in outlived its caller by following the pid to another process")
 
     def test_the_no_progress_window_can_never_outlast_the_leg_deadline(self) -> None:
         out = run_ps(r"""
@@ -1499,6 +1540,8 @@ class TheProcessBudgetIsSpentFromTheLaunchNotFromALoopStopwatch(unittest.TestCas
             self.assertEqual(3000, out["hardLimitMs"])
             # 2200 ms of the 3000 ms budget were spent before the wait region: about 800 ms remain, never another whole 3000 ms. Read on the launch
             # clock: a fresh budget would have the app seen running at or after D
+            self.assertEqual(0, out["unnotedSites"])
+            self.assertLessEqual(out["longestWaitMs"], 250, "sample_ms=%d: a wait longer than one chunk" % sample_ms)
             self.assertLess(out["lastAliveMs"], 3000, "sample_ms=%d: the wait was granted a fresh budget after the setup" % sample_ms)
             self.assertEqual(0, out["finalWaitMs"])
             self.assertTrue(out["timedOut"])
@@ -1879,12 +1922,12 @@ $rows = foreach ($delay in %s) {
 
     def test_a_scripted_step_gives_up_only_on_a_probe_still_unfinished_after_30_s(self) -> None:
         # the bound every fixture wait takes (Wait-ForFixture, driven through Step-Watch), on a fake clock (no sleeps): probe durations on both
-        # sides of 30 s, and the caller held (not at all, almost the whole bound, past it) at each kind of place it can be held -- a clock read,
-        # before the poll, after the poll has looked, in the sleep -- first reached early, just before the bound and at it. Times are ms from
-        # the step start.
+        # sides of 30 s, and the caller held (not at all; on both sides of the 1 s that voids a late look; almost the whole bound; past it) at
+        # each kind of place it can be held -- a clock read, before the poll, after the poll has looked, in the sleep -- first reached early,
+        # just before the bound and at it. Times are ms from the step start.
         durations = (0, 150, 2000, 29900, 29999, 30000, 30200, 35000, 60000, 90000)
-        places = [(0, "none", 0)] + [(h, seam, t) for h in (29900, 35000) for seam in ("clock", "poll", "looked", "sleep") for t in (0, 29900, 30000)]
-        cases = [(w, d, h, seam, t) for w in (50, 5000) for d in durations for h, seam, t in places]
+        places = [(h, seam, t) for h in (900, 1100, 29900, 35000) for seam in ("clock", "poll", "looked", "sleep") for t in (0, 29900, 30000)]
+        cases = [(w, d, 0, "none", 0) for w in (50, 5000) for d in durations] + [(5000, d, *place) for d in durations for place in places]
         out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 function Use-Hold([string]$Seam) {
     if ($Seam -eq $global:Seam -and $global:Released -lt 0 -and $global:FakeNow - 1000 -ge $global:From) {
@@ -1928,6 +1971,9 @@ $rows = foreach ($case in ($env:GS_CASES | ConvertFrom-Json)) {
                     # never on a result that was there: the probe was unfinished at a look made 30 s or more after the start
                     self.assertGreaterEqual(row["looked"], 30000)
                     self.assertGreater(duration, row["looked"])
+                    # a hold of 1 s or more after that look voids it, so a result that arrived during such a hold is taken
+                    if hold >= 1000:
+                        self.assertGreater(duration, released)
                 else:
                     self.assertGreaterEqual(row["elapsed"], duration)
                 # and it does give up: a probe still unfinished 100 ms past both the bound and the hold is not waited for
@@ -1939,7 +1985,7 @@ $rows = foreach ($case in ($env:GS_CASES | ConvertFrom-Json)) {
     def test_the_hang_limit_ends_a_silent_script_whatever_number_of_steps_it_declares(self) -> None:
         # run_ps's own limit, on a fake child and a fake clock (no sleeps): the child starts step i at i * gap seconds, then ends one gap later or
         # never, and the parent is held once (not at all, or 30 / 200 s in either call, from four times around the first 180 s).
-        holds = [None] + [(seam, at, held) for seam in ("communicate", "monotonic") for at in (0, 170, 180, 360) for held in (30, 200)]
+        holds = [None] + [(seam, at, held) for seam in ("communicate", "monotonic", "kill") for at in (0, 170, 180, 360) for held in (30, 200)]
         for steps in (0, 1, 12):
             for gap in (1, 30, 179, 180, 181, 359, 361, 3100):
                 for hangs in (False, True):
@@ -1953,10 +1999,12 @@ $rows = foreach ($case in ($env:GS_CASES | ConvertFrom-Json)) {
                                 self.assertEqual({}, run_ps("", scripted_steps=steps))
                             except child.TimeoutExpired:
                                 self.assertTrue(child.killed)
-                            last = max((b for b in beats if b <= child.now), default=0)
+                            # the parent decides on what it saw: a step started while it is held inside the kill itself comes too late to be seen
+                            decided = child.now - (child.held if hold and hold[0] == "kill" else 0)
+                            last = max((b for b in beats if b <= decided), default=0)
                             if child.killed:
                                 self.assertLess(child.now, end, "a script that has ended is never rejected")
-                                self.assertGreaterEqual(child.now - last, 180, "never ended less than 180 s after a step start")
+                                self.assertGreaterEqual(decided - last, 180, "never ended less than 180 s after a step start")
                                 self.assertLessEqual(child.now - last, 181 + child.held, "ended late by more than the parent was held")
                             else:
                                 self.assertGreaterEqual(child.now, end, "a script that never ends is always ended; an ended one is returned")
