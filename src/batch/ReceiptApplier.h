@@ -7,7 +7,9 @@
 #include "LookAssistAnalysis.h"
 #include "../mlv/analysis_io.h"
 #include <functional>
+#include <thread>
 #include <utility>
+#include <vector>
 
 class ReceiptSettings;
 namespace rawlevels { struct Policy; }
@@ -125,6 +127,40 @@ public:
                                         uint32_t analysisFrame,
                                         bool masterScenePass = false);
 
+    // Frees the lock of the RAW state that its owner has just taken, also when a read under it throws.
+    struct RawUnlock
+    {
+        pthread_mutex_t *mutex;
+        ~RawUnlock() { pthread_mutex_unlock( mutex ); }
+    };
+
+    // A pixel map as it is on a clip, with its status (pixelproc.c): a frame that finds none makes its own, or reads a file.
+    struct PixelMap
+    {
+        int status = 0;
+        std::vector<std::pair<int, int>> pixels;   // x, y
+        bool operator==( const PixelMap &other ) const { return status == other.status && pixels == other.pixels; }
+    };
+    // The levels, the chroma smoothing and the pixel maps that a clip is decoded with. The solver can leave them different from
+    // what its receipt gives on a fresh clip: it restores a baseline in the receipt only, it takes a white over the range of the
+    // bit depth, and its maps come from the frames it has read and from the map files as they were then.
+    struct RawState
+    {
+        int chromaSmooth = 0, black = 0, white = 0, dngBlack = 0, dngWhite = 0, processingWhite = 0;
+        float processingBlack = 0.0f;
+        PixelMap badPixels, focusPixels;
+        bool operator==( const RawState &other ) const
+        {
+            return chromaSmooth == other.chromaSmooth && black == other.black && white == other.white
+                && dngBlack == other.dngBlack && dngWhite == other.dngWhite
+                && processingWhite == other.processingWhite && processingBlack == other.processingBlack
+                && badPixels == other.badPixels && focusPixels == other.focusPixels;
+        }
+    };
+    // Both take the lock of the RAW state. applyRawState() is false when there is no memory for a map.
+    static RawState rawState( mlvObject_t *mlvObject, processingObject_t *processingObject );
+    static bool applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject );
+
     // Returned only after the final safety pass, including a possible master-scene retry.
     struct AnalysisResult
     {
@@ -136,12 +172,26 @@ public:
         bool dependsOnDynamic = false;   // LookAssistPreset::dependsOnDynamic of the grade
         // Valid only for a fresh, fully measured dynamic cut. Saved keys are not measurements.
         int measuredFirst = -1, measuredLast = -1, measuredAnchor = -1;
+        // What the dynamic curve of this grade is sampled with, beside bounds. curveDownscale is 0 when the grade gets none.
+        int curveDownscale = 0;
+        lookassist::LookAssistKeyframe curveAnchor;
+        RawState curveRaw;
+        bool curveDeferred = false;      // the caller asked for no sampled curve, and one is still to be sampled
     };
+    // Deferred: everything but the sampled dynamic curve, which the caller samples later (DynamicLookAssistSampler). A saved
+    // curve is kept either way.
+    enum class CurveSampling { Inline, Deferred };
     static bool applyHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video,
                                         processingObject_t *processing, uint32_t frame,
                                         bool masterScenePass, AnalysisResult *result,
                                         const QString &evidenceId = QString(),
-                                        const std::function<bool()> &expired = {});
+                                        const std::function<bool()> &expired = {},
+                                        CurveSampling curveSampling = CurveSampling::Inline);
+    // The first and the last frame, from 0, that the solver samples a curve over. cutIn and cutOut are those of a receipt. A cut that
+    // is empty or runs backwards is its first frame alone, and one frame gives no curve.
+    static std::pair<int, int> dynamicCurveCut( uint32_t cutIn, uint32_t cutOut, int totalFrames );
+    // How often sampleDynamicLookAssistCurve() was called in this process.
+    static int dynamicCurveSamplingRuns();
 
     /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
      * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the
@@ -311,7 +361,13 @@ public:
                                              int *workersStarted = nullptr,
                                              int *workersSampled = nullptr,
                                              bool *allSamplesMeasured = nullptr,
-                                             ReceiptSettings *requestedReceipt = nullptr);
+                                             ReceiptSettings *requestedReceipt = nullptr,
+                                             bool *threadThrew = nullptr);   // whether an exception ended a thread of the team
+
+    // Makes the threads of the sampling team in place of std::thread, which throws std::system_error when the system has none. The
+    // calling thread then does the work of that worker itself. Only while no sampler is at work; nullptr is std::thread again.
+    using WorkerThreadMaker = std::function<std::thread( std::function<void()> )>;
+    static void setWorkerThreadMakerForTests( WorkerThreadMaker maker );
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff

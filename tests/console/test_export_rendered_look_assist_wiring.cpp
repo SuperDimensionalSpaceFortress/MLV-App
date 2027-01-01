@@ -798,7 +798,7 @@ QString receiptApplierSource()
 TEST(ExportRenderedLookAssistWiring, MastersPassStartsFromTheEntryLevels)
 {
     const QString source = receiptApplierSource();
-    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );");
+    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired, curveSampling );");
     ASSERT_EQ(1, countOccurrences(source, tail));
     const int tailAt = source.indexOf(tail);
     const int state = source.lastIndexOf(QStringLiteral("daylight_fallback_state"), tailAt);

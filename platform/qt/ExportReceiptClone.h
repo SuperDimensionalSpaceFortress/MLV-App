@@ -40,18 +40,21 @@ inline bool shouldFreezeLookAssistForExport( bool lookAssistEnabled,
  *  sampling is still pending or never ran), do not freeze an empty curve so export runs
  *  synchronously and builds the dynamic curve before exporting frames — UNLESS the receipt
  *  already landed in a safety fallback (reverted to baseline), in which case Dynamic is
- *  settled and the reverted baseline receipt should be frozen verbatim. */
+ *  settled and the reverted baseline receipt should be frozen verbatim.
+ *  curveOwed: the grade has landed and only its curve is still to come. A new solve would undo every edit of that grade, so the
+ *  clone is frozen, too, and the export samples the curve that it is owed. */
 inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssist,
                                                         bool lookAssistEnabled,
                                                         bool lookAssistDynamic,
                                                         const QString &lookAssistKeyframes,
-                                                        bool safetyFallbackLanded = false )
+                                                        bool safetyFallbackLanded = false,
+                                                        bool curveOwed = false )
 {
     if( !baseFreezeLookAssist )
     {
         return false;
     }
-    if( safetyFallbackLanded )
+    if( safetyFallbackLanded || curveOwed )
     {
         return true;
     }
@@ -97,6 +100,15 @@ inline QString serializedDynamicKeyframesForSetReceipt( bool lookAssistChecked,
         return serializedActiveCurve;
     }
     return QString();
+}
+
+/*! Puts the keys above into the receipt. New keys end the wait for a curve. While there are none, a receipt with both options on
+ *  stays owed the curve that it waits for. */
+inline void storeDynamicKeyframes( ReceiptSettings *receipt, const QString &keys, bool dynamicLook )
+{
+    const lookassist::PendingLookCurve owed = receipt->pendingLookCurve();
+    receipt->setLookAssistKeyframes( keys );
+    if( keys.isEmpty() && dynamicLook ) receipt->setPendingLookCurve( owed );
 }
 
 /*! LOOK-ASSIST-DYNAMIC-1 (r12/r13): resolves a playback lookahead frame's preview
@@ -283,6 +295,7 @@ inline void copyLookAssistAndRawLevelsForExport( ReceiptSettings *dst,
     dst->setLookAssistFlavor( src->lookAssistFlavor() );
     dst->setLookAssistDynamic( src->lookAssistDynamic() );
     dst->setLookAssistKeyframes( src->lookAssistKeyframes() );
+    dst->setPendingLookCurve( src->pendingLookCurve() );
     dst->setLookAssistBaselineValid( src->lookAssistBaselineValid() );
     dst->setLookAssistBaselineExposure( src->lookAssistBaselineExposure() );
     dst->setLookAssistBaselineContrast( src->lookAssistBaselineContrast() );

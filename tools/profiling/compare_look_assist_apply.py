@@ -133,10 +133,35 @@ def _curve_sha256(text):
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
-def _trimmed(keys, trim):
-    """Mirrors LookAssistKeyframeCurve::applyManualOffset: each slider stops at its end."""
+def _whole_ranges(trim):
+    """The range that one step leaves to a key of each control: every one that the slider can hold, moved, with a stop at its ends."""
+    return tuple(tuple(min(high, max(low, end + offset)) for end in (low, high))
+                 for offset, (low, high) in zip(trim, _SLIDER_LIMITS.values()))
+
+
+def _trim_ranges(text, trim, launch):
+    """Mirrors LookAssistManualEdits::stops(). A trim of several steps can stop a key at the end of its slider on the way, which the sum
+    of the steps does not show, so the player then records the range left to the keys. None when it cannot have written the text."""
+    whole = _whole_ranges(trim)
+    if text is None:
+        return whole
+    match = re.fullmatch(";".join([r"(0|-?[1-9][0-9]{0,4}):(0|-?[1-9][0-9]{0,4})"] * 3), text)
+    if not match:
+        return None
+    ends = [int(end) for end in match.groups()]
+    ranges = tuple(zip(ends[::2], ends[1::2]))
+    # A stop only narrows the range, and never past the slider itself: a key that was where the slider was goes with it all the way. The
+    # player leaves the ranges out when the sums say it all.
+    if ranges == whole or any(not first <= low <= start + offset <= high <= last for (low, high), (first, last), start, offset
+                              in zip(ranges, whole, launch, trim)):
+        return None
+    return ranges
+
+
+def _trimmed(keys, trim, ranges):
+    """Mirrors LookAssistManualEdits::applied: each slider stops at its end, and at the range that earlier stops left."""
     return [key[:1] + tuple(min(high, max(low, value + offset))
-                            for value, offset, (low, high) in zip(key[1:], trim, _SLIDER_LIMITS.values()))
+                            for value, offset, (low, high) in zip(key[1:], trim, ranges))
             for key in keys]
 
 
@@ -188,7 +213,7 @@ def parse_log(text, *, strict_inputs=False):
         seen = set()
         event, body = match.group("event"), match.group("body")
         pairs = _FIELD_RX.findall(body)
-        if event == "look_assist.dynamic.sample_start":
+        if event in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete"):
             pairs += [(part, "") for part in _unread_parts(body)]       # dynamic_replay refuses each name that it does not know
         for key, value in pairs:
             # A duplicate, in whatever case it is spelled, cannot establish which RAW setting was applied.
@@ -365,6 +390,23 @@ def _runtime_matches_selection(selected, runtime):
 # Every name that the player writes in look_assist.dynamic.sample_start. Logs of older builds have the first group only.
 _SAMPLE_FIELDS = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
 _DUAL_ISO = ("dual_iso_mode", "dual_iso_interp", "dual_iso_alias_map", "dual_iso_fullres")
+# The same for look_assist.dynamic.sample_complete. Only the last one may be missing, and then no slider stopped a key on its way.
+_COMPLETE_FIELDS = ("keyframes", "dynamic", "curve_source", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
+                    "keys", "measured_keys", "curve_sha256", "measured", "binding_sha256", "open_generation", "inputs_sha256",
+                    "raw_black", "raw_white", "chroma_smooth", "trim_ranges")
+# Every reason that the player writes as the fallback of look_assist.dynamic.sampler, next to child_exit_<code>. Any other text is a damaged
+# record, which can be a damaged no_thread or no_memory.
+_SAMPLER_REASONS = ("none", "no_thread", "no_memory", "no_curve", "incomplete_child_measurement", "clip_changed", "wrong_thread", "unsupported_clip",
+                    "no_open_stamp", "clip_in_use", "external_dark_frame", "pixel_map_file", "request_rejected", "temp_not_local",
+                    "no_settings_dir", "launch_failed", "request_not_sent", "bad_reply", "child_crashed", "first_sample_timeout",
+                    "no_progress_timeout")
+
+
+def _is_sampler_reason(text):
+    if text in _SAMPLER_REASONS:
+        return True
+    code = re.fullmatch(r"child_exit_(-?[1-9][0-9]{0,9})", text or "")
+    return bool(code) and -2**31 <= int(code[1]) < 2**31
 
 
 def _dual_iso(selection):
@@ -479,7 +521,9 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: a sampler record without its own request at line {number}"
             sampler_digest = fields.get("curve_sha256")
             mode, fallback = fields.get("mode"), fields.get("fallback")
-            if (mode not in ("child", "inprocess") or not fallback or (mode == "child" and fallback != "none")
+            # Without a thread or without memory there is no curve. After any other failure of the child, this process gives the curve.
+            if (mode not in ("child", "inprocess") or not _is_sampler_reason(fallback) or (mode == "child" and fallback != "none")
+                    or (fallback in ("no_thread", "no_memory") and sampler_digest != "none")
                     or not re.fullmatch(r"0|[1-9][0-9]{0,18}", fields.get("elapsed_ms") or "")
                     or int(fields["elapsed_ms"]) >= 2**63
                     or not re.fullmatch(r"none|[a-f0-9]{64}", sampler_digest or "")):
@@ -490,7 +534,10 @@ def dynamic_replay(rows, arm):
         elif event == "look_assist.dynamic.sample_complete":
             keys = ("keyframes", "dynamic", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
                     "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256", "inputs_sha256",
-                    ) + tuple(_PLAY_CONTROLS.values())
+                    ) + tuple(_PLAY_CONTROLS.values()) + (("trim_ranges",) if "trim_ranges" in fields else ())
+            unknown = [key for key in fields if key not in _COMPLETE_FIELDS]
+            if unknown:
+                return events, f"{arm}: {event} at line {number} has text that is none of its fields: {', '.join(unknown)}"
             landed = fields
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
@@ -524,14 +571,19 @@ def dynamic_replay(rows, arm):
             if fields.get("inputs_sha256") != launch_inputs:
                 return events, f"{arm}: the completion belongs to another request at line {number}"
             if saved_edit:
+                if "trim_ranges" in fields:
+                    return events, f"{arm}: a saved edit has no trim ranges at line {number}"
                 # Mirrors curveSpansCut. An edit that ends up as the measured curve is logged as measured.
                 if (count < 2 or not (delivered[0][0] < cut_out and delivered[-1][0] > cut_in)
                         or delivered == sampled):
                     return events, f"{arm}: the saved edit is not one the player keeps for this cut at line {number}"
             else:
+                if count < 2 and "trim_ranges" in fields:
+                    return events, f"{arm}: a curve of one key has no trim ranges at line {number}"
                 trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
+                ranges = None if None in trim else _trim_ranges(fields.get("trim_ranges"), trim, launch.values())
                 # Any other delivered curve is this measurement, moved by the trim the user made meanwhile.
-                if None in trim or delivered != _trimmed(sampled, trim):
+                if not ranges or delivered != _trimmed(sampled, trim, ranges):
                     return events, f"{arm}: the delivered keys are not the measured keys plus the trim at line {number}"
                 if fields.get("curve_source") != ("measured" if delivered == sampled else "live_trim"):
                     return events, f"{arm}: curve_source contradicts the keys at line {number}"
@@ -603,7 +655,7 @@ def dynamic_replay(rows, arm):
         else:
             continue
         for key in keys:
-            if key in ("curve_source", "keys", "measured_keys"):
+            if key in ("curve_source", "keys", "measured_keys", "trim_ranges"):
                 continue  # checked above
             if key in ("inputs_sha256", "curve_sha256", "binding_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):

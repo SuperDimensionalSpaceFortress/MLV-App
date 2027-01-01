@@ -258,6 +258,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/DynamicLookAssistProcess.h \
     $$REPO_ROOT/platform/qt/DynamicLookAssistRequest.h \
     $$REPO_ROOT/platform/qt/DynamicLookAssistSource.h \
+    $$REPO_ROOT/platform/qt/LookAssistPendingCurve.h \
     $$REPO_ROOT/tests/pipeline/look_assist_sampler_test_child.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \
     $$REPO_ROOT/src/batch/CdngSequenceExport.h \

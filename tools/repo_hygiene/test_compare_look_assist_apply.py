@@ -1333,6 +1333,10 @@ class DynamicCompletionTests(unittest.TestCase):
         fields = re.findall(r"(\S+)=%(\d+)", form)
         self.assertEqual([(key, str(at)) for at, key in enumerate(values, 1)], fields)
         self.assertEqual(len(values), len(re.findall(r"(?m)^\s*\.arg\(", call)))
+        # The reader knows these names, and the one that the player adds only when it is needed.
+        self.assertEqual((*values, "trim_ranges"), compare._COMPLETE_FIELDS)
+        self.assertTrue(call.endswith("+ trimStops"))
+        self.assertEqual(1, source.count('QStringLiteral(" trim_ranges=")'))
 
         def done(**changed):
             text = " ".join(f"{key}={value}" for key, value in {**values, **changed}.items())
@@ -1398,6 +1402,71 @@ class DynamicCompletionTests(unittest.TestCase):
         good = self.trace(self.start, self.done, self.refresh, self.play)
         retried = self.trace(self.start, here, landed, self.refresh, self.play)
         self.assertEqual("identical", compare.run(good, retried, require_dynamic=True)["verdict"])
+
+    def test_a_worker_without_a_thread_or_memory_has_measured_nothing(self):
+        # Adversary A4 on b718561c (LOOK-ASSIST-APPLY-79S-ON-MASTER-1), its literal input first: a failed sample that says it has a curve.
+        record, landed = self.done.split("\n")
+        for reason in ("no_thread", "no_memory"):
+            with self.subTest(reason=reason):
+                refused = record.replace("mode=child fallback=none", "mode=inprocess fallback=" + reason)
+                self.assertTrue(self._failures(self.start, refused, landed, self.refresh, self.play))
+                # What the player does write then. It lands nothing, and the next request can still give the curve.
+                failed = refused.replace(digest(self.four_keys), "none")
+                self.assertTrue(self._failures(self.start, failed, landed, self.refresh, self.play))
+                self.assertEqual([], self._failures(self.start, failed, self.start, self.done, self.refresh, self.play))
+                self.assertTrue(self._failures(self.start, refused, self.start, self.done, self.refresh, self.play))
+
+    def test_a_sampler_record_names_a_reason_that_the_player_writes(self):
+        # Adversary A4 on 8f1d9f9e, its literal inputs first: another spelling of no_thread was taken for another reason, one with a curve.
+        # What the player writes is read from its source, so a reason that is added there and not here fails too.
+        sources = []
+        for name in ("DynamicLookAssistProcess.h", "DynamicLookAssistSampler.h"):
+            with open(os.path.join(_ROOT, "platform", "qt", name), encoding="utf-8") as header:
+                sources.append(header.read())
+        child, sampler = sources
+        written = set(re.findall(r'fallback\(QStringLiteral\("([a-z_]+)"\)\)', child))
+        written |= set(re.findall(r'QStringLiteral\("([a-z_]+_timeout)"\)', child))
+        written |= set(re.findall(r'QStringLiteral\( "([a-z_]+)" \)',
+                                  "".join(re.findall(r"allback = [^;]*;", sampler))))
+        self.assertEqual(written, set(compare._SAMPLER_REASONS))
+        self.assertEqual(1, child.count('fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()))'))
+        record, landed = self.done.split("\n")
+
+        def accepted(reason):
+            named = record.replace("mode=child fallback=none", "mode=inprocess fallback=" + reason)
+            return not self._failures(self.start, named, landed, self.refresh, self.play)
+
+        for reason in ("NO_THREAD", "no_threadX", "no_thread\u200b"):
+            with self.subTest(reason=ascii(reason)):
+                self.assertFalse(accepted(reason))
+        exits = {"child_exit_1", "child_exit_70", "child_exit_-1", "child_exit_-1073741819", "child_exit_2147483647"}
+        good = written - {"no_thread", "no_memory"} | exits
+        for reason in sorted(written | exits):
+            others = {reason.upper(), reason.title(), reason.replace("_", "-"), reason.replace("_", "", 1), reason + "\u200b", "\ufeff" + reason}
+            others |= {reason[:i] + c + reason[i:] for i in (0, len(reason) // 2, len(reason)) for c in "xX_-0."}
+            others |= {reason[:i] + reason[i + 1:] for i in range(len(reason))}
+            for other in sorted(others | {reason}):
+                exit_code = re.fullmatch(r"child_exit_(-?[1-9][0-9]*)", other, re.ASCII)
+                possible = other in good or bool(exit_code and -2**31 <= int(exit_code[1]) < 2**31)
+                if accepted(other) != possible:
+                    self.fail(f"{ascii(other)} accepted={not possible}")
+
+    def test_the_completion_holds_the_fields_of_the_player_and_no_other_text(self):
+        # Adversary A5 on b718561c, its two literal inputs first. trim_ranges may be missing, so any other spelling of it read as "none".
+        ranges = "=-400:400;2000:6500;-100:100"
+        short = self.start.replace("cut_in=0 cut_out=90 anchor=30", "cut_in=30 cut_out=31 anchor=30")
+        edit = completion("30:0:6000:0;31:1:6000:0", keys="0:0:6000:0;60:2:6000:0", keyframes=2, curve_source="saved_edit")
+        for start, done in ((self.start, self.single), (self.start, self.done), (short, edit)):
+            refresh = self.refresh if start is self.start else self.refresh.replace("position=0", "position=30")
+            play = self.play if start is self.start else self.play.replace("position=0", "position=30").replace(
+                "cut_in=1 cut_out=91", "cut_in=31 cut_out=32")
+            self.assertEqual([], self._failures(start, done, refresh, play))
+            for text in ("Trim_ranges" + ranges, "trim_ranges", "TRIM_RANGES" + ranges, "trim-ranges" + ranges, "(trim_ranges" + ranges,
+                         "trim_range" + ranges, "trim_ranges=", "768", "x=1"):
+                with self.subTest(done=done, text=text):
+                    self.assertTrue(self._failures(start, done + " " + text, refresh, play))
+            # The exact name is for a curve of several keys. There the temperature went up to its end and came back.
+            self.assertEqual(done is self.done, not self._failures(start, done + " trim_ranges" + ranges, refresh, play))
 
     def test_completion_and_play_belong_to_the_latest_request_and_the_raw_levels_shown(self):
         later = self.start.replace("a" * 64, "d" * 64).replace("09.100", "10.200")
@@ -1523,6 +1592,100 @@ class DynamicCompletionTests(unittest.TestCase):
             with self.subTest(changed=changed):
                 bad = self._keyed(**changed)
                 self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_trims_that_stopped_at_the_end_of_a_slider_explain_the_keys(self):
+        # Adversary A1 on 649990b4 (LOOK-ASSIST-APPLY-79S-ON-MASTER-1): exposure 100 -> 400 -> 100 before the curve landed. The sum is 0,
+        # and the key of 200 stopped at 400 on its way.
+        stopped = {"measured_keys": "0:100:6000:0;90:200:5900:0", "keys": "0:100:6000:0;90:100:5900:0", "trim_exp": "0",
+                   "trim_ranges": "-400:100;2000:10000;-100:100"}
+        good = self._keyed(100, **stopped)
+        self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+        for ranges in (None, "", "-400:100", "-400:100;2000:10000", "-400:99;2000:10000;-100:100", "-401:100;2000:10000;-100:100",
+                       "100:-400;2000:10000;-100:100", "-400:100;1999:10000;-100:100", "-400:0100;2000:10000;-100:100",
+                       "-400:100;2000:10000;-100:100;"):
+            with self.subTest(ranges=ranges):
+                bad = self._keyed(100, **{**stopped, "trim_ranges": ranges})
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        # The player leaves the ranges out when the sums say it all.
+        for ranges in ("-400:400;2000:10000;-100:100", "-395:400;2000:10000;-100:100"):
+            with self.subTest(ranges=ranges):
+                bad = self._keyed(trim_ranges=ranges)
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+        # Adversary A3 on ea16a3e6: a key where the slider was at the launch is never stopped, so it ends where the slider ends.
+        for exposure, passes in ((100, True), (99, False), (101, True)):    # 101: from 100 to 399 and back
+            with self.subTest(exposure=exposure):
+                trace = self._keyed(100, **{**stopped, "keys": f"0:{min(100, exposure)}:6000:0;90:{exposure}:5900:0",
+                                            "trim_ranges": f"-400:{exposure};2000:10000;-100:100"})
+                self.assertEqual(passes, not compare.run(trace, trace, require_dynamic=True)["failures"])
+        for ranges in ("101:400;2000:10000;-100:100", "-400:100;6001:10000;-100:100", "-400:100;2000:10000;-100:-1"):
+            with self.subTest(ranges=ranges):
+                ends = [[int(end) for end in pair.split(":")] for pair in ranges.split(";")]
+                keys = [[min(high, max(low, value)) for value, (low, high) in zip(key, ends)] for key in ((100, 6000, 0), (200, 5900, 0))]
+                trace = self._keyed(100, **{**stopped, "trim_ranges": ranges, "keys": ";".join(
+                    ":".join(map(str, [frame] + key)) for frame, key in zip((0, 90), keys))})
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+        # Any history of slider positions, against a curve that takes the steps one by one.
+        numbers = random.Random(6499904)
+        limits = ((-400, 400), (2000, 10000), (-100, 100))
+        clamp = lambda value, limit: min(limit[1], max(limit[0], value))
+        seen = {True: 0, False: 0}
+        for number in range(300):
+            measured = [(0, 100, 6000, 0), (90, numbers.randint(-100, 300), numbers.randint(2000, 10000), numbers.randint(-100, 100))]
+            keys, sums, ranges = [list(key[1:]) for key in measured], [0, 0, 0], [list(limit) for limit in limits]
+            for _ in range(numbers.randint(1, 4)):
+                at = numbers.randrange(3)
+                step = numbers.randint(*limits[at]) - (100, 6000, 0)[at] - sums[at]     # the launch values of the three sliders
+                sums[at] += step
+                ranges[at] = [clamp(end + step, limits[at]) for end in ranges[at]]
+                for key in keys:
+                    key[at] = clamp(key[at] + step, limits[at])
+            whole = [[clamp(end + total, limit) for end in limit] for total, limit in zip(sums, limits)]
+            text = [";".join(":".join(map(str, key)) for key in rows)
+                    for rows in (measured, [(key[0], *moved) for key, moved in zip(measured, keys)])]
+            hidden = ranges != whole
+            trace = self._keyed(100, measured_keys=text[0], keys=text[1], trim_exp=str(sums[0]), trim_temp=str(sums[1]),
+                                trim_tint=str(sums[2]), curve_source="measured" if text[0] == text[1] else "live_trim",
+                                **({"trim_ranges": ";".join(f"{low}:{high}" for low, high in ranges)} if hidden else {}))
+            with self.subTest(number=number):
+                self.assertFalse(compare.run(trace, trace, require_dynamic=True)["failures"])
+            seen[hidden] += 1
+        self.assertGreater(min(seen.values()), 50)
+
+    def test_the_one_key_of_a_constant_curve_has_no_trim_ranges(self):
+        # Adversary A1 on 4c5c87b9 (LOOK-ASSIST-APPLY-79S-ON-MASTER-1), its literal input first. The player leaves the one key of such a
+        # curve as it is, whatever the sliders did, and then writes no ranges and sums of 0.
+        def failures(launched, key, told, **fields):
+            start = self.start.replace("exp=0 temp=6000 tint=0", "exp={} temp={} tint={}".format(*launched))
+            text = [":".join(map(str, (30, *values))) for values in (key, told)]
+            done = completion(text[0], **{"keys": text[1], "curve_source": "measured" if key == told else "live_trim", **fields})
+            return self._failures(start, done, self.refresh, self.play)
+
+        self.assertTrue(failures((0, 6000, 0), (0, 7000, 0), (0, 6500, 0), trim_ranges="-400:400;2000:6500;-100:100"))
+        numbers = random.Random(4587)
+        limits = ((-400, 400), (2000, 10000), (-100, 100))
+        clamp = lambda value, limit: min(limit[1], max(limit[0], value))
+        seen = {"moved": 0, "still": 0}
+        for number in range(300):
+            launched = tuple(numbers.randint(*limit) for limit in limits)
+            back = number % 3 == 0    # the key is where the sliders are, and they come back to it
+            key = launched if back else (launched[0], *(numbers.randint(*limit) for limit in limits[1:]))
+            sums, ranges, stepped = [0, 0, 0], [list(limit) for limit in limits], list(key)
+            places = [(at, numbers.randint(*limits[at])) for at in numbers.choices(range(3), k=numbers.randint(1, 4))]
+            for at, place in places + list(enumerate(launched)) * back:
+                step = place - launched[at] - sums[at]
+                sums[at] += step
+                ranges[at] = [clamp(end + step, limits[at]) for end in ranges[at]]
+                stepped[at] = clamp(stepped[at] + step, limits[at])
+            told = {"trim_" + name: str(total) for name, total in zip(("exp", "temp", "tint"), sums)}
+            stops = {"trim_ranges": ";".join(f"{low}:{high}" for low, high in ranges)}
+            with self.subTest(number=number):
+                self.assertFalse(failures(launched, key, key))
+                self.assertTrue(failures(launched, key, tuple(stepped), **told, **stops))
+                self.assertTrue(failures(launched, key, key, **stops))
+            seen["still" if tuple(stepped) == key else "moved"] += 1
+        self.assertGreater(min(seen.values()), 90)
 
     def test_keys_must_be_ordered_inside_the_cut_and_inside_the_sliders(self):
         for keys in ("90:5:6000:0;0:5:6000:0", "0:5:6000:0;0:5:6000:0", "0:5:6000:0;91:5:6000:0",

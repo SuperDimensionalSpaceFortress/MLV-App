@@ -3,6 +3,7 @@
 
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "curve_engine_faults.h"
 #include "look_assist_sampler_test_child.h"
 
 #include "../../platform/qt/DynamicLookAssistDelivery.h"
@@ -10,7 +11,9 @@
 #include "../../platform/qt/DynamicLookAssistRequest.h"
 #include "../../platform/qt/DynamicLookAssistSampler.h"
 #include "../../platform/qt/DynamicLookAssistSource.h"
+#include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptLoader.h"
+#include "../../src/dng/dng.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -21,15 +24,25 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -58,7 +71,9 @@ QByteArray sampleXml(ReceiptSettings receipt)
         + QByteArray::number(receipt.dualIso()) + "</dualIso><gradationCurve>" + receipt.gradationCurve().toLatin1()
         + "</gradationCurve><rawFixesEnabled>" + QByteArray::number(int(receipt.rawFixesEnabled()))
         + "</rawFixesEnabled><focusPixels>" + QByteArray::number(receipt.focusPixels())
-        + "</focusPixels><badPixels>" + QByteArray::number(receipt.badPixels()) + "</badPixels></receipt>";
+        + "</focusPixels><badPixels>" + QByteArray::number(receipt.badPixels()) + "</badPixels><rawBlack>"
+        + QByteArray::number(receipt.rawBlack()) + "</rawBlack><rawWhite>" + QByteArray::number(receipt.rawWhite())
+        + "</rawWhite><rawLevelsSource>" + QByteArray::number(receipt.rawLevelsSource()) + "</rawLevelsSource></receipt>";
 }
 
 QString tinyClip() { return QDir::cleanPath(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"))); }
@@ -116,6 +131,185 @@ TEST(LookAssistSamplerProcess, RequestCarriesTheWholeJobAndNoPlayerState)
     ASSERT_EQ(-12, result.job.receipt.tint());
     ASSERT_EQ(1, result.job.receipt.chromaSmooth());
     ASSERT_TRUE(result.encode(parts, sampleXml) == bytes);
+}
+
+// LOOK-ASSIST-APPLY-79S-ON-MASTER-1 R3. The export's solver takes 3 or 4 for a picture whose RAW thumbnail is a flat floor.
+// A refused job is sampled inside the player, where it takes the decoder's time from the picture on screen.
+TEST(LookAssistSamplerProcess, RequestTakesEveryDownscaleOfTheSolverAndNoOther)
+{
+    const QByteArray parts(64, 'b');
+    auto packet = [&](int downscale) {
+        auto request = sampleRequest();
+        request.job.downscaleFactor = downscale;
+        return request.encode(parts, sampleXml);
+    };
+    for (int downscale : {3, 4, 6, 8, 10, 12})
+    {
+        const auto bytes = packet(downscale);
+        ASSERT_FALSE(bytes.isEmpty());
+        Request result;
+        ASSERT_TRUE(Request::decode(bytes, sampleRequest().job.clipPath, parts, sampleXml, result));
+        ASSERT_EQ(downscale, result.job.downscaleFactor);
+    }
+    for (int downscale : {-3, 0, 1, 2, 5, 7, 9, 11, 13, 24}) ASSERT_TRUE(packet(downscale).isEmpty());
+}
+
+// R2: whether a private clip starts as the solver's does is part of the job, so a child gets it too.
+TEST(LookAssistSamplerProcess, RequestCarriesTheStartOfTheSolver)
+{
+    const QByteArray parts(64, 'b');
+    for (bool solverStart : {false, true})
+    {
+        auto request = sampleRequest();
+        request.job.solverStart = solverStart;
+        if (solverStart)
+        {
+            request.job.solverRaw = {3, 2047, 16500, 2048, 16501, 16502, 2047.5f, {2, {{20, 20}, {5795, 3869}, {3, 7}}}, {}};
+            // Tens of thousands of focus pixels, on a grid as the decoder makes it.
+            auto &focus = request.job.solverRaw.focusPixels;
+            focus.status = 2;
+            for (int y = 0; y < 1200; y += 6)
+                for (int x = y % 12; x < 1808; x += 8) focus.pixels.push_back({x, y});
+        }
+        const auto bytes = request.encode(parts, sampleXml);
+        Request result;
+        ASSERT_TRUE(Request::decode(bytes, request.job.clipPath, parts, sampleXml, result));
+        ASSERT_EQ(solverStart, result.job.solverStart);
+        ASSERT_TRUE(result.job.solverRaw == request.job.solverRaw);
+    }
+    auto stray = sampleRequest();
+    stray.job.solverRaw.white = 1;   // of a solver's clip, in a job that starts as the player's
+    ASSERT_TRUE(stray.encode(parts, sampleXml).isEmpty());
+    // A map without any order does not fit. The job is then sampled in the player, with that same map.
+    auto large = sampleRequest();
+    large.job.solverStart = true;
+    large.job.solverRaw.badPixels.status = 2;
+    quint32 next = 1;
+    for (int i = 0; i < 60000; ++i)
+    {
+        next = next * 1664525u + 1013904223u;
+        large.job.solverRaw.badPixels.pixels.push_back({int(next >> 20), int((next >> 8) & 4095)});
+    }
+    ASSERT_TRUE(large.encode(parts, sampleXml).isEmpty());
+    large.job.solverRaw.badPixels.pixels.resize(100);
+    ASSERT_FALSE(large.encode(parts, sampleXml).isEmpty());
+    // The digest of the sampling inputs tells two such states apart.
+    ReceiptApplier::RawState one = large.job.solverRaw, two = one;
+    ASSERT_TRUE(Sampler::rawStateId(one) == Sampler::rawStateId(two));
+    two.white = 16383;
+    ASSERT_FALSE(Sampler::rawStateId(one) == Sampler::rawStateId(two));
+    two = one;
+    ++two.badPixels.pixels.back().first;
+    ASSERT_FALSE(Sampler::rawStateId(one) == Sampler::rawStateId(two));
+    // That solver matches the exposures by itself: a job with the match on screen as well is a mistake.
+    auto both = sampleRequest();
+    both.job.calibration = {-1, -1, -3.0, 7, 0, 0, 0};
+    ASSERT_FALSE(both.encode(parts, sampleXml).isEmpty());
+    both.job.solverStart = true;
+    ASSERT_TRUE(both.encode(parts, sampleXml).isEmpty());
+}
+
+// Blocker 4 of the review of 93be90c7: one row for each refusal that the start of the solver brought. The player makes no such job, and
+// a child takes no such packet, also when its checksum is right.
+TEST(LookAssistSamplerProcess, RequestRefusesEveryBadStartOfTheSolver)
+{
+    const QByteArray parts(64, 'b');
+    auto good = sampleRequest();
+    good.job.solverStart = true;
+    const QByteArray packet = good.encode(parts, sampleXml);
+    ASSERT_FALSE(packet.isEmpty());
+
+    // The start is the one byte in which this job and an ordinary one differ. What follows it: six numbers, the black level of the
+    // processing, and the status and the length of each map.
+    const QByteArray ordinary = sampleRequest().encode(parts, sampleXml);
+    ASSERT_EQ(ordinary.size(), packet.size());
+    constexpr int digest = 32;
+    int start = digest;
+    while (start < packet.size() && packet.at(start) == ordinary.at(start)) ++start;
+    ASSERT_TRUE(start < packet.size() && packet.mid(start + 1) == ordinary.mid(start + 1));
+    const int chroma = start + 1, black = start + 25, badStatus = start + 33, badBytes = start + 37, focusStatus = start + 41,
+              focusBytes = start + 45, maps = start + 49;
+    const auto number = [](auto value) {
+        QByteArray bytes;
+        QDataStream stream(&bytes, QIODevice::WriteOnly);
+        stream.setVersion(QDataStream::Qt_5_12);
+        stream << value;
+        return bytes;
+    };
+    const auto taken = [&](std::initializer_list<std::pair<int, QByteArray>> changes, const QByteArray &map, Request &result) {
+        QByteArray body = packet.mid(digest);
+        for (const auto &change : changes) body.replace(change.first - digest, change.second.size(), change.second);
+        body.insert(maps - digest, map);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        hash.addData(QCryptographicHash::hash(good.job.clipPath.toUtf8(), QCryptographicHash::Sha256));
+        hash.addData(parts);
+        hash.addData(body);
+        return Request::decode(hash.result() + body, good.job.clipPath, parts, sampleXml, result);
+    };
+    const auto refused = [&](std::initializer_list<std::pair<int, QByteArray>> changes, const QByteArray &map = QByteArray()) {
+        Request result;
+        return !taken(changes, map, result);
+    };
+
+    // The places are right: a good value at each of them is taken and read back.
+    Request read;
+    const QByteArray map = qCompress(QByteArray("\3\0\0\0\7\0\0\0", 8));
+    ASSERT_TRUE(taken({{chroma, number(qint32(3))}, {black, number(5.5)}, {badStatus, number(qint32(3))}, {focusStatus, number(qint32(2))},
+                       {focusBytes, number(quint32(map.size()))}}, map, read));
+    ASSERT_TRUE(read.job.solverStart);
+    ASSERT_TRUE(read.job.solverRaw == (ReceiptApplier::RawState{3, 0, 0, 0, 0, 0, 5.5f, {3, {}}, {2, {{3, 7}}}}));
+
+    ASSERT_TRUE(refused({{start, QByteArray(1, 2)}}));                                                  // solverStart=2
+    ASSERT_TRUE(refused({{chroma, number(qint32(4))}}));                                                // chromaSmooth=4
+    ASSERT_TRUE(refused({{chroma, number(qint32(-1))}}));
+    ASSERT_TRUE(refused({{badStatus, number(qint32(-1))}}));                                            // badPixels.status=-1
+    ASSERT_TRUE(refused({{badStatus, number(qint32(4))}}));
+    ASSERT_TRUE(refused({{focusStatus, number(qint32(4))}}));                                           // focusPixels.status=4
+    ASSERT_TRUE(refused({{focusStatus, number(qint32(-1))}}));
+    ASSERT_TRUE(refused({{black, number(double(std::numeric_limits<float>::quiet_NaN()))}}));           // processingBlack=NaN
+    ASSERT_TRUE(refused({{black, number(double(std::numeric_limits<float>::infinity()))}}));
+    ASSERT_TRUE(refused({{start, QByteArray(1, 0)}, {chroma, number(qint32(1))}}));                     // a state in an ordinary job
+    // Lengths of the maps that do not fit the packet.
+    for (const quint32 length : {1u, 40u, 0x7fffffffu, 0xffffffffu})
+        for (const int at : {badBytes, focusBytes}) ASSERT_TRUE(refused({{at, number(length)}}));
+
+    const std::vector<std::function<void(ReceiptApplier::RawState &)>> breaks = {
+        [](ReceiptApplier::RawState &raw) { raw.chromaSmooth = 4; },
+        [](ReceiptApplier::RawState &raw) { raw.chromaSmooth = -1; },
+        [](ReceiptApplier::RawState &raw) { raw.badPixels.status = -1; },
+        [](ReceiptApplier::RawState &raw) { raw.badPixels.status = 4; },
+        [](ReceiptApplier::RawState &raw) { raw.focusPixels.status = -1; },
+        [](ReceiptApplier::RawState &raw) { raw.focusPixels.status = 4; },
+        [](ReceiptApplier::RawState &raw) { raw.processingBlack = std::numeric_limits<float>::quiet_NaN(); },
+        // One pixel over the limit. All at one place, so that the packet would be small enough.
+        [](ReceiptApplier::RawState &raw) { raw.badPixels.pixels.resize(size_t(Request::maxMapPixels) + 1); },
+        [](ReceiptApplier::RawState &raw) { raw.focusPixels.pixels.resize(size_t(Request::maxMapPixels) + 1); },
+    };
+    for (const auto &damage : breaks)
+    {
+        auto bad = good;
+        damage(bad.job.solverRaw);
+        ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
+    }
+}
+
+// The same for the pixels of a map, which come compressed with their length in front.
+TEST(LookAssistSamplerProcess, RequestRefusesEveryBadPixelMap)
+{
+    const auto taken = [](const QByteArray &bytes) {
+        ReceiptApplier::PixelMap map;
+        return Request::unpack(bytes, map);
+    };
+    const QByteArray one(Request::pixelBytes, 1);
+    ASSERT_TRUE(taken(QByteArray()));   // no pixels
+    ASSERT_TRUE(taken(qCompress(one)));
+    ASSERT_TRUE(taken(qCompress(QByteArray(Request::maxMapPixels * Request::pixelBytes, 0))));
+    ASSERT_FALSE(taken(QByteArray(3, 0)));                                                               // no whole length
+    ASSERT_FALSE(taken(QByteArray(4, 0) + qCompress(one).mid(4)));                                       // a length of nothing
+    ASSERT_FALSE(taken(qCompress(QByteArray(Request::pixelBytes + 4, 1))));                              // half a pixel
+    ASSERT_FALSE(taken(qCompress(QByteArray((Request::maxMapPixels + 1) * Request::pixelBytes, 0))));    // one too many
+    ASSERT_FALSE(taken(QByteArray("\0\0\0\20", 4) + qCompress(one).mid(4)));                             // fewer than it says
+    ASSERT_FALSE(taken(qCompress(one).chopped(6)));                                                      // cut off
 }
 
 TEST(LookAssistSamplerProcess, RequestRejectsStaleOrCorruptData)
@@ -932,6 +1126,1720 @@ TEST(LookAssistSamplerProcess, EveryWorkerCountGivesTheSameCurve)
     const Arm child = runArm(childJob, childFor(path));
     ASSERT_TRUE(child.result.sampledInChild);
     ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
+}
+
+/* LOOK-ASSIST-APPLY-79S-ON-MASTER-1: on the manual Dual ISO route the player puts the grade of the export's solver on screen
+ * and leaves the curve to the background sampler. These tests run both on one clip, as the player does. */
+namespace {
+
+// The last frame of the cut on the large clip. Its five frames are enough samples for several workers.
+constexpr int duskLast = 4;
+
+// How much light a pixel of a frame keeps.
+using Light = std::function<double(int frame, int column)>;
+
+// The fixture's own frames are all lit alike, and their curve is one key whatever it is sampled with. Here nine of each twelve
+// columns get darker from frame to frame, and the other three keep their light: at the solver's scale of 3 the median is that of the
+// darker columns, at the player's 8 it is that of a mix.
+double dusk(int frame, int column) { return frame <= duskLast && column % 12 < 9 ? std::pow(0.7, frame) : 1.0; }
+
+// The blocks of a clip fixture (LJ92, 14 bits) with each frame lit by light.
+QByteArray relit(const QString &fixture, const QByteArray &bytes, const Light &light)
+{
+    const PlayerClip open(fixture);
+    if (!open.clip) return QByteArray();
+    const int width = open.clip->RAWI.xRes, height = open.clip->RAWI.yRes;
+    const int black = open.clip->RAWI.raw_info.black_level;
+    size_t capacity = 0;
+    if (!dng_lj92_output_capacity(width, height, &capacity)) return QByteArray();
+    std::vector<uint16_t> raw(size_t(width) * size_t(height)), packed(capacity / 2 + 1);
+    std::vector<double> keep(static_cast<size_t>(width));
+    QByteArray out;
+    int frame = 0;
+    for (qsizetype at = 0; at + 32 <= bytes.size();)
+    {
+        quint32 size = 0;
+        std::memcpy(&size, bytes.constData() + at + 4, 4);
+        if (size < 16) break;
+        QByteArray block = bytes.mid(at, size);
+        at += size;
+        if (block.startsWith("VIDF"))
+        {
+            for (int x = 0; x < width; ++x) keep[size_t(x)] = light(frame, x);
+            if (std::any_of(keep.begin(), keep.end(), [](double part) { return part != 1.0; }))
+            {
+                if (getMlvRawFrameUint16Uncached(open.clip, uint64_t(frame), raw.data()) != 0) return QByteArray();
+                for (size_t i = 0; i < raw.size(); ++i)
+                    raw[i] = uint16_t(qBound(0L, std::lround(black + (raw[i] - black) * keep[i % size_t(width)]), 16383L));
+                size_t length = 0;
+                if (dng_compress_image(packed.data(), packed.size() * 2, raw.data(), &length, width, height, 14) != 0)
+                    return QByteArray();
+                quint32 space = 0;
+                std::memcpy(&space, block.constData() + 28, 4);   // mlv_vidf_hdr_t::frameSpace
+                block.truncate(32 + qsizetype(space));
+                block.append(reinterpret_cast<const char *>(packed.data()), qsizetype(length));
+                const quint32 whole = quint32(block.size());
+                std::memcpy(block.data() + 4, &whole, 4);
+            }
+            ++frame;
+        }
+        out += block;
+    }
+    return out;
+}
+
+// A copy of a tracked clip as a manual lens records it, without an aperture, which is what sends it down that route. At 0.8
+// frames a second the solver's own schedule (a sample every 1.25 s) takes every frame, so a few frames give enough samples
+// for several workers.
+// headerWhite: another white level for the header, or 0.
+QString manualLensClip(const QTemporaryDir &dir, const QString &fixture, const Light &light = Light(), int headerWhite = 0)
+{
+    QFile source(fixture);
+    if (!source.open(QIODevice::ReadOnly)) return QString();
+    QByteArray bytes = source.readAll();
+    if (light) bytes = relit(fixture, bytes, light);
+    const auto put32 = [&](qsizetype at, quint32 value) { std::memcpy(bytes.data() + at, &value, 4); };
+    put32(44, 1000);   // mlv_file_hdr_t::sourceFpsNom, sourceFpsDenom
+    put32(48, 1250);
+    int lenses = 0;
+    for (qsizetype at = 0; at + 24 <= bytes.size();)
+    {
+        quint32 size = 0;
+        std::memcpy(&size, bytes.constData() + at + 4, 4);
+        if (size < 16) break;
+        if (bytes.mid(at, 4) == "LENS")
+        {
+            bytes[at + 20] = bytes[at + 21] = 0;   // mlv_lens_hdr_t::aperture
+            ++lenses;
+        }
+        if (headerWhite && bytes.mid(at, 4) == "RAWI") put32(at + 52, quint32(headerWhite));   // raw_info.white_level
+        at += size;
+    }
+    if (!lenses) return QString();
+    QFile copy(dir.filePath(clipName(QStringLiteral("manual"))));
+    return copy.open(QIODevice::WriteOnly) && copy.write(bytes) == bytes.size() ? QDir::cleanPath(copy.fileName()) : QString();
+}
+
+ReceiptSettings ungraded(int lastFrame)
+{
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled(true);
+    receipt.setLookAssistDynamic(true);
+    receipt.setDualIso(DISO_20BIT);
+    receipt.setCutIn(1);
+    receipt.setCutOut(uint32_t(lastFrame + 1));
+    return receipt;
+}
+
+// A receipt whose baseline holds another chroma smoothing than itself: the solver samples with 3, and its grade lands with 1.
+ReceiptSettings restoredBaseline(int lastFrame)
+{
+    ReceiptSettings receipt = ungraded(lastFrame);
+    receipt.setChromaSmooth(3);
+    receipt.setLookAssistBaselineValid(true);
+    receipt.setLookAssistBaselineTemperature(-1);
+    receipt.setLookAssistBaselineRawBlack(-1);
+    receipt.setLookAssistBaselineRawWhite(-1);
+    receipt.setLookAssistBaselineChromaSmooth(1);
+    return receipt;
+}
+
+using CurveSampling = ReceiptApplier::CurveSampling;
+
+// The private solve of MainWindow::applyLookAssistToReceipt() and of a batch export.
+struct Solve
+{
+    PlayerClip open;
+    ReceiptSettings grade;
+    ReceiptApplier::AnalysisResult decision;
+    bool ok = false;
+    int samplingRuns = 0;
+
+    Solve(const QString &path, const ReceiptSettings &receipt, CurveSampling sampling, bool validateLevels = true)
+        : open(path), grade(receipt)
+    {
+        ASSERT_TRUE(open.clip != nullptr);
+        const rawlevels::Policy policy = rawlevels::importPolicy(validateLevels);
+        ReceiptApplier::applyToMlv(&grade, open.clip, open.proc, &policy, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+        ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(open.clip));
+        const int before = ReceiptApplier::dynamicCurveSamplingRuns();
+        ok = ReceiptApplier::applyHeadlessLookAssist(&grade, open.clip, open.proc, 0, false, &decision, QString(), {}, sampling);
+        samplingRuns = ReceiptApplier::dynamicCurveSamplingRuns() - before;
+    }
+
+    LookAssistCurveInputs inputs() const
+    {
+        return {grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, *open.clip->llrawproc, decision.curveRaw,
+                Sampler::sourceId(open.clip)};
+    }
+
+    // The job that the player hands to its sampler for this grade.
+    Sampler::Job job(const QString &path, int lastFrame, int workers) const
+    {
+        Sampler::Job next = clipJob(path, lastFrame, workers);
+        next.config = LookAssistDynamicConfig();
+        Sampler::useCurveInputs(next, inputs());
+        return next;
+    }
+
+    // The curve of this solver's own clip in the state it is in now.
+    std::string curveOfThisClip(int lastFrame)
+    {
+        LookAssistKeyframeCurve curve;
+        ASSERT_TRUE(ReceiptApplier::sampleDynamicLookAssistCurve(
+            open.clip, open.proc, 0, lastFrame, decision.curveAnchor, decision.bounds, decision.curveDownscale, 1,
+            LookAssistDynamicConfig(), &curve, nullptr, nullptr, {}, nullptr, nullptr, nullptr, &grade));
+        return curve.serialize().toStdString();
+    }
+};
+
+// Everything the solver writes into a receipt but the sampled curve.
+std::string gradeFields(ReceiptSettings r)
+{
+    QStringList fields;
+    for (int value : {r.exposure(), r.contrast(), r.pivot(), r.temperature(), r.tint(), r.vibrance(), r.shadows(), r.highlights(),
+                      r.chromaSmooth(), r.rawBlack(), r.rawWhite(), int(r.rawLevelsSource()), r.dualIso(), r.dualIsoForced(),
+                      int(r.lookAssistBaselineValid()), r.lookAssistBaselineTemperature(), r.lookAssistBaselineTint()})
+        fields << QString::number(value);
+    fields << r.gradationCurve() << r.lookAssistBaselineGradationCurve();
+    return fields.join(QLatin1Char('|')).toStdString();
+}
+
+int guiDownscale(const mlvObject_t *clip)
+{
+    const int w = clip->RAWI.xRes, h = clip->RAWI.yRes;
+    return w > 4000 || h > 2500 ? 12 : w > 2800 || h > 1900 ? 10 : w > 1800 || h > 1200 ? 8 : 6;
+}
+
+// The luma line only, about x to the power 0.6. The solver's safety check meters the anchor with this curve on it, and it refuses a
+// grade whose picture has too few neutral pixels, which is what a line of its own for red, green or blue would give.
+const char bentCurve[] = "1e-5;1e-5;0.05;0.166;0.1;0.251;0.25;0.435;0.5;0.66;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;";
+
+// The curve of the background job against the one that the export's solver samples inline, byte for byte: with one private
+// clip, with several, and in the child process.
+void backgroundCurveIsTheInlineCurve(const ReceiptSettings &receipt)
+{
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip(), dusk);
+    ASSERT_FALSE(path.isEmpty());
+    constexpr int last = duskLast;
+    Solve whole(path, receipt, CurveSampling::Inline);
+    ASSERT_TRUE(whole.ok && !whole.decision.fallback);
+    const std::string expected = whole.grade.lookAssistKeyframes().toStdString();
+    std::printf("inline curve   : %s\n", expected.c_str());
+    LookAssistKeyframeCurve curve;
+    ASSERT_TRUE(LookAssistKeyframeCurve::parse(whole.grade.lookAssistKeyframes(), &curve) && curve.isDynamic());
+
+    Solve deferred(path, receipt, CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok);
+    ASSERT_EQ(3, deferred.decision.curveDownscale);
+    const Arm one = runArm(deferred.job(path, last, 1), {});
+    std::printf("background, 1  : %s\n", one.result.curve.serialize().toStdString().c_str());
+    ASSERT_EQ(expected, one.result.curve.serialize().toStdString());
+    ASSERT_TRUE(one.result.allSamplesMeasured);
+    const Arm four = runArm(deferred.job(path, last, 4), {});
+    ASSERT_EQ(4, four.result.openedSamplerClips);
+    ASSERT_EQ(expected, four.result.curve.serialize().toStdString());
+    const Arm child = runArm(deferred.job(path, last, 4), childFor(path));
+    ASSERT_EQ(std::string("none"), child.result.fallback.toStdString());
+    ASSERT_TRUE(child.result.sampledInChild);
+    ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
+}
+
+// The job with the state that a fresh clip gets from the receipt alone.
+Sampler::Job fromTheReceipt(const QString &path, const Solve &solve)
+{
+    Sampler::Job job = solve.job(path, duskLast, 4);
+    const PlayerClip fresh(path);
+    ASSERT_TRUE(fresh.clip != nullptr);
+    ReceiptSettings grade = solve.grade;
+    ReceiptApplier::applyToMlv(&grade, fresh.clip, fresh.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    job.solverRaw = ReceiptApplier::rawState(fresh.clip, fresh.proc);
+    return job;
+}
+
+} // namespace
+
+// R1: the same grade, no curve, nothing sampled, and everything that the background job needs.
+TEST(LookAssistSamplerProcess, ADeferredSolveGivesTheSameGradeWithoutSamplingACurve)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    Solve whole(path, ungraded(last), CurveSampling::Inline);
+    ASSERT_TRUE(whole.ok && !whole.decision.fallback);
+    ASSERT_EQ(1, whole.samplingRuns);
+    ASSERT_FALSE(whole.grade.lookAssistKeyframes().isEmpty());
+    ASSERT_FALSE(whole.decision.curveDeferred);
+
+    Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && !deferred.decision.fallback);
+    ASSERT_EQ(0, deferred.samplingRuns);
+    ASSERT_TRUE(deferred.grade.lookAssistKeyframes().isEmpty());
+    ASSERT_TRUE(deferred.grade.lookAssistDynamic());   // the switch itself stays on
+    ASSERT_TRUE(deferred.decision.curveDeferred);
+    ASSERT_EQ(-1, deferred.decision.measuredAnchor);   // no curve, so nothing was measured for Play
+    ASSERT_EQ(gradeFields(whole.grade), gradeFields(deferred.grade));
+    ASSERT_EQ(whole.decision.scene.toStdString(), deferred.decision.scene.toStdString());
+    const LookAssistKeyframe anchor{0, deferred.grade.exposure(), deferred.grade.temperature(), deferred.grade.tint()};
+    for (const Solve *solve : {&whole, &deferred})
+    {
+        ASSERT_TRUE(solve->decision.curveAnchor == anchor);
+        const int downscale = std::max(3, guiDownscale(solve->open.clip) / 3);   // ASSERT_EQ keeps references to its operands
+        ASSERT_EQ(downscale, solve->decision.curveDownscale);
+        ASSERT_TRUE(solve->decision.bounds.minTemperature == whole.decision.bounds.minTemperature
+                    && solve->decision.bounds.maxTemperature == whole.decision.bounds.maxTemperature
+                    && solve->decision.bounds.minTint == whole.decision.bounds.minTint
+                    && solve->decision.bounds.maxTint == whole.decision.bounds.maxTint);
+    }
+
+    // A saved curve is kept as it is, and no other is on its way.
+    ReceiptSettings saved = ungraded(last);
+    saved.setLookAssistKeyframes(QStringLiteral("0:40:5200:3;1:60:5400:4"));
+    Solve kept(path, saved, CurveSampling::Deferred);
+    ASSERT_TRUE(kept.ok && !kept.decision.curveDeferred);
+    ASSERT_EQ(0, kept.samplingRuns);
+    ASSERT_EQ(saved.lookAssistKeyframes().toStdString(), kept.grade.lookAssistKeyframes().toStdString());
+
+    // With Dynamic off there is no curve to defer.
+    ReceiptSettings still = ungraded(last);
+    still.setLookAssistDynamic(false);
+    Solve single(path, still, CurveSampling::Deferred);
+    ASSERT_TRUE(single.ok && !single.decision.curveDeferred);
+    ASSERT_EQ(0, single.decision.curveDownscale);
+}
+
+// R2: the background job gives the export's curve.
+TEST(LookAssistSamplerProcess, TheBackgroundCurveIsTheSolversInlineCurve)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    backgroundCurveIsTheInlineCurve(ungraded(duskLast));
+}
+
+TEST(LookAssistSamplerProcess, TheBackgroundCurveOfABentGradeIsTheSolversInlineCurve)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    ReceiptSettings bent = ungraded(duskLast);
+    bent.setGradationCurve(QString::fromLatin1(bentCurve));
+    bent.setBadPixels(1);   // one map for the clip, made from the solver's first frame
+    backgroundCurveIsTheInlineCurve(bent);
+}
+
+// Adversary A1 and A2 on b553d1856. The solver can leave its clip in a RAW state that its receipt does not give on a fresh clip:
+// a white over the range of the bit depth, which an explicit receipt level is cut to, and the chroma smoothing of a receipt
+// whose baseline holds another one. The background clips decode with the solver's.
+TEST(LookAssistSamplerProcess, AWhiteOverTheRangeGivesNoCurveInTheExportOrTheBackground)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    constexpr int last = duskLast;
+    // The full Dual ISO blend refuses such a white, so the export has no curve for this clip, and the player shows none either.
+    // Lit so that its RAW picture stays below the flat floor of the safety check, and its display picture can be metered.
+    const QTemporaryDir high;
+    const QString overRange = manualLensClip(high, largeClip(), [](int frame, int) { return frame <= duskLast ? 1.8 : 1.0; }, 16500);
+    ASSERT_FALSE(overRange.isEmpty());
+    Solve whole(overRange, ungraded(last), CurveSampling::Inline, false);
+    Solve deferred(overRange, ungraded(last), CurveSampling::Deferred, false);
+    ASSERT_TRUE(whole.ok && !whole.decision.fallback && deferred.ok && deferred.decision.curveDeferred);
+    ASSERT_EQ(16500, deferred.decision.curveRaw.white);
+    ASSERT_EQ(16500, deferred.grade.rawWhite());
+    ASSERT_EQ(std::string(), whole.grade.lookAssistKeyframes().toStdString());
+    ASSERT_FALSE(runArm(deferred.job(overRange, last, 4), {}).result.success);
+    ASSERT_FALSE(runArm(deferred.job(overRange, last, 4), childFor(overRange)).result.success);
+    const Sampler::Job cut = fromTheReceipt(overRange, deferred);
+    ASSERT_EQ(16383, cut.solverRaw.white);
+    const Arm made = runArm(cut, {});
+    std::printf("white cut to the range: %s\n", made.result.curve.serialize().toStdString().c_str());
+    ASSERT_TRUE(made.result.success);   // so a background clip that took its white from the receipt would show
+
+    // The rest of the next test, whose arms with that chroma smoothing are too long for one hosted shard: the child gives the curve
+    // that is compared with the export's there, and the receipt's own chroma smoothing would give another.
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip(), dusk);
+    ASSERT_FALSE(path.isEmpty());
+    Solve restored(path, restoredBaseline(last), CurveSampling::Deferred);
+    ASSERT_TRUE(restored.ok);
+    const std::string expected = runArm(restored.job(path, last, 4), {}).result.curve.serialize().toStdString();
+    ASSERT_FALSE(expected.empty());
+    const Arm child = runArm(restored.job(path, last, 4), childFor(path));
+    ASSERT_TRUE(child.result.sampledInChild);
+    ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
+    const Sampler::Job own = fromTheReceipt(path, restored);
+    ASSERT_EQ(1, own.solverRaw.chromaSmooth);
+    const std::string ownCurve = runArm(own, {}).result.curve.serialize().toStdString();
+    std::printf("the solver's blur      : %s\nthe receipt's own blur : %s\n", expected.c_str(), ownCurve.c_str());
+    ASSERT_TRUE(!ownCurve.empty() && ownCurve != expected);
+}
+
+TEST(LookAssistSamplerProcess, TheBackgroundCurveStartsFromTheSolversRawState)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    constexpr int last = duskLast;
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip(), dusk);
+    ASSERT_FALSE(path.isEmpty());
+    Solve whole(path, restoredBaseline(last), CurveSampling::Inline);
+    Solve deferred(path, restoredBaseline(last), CurveSampling::Deferred);
+    ASSERT_TRUE(whole.ok && !whole.decision.fallback && deferred.ok);
+    ASSERT_EQ(3, deferred.decision.curveRaw.chromaSmooth);
+    ASSERT_EQ(1, deferred.grade.chromaSmooth());
+    const std::string expected = whole.grade.lookAssistKeyframes().toStdString();
+    const Arm four = runArm(deferred.job(path, last, 4), {});
+    std::printf("inline    : %s\nbackground: %s\n", expected.c_str(), four.result.curve.serialize().toStdString().c_str());
+    ASSERT_FALSE(expected.empty());
+    ASSERT_EQ(expected, four.result.curve.serialize().toStdString());
+}
+
+// Adversary A2 on 5426ff99: the pixel maps are part of the solver's state, in every mode of the bad pixels. Force keeps "none found"
+// from a clean anchor, so no later frame is searched. Map keeps the file as it was read for the solve. A map that the solver has not
+// made yet is not made here either: each frame makes its own, as in the export.
+TEST(LookAssistSamplerProcess, TheBackgroundClipsTakeTheSolversPixelMaps)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const auto open = [](PlayerClip &clip, const Sampler::Job &job) {
+        ASSERT_TRUE(clip.clip != nullptr);
+        ReceiptSettings grade = job.receipt;
+        ReceiptApplier::applyToMlv(&grade, clip.clip, clip.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    };
+    const auto picture = [](mlvObject_t *clip) {
+        std::vector<uint16_t> pixels(size_t(getMlvWidth(clip)) * size_t(getMlvHeight(clip)));
+        ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(clip, 1, pixels.data(), nullptr));
+        return pixels;
+    };
+    std::vector<std::pair<int, int>> block;
+    for (int y = 600; y < 660; ++y)
+        for (int x = 600; x < 660; ++x) block.push_back({x, y});
+    struct Case { int mode; ReceiptApplier::PixelMap bad; };
+    for (const Case &one : {Case{2, {3, {}}}, Case{3, {2, block}}, Case{1, {2, {{20, 20}}}}, Case{1, {0, {}}}})
+    {
+        Sampler::Job job = clipJob(tinyClip(), 1, 1);
+        job.solverStart = true;
+        job.receipt.setRawFixesEnabled(true);
+        job.receipt.setBadPixels(one.mode);
+        PlayerClip solver(tinyClip()), background(tinyClip()), fresh(tinyClip());
+        for (PlayerClip *clip : {&solver, &background, &fresh}) open(*clip, job);
+        ReceiptApplier::RawState state = ReceiptApplier::rawState(solver.clip, solver.proc);
+        ASSERT_EQ(0, state.badPixels.status);
+        state.badPixels = one.bad;
+        state.focusPixels = {2, {{24, 24}, {32, 24}}};
+        ASSERT_TRUE(ReceiptApplier::applyRawState(state, solver.clip, solver.proc));
+        job.solverRaw = ReceiptApplier::rawState(solver.clip, solver.proc);
+        ASSERT_TRUE(job.solverRaw == state);
+
+        const uint32_t version = background.clip->llrawproc->bad_pixel_map_version;
+        bool graded = false;
+        ASSERT_TRUE(Sampler::startAsSolver(job, background.clip, -1, 0, &graded) == background.clip);
+        ASSERT_TRUE(graded);
+        ASSERT_TRUE(ReceiptApplier::rawState(background.clip, background.proc) == state);
+        ASSERT_TRUE(background.clip->llrawproc->bad_pixel_map_version != version);
+        if (one.mode != 3) continue;
+        const std::vector<uint16_t> expected = picture(solver.clip);
+        ASSERT_TRUE(picture(background.clip) == expected);
+        ASSERT_FALSE(picture(fresh.clip) == expected);   // no such file for a clip that looks for it now
+    }
+}
+
+// Adversary A1 on 5426ff99: a restored baseline is sampled with the chroma smoothing that the solver tried (3), and the grade on
+// screen has its own (1). Such a curve is kept, but it is no measurement of the picture on screen. The levels likewise.
+TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToItsRawStateOnScreen)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    ReceiptSettings grade = clipJob(tinyClip(), 1, 1).receipt;
+    ReceiptApplier::applyToMlv(&grade, screen.clip, screen.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    llrawprocObject_t *raw = screen.clip->llrawproc;
+    raw->fix_raw = 1;
+    raw->dual_iso = DISO_20BIT;
+    raw->diso_pattern = raw->diso_auto_correction = -1;
+    raw->diso1 = 100;   // the match by ISO of these two is four stops, and 15 for the black
+    raw->diso2 = 1600;
+    raw->diso_ev_correction = -4.0;
+    raw->diso_black_delta = 15;
+    raw->chroma_smooth = 1;
+    LookAssistCurveInputs landed;
+    landed.raw = *raw;
+    landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
+    ASSERT_TRUE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+    LookAssistCurveInputs restored = landed;
+    restored.raw.chroma_smooth = restored.rawState.chromaSmooth = 3;
+    ASSERT_FALSE(Sampler::curveInputsAreOnScreen(restored, *screen.clip));
+    LookAssistCurveInputs black = landed, white = landed;
+    ++black.rawState.black;
+    white.rawState.white += 117;
+    ASSERT_FALSE(Sampler::curveInputsAreOnScreen(black, *screen.clip));
+    ASSERT_FALSE(Sampler::curveInputsAreOnScreen(white, *screen.clip));
+    raw->fix_raw = restored.raw.fix_raw = 0;   // then neither picture is smoothed
+    ASSERT_TRUE(Sampler::curveInputsAreOnScreen(restored, *screen.clip));
+}
+
+// Adversary A1 on 787421b3: the solver matches HQ Dual ISO by the two ISO values. The decoder itself says here what that match is, so
+// the rule of the credit cannot drift from it. Any other match on screen is another picture: edited, by histogram, or still to come.
+TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToTheMatchByIsoOnScreen)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    ReceiptSettings grade = clipJob(tinyClip(), 1, 1).receipt;
+    grade.setRawFixesEnabled(true);
+    grade.setDualIso(DISO_20BIT);
+    grade.setDualIsoInterpolation(1);
+    ReceiptApplier::applyToMlv(&grade, screen.clip, screen.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    llrawprocObject_t *raw = screen.clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    ASSERT_EQ(1, raw->fix_raw);
+    ASSERT_EQ(1, raw->dual_iso);
+    std::vector<uint16_t> picture(size_t(getMlvWidth(screen.clip)) * size_t(getMlvHeight(screen.clip)) * 3);
+    for (const auto &iso : std::vector<std::pair<int, int>>{{100, 1600}, {800, 100}, {200, 6400}, {100, 250}})
+    {
+        raw->diso1 = iso.first;
+        raw->diso2 = iso.second;
+        raw->diso_pattern = 0;
+        raw->diso_auto_correction = -1;
+        raw->diso_ev_correction = 1.0;
+        raw->diso_black_delta = -1;
+        LookAssistCurveInputs landed;
+        landed.raw = *raw;   // the solver's clip never publishes its match, so its settings still ask for it
+        landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));   // still to come
+        resetMlvCachedFrame(screen.clip);
+        getMlvProcessedFrame16(screen.clip, 0, picture.data(), 1);   // the player's render; an analysis read publishes no match
+        std::printf("ISO %d/%d: %.3f EV, black %d\n", iso.first, iso.second, raw->diso_ev_correction, raw->diso_black_delta);
+        ASSERT_TRUE(raw->diso_ev_correction < 0.0 && raw->diso_black_delta >= 0);   // the decoder has published it
+        ASSERT_TRUE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+        const double ev = raw->diso_ev_correction;
+        raw->diso_ev_correction = ev - 0.25;
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+        raw->diso_ev_correction = ev;
+        raw->diso_black_delta += 1;
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+        raw->diso_black_delta -= 1;
+        raw->diso_auto_correction = landed.raw.diso_auto_correction = -2;
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+    }
+}
+
+// Adversary A1 on 787421b3: another pixel map on screen than the solver's, for a mode that is on.
+TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToItsPixelMapsOnScreen)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    ReceiptSettings grade = clipJob(tinyClip(), 1, 1).receipt;
+    ReceiptApplier::applyToMlv(&grade, screen.clip, screen.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    llrawprocObject_t *raw = screen.clip->llrawproc;
+    raw->fix_raw = 1;
+    raw->bad_pixels = 3;
+    raw->focus_pixels = 0;
+    LookAssistCurveInputs landed;
+    landed.raw = *raw;
+    landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
+    const auto same = [&] { return Sampler::pixelMapsAreOnScreen(landed, screen.clip, screen.proc); };
+    ASSERT_TRUE(same());
+    for (int y = 600; y < 660; ++y)
+        for (int x = 600; x < 660; ++x) landed.rawState.badPixels.pixels.push_back({x, y});
+    landed.rawState.badPixels.status = 2;
+    ASSERT_FALSE(same());   // the input of the finding: no map on screen, a map of one block in the solve
+    ASSERT_TRUE(ReceiptApplier::applyRawState(landed.rawState, screen.clip, screen.proc));
+    ASSERT_TRUE(same());
+    ++raw->bad_pixel_map.pixels[0].x;
+    ASSERT_FALSE(same());
+    raw->bad_pixels = 0;   // a map that is not used does not count
+    ASSERT_TRUE(same());
+    landed.rawState.focusPixels = {2, {{24, 24}}};
+    ASSERT_TRUE(same());
+    raw->focus_pixels = 1;
+    ASSERT_FALSE(same());
+    raw->fix_raw = 0;
+    ASSERT_TRUE(same());
+}
+
+// Blocker 3 of the review of 93be90c7. The window asks this while a render can hold the lock of the RAW state for a long time. It does
+// not wait: the maps are not known then, so there is no credit.
+TEST(LookAssistSamplerProcess, TheMapsOnScreenAreNotKnownWhileARenderHoldsTheRawState)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    ReceiptSettings grade = clipJob(tinyClip(), 1, 1).receipt;
+    ReceiptApplier::applyToMlv(&grade, screen.clip, screen.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    LookAssistCurveInputs landed;
+    landed.raw = *screen.clip->llrawproc;
+    landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
+    const auto same = [&] { return Sampler::pixelMapsAreOnScreen(landed, screen.clip, screen.proc); };
+    ASSERT_TRUE(same());
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool held = false, answered = false, waitedFor = false;
+    std::thread render([&] {
+        pthread_mutex_lock(&screen.clip->llrawproc_mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        held = true;
+        changed.notify_all();
+        // Only a question that waits for this lock is still open after five seconds.
+        waitedFor = !changed.wait_for(lock, std::chrono::seconds(5), [&] { return answered; });
+        pthread_mutex_unlock(&screen.clip->llrawproc_mutex);
+    });
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return held; });
+    }
+    const bool known = same();
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        answered = true;
+    }
+    changed.notify_all();
+    render.join();
+    ASSERT_FALSE(waitedFor);
+    ASSERT_FALSE(known);
+    ASSERT_TRUE(same());
+}
+
+// The same blocker: the levels of the DNG are written under that lock, so they are read under it, and it is free again after a copy of a
+// map that failed for want of memory. Here the map says that it has more pixels than any memory holds.
+TEST(LookAssistSamplerProcess, TheRawStateIsReadUnderItsLockWhichAFailedCopyFrees)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    llrawprocObject_t *raw = screen.clip->llrawproc;
+    const auto freed = [&] {
+        const bool free = pthread_mutex_trylock(&screen.clip->llrawproc_mutex) == 0;
+        pthread_mutex_unlock(&screen.clip->llrawproc_mutex);   // of this thread in either case
+        return free;
+    };
+    const auto throws = [](const std::function<void()> &read) {
+        try { read(); }
+        catch (const std::exception &) { return true; }
+        return false;
+    };
+    const pixel_map kept = raw->bad_pixel_map;
+    pixel_xy one{};
+    raw->bad_pixel_map.pixels = &one;
+    raw->bad_pixel_map.count = std::numeric_limits<size_t>::max();
+    const bool copyThrew = throws([&] { ReceiptApplier::rawState(screen.clip, screen.proc); });
+    raw->bad_pixel_map = kept;
+    const bool afterCopy = freed();
+    const bool readThrew = throws([&] {
+        Sampler::RawRead::whileStill(screen.clip, [](const llrawproc_runtime_state_t &) { throw std::runtime_error("read"); });
+    });
+    const bool afterRead = freed();
+    ASSERT_TRUE(copyThrew && readThrew);
+    ASSERT_TRUE(afterCopy);
+    ASSERT_TRUE(afterRead);
+
+    // A writer that has the lock and is not done yet. The reader is given time to get to it; however late it comes, it finds what the
+    // writer left.
+    std::atomic<bool> held{false};
+    std::thread writer([&] {
+        pthread_mutex_lock(&screen.clip->llrawproc_mutex);
+        raw->dng_black_level = 111;
+        raw->dng_white_level = 1111;
+        held = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        raw->dng_black_level = 222;
+        raw->dng_white_level = 2222;
+        pthread_mutex_unlock(&screen.clip->llrawproc_mutex);
+    });
+    while (!held) std::this_thread::yield();
+    const ReceiptApplier::RawState state = ReceiptApplier::rawState(screen.clip, screen.proc);
+    writer.join();
+    ASSERT_EQ(222, state.dngBlack);
+    ASSERT_EQ(2222, state.dngWhite);
+}
+
+// Blockers 1 and 2 of the review of 93be90c7. An export that was queued while the curve is pending samples the solver's curve and puts
+// the edits of the user on it, one after the other, as the window does on master. The rest of the grade stays the user's.
+TEST(LookAssistSamplerProcess, AnExportFinishesThePendingCurveUnderTheGradeOfTheUser)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip(), dusk);
+    ASSERT_FALSE(path.isEmpty());
+    Solve whole(path, ungraded(duskLast), CurveSampling::Inline);
+    Solve deferred(path, ungraded(duskLast), CurveSampling::Deferred);
+    ASSERT_TRUE(whole.ok && !whole.decision.fallback && deferred.ok && deferred.decision.curveDeferred);
+    LookAssistKeyframeCurve there;
+    ASSERT_TRUE(LookAssistKeyframeCurve::parse(whole.grade.lookAssistKeyframes(), &there) && there.isDynamic());
+
+    ReceiptSettings job = deferred.grade;
+    job.setContrast(100);
+    job.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+    const int toTheEnd = kLookAssistExposureMax - job.exposure();   // the slider goes to its end and back
+    for (const int step : {toTheEnd, -toTheEnd})
+    {
+        there.applyManualOffset(step, 0, 0);
+        job.stepPendingLookCurve(step, 0, 0);
+    }
+    ReceiptSettings lost = job, alone = job;
+    const PlayerClip opened(path);   // by the export
+    ASSERT_TRUE(Sampler::finishPendingCurve(job, opened.clip, path));
+    std::printf("sampled: %s\nedited : %s\n", whole.grade.lookAssistKeyframes().toStdString().c_str(),
+                job.lookAssistKeyframes().toStdString().c_str());
+    ASSERT_EQ(there.serialize().toStdString(), job.lookAssistKeyframes().toStdString());
+    ASSERT_FALSE(job.lookAssistKeyframes() == whole.grade.lookAssistKeyframes());   // a sum of the two steps would not show
+    ASSERT_EQ(100, job.contrast());
+    ASSERT_EQ(deferred.grade.exposure(), job.exposure());
+    ASSERT_TRUE(job.pendingLookCurve().inputs == nullptr);
+
+    // Blocker 1 of the review of 8d2f749a: the system gives no thread for the sampler. The exposure went from 125 to 400 and back, and the
+    // curve still is that of the solver's grade with these two steps on it. One around the sliders of now would have no stop in it.
+    {
+        Sampler without([](QThread &) {});
+        ASSERT_TRUE(without.finishPendingCurve(alone, opened.clip, path, Sampler::openStamp(opened.clip)));
+        ASSERT_EQ(job.lookAssistKeyframes().toStdString(), alone.lookAssistKeyframes().toStdString());
+        LookAssistKeyframeCurve keys;
+        ASSERT_TRUE(LookAssistKeyframeCurve::parse(alone.lookAssistKeyframes(), &keys));
+        const auto third = std::find_if(keys.keyframes.begin(), keys.keyframes.end(), [](const LookAssistKeyframe &key) { return key.frameIndex == 3; });
+        ASSERT_TRUE(third != keys.keyframes.end());
+        ASSERT_EQ(125, third->exposure);
+        ASSERT_EQ(125, alone.exposure());
+        ASSERT_EQ(100, alone.contrast());
+    }
+
+    // Without the clip there is no curve, and the grade stays as it is.
+    ASSERT_FALSE(Sampler::finishPendingCurve(lost, opened.clip, path + QStringLiteral(".gone")));
+    ASSERT_TRUE(lost.lookAssistKeyframes().isEmpty());
+    ASSERT_EQ(100, lost.contrast());
+    // Adversary A4 on 649990b4: the clip was replaced while the job waited. A readable clip of the same size, with another light.
+    const QTemporaryDir replacedDir;
+    const QString replaced = manualLensClip(replacedDir, largeClip(), [](int frame, int) { return frame <= duskLast ? 0.5 + 0.1 * frame : 1.0; });
+    ASSERT_FALSE(replaced.isEmpty());
+    const PlayerClip other(replaced);
+    ASSERT_TRUE(other.clip != nullptr);
+    ASSERT_EQ(getMlvFrames(opened.clip), getMlvFrames(other.clip));
+    ASSERT_TRUE(Sampler::sourceId(opened.clip) == deferred.inputs().source && !(Sampler::sourceId(other.clip) == deferred.inputs().source));
+    ASSERT_FALSE(Sampler::finishPendingCurve(lost, other.clip, replaced));
+    ASSERT_TRUE(lost.lookAssistKeyframes().isEmpty());
+    ReceiptSettings settled = deferred.grade;   // nothing owed
+    ASSERT_FALSE(Sampler::finishPendingCurve(settled, opened.clip, path));
+}
+
+namespace {
+
+// A write into the picture of a frame. Neither the headers nor the index nor a length changes. The byte is the one that was there, so
+// that the clip can still be sampled: only its files say that it is another one.
+void writeIntoFrame(const QString &path, const mlvObject_t *open, int frameIndex)
+{
+    QFile writer(path);
+    ASSERT_TRUE(writer.open(QIODevice::ReadWrite));
+    const frame_index_t &frame = open->video_index[frameIndex];
+    const qint64 middle = qint64(frame.frame_offset) + frame.frame_size / 2;
+    ASSERT_TRUE(writer.seek(middle));
+    const QByteArray pixel = writer.read(1);
+    ASSERT_EQ(1, int(pixel.size()));
+    ASSERT_TRUE(writer.seek(middle) && writer.write(pixel) == 1 && writer.flush());
+    ASSERT_TRUE(writer.setFileTime(QFileInfo(path).lastModified().addSecs(60), QFileDevice::FileModificationTime));
+}
+
+} // namespace
+
+// Adversary A2 on 4c5c87b9: another program writes into the clip after the export has asked which file it is, and before it samples. The
+// expected files are those of that one question, so the changed clip gives no curve.
+TEST(LookAssistSamplerProcess, AnExportTakesAWriteAfterTheIdentityCheckAsAnotherFile)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+    ReceiptSettings job = deferred.grade;
+    job.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+    ReceiptSettings unchanged = job;
+
+    const PlayerClip opened(path);   // by the export
+    ASSERT_TRUE(opened.clip != nullptr);
+    const auto stampNow = [&] { return visual_capture_source_difference::SourceWriteGuard::openStamp(opened.clip->file, opened.clip->filenum); };
+    const QByteArray asked = stampNow();
+    ASSERT_TRUE(Sampler::sourceId(opened.clip, asked) == deferred.inputs().source);
+    {
+        Sampler sampler;
+        ASSERT_TRUE(sampler.finishPendingCurve(unchanged, opened.clip, path, asked));
+        ASSERT_FALSE(unchanged.lookAssistKeyframes().isEmpty());
+    }
+    // The same sample, kept apart from its landing. While nobody has written, it lands.
+    Sampler::Result sampled;
+    {
+        Sampler sampler;
+        Sampler::Job again = deferred.job(path, last, 1);
+        again.requireSourceIdentity = true;
+        again.expectedSourceStamp = asked;
+        sampler.start(again, nullptr, [&sampled](const Sampler::Result &result) { sampled = result; });
+        ASSERT_TRUE(sampler.waitForIdle(120000));
+        ASSERT_TRUE(sampled.success && sampled.sourceIdentityMatched);
+        ReceiptSettings inTime = job;
+        ASSERT_TRUE(Sampler::landPendingCurve(inTime, opened.clip, asked, sampled));
+        ASSERT_EQ(unchanged.lookAssistKeyframes().toStdString(), inTime.lookAssistKeyframes().toStdString());
+    }
+    ReceiptSettings late = job;
+
+    writeIntoFrame(path, opened.clip, last);
+    ASSERT_FALSE(stampNow() == asked);
+    ASSERT_TRUE(Sampler::clipIndex(opened.clip) == Sampler::clipIndex(deferred.open.clip));
+
+    Sampler sampler;
+    ASSERT_FALSE(sampler.finishPendingCurve(job, opened.clip, path, asked));
+    ASSERT_TRUE(job.lookAssistKeyframes().isEmpty());
+    ASSERT_TRUE(job.pendingLookCurve().inputs != nullptr);
+    // Asked after the write, the clip is not the one of the solver any more.
+    ASSERT_FALSE(Sampler::finishPendingCurve(job, opened.clip, path));
+
+    // Adversary A3 on b718561c: the write comes after the sampler's own last question, and the curve is already there. It is refused when it
+    // would go into the receipt.
+    ASSERT_FALSE(Sampler::landPendingCurve(late, opened.clip, asked, sampled));
+    // Blocker 2 of the sol key on 774e3929: nor does the stamp of the files as they are now make it a sample of them. The sample says
+    // which files it was taken of, and one that does not say it is of none.
+    ASSERT_FALSE(Sampler::landPendingCurve(late, opened.clip, stampNow(), sampled));
+    Sampler::Result unnamed;
+    unnamed.success = true;
+    unnamed.curve = sampled.curve;
+    for (const QByteArray &stamp : {stampNow(), QByteArray()}) ASSERT_FALSE(Sampler::landPendingCurve(late, opened.clip, stamp, unnamed));
+    ASSERT_TRUE(late.lookAssistKeyframes().isEmpty() && late.pendingLookCurve().inputs != nullptr);
+}
+
+// Blocker 3 of the review of 8d2f749a: another program writes into the clip when the worker has asked its last question, and the answer
+// still waits in the event queue of the window. The files are asked again when it lands, and the receipt gets no key from it.
+TEST(LookAssistSamplerProcess, AWriteBeforeTheLandingOfACurveRefusesIt)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+    const PlayerClip opened(path);   // by the window
+    ASSERT_TRUE(opened.clip != nullptr);
+
+    for (const bool written : {false, true})
+    {
+        ReceiptSettings row = deferred.grade;
+        row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+        Sampler::Job job = deferred.job(path, last, 1);
+        job.requireSourceIdentity = true;
+        job.expectedSourceStamp = Sampler::openStamp(opened.clip);
+        job.stampAtDelivery = [&opened] { return Sampler::openStamp(opened.clip); };
+        QObject window;
+        Sampler sampler;
+        int deliveries = 0;
+        Sampler::Result answer;
+        sampler.start(job, &window, [&](const Sampler::Result &result) {
+            ++deliveries;
+            answer = result;
+            if (result.success && result.sourceIdentityMatched)
+                row.setLookAssistKeyframes(row.pendingLookCurve().edits.applied(result.curve).serialize());
+        });
+        ASSERT_TRUE(sampler.waitForIdle(120000));
+        ASSERT_EQ(0, deliveries);
+        if (written) writeIntoFrame(path, opened.clip, last);
+        QCoreApplication::sendPostedEvents(&window, QEvent::MetaCall);
+        ASSERT_EQ(1, deliveries);
+        ASSERT_FALSE(answer.cancelled || answer.curve.isEmpty());   // the worker had sampled it
+        ASSERT_EQ(written, row.lookAssistKeyframes().isEmpty());
+        ASSERT_EQ(written, row.pendingLookCurve().inputs != nullptr);
+        ASSERT_EQ(!written, answer.success);
+        ASSERT_EQ(!written, answer.sourceIdentityMatched);
+        ASSERT_EQ(!written, answer.allSamplesMeasured);
+    }
+}
+
+// Blocker 2 of the review of 8d2f749a: the grade has landed, and the window starts the sampler for the curve that is owed while a render
+// has the lock of the RAW state. The start does not wait for it. What is on screen is not known then, so the curve earns no credit, but it
+// is sampled all the same, from the inputs of the solver.
+TEST(LookAssistSamplerProcess, AnOwedCurveStartsWithoutAWaitForARenderAndWithoutCredit)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+
+    // The clip on screen: HQ Dual ISO with a match, and an external dark frame.
+    const PlayerClip screen(path);
+    ASSERT_TRUE(screen.clip != nullptr);
+    mlvObject_t *clip = screen.clip;
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    llrpSetFixRawMode(clip, 1);
+    llrpSetDualIsoMode(clip, 1);
+    raw->diso_pattern = -2;
+    raw->diso_auto_correction = -1;
+    raw->diso_ev_correction = -2.0;
+    raw->diso_black_delta = 64;
+    raw->dark_frame_size = 64;
+    raw->dark_frame_data = static_cast<uint16_t *>(calloc(raw->dark_frame_size + 4, 1));
+    ASSERT_TRUE(raw->dark_frame_data != nullptr);
+    raw->dark_frame_loaded_mode = 1;
+    ReceiptSettings controls;
+    controls.setRawFixesEnabled(true);
+    controls.setDualIso(1);
+
+    for (const bool rendering : {true, false})
+    {
+        // The render keeps the lock until the start has returned. Only a start that waits for it is still open after this long.
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool held = false, returned = false, waitedFor = false;
+        std::thread render([&] {
+            if (rendering) pthread_mutex_lock(&clip->llrawproc_mutex);
+            std::unique_lock<std::mutex> lock(mutex);
+            held = true;
+            changed.notify_all();
+            if (!rendering) return;
+            waitedFor = !changed.wait_for(lock, std::chrono::seconds(30), [&] { return returned; });
+            pthread_mutex_unlock(&clip->llrawproc_mutex);
+        });
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock, [&] { return held; });
+        }
+
+        // The steps of the window.
+        Sampler::Job job = deferred.job(path, last, 1);
+        QByteArray darkFrame;
+        bool known = false;
+        {
+            const Sampler::TryRead launchRead(clip, true);
+            known = Sampler::captureCalibration(clip, controls, job.calibration);
+            darkFrame = Sampler::darkFrameId(clip);
+        }
+        Sampler::useCurveInputs(job, deferred.inputs());
+        job.rawStateMatches = known;
+        Sampler::fillDarkFrame(job, clip, QString(), true);
+        QObject window;
+        Sampler sampler;
+        int deliveries = 0;
+        Sampler::Result answer;
+        sampler.start(job, &window, [&](const Sampler::Result &result) { ++deliveries; answer = result; });
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            returned = true;
+        }
+        changed.notify_all();
+        render.join();
+        const bool idle = sampler.waitForIdle(120000);
+        QCoreApplication::sendPostedEvents(&window, QEvent::MetaCall);
+
+        ASSERT_FALSE(waitedFor);
+        ASSERT_EQ(!rendering, known);
+        ASSERT_EQ(rendering, darkFrame == Sampler::RawRead::unknownDarkFrame());
+        ASSERT_FALSE(darkFrame.isEmpty());
+        ASSERT_TRUE(idle && deliveries == 1);
+        ASSERT_TRUE(answer.success && !answer.curve.isEmpty());
+        ASSERT_EQ(!rendering, answer.allSamplesMeasured);
+        ASSERT_TRUE(Sampler::RawRead::inUse(clip) == nullptr);
+    }
+}
+
+// Adversary A1 on b718561c: the user saves the session, exports the receipt or queues a batch job while the curve is pending. A file holds
+// keys only, so the copy that is written gets them first, with the edits made since. The receipt of the clip keeps its pending curve for
+// the sampler that is at work on it.
+TEST(LookAssistSamplerProcess, AFileOfAReceiptHoldsTheKeysOfItsPendingCurve)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve whole(path, ungraded(last), CurveSampling::Inline);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(whole.ok && deferred.ok && deferred.decision.curveDeferred);
+    LookAssistKeyframeCurve there;
+    ASSERT_TRUE(LookAssistKeyframeCurve::parse(whole.grade.lookAssistKeyframes(), &there) && !there.isEmpty());
+
+    ReceiptSettings row = deferred.grade;
+    row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+    LookAssistManualEdits edits;
+    const int toTheEnd = kLookAssistExposureMax - row.exposure();   // the slider goes to its end and back
+    for (const int step : {toTheEnd, -toTheEnd})
+    {
+        row.stepPendingLookCurve(step, 0, 0);
+        edits.step(step, 0, 0);
+    }
+    const auto noLimit = [] { return false; };
+    ReceiptSettings file = row;
+    ASSERT_TRUE(Sampler::finishForFile(file, path, noLimit));
+    ASSERT_FALSE(file.lookAssistKeyframes().isEmpty());
+    ASSERT_EQ(edits.applied(there).serialize().toStdString(), file.lookAssistKeyframes().toStdString());
+    ASSERT_TRUE(row.lookAssistKeyframes().isEmpty() && row.pendingLookCurve().inputs != nullptr);
+
+    // Nothing is owed, or the look is off: the copy is complete as it is, and no clip is opened for it.
+    const QString gone = path + QStringLiteral(".gone");
+    ReceiptSettings settled = file;
+    ASSERT_TRUE(Sampler::finishForFile(settled, gone, noLimit));
+    ASSERT_EQ(file.lookAssistKeyframes().toStdString(), settled.lookAssistKeyframes().toStdString());
+    for (const bool look : {false, true})
+    {
+        ReceiptSettings off = row;
+        off.setLookAssistEnabled(look);
+        off.setLookAssistDynamic(!look);
+        ASSERT_TRUE(Sampler::finishForFile(off, gone, noLimit));
+        ASSERT_TRUE(off.lookAssistKeyframes().isEmpty());
+    }
+
+    // A curve that cannot be measured any more is reported, also when another clip took the name.
+    const QTemporaryDir otherDir;
+    const QString other = manualLensClip(otherDir, tinyClip(), [](int, int) { return 0.7; });
+    ASSERT_FALSE(other.isEmpty());
+    for (const QString &clip : {gone, other})
+    {
+        ReceiptSettings lost = row;
+        ASSERT_FALSE(Sampler::finishForFile(lost, clip, noLimit));
+        ASSERT_TRUE(lost.lookAssistKeyframes().isEmpty());
+        ASSERT_EQ(row.exposure(), lost.exposure());
+    }
+}
+
+// The window waits while the curve of a file is measured, so the measurement ends at a limit. The clock here is the count of the questions
+// for the time, which come before each read and each frame: no result depends on how fast the machine is. The open on this thread and the
+// sampler on its own threads ask apart, so each has its own clock, and the limit goes over all of each, from the first question to past the
+// last one. With one clock for both, a sampler that never asks would stop that clock, and the open would seem to keep every limit.
+TEST(LookAssistSamplerProcess, AFileWaitsForItsCurveNoLongerThanTheLimit)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+    ReceiptSettings row = deferred.grade;
+    row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+
+    const std::thread::id here = std::this_thread::get_id();
+    for (const bool ofSampler : {true, false})
+    {
+        std::atomic<qint64> asked{0};
+        const auto finish = [&](ReceiptSettings &file, qint64 limit) {
+            asked = 0;
+            return Sampler::finishForFile(file, path, [&asked, limit, here, ofSampler] {
+                return ofSampler == (std::this_thread::get_id() != here) && ++asked > limit;
+            });
+        };
+        ReceiptSettings whole = row;
+        ASSERT_TRUE(finish(whole, std::numeric_limits<qint64>::max()));
+        ASSERT_FALSE(whole.lookAssistKeyframes().isEmpty());
+        const qint64 all = asked;
+        const int steps = 8;
+        qint64 most = 0;
+        for (int i = 0; i < steps; ++i)
+        {
+            const qint64 limit = all * i / steps;
+            ReceiptSettings late = row;
+            ASSERT_FALSE(finish(late, limit));
+            // Nothing of a curve goes into the file, and the rest of the receipt stays.
+            ASSERT_TRUE(late.lookAssistKeyframes().isEmpty() && late.pendingLookCurve().inputs != nullptr);
+            ASSERT_EQ(row.exposure(), late.exposure());
+            most = std::max(most, asked - limit);
+        }
+        std::printf("sampler=%d asked=%lld after the limit at most=%lld\n", int(ofSampler), static_cast<long long>(all),
+                    static_cast<long long>(most));
+        // Each of them stops soon after the limit, however much work was left: at the first steps that is nearly all of it.
+        ASSERT_TRUE(all >= 2 * steps && most * 2 < all);
+        ReceiptSettings inTime = row;
+        ASSERT_TRUE(finish(inTime, 2 * all));
+        ASSERT_EQ(whole.lookAssistKeyframes().toStdString(), inTime.lookAssistKeyframes().toStdString());
+    }
+}
+
+// Adversary A3 on 4c5c87b9: the system gives no thread for the worker. The request is then answered as any other sample that failed, and
+// nobody waits for it. The export waits in steps of a second for as long as the worker is at it, so the limits here go past that second.
+TEST(LookAssistSamplerProcess, AWorkerThatDoesNotStartLeavesNothingToWaitFor)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    bool given = false;
+    const Sampler::ThreadStart start = [&](QThread &thread) { if (given) thread.start(); };
+    QObject window;
+    for (QObject *receiver : {static_cast<QObject *>(nullptr), &window})
+    {
+        given = false;
+        int deliveries = 0;
+        Sampler::Result answer;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool working = false, released = false;
+        Sampler sampler(start);   // joins its worker before what that worker uses goes away
+        const auto keep = [&](const Sampler::Result &result) { ++deliveries; answer = result; };
+        const uint64_t refused = sampler.start(clipJob(tinyClip(), 1, 1), receiver, keep);
+        for (int limit = 0; limit <= 1200; limit += 25) ASSERT_TRUE(sampler.waitForIdle(limit));
+        if (receiver)
+        {
+            ASSERT_EQ(0, deliveries);   // through the event queue, as every answer to the window
+            ASSERT_TRUE(sampler.isSamplingInFlight());
+            QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+        }
+        ASSERT_EQ(1, deliveries);
+        ASSERT_TRUE(answer.generation == refused && !answer.success && !answer.cancelled && answer.curve.isEmpty());
+        ASSERT_EQ(std::string("no_thread"), answer.fallback.toStdString());
+        ASSERT_FALSE(sampler.isSamplingInFlight());
+
+        // The next request asks for a thread again. While that worker is at it, no limit makes it idle.
+        given = true;
+        sampler.start(clipJob(tinyClip() + QStringLiteral(".gone"), 1, 1), receiver, keep, nullptr,
+                      [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+                          std::unique_lock<std::mutex> lock(mutex);
+                          working = true;
+                          changed.notify_all();
+                          changed.wait(lock, [&] { return released; });
+                          return Sampler::IsolatedOutcome{LookAssistKeyframeCurve{}, QStringLiteral("test")};
+                      });
+        // The system can refuse this thread too, for real. Then nobody ever works on the request, so the wait for it has an end
+        // (blocker 4 of the sol key on 774e3929).
+        bool began = false, idle = false;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            began = changed.wait_for(lock, std::chrono::seconds(60), [&] { return working; });
+        }
+        for (int limit = 0; began && limit <= 50; limit += 5) idle = idle || sampler.waitForIdle(limit);
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+        if (!began) std::printf("the second worker did not begin within 60 s: the system gave it no thread, or no time\n");
+        ASSERT_TRUE(began);
+        ASSERT_FALSE(idle);
+        ASSERT_TRUE(sampler.waitForIdle(60000));
+        if (receiver) QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+        ASSERT_EQ(2, deliveries);
+        ASSERT_EQ(std::string("test"), answer.fallback.toStdString());
+    }
+
+    // The same in the export, which needs the curve and waits for it anyway: it samples it on its own thread (blocker 1 of the review of
+    // 8d2f749a). The keys are those of the worker.
+    const PlayerClip opened(tinyClip());
+    ASSERT_TRUE(opened.clip != nullptr);
+    LookAssistCurveInputs inputs;
+    inputs.receipt = clipJob(tinyClip(), 1, 1).receipt;
+    ReceiptSettings grade = inputs.receipt;
+    ReceiptApplier::applyToMlv(&grade, opened.clip, opened.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    inputs.downscaleFactor = 8;
+    inputs.anchor = {0, 0, 5600, 0};
+    inputs.wbBounds = {2000, 10000, -100, 100};
+    inputs.rawState = ReceiptApplier::rawState(opened.clip, opened.proc);
+    inputs.source = Sampler::sourceId(opened.clip);
+    const std::pair<int, int> cut = Sampler::solverCut(inputs, int(getMlvFrames(opened.clip)));
+    ASSERT_TRUE(cut.first < cut.second);
+    ReceiptSettings job = inputs.receipt;
+    job.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(inputs), {}});
+    std::string keys[2];
+    for (const bool thread : {true, false})
+    {
+        given = thread;
+        Sampler sampler(start);
+        ReceiptSettings finished = job;
+        ASSERT_TRUE(sampler.finishPendingCurve(finished, opened.clip, tinyClip(), Sampler::openStamp(opened.clip)));
+        keys[thread] = finished.lookAssistKeyframes().toStdString();
+        ASSERT_TRUE(finished.pendingLookCurve().inputs == nullptr);
+    }
+    ASSERT_FALSE(keys[true].empty());
+    ASSERT_EQ(keys[true], keys[false]);
+}
+
+namespace {
+
+// A receipt that is owed the curve of a clip, without the time that a solve takes.
+ReceiptSettings owedOn(const QString &path)
+{
+    const PlayerClip opened(path);
+    ASSERT_TRUE(opened.clip != nullptr);
+    LookAssistCurveInputs inputs;
+    inputs.receipt = clipJob(path, 1, 1).receipt;
+    inputs.receipt.setLookAssistEnabled(true);
+    inputs.receipt.setLookAssistDynamic(true);
+    ReceiptSettings grade = inputs.receipt;
+    ReceiptApplier::applyToMlv(&grade, opened.clip, opened.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    inputs.downscaleFactor = 8;
+    inputs.anchor = {0, 0, 5600, 0};
+    inputs.wbBounds = {2000, 10000, -100, 100};
+    inputs.rawState = ReceiptApplier::rawState(opened.clip, opened.proc);
+    inputs.source = Sampler::sourceId(opened.clip);
+    ReceiptSettings row = inputs.receipt;
+    row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(inputs), {}});
+    return row;
+}
+
+} // namespace
+
+// Blocker 4 of the review of 8d2f749a: the limit of a file passes while its clip is opened, or while the files are asked which ones they
+// are. Nothing new is begun then. The clock belongs to the step itself, so no result depends on the speed of the machine.
+TEST(LookAssistSamplerProcess, AFileStartsNoWorkOnceItsLimitHasPassed)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const ReceiptSettings row = owedOn(tinyClip());
+
+    enum Step { InTheOpen, InTheStamp, Never };
+    for (const Step step : {InTheOpen, InTheStamp, Never})
+    {
+        bool late = false;
+        int opens = 0, stamps = 0, starts = 0;
+        Sampler::FileSteps steps;
+        steps.open = [&](const QString &path) {
+            ++opens;
+            mlvObject_t *clip = Sampler::openPrivateClipForSampling(path);
+            late = step == InTheOpen;
+            return clip;
+        };
+        steps.stamp = [&](const mlvObject_t *clip) {
+            ++stamps;
+            const QByteArray stamp = Sampler::openStamp(clip);
+            late = late || step == InTheStamp;
+            return stamp;
+        };
+        steps.startThread = [&](QThread &) { ++starts; };   // the worker does not run, so all is on this thread
+        ReceiptSettings file = row;
+        const bool finished = Sampler::finishForFile(file, tinyClip(), [&late] { return late; }, steps);
+        std::printf("step %d: opens=%d stamps=%d starts=%d finished=%d\n", int(step), opens, stamps, starts, int(finished));
+        ASSERT_EQ(1, opens);
+        ASSERT_TRUE(step == Never ? stamps >= 1 : stamps == (step == InTheStamp ? 1 : 0));
+        ASSERT_EQ(step == Never ? 1 : 0, starts);
+        ASSERT_EQ(step == Never, finished);
+        ASSERT_EQ(step == Never, !file.lookAssistKeyframes().isEmpty());
+    }
+}
+
+// Blocker 1 of the sol key on 774e3929: no question to the files begins once the limit has passed, whoever asks it. The limit passes here
+// after the last question for the time of the worker, and then in each question to the files, from the first to the one of the landing.
+// One that runs by then may end, so the landing that it belongs to counts. The clock is the steps themselves.
+TEST(LookAssistSamplerProcess, AFileAsksForItsSourceOnlyWhileThereIsTimeLeft)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const ReceiptSettings row = owedOn(tinyClip());
+    const std::thread::id here = std::this_thread::get_id();
+    constexpr int never = 0, afterTheWorker = -1;
+    struct Run { bool finished, keys; int asked, late; };
+    const auto run = [&](bool thread, int passes) {
+        std::atomic<bool> over{false}, workerAsked{false};
+        std::atomic<int> asked{0}, late{0};
+        Sampler::FileSteps steps;
+        if (!thread) steps.startThread = [](QThread &) {};   // then all is on this thread
+        steps.stamp = [&](const mlvObject_t *clip) {
+            if (over) ++late;
+            const QByteArray stamp = Sampler::openStamp(clip);
+            if (++asked == passes) over = true;
+            return stamp;
+        };
+        ReceiptSettings file = row;
+        const bool finished = Sampler::finishForFile(file, tinyClip(), [&] {
+            if (std::this_thread::get_id() != here) workerAsked = true;
+            else if (passes == afterTheWorker && workerAsked) over = true;   // the worker asks no more once this thread does again
+            return over.load();
+        }, steps);
+        return Run{finished, !file.lookAssistKeyframes().isEmpty(), asked, late};
+    };
+
+    const Run tooLate = run(true, afterTheWorker);
+    std::printf("after the worker: finished=%d keys=%d asked=%d late=%d\n", tooLate.finished, tooLate.keys, tooLate.asked, tooLate.late);
+    ASSERT_FALSE(tooLate.finished || tooLate.keys || tooLate.late);
+    for (const bool thread : {true, false})
+    {
+        const Run whole = run(thread, never);
+        std::printf("thread=%d: %d questions to the files\n", int(thread), whole.asked);
+        ASSERT_TRUE(whole.finished && whole.keys);
+        ASSERT_TRUE(whole.asked >= 5);   // the open, twice before the first frame, once after the last one, and the landing
+        // With a worker only its last question: the others are asked at the same places, and each one costs the opens of all clips.
+        for (int passes = thread ? whole.asked - 1 : 1; passes <= (thread ? whole.asked - 1 : whole.asked); ++passes)
+        {
+            const Run one = run(thread, passes);
+            ASSERT_EQ(0, one.late);
+            ASSERT_EQ(passes, one.asked);
+            ASSERT_EQ(passes == whole.asked, one.finished);
+            ASSERT_EQ(passes == whole.asked, one.keys);
+        }
+    }
+}
+
+#ifdef Q_OS_WIN   // curve_engine_faults.h refuses memory there only, and a file that is open cannot be renamed there
+// Blocker 3 of the sol key on 774e3929: without a thread the sampler works on the thread of the window, and there an allocation that fails
+// ends its work with an exception. Each of the first twelve allocations of a file is refused once, and then each third one, because each
+// run opens up to five clips. The file is then written without keys. No private clip stays open, and the thread does not stay in the state
+// in which the decoder may not write what clips share.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfAFileGivesEverythingBack)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = dir.filePath(clipName(QStringLiteral("own"))), aside = path + QStringLiteral(".aside");
+    ASSERT_TRUE(QFile::copy(tinyClip(), path));
+    const auto isFree = [&] { return QFile::rename(path, aside) && QFile::rename(aside, path); };
+    ASSERT_TRUE(isFree());
+    {
+        const PlayerClip open(path);
+        ASSERT_FALSE(isFree());
+    }
+    const ReceiptSettings row = owedOn(path);
+    const std::function<bool()> noLimit = [] { return false; };
+    Sampler::FileSteps steps;
+    steps.startThread = [](QThread &) {};
+    int refusals = 0, unfinished = 0;
+    bool refused = true;
+    for (int nth = 1; refused; nth += nth < 12 ? 1 : 3)
+    {
+        ReceiptSettings file = row;
+        bool finished = false, escaped = false;
+        {
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            try { finished = Sampler::finishForFile(file, path, noLimit, steps); }
+            catch (const std::exception &) { escaped = true; }
+            refused = refusal.refused();
+        }
+        const int readOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(0);
+        const bool closed = isFree();
+        if (escaped || readOnly || !closed)
+            std::printf("allocation %d: escaped=%d readOnly=%d closed=%d\n", nth, int(escaped), readOnly, int(closed));
+        ASSERT_FALSE(escaped);
+        ASSERT_EQ(0, readOnly);
+        ASSERT_TRUE(closed);
+        ASSERT_EQ(finished, !file.lookAssistKeyframes().isEmpty());
+        if (!refused) ASSERT_TRUE(finished);
+        refusals += refused;
+        unfinished += !finished;
+    }
+    std::printf("%d refused allocations, %d of them end the work\n", refusals, unfinished);
+    ASSERT_TRUE(unfinished > 10);
+}
+
+// The same, with every allocation, for the share of a worker that the calling thread does because the system has no thread for it.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfAWorkersShareGivesTheFlagBack)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const Sampler::Job job = clipJob(largeClip(), 4, 1);
+    ReceiptSettings grade = job.receipt;
+    const PlayerClip first(largeClip()), second(largeClip());
+    for (const PlayerClip *open : {&first, &second})
+    {
+        ASSERT_TRUE(open->clip != nullptr);
+        ReceiptApplier::applyToMlv(&grade, open->clip, open->proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    }
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    ReceiptApplier::setWorkerThreadMakerForTests([](std::function<void()>) -> std::thread {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    });
+    int nth = 1, ended = 0;
+    for (bool refused = true; refused; ++nth)
+    {
+        LookAssistKeyframeCurve curve;
+        bool sampled = false, threw = false;
+        int workers = 0;
+        {
+            const std::vector<mlvObject_t *> others{second.clip};
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            try
+            {
+                sampled = ReceiptApplier::sampleDynamicLookAssistCurve(
+                    first.clip, first.proc, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &curve, nullptr,
+                    nullptr, others, &workers, nullptr, nullptr, &grade);
+            }
+            catch (const std::exception &) { threw = true; }
+            refused = refusal.refused();
+        }
+        const int readOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(0);
+        if (readOnly) std::printf("allocation %d leaves the flag\n", nth);
+        ASSERT_EQ(0, readOnly);
+        if (!refused) ASSERT_TRUE(sampled && workers == 2);
+        if (threw) ++ended;
+    }
+    std::printf("%d allocations, %d of them end the sampling\n", nth - 2, ended);
+    ASSERT_TRUE(ended > 10);
+}
+
+// Adversary A3 on 78b7499e: with a worker, which is the usual case, the same failure left the worker's thread and ended the process. The
+// refusal is made on that thread, by its first question for the time, which comes before its work. Each of the first six allocations is
+// refused once, and then each fifth one. The last run is refused nothing, and it gives the curve.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfTheWorkerLeavesAFileWithoutKeys)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = dir.filePath(clipName(QStringLiteral("own"))), aside = path + QStringLiteral(".aside");
+    ASSERT_TRUE(QFile::copy(tinyClip(), path));
+    const ReceiptSettings row = owedOn(path);
+    const std::thread::id here = std::this_thread::get_id();
+    int refusals = 0, unfinished = 0;
+    bool refused = true;
+    for (int nth = 1; refused; nth += nth < 6 ? 1 : 5)
+    {
+        std::optional<curve_engine_faults::MemoryRefusal> refusal;
+        const std::function<bool()> noLimit = [&] {
+            if (!refusal && std::this_thread::get_id() != here) refusal.emplace(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            return false;
+        };
+        ReceiptSettings file = row;
+        bool finished = false, escaped = false;
+        try { finished = Sampler::finishForFile(file, path, noLimit); }   // it has joined the worker when it returns
+        catch (const std::exception &) { escaped = true; }
+        ASSERT_TRUE(refusal.has_value());
+        refused = refusal->refused();
+        refusal.reset();
+        const bool closed = QFile::rename(path, aside) && QFile::rename(aside, path);
+        if (escaped || !closed) std::printf("allocation %d: escaped=%d closed=%d\n", nth, int(escaped), int(closed));
+        ASSERT_FALSE(escaped);
+        ASSERT_TRUE(closed);
+        ASSERT_EQ(finished, !file.lookAssistKeyframes().isEmpty());
+        if (!refused) ASSERT_TRUE(finished);
+        refusals += refused;
+        unfinished += !finished;
+    }
+    std::printf("%d refused allocations, %d of them end the work\n", refusals, unfinished);
+    ASSERT_TRUE(unfinished > 6);
+}
+
+// The same for the threads that sample beside each other. Each allocation of the first of two is refused once. Today that is one, its
+// buffer for a picture. The other one stops too, and there is no curve.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfASamplingThreadGivesNoCurve)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const Sampler::Job job = clipJob(largeClip(), 4, 1);
+    ReceiptSettings grade = job.receipt;
+    const PlayerClip first(largeClip()), second(largeClip());
+    for (const PlayerClip *open : {&first, &second})
+    {
+        ASSERT_TRUE(open->clip != nullptr);
+        ReceiptApplier::applyToMlv(&grade, open->clip, open->proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    }
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    int nth = 1, made = 0;
+    bool refused = true;
+    ReceiptApplier::setWorkerThreadMakerForTests([&](std::function<void()> work) {
+        return std::thread([&refused, nth, refuses = made++ == 0, work = std::move(work)] {
+            if (!refuses) return work();
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            work();
+            refused = refusal.refused();
+        });
+    });
+    for (; refused; ++nth)
+    {
+        LookAssistKeyframeCurve curve;
+        bool sampled = false, threw = false;
+        int workers = 0;
+        const std::vector<mlvObject_t *> others{second.clip};
+        made = 0;
+        try
+        {
+            sampled = ReceiptApplier::sampleDynamicLookAssistCurve(
+                first.clip, first.proc, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &curve, nullptr,
+                nullptr, others, &workers, nullptr, nullptr, &grade);
+        }
+        catch (const std::exception &) { threw = true; }
+        if (threw || sampled == refused) std::printf("allocation %d: threw=%d sampled=%d\n", nth, int(threw), int(sampled));
+        ASSERT_FALSE(threw);
+        ASSERT_EQ(0, llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(0));
+        ASSERT_TRUE(made == 2 && workers == 2);
+        ASSERT_EQ(!refused, sampled);
+        ASSERT_EQ(!refused, !curve.isEmpty());
+    }
+    std::printf("%d refused allocations\n", nth - 2);
+    ASSERT_TRUE(nth - 2 >= 1);
+}
+
+// Adversary A3 on d4976d62: an export that finishes the curve of its grade starts the same work on the thread of the window. An allocation
+// refused there left the handler of the export. Now there is no curve, and the export goes on with the grade of the sliders.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfAnExportLeavesTheGradeOfItsSliders)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const ReceiptSettings row = owedOn(tinyClip());
+    const PlayerClip opened(tinyClip());
+    ASSERT_TRUE(opened.clip != nullptr);
+    int refusals = 0;
+    for (const int nth : {1, 2, 3, 5, 8, 13})
+    {
+        ReceiptSettings job = row;
+        bool finished = false, escaped = false, refused = false;
+        {
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            try { finished = Sampler::finishPendingCurve(job, opened.clip, tinyClip()); }
+            catch (const std::exception &) { escaped = true; }
+            refused = refusal.refused();
+        }
+        if (escaped) std::printf("allocation %d escaped\n", nth);
+        ASSERT_FALSE(escaped);
+        ASSERT_EQ(finished, !job.lookAssistKeyframes().isEmpty());
+        ASSERT_TRUE(finished || job.pendingLookCurve().inputs);   // the curve is still owed
+        refusals += refused && !finished;
+    }
+    ASSERT_TRUE(refusals >= 3);
+}
+#endif
+
+// Adversary A1 and A4 on d4976d62: one of two sampling threads fails. The other one begins no read after that, wherever it is, and the
+// sampler names the reason. Each thread is known by its number; the first one fails in its first question for the time.
+TEST(LookAssistSamplerProcess, AFailedSamplingThreadStopsTheOtherAndNamesItsReason)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    static thread_local int number = -1;
+    std::atomic<int> made{0};
+    std::atomic<bool> failed{false};
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    ReceiptApplier::setWorkerThreadMakerForTests([&](std::function<void()> work) {
+        return std::thread([&failed, mine = made++, work = std::move(work)] {
+            number = mine;
+            work();
+            if (mine == 0) failed = true;
+        });
+    });
+
+    Sampler::Job job = clipJob(largeClip(), 4, 1);
+    ReceiptSettings grade = job.receipt;
+    {
+        const PlayerClip first(largeClip()), second(largeClip());
+        for (const PlayerClip *open : {&first, &second})
+        {
+            ASSERT_TRUE(open->clip != nullptr);
+            ReceiptApplier::applyToMlv(&grade, open->clip, open->proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+        }
+        // The other thread has asked before its frame, before the render of it, or in the first read when the failure comes.
+        for (const int moment : {1, 2, 3})
+        {
+            std::atomic<int> asked{0}, after{0};
+            const auto wait = [](const auto &reached) {
+                for (int ms = 0; !reached() && ms < 60000; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            };
+            const std::function<bool()> question = [&] {
+                if (number == 0)
+                {
+                    wait([&] { return asked >= moment; });
+                    throw std::bad_alloc();
+                }
+                if (number != 1) return false;
+                const int now = ++asked;
+                if (now > moment) ++after;
+                if (now == moment) wait([&] { return failed.load(); });
+                return false;
+            };
+            made = 0;
+            failed = false;
+            LookAssistKeyframeCurve curve;
+            const std::vector<mlvObject_t *> others{second.clip};
+            bool threw = false;
+            const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve(
+                first.clip, first.proc, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &curve, question,
+                nullptr, others, nullptr, nullptr, nullptr, &grade, &threw);
+            if (after) std::printf("moment %d: %d questions after the failure\n", moment, int(after));
+            ASSERT_TRUE(failed && asked >= moment);
+            ASSERT_TRUE(!sampled && curve.isEmpty());
+            ASSERT_EQ(0, int(after));
+            ASSERT_TRUE(threw);
+            // Adversary A3 on feb440d1: a later call that has no thread does not repeat that.
+            ReceiptApplier::sampleDynamicLookAssistCurve(nullptr, nullptr, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1,
+                                                         job.config, &curve, nullptr, nullptr, {}, nullptr, nullptr, nullptr, nullptr, &threw);
+            ASSERT_FALSE(threw);
+        }
+    }
+
+    made = 0;
+    job.workerCount = 2;
+    job.expired = [] {
+        if (number == 0) throw std::bad_alloc();
+        return false;
+    };
+    Sampler::Result answer;
+    Sampler sampler;
+    sampler.start(job, nullptr, [&answer](const Sampler::Result &result) { answer = result; });
+    ASSERT_TRUE(sampler.waitForIdle(120000));
+    ASSERT_EQ(2, int(made));
+    ASSERT_TRUE(!answer.success && !answer.cancelled && answer.curve.isEmpty());
+    ASSERT_EQ(std::string("no_memory"), answer.fallback.toStdString());
+}
+
+// What the window gets then: a failed sample through its event queue, as any other. The answer needs memory too. It is tried again, and
+// without memory for two seconds there is none and the request is no longer in flight. The worker takes the next request either way.
+TEST(LookAssistSamplerProcess, AnExceptionInTheWorkerIsAnsweredAsAFailedSample)
+{
+    // Adversary A1 on feb440d1: the tries were counted and not timed, so a slow refusal let them go on for longer. Here on a clock that
+    // only the tries and the waits move: the time that a refused try takes, the time from which there is memory again, and the wait that
+    // another task ends. Each answer that a try before the two seconds can give is given, and no try begins after them.
+    using std::chrono::milliseconds;
+    int cases = 0;
+    for (const int takes : {6, 0, 1, 50, 99, 100, 101, 150, 700, 1899, 1900, 1901, 1999, 2000, 2001, 5000})
+    {
+        for (int back = 0; back <= 2200; back += 25)
+        {
+            for (const int ends : {0, 1, 7, 1000000})   // the number of the wait that is ended early
+            {
+                std::chrono::steady_clock::time_point clock{};
+                const auto passed = [&clock] { return int(std::chrono::duration_cast<milliseconds>(clock.time_since_epoch()).count()); };
+                int last = -1, waits = 0;
+                const bool answered = Sampler::triedForTwoSeconds(
+                    [&] {
+                        last = passed();
+                        if (last >= back) return;
+                        clock += milliseconds(takes);
+                        throw std::bad_alloc();
+                    },
+                    [&clock] { return clock; },
+                    [&](milliseconds time) {
+                        if (waits++ == ends) return true;
+                        clock += time;
+                        return false;
+                    });
+                const int step = takes + 100, needed = (back + step - 1) / step;   // the refused tries before the first one with memory
+                const bool expected = needed * step < 2000 && needed <= ends;
+                if (last >= 2000 || answered != expected)
+                    std::printf("takes %d, back %d, ends %d: answered=%d, last try at %d ms\n", takes, back, ends, int(answered), last);
+                ASSERT_TRUE(last < 2000);
+                ASSERT_EQ(expected, answered);
+                ++cases;
+            }
+        }
+    }
+    std::printf("%d cases on a clock of their own\n", cases);
+
+    // A delivery copies the callback on the thread of the worker. There is no memory for the next refusals of them.
+    struct Keep
+    {
+        const std::thread::id here = std::this_thread::get_id();
+        std::atomic<int> &refusals;
+        int &deliveries;
+        Sampler::Result &answer;
+        Keep(std::atomic<int> &refusals, int &deliveries, Sampler::Result &answer)
+            : refusals(refusals), deliveries(deliveries), answer(answer) {}
+        Keep(const Keep &other) : here(other.here), refusals(other.refusals), deliveries(other.deliveries), answer(other.answer)
+        {
+            if (std::this_thread::get_id() != here && refusals > 0 && refusals-- > 0) throw std::bad_alloc();
+        }
+        void operator()(const Sampler::Result &result) const { ++deliveries; answer = result; }
+    };
+    const QString gone = tinyClip() + QStringLiteral(".gone");
+    QObject window;
+    for (QObject *receiver : {static_cast<QObject *>(nullptr), &window})
+    {
+        for (const int times : {0, 1, 4, 1000000})   // the last one: for as long as it is tried
+        {
+            const bool answered = times < 1000000;
+            std::atomic<int> refusals{times};
+            int deliveries = 0;
+            Sampler::Result answer;
+            const Keep keep(refusals, deliveries, answer);
+            Sampler sampler;   // joins its worker before what that worker uses goes away
+            const uint64_t failed = sampler.start(
+                clipJob(gone, 1, 1), receiver, keep, nullptr,
+                [](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) -> Sampler::IsolatedOutcome {
+                    throw std::bad_alloc();
+                });
+            ASSERT_TRUE(sampler.waitForIdle(60000));
+            ASSERT_EQ(uint64_t(2), sampler.activity());   // one task began, and it ended
+            if (receiver)
+            {
+                ASSERT_EQ(0, deliveries);
+                ASSERT_EQ(answered, sampler.isSamplingInFlight());
+                QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+            }
+            ASSERT_EQ(int(answered), deliveries);
+            ASSERT_FALSE(sampler.isSamplingInFlight());
+            if (answered)
+            {
+                ASSERT_TRUE(answer.generation == failed && !answer.success && !answer.cancelled && answer.curve.isEmpty());
+                ASSERT_EQ(std::string("no_memory"), answer.fallback.toStdString());
+            }
+
+            refusals = 0;
+            deliveries = 0;
+            sampler.start(clipJob(gone, 1, 1), receiver, keep, nullptr,
+                          [](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+                              return Sampler::IsolatedOutcome{LookAssistKeyframeCurve{}, QStringLiteral("test")};
+                          });
+            ASSERT_TRUE(sampler.waitForIdle(60000));
+            if (receiver) QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+            ASSERT_EQ(1, deliveries);
+            ASSERT_EQ(std::string("test"), answer.fallback.toStdString());
+        }
+    }
+}
+
+// Adversary A3 on 5426ff99: a frame too dark to meter leaves the export with a curve of one key. The background keeps that key too,
+// and still calls it unmeasured. A child gives no such curve, so the player samples it.
+TEST(LookAssistSamplerProcess, AnUnmeasuredOneKeyCurveIsKeptAsInTheExport)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip(), [](int frame, int) { return frame ? 0.02 : 1.0; });
+    ASSERT_FALSE(path.isEmpty());
+    ASSERT_EQ(1, lastFrameOf(path));
+    Sampler::Job job = clipJob(path, 1, 1);
+    job.solverStart = true;
+    job.receipt.setRawFixesEnabled(false);
+    job.config.maxExposureExcursion = 0;   // so every curve of this job is the anchor
+    job.config.maxMiredExcursion = 0;
+    job.config.maxTintExcursion = 0;
+    const PlayerClip solver(path);
+    ASSERT_TRUE(solver.clip != nullptr);
+    ReceiptSettings grade = job.receipt;
+    ReceiptApplier::applyToMlv(&grade, solver.clip, solver.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    processingSetWhiteBalance(solver.proc, job.anchorKeyframe.temperature, 0.0);
+    job.solverRaw = ReceiptApplier::rawState(solver.clip, solver.proc);
+
+    // The exposure at which the dark frame reads 1 of 255 or less, but not nothing.
+    LookAssistKeyframeCurve exported;
+    bool measured = true, found = false;
+    for (int exposure = kLookAssistExposureMin; exposure <= kLookAssistExposureMax && !found; exposure += 20)
+    {
+        job.anchorKeyframe.exposure = exposure;
+        found = ReceiptApplier::sampleDynamicLookAssistCurve(
+                    solver.clip, solver.proc, 0, 1, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &exported,
+                    nullptr, nullptr, {}, nullptr, nullptr, &measured, &grade)
+            && !measured;
+    }
+    std::printf("exposure %d, the export's curve: %s\n", job.anchorKeyframe.exposure, exported.serialize().toStdString().c_str());
+    ASSERT_TRUE(found);
+    ASSERT_EQ(size_t(1), exported.keyframes.size());
+    for (const Arm &arm : {runArm(job, {}), runArm(job, childFor(path))})
+    {
+        ASSERT_TRUE(arm.result.success);
+        ASSERT_EQ(exported.serialize().toStdString(), arm.result.curve.serialize().toStdString());
+        ASSERT_FALSE(arm.result.allSamplesMeasured || arm.result.sampledInChild);
+    }
+}
+
+// The controls of R2: on this clip, cut and receipt each of the two differences does give another curve, so the equality above
+// would show it.
+TEST(LookAssistSamplerProcess, AnotherDownscaleOrAnEarlyGradationCurveGivesAnotherCurve)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip(), dusk);
+    ASSERT_FALSE(path.isEmpty());
+    constexpr int last = duskLast;
+    ReceiptSettings bent = ungraded(last);
+    bent.setGradationCurve(QString::fromLatin1(bentCurve));
+    Solve deferred(path, bent, CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+    const std::string expected = deferred.curveOfThisClip(last);
+    std::printf("solver's state      : %s\n", expected.c_str());
+    Sampler::Job job = deferred.job(path, last, 4);
+    ASSERT_EQ(expected, runArm(job, {}).result.curve.serialize().toStdString());
+
+    Sampler::Job coarse = job;
+    coarse.downscaleFactor = guiDownscale(deferred.open.clip);
+    ASSERT_TRUE(coarse.downscaleFactor != job.downscaleFactor);
+    const std::string coarseCurve = runArm(coarse, {}).result.curve.serialize().toStdString();
+    std::printf("the player's scale  : %s\n", coarseCurve.c_str());
+    ASSERT_TRUE(!coarseCurve.empty() && coarseCurve != expected);
+
+    Sampler::Job graded = job;
+    graded.solverStart = false;   // pushes the sliders and the gradation curve first, as for a grade on screen
+    const std::string gradedCurve = runArm(graded, {}).result.curve.serialize().toStdString();
+    std::printf("the grade pushed    : %s\n", gradedCurve.c_str());
+    ASSERT_TRUE(!gradedCurve.empty() && gradedCurve != expected);
+
+    // The gradation curve alone, on the solver's own clip.
+    ReceiptSettings curveOnly;
+    curveOnly.setGradationCurve(deferred.grade.gradationCurve());
+    ASSERT_TRUE(ReceiptApplier::applyLookAssistGradeToProcessing(&curveOnly, deferred.open.proc));
+    const std::string bentOnly = deferred.curveOfThisClip(last);
+    std::printf("gradation curve only: %s\n", bentOnly.c_str());
+    ASSERT_TRUE(bentOnly != expected);
 }
 
 // A finished sampler whose result still waits in the event queue is in flight for the player, but it no longer runs.

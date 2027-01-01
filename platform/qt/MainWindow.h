@@ -1103,6 +1103,7 @@ private:
     bool m_hdrExport;
     bool m_exportAbortPressed;
     bool m_exportRenderFailed = false; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame of this batch could not be rendered
+    QStringList m_exportCurvesLost; // the clips of this batch whose pending Look Assist curve could not be measured
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;
@@ -1353,6 +1354,7 @@ private:
     QByteArray m_sampledDarkFrame;   // the external dark frame the landed curve was measured with; empty when it used none
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     uint64_t m_failedAutomatedLookGeneration = 0;
+    uint64_t m_owedLookCurveWanted = 0;   // the sampler run that was still at an owed curve when resumeOwedLookCurve() asked for it
     look_assist_lifecycle::CompletedLookSample m_completedLookSample;
     bool m_privateLookMeasuredAsOnScreen = false;   // from the private solve to applyLookAssistEntry(), which puts its grade on screen
     llrawproc_runtime_state_t m_privateLookRawState{};   // the Dual ISO match on screen in that same read
@@ -1489,7 +1491,9 @@ private:
     void noteDynamicLookSampleRefused();
     void startDynamicLookAssistSamplingForReceipt( ReceiptSettings *receipt,
                                                    int anchorFrame,
-                                                   const lookassist::LookAssistWhiteBalanceBounds &wbBounds );
+                                                   const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+                                                   const std::shared_ptr<const lookassist::LookAssistCurveInputs> &offeredInputs = {} );
+    void resumeOwedLookCurve();
     void applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint );
     RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex );
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForDynamicOverride(
@@ -2683,6 +2687,8 @@ private:
     int askToSaveCurrentSession( void );
     void openSession(QString fileNameSession );
     void saveSession( QString fileName );
+    bool finishCurveForFile( ReceiptSettings &copy, const QString &clipPath, std::chrono::steady_clock::time_point until );
+    void warnOfCurvesNotInFile( const QStringList &clips );
     void applyEffectiveDualIsoPlaybackSettings( void );
     /* Phase 4E: Playback Quality dial helpers. */
     void initPlaybackQualityFromSettings( void );

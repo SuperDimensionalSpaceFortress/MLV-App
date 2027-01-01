@@ -57,11 +57,17 @@ struct ApplyTiming
     double guiBlockMaxMs = 0.0;
     unsigned long long pumpTicks = 0;
     bool worker = false;
+    // Manual Dual ISO, which the export's solver grades on a private clip: the time to open and set up that clip, the time of
+    // the solver, and whether its curve was left to the background sampler. 0 on the other routes.
+    double privateOpenMs = 0.0;
+    double decisionMs = 0.0;
+    bool curveDeferred = false;
 
     QString logFields() const
     {
         return QStringLiteral( "raw_thumb_ms=%1 scene_ms=%2 processed_ms=%3 meter_ms=%4 solve_ms=%5 window_lit_ms=%6 "
-                               "walk_ms=%7 total_ms=%8 gui_block_max_ms=%9 pump_ticks=%10 route=%11" )
+                               "walk_ms=%7 total_ms=%8 gui_block_max_ms=%9 pump_ticks=%10 route=%11 "
+                               "private_open_ms=%12 decision_ms=%13 curve_deferred=%14" )
             .arg( rawThumbMs, 0, 'f', 1 )
             .arg( sceneMs, 0, 'f', 1 )
             .arg( processedMs, 0, 'f', 1 )
@@ -72,7 +78,10 @@ struct ApplyTiming
             .arg( totalMs, 0, 'f', 1 )
             .arg( guiBlockMaxMs, 0, 'f', 1 )
             .arg( pumpTicks )
-            .arg( worker ? QStringLiteral( "worker" ) : QStringLiteral( "inline" ) );
+            .arg( worker ? QStringLiteral( "worker" ) : QStringLiteral( "inline" ) )
+            .arg( privateOpenMs, 0, 'f', 1 )
+            .arg( decisionMs, 0, 'f', 1 )
+            .arg( curveDeferred ? 1 : 0 );
     }
 };
 

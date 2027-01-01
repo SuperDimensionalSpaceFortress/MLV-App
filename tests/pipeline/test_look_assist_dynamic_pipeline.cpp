@@ -27,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -1187,6 +1188,33 @@ TEST(LookAssistDynamicPipeline, TheSamplerNeverGetsAChangedDarkFrameForTheOneOfT
         }
 }
 
+// A solver's curve for editing keeps the dark frame that the solver had. With the same one on screen the curve can get its credit. With
+// another one, or none, the job is the same and only the credit is lost.
+TEST(LookAssistDynamicPipeline, TheSolversCurveKeepsItsDarkFrameAndLosesOnlyTheCreditToAnotherOne)
+{
+    using Sampler = DynamicLookAssistSampler;
+    for (const uint16_t later : {3, 4, 0})   // on screen by now: the same picture, another one, none
+        for (const bool fixes : {true, false})
+        {
+            RawStateOnly state;
+            mlvObject_t *clip = state.clip.get();
+            state.load(3);
+            const QByteArray digest = ReceiptApplier::loadedDarkFrameDigest(clip);
+            ASSERT_FALSE(digest.isEmpty());
+            Sampler::Job job;
+            job.rawStateMatches = true;
+            job.receipt.setRawFixesEnabled(fixes);
+            job.receipt.setDarkFrameEnabled(1);
+            job.receipt.setDarkFrameDigest(QString::fromLatin1(digest.toHex()));
+            state.load(later);
+            Sampler::fillDarkFrame(job, clip, QStringLiteral("other"), true);
+            ASSERT_EQ(fixes, job.requireDarkFrame);
+            ASSERT_TRUE(job.expectedDarkFrame == (fixes ? digest : QByteArray()));
+            ASSERT_EQ(!fixes || later == 3, job.rawStateMatches);
+            ASSERT_TRUE(job.receipt.darkFrameDigest() == QString::fromLatin1(digest.toHex()));
+        }
+}
+
 // The credit of the private solve and the match that it is for come from one read under the lock. While another thread holds that lock,
 // for example half way through writing a match, there is no credit and no wait.
 TEST(LookAssistDynamicPipeline, ThePrivateSolveGetsNoCreditWhileAnotherThreadHoldsTheRawState)
@@ -1465,6 +1493,55 @@ TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandl
     ASSERT_FALSE(external.success);
     ASSERT_FALSE(external.allSamplesMeasured);
     ASSERT_TRUE(external.curve.isEmpty());
+}
+
+// Adversary A2 on b718561c (LOOK-ASSIST-APPLY-79S-ON-MASTER-1): the system gives a thread to some of the workers only, or to none. The
+// one that asked does the work of the others, so the curve and the counts are the same, and no started thread is left behind.
+TEST(LookAssistDynamicPipeline, WorkersWithoutAThreadAreDoneByTheOneThatAsked)
+{
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(job.clipPath)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    job.receipt.setLookAssistEnabled(true);
+    job.receipt.setLookAssistDynamic(true);
+    job.receipt.setRawFixesEnabled(true);
+    job.receipt.setDualIso(1);
+    job.receipt.setDualIsoAutoCorrected(1);
+    job.receipt.setChromaSmooth(1);
+    job.receiptIdentity = &job.receipt;
+    job.anchorKeyframe = LookAssistKeyframe{0, 140, 5600, 0};
+    job.workerCount = 4;
+    job.config.maxKeyframes = 5;
+    job.config.sampleIntervalSeconds = 0.06;   // 0.05 and less count as not set
+    job.downscaleFactor = 8;
+    mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(job.clipPath);
+    ASSERT_TRUE(clip != nullptr);
+    job.cutOut0 = static_cast<int>(getMlvFrames(clip)) - 1;
+    const size_t samples = lookAssistDynamicSampleFrames(0, job.cutOut0, getMlvFramerate(clip), job.config).size();
+    freeMlvObject(clip);
+    ASSERT_TRUE(samples >= 4);   // with fewer there is no team
+
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    DynamicLookAssistSampler::Result whole;
+    for (const int refused : {0, 2, 13, 15})   // a bit for each worker, in the order in which they ask
+    {
+        int asked = 0;
+        ReceiptApplier::setWorkerThreadMakerForTests([&](std::function<void()> work) {
+            if (refused >> asked++ & 1) throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+            return std::thread(std::move(work));
+        });
+        DynamicLookAssistSampler sampler;
+        DynamicLookAssistSampler::Result result;
+        sampler.start(job, nullptr, [&](const DynamicLookAssistSampler::Result &r) { result = r; });
+        ASSERT_TRUE(sampler.waitForIdle(90000));
+        ASSERT_EQ(4, asked);
+        ASSERT_TRUE(result.success);
+        ASSERT_EQ(4, result.workersStarted);
+        if (!refused) whole = result;
+        ASSERT_EQ(whole.workersSampled, result.workersSampled);
+        ASSERT_EQ(whole.allSamplesMeasured, result.allSamplesMeasured);
+        ASSERT_EQ(whole.curve.serialize().toStdString(), result.curve.serialize().toStdString());
+    }
 }
 
 TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)
