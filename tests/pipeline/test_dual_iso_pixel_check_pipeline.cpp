@@ -702,7 +702,7 @@ TEST(DualIsoPixelCheckPipeline, TheDecoderTheSeedAndTheRecordHaveTheSameMatch)
                         const std::array<int, 3> decoder = { static_cast<int>( std::lround( raw->diso_ev_correction * 200.0 ) ),
                                                              raw->diso_black_delta, raw->diso_pattern };
                         const std::string record = batch_resume::recordOfMergedClip( "levels", DISO_20BIT, match.evSlider, match.blackDelta,
-                                                                                     match.pattern, true, 0, 0, 1 );
+                                                                                     match.pattern, true, 0, 0, 1, 0 );
                         const bool one = decoderOf.emplace( record, decoder ).first->second == decoder;
                         matches.insert( decoder );
                         if( !equal || !one )

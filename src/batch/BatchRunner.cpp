@@ -3040,7 +3040,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern,
             !qgetenv( "MLVAPP_DISO_PER_FRAME_PHASE" ).startsWith( '0' ),   // as dualiso_phase_verify_enabled() reads it
             llrpGetDualIsoInterpolationMethod( mlvObject ), llrpGetDualIsoAliasMapMode( mlvObject ),
-            llrpGetDualIsoFullResBlendingMode( mlvObject ) );
+            llrpGetDualIsoFullResBlendingMode( mlvObject ),
+            qEnvironmentVariableIsSet( "MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH" ) ? llrpGetChromaSmoothMode( mlvObject ) : 0 );   // as the writer
         std::string priorRecord;
         {
             QFile prior( levelsRecordPath );

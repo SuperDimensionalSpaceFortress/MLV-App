@@ -1613,7 +1613,7 @@ struct Editor
 /* The record of a merged clip with the default reconstruction. */
 std::string mergedRecord( int mode, int ev, int black, int pattern, bool perFrame, const std::string &levels )
 {
-    return batch_resume::recordOfMergedClip( levels, mode, ev, black, pattern, perFrame, 0, 0, 1 );
+    return batch_resume::recordOfMergedClip( levels, mode, ev, black, pattern, perFrame, 0, 0, 1, 0 );
 }
 
 }
@@ -1685,7 +1685,9 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
         "forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern, "
         "!qgetenv( \"MLVAPP_DISO_PER_FRAME_PHASE\" ).startsWith( '0' ), // as dualiso_phase_verify_enabled() reads it "
         "llrpGetDualIsoInterpolationMethod( mlvObject ), llrpGetDualIsoAliasMapMode( mlvObject ), "
-        "llrpGetDualIsoFullResBlendingMode( mlvObject ) ); std::string priorRecord;" ) );
+        "llrpGetDualIsoFullResBlendingMode( mlvObject ), "
+        "qEnvironmentVariableIsSet( \"MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH\" ) ? llrpGetChromaSmoothMode( mlvObject ) : 0 ); // as the writer "
+        "std::string priorRecord;" ) );
     // the last word of the record: nothing is added to it after the match
     ASSERT_TRUE( added >= 0 && added > batch.indexOf( QStringLiteral( "levelsRecord += \" dyn=\"" ) ) );
     ASSERT_TRUE( repoText( "src/mlv/llrawproc/dualiso.c" ).simplified().contains( QStringLiteral(
@@ -1705,7 +1707,7 @@ TEST(DualIsoPixelDecision, TheRecordNamesOnlyWhatTheMergeOfItsModeUses)
                     {
                         const auto record = [&]( int mode )
                             { return batch_resume::recordOfMergedClip( "x", mode, ev, black, pattern, perFrame, reconstruction & 1,
-                                                                       reconstruction & 2, reconstruction & 4 ); };
+                                                                       reconstruction & 2, reconstruction & 4, reconstruction & 3 ); };
                         const std::string preview = pattern == 1 ? "merged x match=preview/1 end" : pattern == 2 ? "merged x match=preview/2 end"
                             : pattern == 3 ? "merged x match=preview/3 end" : pattern == 4 ? "merged x match=preview/4 end"
                                                                                            : "merged x match=preview/0 end";
@@ -1715,23 +1717,26 @@ TEST(DualIsoPixelDecision, TheRecordNamesOnlyWhatTheMergeOfItsModeUses)
                     }
     ASSERT_EQ( 0, wrong );
     // On keeps its full text
-    const auto on = []( int ev, int black, int pattern, bool perFrame, int interpolation, int aliasMap, int fullRes )
-        { return batch_resume::recordOfMergedClip( "x", DISO_20BIT, ev, black, pattern, perFrame, interpolation, aliasMap, fullRes ); };
-    ASSERT_EQ( std::string( "merged x match=-400/0/2 interpolation=0 aliasmap=0 fullres=1 end" ), on( -400, 0, 2, true, 0, 0, 1 ) );
-    ASSERT_EQ( std::string( "merged x match=-400/0/2 interpolation=0 aliasmap=0 fullres=1 end" ), on( -400, 0, 2, false, 0, 0, 1 ) );
-    ASSERT_EQ( std::string( "merged x match=-600/7/2 interpolation=1 aliasmap=0 fullres=1 end" ), on( -600, 7, 2, true, 1, 0, 1 ) );
-    ASSERT_EQ( std::string( "merged x match=1/-1/0/each interpolation=0 aliasmap=1 fullres=1 end" ), on( 1, -1, 0, true, 0, 1, 1 ) );
-    ASSERT_EQ( std::string( "merged x match=1/-1/0/held interpolation=0 aliasmap=0 fullres=0 end" ), on( 1, -1, 0, false, 0, 0, 0 ) );
-    // the alias map and the blending are on with any value but 0, as the decoder reads them
-    ASSERT_EQ( on( 1, -1, 0, true, 0, 1, 1 ), on( 1, -1, 0, true, 0, 2, -1 ) );
-    // the decoder: Preview gets the pattern and no other value of the match, and reads no switch. On gets the three settings of the reconstruction.
+    const auto on = []( int ev, int black, int pattern, bool perFrame, int interpolation, int aliasMap, int fullRes, int chroma )
+        { return batch_resume::recordOfMergedClip( "x", DISO_20BIT, ev, black, pattern, perFrame, interpolation, aliasMap, fullRes, chroma ); };
+    ASSERT_EQ( std::string( "merged x match=-400/0/2 interpolation=0 aliasmap=0 fullres=1 chroma=0 end" ), on( -400, 0, 2, true, 0, 0, 1, 0 ) );
+    ASSERT_EQ( std::string( "merged x match=-400/0/2 interpolation=0 aliasmap=0 fullres=1 chroma=3 end" ), on( -400, 0, 2, false, 0, 0, 1, 3 ) );
+    ASSERT_EQ( std::string( "merged x match=-600/7/2 interpolation=1 aliasmap=0 fullres=1 chroma=0 end" ), on( -600, 7, 2, true, 1, 0, 1, 0 ) );
+    ASSERT_EQ( std::string( "merged x match=1/-1/0/each interpolation=0 aliasmap=1 fullres=1 chroma=1 end" ), on( 1, -1, 0, true, 0, 1, 1, 1 ) );
+    ASSERT_EQ( std::string( "merged x match=1/-1/0/held interpolation=0 aliasmap=0 fullres=0 chroma=0 end" ), on( 1, -1, 0, false, 0, 0, 0, 0 ) );
+    // as the decoder reads them: the alias map and the blending are on with any value but 0, and no smoothing has a number outside 1 to 3
+    ASSERT_EQ( on( 1, -1, 0, true, 0, 1, 1, 0 ), on( 1, -1, 0, true, 0, 2, -1, 4 ) );
+    ASSERT_EQ( on( 1, -1, 0, true, 0, 1, 1, 0 ), on( 1, -1, 0, true, 0, 1, 1, -1 ) );
+    // the decoder: Preview gets the pattern and no other value of the match, and reads no switch. On gets the four settings of the reconstruction.
     const QString decoder = repoText( "src/mlv/llrawproc/llrawproc.c" ).simplified();
     ASSERT_TRUE( decoder.contains( QStringLiteral(
         "diso_get_preview(raw_image_buff, raw_info.width, raw_info.height, raw_info.black_level, raw_info.white_level, "
         "&worker->diso_pattern, 0, &worker->diso_preview_scratch);" ) ) );
     ASSERT_TRUE( decoder.contains( QStringLiteral(
         "diso_get_full20bit(raw_info, raw_image_buff, dark_frame_mode, diso1, diso2, &worker->diso_pattern, auto_correction_ptr, "
-        "ev_correction_ptr, black_delta_ptr, diso_averaging, diso_alias_map, diso_frblending," ) ) );
+        "ev_correction_ptr, black_delta_ptr, diso_averaging, diso_alias_map, diso_frblending, chroma_smooth_mode," ) ) );
+    ASSERT_TRUE( repoText( "src/batch/CdngSequenceExport.cpp" ).simplified().contains( QStringLiteral(
+        "if( !qEnvironmentVariableIsSet( \"MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH\" ) ) { llrpSetChromaSmoothMode( mlvObject, 0 ); }" ) ) );
     // the writer and the check of a written DNG ask the same function as the record
     ASSERT_TRUE( repoText( "src/batch/CdngSequenceExport.cpp" ).simplified().contains( QStringLiteral(
         "if( writesWithRawFixes( rawFixEnabled, applyLookAssistDngDefaults ) ) { mlvObject->llrawproc->fix_raw = 1; }" ) ) );
@@ -1755,15 +1760,15 @@ TEST(DualIsoPixelDecision, ARecordThatWasCutShortIsNoRecord)
                 for( const int black : { -1, 1, 10 } )
                     for( int pattern = 0; pattern <= 5; ++pattern )
                         for( const bool perFrame : { true, false } )
-                            for( int reconstruction = 0; reconstruction < 8; ++reconstruction )
+                            for( int reconstruction = 0; reconstruction < 16; ++reconstruction )
                             {
-                                merged.push_back( batch_resume::recordOfMergedClip( levels, mode, ev, black, pattern, perFrame,
-                                                                                    reconstruction & 1, reconstruction & 2, reconstruction & 4 ) );
+                                merged.push_back( batch_resume::recordOfMergedClip( levels, mode, ev, black, pattern, perFrame, reconstruction & 1,
+                                                                                    reconstruction & 2, reconstruction & 4, reconstruction & 8 ? 1 : 0 ) );
                                 whole.insert( merged.back() );
                             }
         }
-    // On: 3 EV x 3 black x (2 automatic + 5 picked patterns) x 8; Preview: patterns 0 to 4; 4 tails each; and 12 records without a merge
-    ASSERT_EQ( 4 * ( 3 * 3 * 7 * 8 + 5 ) + 12, static_cast<int>( whole.size() ) );
+    // On: 3 EV x 3 black x (2 automatic + 5 picked patterns) x 16; Preview: patterns 0 to 4; 4 tails each; and 12 records without a merge
+    ASSERT_EQ( 4 * ( 3 * 3 * 7 * 16 + 5 ) + 12, static_cast<int>( whole.size() ) );
     int cuts = 0;
     int accepted = 0;
     for( const std::string &record : std::set<std::string>( merged.begin(), merged.end() ) )
@@ -1780,7 +1785,7 @@ TEST(DualIsoPixelDecision, ARecordThatWasCutShortIsNoRecord)
             if( accepted == 1 ) std::printf( "    '%s' is taken for '%s'\n", cut.c_str(), same->c_str() );
         }
     }
-    std::printf( "    %d cuts of %d records, %d accepted\n", cuts, 4 * ( 3 * 3 * 7 * 8 + 5 ), accepted );
+    std::printf( "    %d cuts of %d records, %d accepted\n", cuts, 4 * ( 3 * 3 * 7 * 16 + 5 ), accepted );
     ASSERT_TRUE( cuts > 200000 );
     ASSERT_EQ( 0, accepted );
 }

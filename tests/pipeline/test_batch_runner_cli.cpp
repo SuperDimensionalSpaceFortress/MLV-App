@@ -2729,6 +2729,24 @@ struct DisoMatch
     int aliasMap = 0;
     int fullRes = 0;
     bool unasked = false;      /* a fresh receipt: Dual ISO off, and the clip is found by its pixels */
+    int chroma = 0;            /* chroma smoothing of the receipt, 1 is 2x2 */
+    const char *bake = nullptr;    /* MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH, unset without a value: the writer turns the smoothing off */
+};
+
+struct DisoBakeScope
+{
+    const bool had = qEnvironmentVariableIsSet("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    const QByteArray before = qgetenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    explicit DisoBakeScope(const char *value)
+    {
+        if( value ) qputenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH", value);
+        else qunsetenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    }
+    ~DisoBakeScope()
+    {
+        if( had ) qputenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH", before);
+        else qunsetenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    }
 };
 
 struct DisoCodecScope
@@ -2791,7 +2809,7 @@ bool writeDisoReceipt(const QString &path, const DisoMatch &m)
     if( !set("rawFixesEnabled", 1, m.rawFixes ? 1 : 0) || !set("dualIsoForced", 0, m.unasked ? 0 : 1) || !set("dualIso", 2, m.unasked ? 0 : m.mode)
      || !set("dualIsoPattern", 0, m.pattern) || !set("dualIsoEvCorrection", 1, m.ev) || !set("dualIsoBlackDelta", -1, m.black)
      || !set("dualIsoInterpolation", 1, m.interpolation) || !set("dualIsoAliasMap", 0, m.aliasMap)
-     || !set("dualIsoFrBlending", 0, m.fullRes) ) return false;
+     || !set("dualIsoFrBlending", 0, m.fullRes) || !set("chromaSmooth", 0, m.chroma) ) return false;
     text.replace("</receipt>", QByteArray(m.unasked ? "" : "    <dualIsoPixelCheck>2</dualIsoPixelCheck>\n") + "    <lookAssistEnabled>"
                                    + (m.lookAssist ? "1" : "0") + "</lookAssistEnabled>\n</receipt>");
     QFile f(path);
@@ -2827,6 +2845,7 @@ DisoResume resumeWithOtherMatch(const char *name, const DisoMatch &first, const 
     /* one attempt: both frames are written, and Look Assist was applied exactly when the receipt asks for it */
     const auto attempt = [&](const char *receipt, const char *out, const char *log, const DisoMatch &m, bool resume) {
         const DisoPhaseScope phase(m.phase);
+        const DisoBakeScope bake(m.bake);
         const DisoCodecScope codec(m.codec);
         ASSERT_EQ(0, runLevelsAttemptWith(clip, in(out), in(receipt), in(log), resume, 3));
         const QString text = readText(in(log));
@@ -2893,8 +2912,8 @@ TEST(BatchRunnerCli, DisoMatchCountsWhenOnlyLookAssistTurnsTheRawFixesOn)
     /* in such a record the match stands after the grade of Look Assist, and nothing stands after it */
     ASSERT_EQ(std::string("match=preview/1 end"), preview.firstMatch);
     ASSERT_EQ(std::string("match=preview/3 end"), preview.secondMatch);
-    ASSERT_EQ(std::string("match=-400/0/1 interpolation=1 aliasmap=0 fullres=0 end"), on.firstMatch);
-    ASSERT_EQ(std::string("match=-400/0/3 interpolation=1 aliasmap=0 fullres=0 end"), on.secondMatch);
+    ASSERT_EQ(std::string("match=-400/0/1 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), on.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/3 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), on.secondMatch);
 }
 
 /* Preview keeps the pattern of its first frame whatever the diagnostic switch says. The record of 3593a412 named the switch, so a finished
@@ -2922,7 +2941,7 @@ TEST(BatchRunnerCli, DisoMatchOfAPreviewDoesNotNameTheEvAndTheBlackDelta)
     ASSERT_EQ(std::string("match=preview/2 end"), r.secondMatch);
 }
 
-/* Preview has no reconstruction, so its three settings change no frame. */
+/* Preview has no reconstruction, so the settings of one change no frame. */
 TEST(BatchRunnerCli, DisoMatchOfAPreviewDoesNotNameTheReconstruction)
 {
     DisoMatch amaze = { 2, true, false, 2 };
@@ -2948,8 +2967,8 @@ TEST(BatchRunnerCli, DisoMatchNamesTheReconstructionOfOn)
     const DisoResume found = resumeWithOtherMatch("found by its pixels, AMaZE and Mean23", amaze, mean);
     ASSERT_FALSE(found.samePicture);
     ASSERT_FALSE(found.credited);
-    ASSERT_EQ(std::string("match=1/-1/0/each interpolation=0 aliasmap=0 fullres=0 end"), found.firstMatch);
-    ASSERT_EQ(std::string("match=1/-1/0/each interpolation=1 aliasmap=0 fullres=0 end"), found.secondMatch);
+    ASSERT_EQ(std::string("match=1/-1/0/each interpolation=0 aliasmap=0 fullres=0 chroma=0 end"), found.firstMatch);
+    ASSERT_EQ(std::string("match=1/-1/0/each interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), found.secondMatch);
 
     DisoMatch plain = { 1, true, false, 2, -400, 0 };
     plain.fullRes = 1;
@@ -2958,20 +2977,38 @@ TEST(BatchRunnerCli, DisoMatchNamesTheReconstructionOfOn)
     const DisoResume map = resumeWithOtherMatch("On, alias map off and on", plain, alias);
     ASSERT_FALSE(map.samePicture);
     ASSERT_FALSE(map.credited);
-    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=1 end"), map.firstMatch);
-    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=1 fullres=1 end"), map.secondMatch);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=1 chroma=0 end"), map.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=1 fullres=1 chroma=0 end"), map.secondMatch);
 
     DisoMatch half = plain;
     half.fullRes = 0;
     const DisoResume blending = resumeWithOtherMatch("On, full-resolution blending on and off", plain, half);
     ASSERT_FALSE(blending.samePicture);
     ASSERT_FALSE(blending.credited);
-    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 end"), blending.secondMatch);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), blending.secondMatch);
 
     /* the same settings again: the finished frame stays */
     const DisoResume again = resumeWithOtherMatch("found by its pixels, nothing changed", amaze, amaze);
     ASSERT_TRUE(again.samePicture);
     ASSERT_TRUE(again.credited);
+}
+
+/* r21 (adversary 73129fb6 A1): the same reconstruction smooths the colours when MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH is set, to any value. Without
+ * the switch the writer turns the smoothing off, so what the receipt says about it changes no frame. */
+TEST(BatchRunnerCli, DisoMatchNamesTheChromaSmoothingThatTheWriterLeavesOn)
+{
+    DisoMatch off = { 1, true, false, 2, -400, 0 };
+    off.chroma = 1;
+    DisoMatch baked = off;
+    baked.bake = "0";
+    const DisoResume r = resumeWithOtherMatch("On, chroma smoothing turned off and left on", off, baked);
+    ASSERT_FALSE(r.samePicture);
+    ASSERT_FALSE(r.credited);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), r.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=1 end"), r.secondMatch);
+    const DisoResume unused = resumeWithOtherMatch("On, another smoothing in the receipt, turned off", { 1, true, false, 2, -400, 0 }, off);
+    ASSERT_TRUE(unused.samePicture);
+    ASSERT_TRUE(unused.credited);
 }
 
 /* r21: a record that lost its end. Cut before "/held", the record of d09c8185 for a held row pattern was the record of a pattern found in each
@@ -2982,8 +3019,8 @@ TEST(BatchRunnerCli, DisoMatchOfARecordThatWasCutShortDoesNotCount)
     const DisoMatch held = { 1, true, false, 0, -400, 0, "0" };
     const DisoResume policy = resumeWithOtherMatch("On, held, cut before /held, then found in each frame", held, each, "/held");
     ASSERT_FALSE(policy.credited);
-    ASSERT_EQ(std::string("match=-400/0/0/held interpolation=1 aliasmap=0 fullres=0 end"), policy.firstMatch);
-    ASSERT_EQ(std::string("match=-400/0/0/each interpolation=1 aliasmap=0 fullres=0 end"), policy.secondMatch);
+    ASSERT_EQ(std::string("match=-400/0/0/held interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), policy.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/0/each interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), policy.secondMatch);
     /* without its closing mark it does not count for the same settings either */
     const DisoResume open = resumeWithOtherMatch("On, cut before the closing mark", each, each, " end");
     ASSERT_TRUE(open.samePicture);
@@ -3022,12 +3059,12 @@ TEST(BatchRunnerCli, DisoMatchControls)
 {
     const DisoResume phase = resumeWithOtherMatch("On, switch unset and 0", { 1, true, false, 0, -400, 0 }, { 1, true, false, 0, -400, 0, "0" });
     ASSERT_FALSE(phase.credited);
-    ASSERT_EQ(std::string("match=-400/0/0/each interpolation=1 aliasmap=0 fullres=0 end"), phase.firstMatch);
-    ASSERT_EQ(std::string("match=-400/0/0/held interpolation=1 aliasmap=0 fullres=0 end"), phase.secondMatch);
+    ASSERT_EQ(std::string("match=-400/0/0/each interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), phase.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/0/held interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), phase.secondMatch);
     const DisoResume values = resumeWithOtherMatch("On, -400/0 and -600/7", { 1, true, false, 2, -400, 0 }, { 1, true, false, 2, -600, 7 });
     ASSERT_FALSE(values.credited);
-    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 end"), values.firstMatch);
-    ASSERT_EQ(std::string("match=-600/7/2 interpolation=1 aliasmap=0 fullres=0 end"), values.secondMatch);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), values.firstMatch);
+    ASSERT_EQ(std::string("match=-600/7/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), values.secondMatch);
     const DisoResume pattern = resumeWithOtherMatch("Preview with raw fixes, pattern 1 and 3", { 2, true, false, 1 }, { 2, true, false, 3 });
     ASSERT_FALSE(pattern.samePicture);
     ASSERT_FALSE(pattern.credited);
