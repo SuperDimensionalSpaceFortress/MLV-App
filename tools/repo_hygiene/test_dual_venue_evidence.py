@@ -49,6 +49,7 @@ import types
 import unicodedata
 import unittest
 import unittest.mock
+from collections.abc import Iterator
 from pathlib import Path
 
 from tools.repo_hygiene.synthetic_mlv import FRAMES_30S_AT_23976, write_synthetic_mlv
@@ -6257,7 +6258,7 @@ def run_pwsh_json(script: str, **env: str):
         return proc, None
 
 
-def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> list[concurrent.futures.Future[dict]]:
+def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> Iterator[concurrent.futures.Future[dict]]:
     """Overlap independent, read-only calls. Keep a fresh pwsh, environment and timeout per case."""
     script = ("$s = $env:DVE_SPEC | ConvertFrom-Json\n"
               f"({function} -Spec $s -LogText $env:DVE_LOG) | ConvertTo-Json -Compress")
@@ -6273,13 +6274,28 @@ def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> 
             exc.add_note(f"{function} case {index}/{len(cases)}")
             raise
 
-    # Join all workers here, but retrieve each result inside its named subTest so one
-    # failed process cannot obscure the remaining verdicts. Keep submission order.
+    # Submit the whole table before yielding. Retrieve each result inside its named
+    # subTest, in input order, before pool shutdown waits for the slower readers.
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as pool:
-        return [pool.submit(read, row) for row in enumerate(cases, 1)]
+        jobs = [pool.submit(read, row) for row in enumerate(cases, 1)]
+        yield from jobs
 
 
 class IsolatedEvidenceVerdictTests(unittest.TestCase):
+    def test_a_completed_failure_is_visible_before_waiting_for_later_cases(self) -> None:
+        first, last = concurrent.futures.Future(), concurrent.futures.Future()
+        first.set_exception(AssertionError("first reader failed"))
+        with unittest.mock.patch.object(concurrent.futures, "ThreadPoolExecutor") as executor:
+            pool = executor.return_value
+            pool.__enter__.return_value.submit.side_effect = [first, last]
+            results = iter(isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", [({}, "a"), ({}, "b")]))
+            with self.assertRaisesRegex(AssertionError, "first reader failed"):
+                next(results).result()
+            pool.__exit__.assert_not_called()
+            last.set_result({})
+            self.assertEqual([job.result() for job in results], [{}])
+            pool.__exit__.assert_called_once()
+
     def test_bad_process_and_wrong_answer_are_both_reported_by_name(self) -> None:
         # Exercise the actual assertion loop with two synthetic results, even on hosts without pwsh.
         prep = PrepConflatedMoveEvidenceTests
