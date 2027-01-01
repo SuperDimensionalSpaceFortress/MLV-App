@@ -88,7 +88,7 @@ void BatchLogger::out(const QString &line)
 
 void BatchLogger::err(const QString &line)
 {
-    /* The bytes first, as QTextStream makes them. A stream that finds no memory for them keeps the line and tries again, in its
+    /* The bytes first, the ones a text stream makes. A stream that finds no memory for them keeps the line and tries again, in its
      * destructor or with the next line, where the caller cannot catch it (adversary b38d7bf4 A1, A2). Here the line is lost whole. */
     const QByteArray bytes = QStringEncoder( QStringEncoder::Utf8 )( line );
     std::fwrite( bytes.constData(), 1, static_cast<size_t>( bytes.size() ), stderr );
@@ -108,7 +108,7 @@ void BatchLogger::err(const QString &line)
 
     if( s_logOpen )
     {
-        s_logFile.write( bytes ); /* s_logStream holds nothing: out() flushes it after every line */
+        s_logFile.write( bytes ); /* in order: out() flushes its stream after every line */
         s_logFile.flush();
     }
 }
