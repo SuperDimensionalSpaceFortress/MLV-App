@@ -3,6 +3,7 @@
 #include "../common/test_artifacts.h"
 #include "../common/test_runtime.h"
 
+#include "batch_console_test_child.h"
 #include "look_assist_sampler_test_child.h"
 #include "playback_path_test_state.h"
 
@@ -378,6 +379,11 @@ int main(int argc, char ** argv)
     const int samplerChildExit = lookAssistSamplerTestChild(argc, argv);
     if (samplerChildExit >= 0) {
         return samplerChildExit;
+    }
+    // Or as the batch process of a console row, which makes its own application.
+    const int batchChildExit = batchConsoleTestChild(argc, argv);
+    if (batchChildExit >= 0) {
+        return batchChildExit;
     }
     QGuiApplication app(argc, argv);
 

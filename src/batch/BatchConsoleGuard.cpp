@@ -1,0 +1,862 @@
+/* BATCH-LOGGER-STDERR-READER-GONE-1. See BatchConsoleGuard.h for the contract. */
+#include "BatchConsoleGuard.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <random>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace batch_console_guard {
+namespace {
+
+typedef std::chrono::steady_clock Clock;
+typedef std::chrono::milliseconds Ms;
+
+/* One write to the reader takes at most this much, and never more than one line. So a line that fits is delivered before
+ * a longer one behind it blocks, and a write that has to be given up leaves few bytes unaccounted for. */
+const std::size_t kWriteBytes = 4096;
+const std::size_t kTokenBytes = 32;
+
+enum class Reason { None, BrokenPipe, Backpressure, WriteError, SetupFailed };
+
+const char *reasonText( Reason r )
+{
+    switch( r )
+    {
+        case Reason::BrokenPipe: return "broken_pipe";
+        case Reason::Backpressure: return "backpressure";
+        case Reason::WriteError: return "write_error";
+        case Reason::SetupFailed: return "setup_failed";
+        case Reason::None: break;
+    }
+    return "none";
+}
+
+/* ---- the few native calls ------------------------------------------------------------------------------------------ */
+
+#ifdef _WIN32
+typedef HANDLE Native;
+const Native kNoNative = nullptr;
+
+void closeNative( Native h ) { if( h ) CloseHandle( h ); }
+
+long readLocal( Native h, char *data, std::size_t size )
+{
+    DWORD got = 0;
+    return ReadFile( h, data, static_cast<DWORD>( size ), &got, nullptr ) ? static_cast<long>( got ) : -1;
+}
+
+bool writeLocal( Native h, const char *data, std::size_t size )
+{
+    DWORD done = 0;
+    return WriteFile( h, data, static_cast<DWORD>( size ), &done, nullptr ) && done == size;
+}
+
+/* bytes taken, 0 no room now, -1 reader gone, -2 another error. CancelSynchronousIo ends a blocked call (0). */
+long writeDestination( Native h, const char *data, std::size_t size )
+{
+    DWORD done = 0;
+    if( WriteFile( h, data, static_cast<DWORD>( size ), &done, nullptr ) )
+    {
+        if( done == 0 ) Sleep( 10 ); /* a PIPE_NOWAIT pipe that is full */
+        return static_cast<long>( done );
+    }
+    if( done > 0 ) return static_cast<long>( done );
+    const DWORD error = GetLastError();
+    if( error == ERROR_OPERATION_ABORTED ) return 0;
+    if( error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA || error == ERROR_PIPE_NOT_CONNECTED ) return -1;
+    return -2;
+}
+
+Native nativeOf( int fd )
+{
+    if( fd < 0 ) return kNoNative;
+    const intptr_t h = _get_osfhandle( fd );
+    return h == -1 || h == -2 ? kNoNative : reinterpret_cast<HANDLE>( h );
+}
+
+bool isPipe( int fd )
+{
+    const Native h = nativeOf( fd );
+    return h && GetFileType( h ) == FILE_TYPE_PIPE;
+}
+
+bool samePipe( int a, int b )
+{
+    typedef BOOL( WINAPI * CompareFn )( HANDLE, HANDLE );
+    const HMODULE base = GetModuleHandleW( L"kernelbase.dll" );
+    const CompareFn compare = base ? reinterpret_cast<CompareFn>(
+        reinterpret_cast<void *>( GetProcAddress( base, "CompareObjectHandles" ) ) ) : nullptr;
+    return nativeOf( a ) == nativeOf( b ) || ( compare && compare( nativeOf( a ), nativeOf( b ) ) );
+}
+
+Native duplicatePrivate( int fd )
+{
+    HANDLE copy = nullptr;
+    const HANDLE self = GetCurrentProcess();
+    return DuplicateHandle( self, nativeOf( fd ), self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS ) ? copy : kNoNative;
+}
+
+bool makeLocalPipe( Native *readEnd, Native *writeEnd )
+{
+    return CreatePipe( readEnd, writeEnd, nullptr, 65536 ) != 0;
+}
+
+/* Descriptor fd becomes a copy of h, in fd's own text or binary mode. The Win32 standard handle follows, and neither is
+ * inherited by accident (QProcess makes the copies its children need itself). */
+bool putUnder( int fd, Native h )
+{
+    HANDLE copy = nullptr;
+    const HANDLE self = GetCurrentProcess();
+    if( !DuplicateHandle( self, h, self, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS ) ) return false;
+    const int mode = _setmode( fd, _O_BINARY );
+    if( mode != -1 ) _setmode( fd, mode );
+    const int temporary = _open_osfhandle( reinterpret_cast<intptr_t>( copy ), mode == -1 ? _O_TEXT : mode );
+    if( temporary < 0 ) { CloseHandle( copy ); return false; }
+    const bool ok = _dup2( temporary, fd ) == 0;
+    _close( temporary );
+    if( !ok ) return false;
+    SetHandleInformation( nativeOf( fd ), HANDLE_FLAG_INHERIT, 0 );
+    SetStdHandle( fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, nativeOf( fd ) );
+    return true;
+}
+
+Native openNull()
+{
+    const HANDLE h = CreateFileW( L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr );
+    return h == INVALID_HANDLE_VALUE ? kNoNative : h;
+}
+int descriptorOf( FILE *file ) { return _fileno( file ); }
+#else
+typedef int Native;
+const Native kNoNative = -1;
+
+void closeNative( Native fd ) { if( fd >= 0 ) ::close( fd ); }
+
+long readLocal( Native fd, char *data, std::size_t size )
+{
+    for( ;; )
+    {
+        const ssize_t got = ::read( fd, data, size );
+        if( got >= 0 || errno != EINTR ) return static_cast<long>( got );
+    }
+}
+
+bool writeLocal( Native fd, const char *data, std::size_t size )
+{
+    for( ;; ) /* at most PIPE_BUF bytes: whole or not at all */
+    {
+        const ssize_t done = ::write( fd, data, size );
+        if( done >= 0 || errno != EINTR ) return done == static_cast<ssize_t>( size );
+    }
+}
+
+/* bytes taken, 0 no room now, -1 reader gone, -2 another error. Called on the writer thread only. Cancellation is on for
+ * exactly the two calls that can wait, and nothing with a destructor is alive in this frame or its caller's: macOS ends a
+ * cancelled thread without unwinding it. SIGPIPE is blocked in this thread, so a gone reader is EPIPE; the signal stays
+ * pending on the thread and goes with it. */
+long writeDestination( Native fd, const char *data, std::size_t size )
+{
+    int before = 0;
+    pthread_setcancelstate( PTHREAD_CANCEL_ENABLE, &before );
+    const ssize_t done = ::write( fd, data, size );
+    const int error = errno;
+    if( done < 0 && ( error == EAGAIN || error == EWOULDBLOCK ) ) /* the parent made its pipe non-blocking */
+    {
+        struct pollfd wait = { fd, POLLOUT, 0 };
+        if( ::poll( &wait, 1, 50 ) > 0 ) ::poll( nullptr, 0, 5 ); /* room, but not for a whole write: no spin */
+    }
+    pthread_setcancelstate( PTHREAD_CANCEL_DISABLE, &before );
+    if( done >= 0 ) return static_cast<long>( done );
+    if( error == EAGAIN || error == EWOULDBLOCK || error == EINTR ) return 0;
+    return error == EPIPE ? -1 : -2;
+}
+
+bool isPipe( int fd )
+{
+    struct stat st;
+    return fd >= 0 && ::fstat( fd, &st ) == 0 && ( S_ISFIFO( st.st_mode ) || S_ISSOCK( st.st_mode ) );
+}
+
+bool samePipe( int a, int b )
+{
+    struct stat sa, sb;
+    return ::fstat( a, &sa ) == 0 && ::fstat( b, &sb ) == 0 && sa.st_ino != 0 && sa.st_ino == sb.st_ino && sa.st_dev == sb.st_dev
+        && ( sa.st_mode & S_IFMT ) == ( sb.st_mode & S_IFMT );
+}
+
+Native duplicatePrivate( int fd ) { return ::fcntl( fd, F_DUPFD_CLOEXEC, 3 ); }
+
+bool makeLocalPipe( Native *readEnd, Native *writeEnd )
+{
+    int ends[2];
+    if( ::pipe( ends ) != 0 ) return false;
+    *readEnd = duplicatePrivate( ends[0] ); /* never one of the three standard numbers, never inherited */
+    *writeEnd = duplicatePrivate( ends[1] );
+    ::close( ends[0] );
+    ::close( ends[1] );
+    return *readEnd >= 0 && *writeEnd >= 0;
+}
+
+bool putUnder( int fd, Native source )
+{
+    for( ;; )
+    {
+        if( ::dup2( source, fd ) >= 0 ) return true;
+        if( errno != EINTR && errno != EBUSY ) return false;
+    }
+}
+
+Native openNull() { return ::open( "/dev/null", O_WRONLY | O_CLOEXEC ); }
+int descriptorOf( FILE *file ) { return fileno( file ); }
+
+void blockSignalsInThisThread()
+{
+    sigset_t all;
+    sigfillset( &all );
+    for( int fault : { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTRAP } ) sigdelset( &all, fault );
+    pthread_sigmask( SIG_BLOCK, &all, nullptr );
+}
+#endif
+
+/* ---- one guarded stream -------------------------------------------------------------------------------------------- */
+
+DestinationWriteFn s_destinationWrite = nullptr;
+bool s_failNextSetup = false;
+
+struct Mirror;
+void drainerMain( Mirror *m );
+void writerMain( Mirror *m );
+enum class Role { Drainer, Writer };
+
+struct Mirror
+{
+    bool hasStdout = false;
+    bool hasStderr = false;
+    Native destination = kNoNative; /* touched by the writer thread only, closed by whoever drops the last reference */
+    Native localRead = kNoNative;
+    Native localWrite = kNoNative;
+    char token[kTokenBytes];
+
+    std::mutex mutex; /* never held over a read or a write */
+    std::condition_variable changed;
+    std::vector<char> fifo = std::vector<char>( kFifoBytes );
+    std::size_t head = 0;
+    std::size_t size = 0;
+    std::size_t inFlight = 0;
+    unsigned long long undelivered = 0;
+    unsigned long long unconfirmed = 0;
+    unsigned long long attempts = 0;
+    unsigned long long delivered = 0;
+    Reason reason = Reason::None;
+    Clock::duration roomWaitLeft = Ms( kRoomWaitMs );
+    std::size_t takenSinceRefill = 0;
+    int tokensPending = 0;
+    std::vector<char> held; /* the start of a token whose end was not read yet */
+    bool finished = false; /* finish(): what still comes is dropped */
+    bool reported = false;
+    bool stopDrainer = false;
+    bool drainerDone = false;
+    bool writerDone = false;
+    bool writerAbandoned = false;
+
+#ifdef _WIN32
+    HANDLE drainer = nullptr;
+    HANDLE writer = nullptr;
+#else
+    pthread_t drainer = pthread_t();
+    pthread_t writer = pthread_t();
+#endif
+    bool drainerStarted = false;
+    bool writerStarted = false;
+
+    Mirror() { std::memset( token, 0, sizeof token ); }
+    Mirror( const Mirror & ) = delete;
+    Mirror &operator=( const Mirror & ) = delete;
+    ~Mirror()
+    {
+        closeNative( destination );
+        closeNative( localRead );
+        closeNative( localWrite );
+#ifdef _WIN32
+        if( drainer ) CloseHandle( drainer );
+        if( writer ) CloseHandle( writer );
+#endif
+    }
+
+    Stream seamStream() const { return hasStderr ? Stream::Stderr : Stream::Stdout; }
+    bool writerStops() const { return reason != Reason::None || finished; }
+
+    /* Locked. Nothing is written to the reader after this; a write that is under way is given up. */
+    void retire( Reason why )
+    {
+        if( reason != Reason::None ) return;
+        reason = why;
+        undelivered += size;
+        unconfirmed += inFlight;
+        size = 0;
+        head = 0;
+        changed.notify_all();
+        abortWriter();
+    }
+
+    /* Locked. Ends a write that waits for the reader; harmless when there is none. */
+    void abortWriter()
+    {
+        if( !writerStarted || writerDone ) return;
+#ifdef _WIN32
+        CancelSynchronousIo( writer );
+#else
+        pthread_cancel( writer );
+#endif
+    }
+
+    /* Locked on entry and exit. The bytes go to the FIFO, or are counted when the stream is retired. */
+    void push( std::unique_lock<std::mutex> &lock, const char *data, std::size_t bytes )
+    {
+        while( bytes > 0 )
+        {
+            if( writerStops() ) { undelivered += bytes; return; }
+            const std::size_t room = kFifoBytes - size;
+            if( room == 0 )
+            {
+                const Clock::time_point from = Clock::now();
+                changed.wait_until( lock, from + roomWaitLeft, [this] { return writerStops() || size < kFifoBytes; } );
+                roomWaitLeft -= std::min<Clock::duration>( roomWaitLeft, Clock::now() - from );
+                if( !writerStops() && size == kFifoBytes ) retire( Reason::Backpressure );
+                continue;
+            }
+            const std::size_t tail = ( head + size ) % kFifoBytes;
+            const std::size_t part = std::min( { bytes, room, kFifoBytes - tail } );
+            std::memcpy( fifo.data() + tail, data, part );
+            size += part;
+            data += part;
+            bytes -= part;
+            changed.notify_all();
+        }
+    }
+
+    /* What the drainer read. A token marks the place in the stream up to which settle() waits; it is never passed on. */
+    void absorb( const char *data, std::size_t bytes )
+    {
+        std::unique_lock<std::mutex> lock( mutex );
+        if( tokensPending == 0 && held.empty() ) { push( lock, data, bytes ); return; }
+        held.insert( held.end(), data, data + bytes );
+        std::vector<char> text;
+        text.swap( held );
+        std::vector<char>::iterator from = text.begin();
+        while( tokensPending > 0 )
+        {
+            const std::vector<char>::iterator at = std::search( from, text.end(), token, token + kTokenBytes );
+            if( at == text.end() ) break;
+            push( lock, text.data() + ( from - text.begin() ), static_cast<std::size_t>( at - from ) );
+            from = at + kTokenBytes;
+            --tokensPending;
+            changed.notify_all();
+        }
+        std::size_t keep = 0;
+        const std::size_t left = static_cast<std::size_t>( text.end() - from );
+        if( tokensPending > 0 )
+            for( std::size_t n = std::min( left, kTokenBytes - 1 ); n > 0 && keep == 0; --n )
+                if( std::equal( text.end() - static_cast<std::ptrdiff_t>( n ), text.end(), token ) ) keep = n;
+        held.assign( text.end() - static_cast<std::ptrdiff_t>( keep ), text.end() );
+        push( lock, text.data() + ( from - text.begin() ), left - keep );
+    }
+
+    /* Waits until all that was written to the local pipe before this call is in the FIFO. */
+    bool barrier( Clock::time_point deadline )
+    {
+        {
+            std::lock_guard<std::mutex> lock( mutex );
+            if( !drainerStarted || drainerDone ) return false;
+            ++tokensPending;
+        }
+        if( !writeLocal( localWrite, token, kTokenBytes ) ) return false;
+        std::unique_lock<std::mutex> lock( mutex );
+        return changed.wait_until( lock, deadline, [this] { return tokensPending == 0 || drainerDone; } );
+    }
+
+    void settle( Clock::time_point deadline )
+    {
+        /* The barrier waits for this process only, never for the reader, so a used up budget still leaves it a moment. */
+        barrier( std::max( deadline, Clock::now() + Ms( kWriterAbortMs ) ) );
+        std::unique_lock<std::mutex> lock( mutex );
+        if( writerStops() ) return;
+        if( !changed.wait_until( lock, deadline, [this] { return writerStops() || ( size == 0 && inFlight == 0 ); } ) )
+            retire( Reason::Backpressure );
+    }
+
+    /* The writer thread ends. Bounded: a write that cannot be given up is left behind with its own reference to this
+     * object, and with nothing of the application. */
+    void endWriter()
+    {
+        std::unique_lock<std::mutex> lock( mutex );
+        if( !writerStarted || writerAbandoned ) return;
+        const Clock::time_point deadline = Clock::now() + Ms( kWriterAbortMs );
+        changed.notify_all();
+        while( !writerDone && Clock::now() < deadline )
+        {
+            /* again and again: on Windows a cancel that comes just before the blocking call starts does nothing */
+            if( reason != Reason::None ) abortWriter();
+            changed.wait_for( lock, Ms( 5 ), [this] { return writerDone; } );
+        }
+        writerAbandoned = !writerDone;
+        writerStarted = false;
+        lock.unlock();
+        reap( writer, !writerAbandoned );
+    }
+
+    void endDrainer()
+    {
+        {
+            std::lock_guard<std::mutex> lock( mutex );
+            if( !drainerStarted ) return;
+            stopDrainer = true;
+        }
+        const bool ended = barrier( Clock::now() + Ms( 1000 ) );
+        std::unique_lock<std::mutex> lock( mutex );
+        if( ended ) changed.wait_for( lock, Ms( 1000 ), [this] { return drainerDone; } );
+        const bool done = drainerDone;
+        drainerStarted = false;
+        lock.unlock();
+        reap( drainer, done );
+    }
+
+#ifdef _WIN32
+    static void reap( HANDLE thread, bool done ) { if( done ) WaitForSingleObject( thread, 1000 ); }
+#else
+    static void reap( pthread_t thread, bool done ) { if( done ) pthread_join( thread, nullptr ); else pthread_detach( thread ); }
+#endif
+};
+
+/* A thread's own reference to its mirror. It is given back by leave(), also when the writer thread was cancelled. */
+struct ThreadStart
+{
+    std::shared_ptr<Mirror> mirror;
+    Role role;
+};
+
+void leave( void *argument )
+{
+    ThreadStart *start = static_cast<ThreadStart *>( argument );
+    {
+        std::lock_guard<std::mutex> lock( start->mirror->mutex );
+        ( start->role == Role::Writer ? start->mirror->writerDone : start->mirror->drainerDone ) = true;
+        start->mirror->changed.notify_all();
+    }
+    delete start;
+}
+
+#ifdef _WIN32
+unsigned __stdcall threadMain( void *argument )
+{
+    ThreadStart *start = static_cast<ThreadStart *>( argument );
+    if( start->role == Role::Writer ) writerMain( start->mirror.get() );
+    else drainerMain( start->mirror.get() );
+    leave( argument );
+    return 0;
+}
+
+bool startThread( const std::shared_ptr<Mirror> &mirror, Role role )
+{
+    ThreadStart *start = new ThreadStart{ mirror, role };
+    const uintptr_t thread = _beginthreadex( nullptr, 0, &threadMain, start, 0, nullptr );
+    if( !thread ) { delete start; return false; }
+    ( role == Role::Writer ? mirror->writer : mirror->drainer ) = reinterpret_cast<HANDLE>( thread );
+    return true;
+}
+#else
+extern "C" void *batchConsoleGuardThreadMain( void *argument )
+{
+    int before = 0;
+    pthread_setcancelstate( PTHREAD_CANCEL_DISABLE, &before );
+    blockSignalsInThisThread();
+    ThreadStart *start = static_cast<ThreadStart *>( argument );
+    pthread_cleanup_push( &leave, argument );
+    if( start->role == Role::Writer ) writerMain( start->mirror.get() );
+    else drainerMain( start->mirror.get() );
+    pthread_cleanup_pop( 1 );
+    return nullptr;
+}
+
+bool startThread( const std::shared_ptr<Mirror> &mirror, Role role )
+{
+    ThreadStart *start = new ThreadStart{ mirror, role };
+    pthread_t thread;
+    if( pthread_create( &thread, nullptr, &batchConsoleGuardThreadMain, start ) != 0 ) { delete start; return false; }
+    ( role == Role::Writer ? mirror->writer : mirror->drainer ) = thread;
+    return true;
+}
+#endif
+
+void drainerMain( Mirror *m )
+{
+    char data[16384];
+    for( ;; )
+    {
+        const long got = readLocal( m->localRead, data, sizeof data );
+        if( got < 0 ) return;
+#ifndef _WIN32
+        if( got == 0 ) return; /* on Windows a write of no bytes reads as 0; the end is an error there */
+#endif
+        m->absorb( data, static_cast<std::size_t>( got ) );
+        std::lock_guard<std::mutex> lock( m->mutex );
+        if( m->stopDrainer && m->tokensPending == 0 ) return;
+    }
+}
+
+/* The next bytes for the reader: one line, or a part of a long one. 0: no more. */
+std::size_t takeForReader( Mirror *m, char *data )
+{
+    std::unique_lock<std::mutex> lock( m->mutex );
+    m->changed.wait( lock, [m] { return m->writerStops() || m->size > 0; } );
+    if( m->writerStops() ) return 0;
+    std::size_t bytes = 0;
+    const std::size_t most = std::min( m->size, kWriteBytes );
+    while( bytes < most )
+    {
+        data[bytes] = m->fifo[( m->head + bytes ) % kFifoBytes];
+        if( data[bytes++] == '\n' ) break;
+    }
+    m->head = ( m->head + bytes ) % kFifoBytes;
+    m->size -= bytes;
+    m->inFlight = bytes;
+    m->changed.notify_all(); /* room */
+    return bytes;
+}
+
+/* False: retired meanwhile, no further write. */
+bool startAttempt( Mirror *m )
+{
+    std::lock_guard<std::mutex> lock( m->mutex );
+    if( m->reason != Reason::None ) return false;
+    ++m->attempts;
+    return true;
+}
+
+/* False: the stream is over. */
+bool account( Mirror *m, long result )
+{
+    std::lock_guard<std::mutex> lock( m->mutex );
+    if( result > 0 )
+    {
+        const std::size_t taken = std::min( static_cast<std::size_t>( result ), m->inFlight );
+        m->inFlight -= taken;
+        m->delivered += taken;
+        if( m->reason != Reason::None ) m->unconfirmed -= std::min<unsigned long long>( m->unconfirmed, taken );
+        else if( ( m->takenSinceRefill += taken ) >= kRoomRefillBytes || ( m->inFlight == 0 && m->size == 0 ) )
+        {
+            m->roomWaitLeft = Ms( kRoomWaitMs );
+            m->takenSinceRefill = 0;
+        }
+        m->changed.notify_all();
+        return m->reason == Reason::None;
+    }
+    if( result == 0 ) return m->reason == Reason::None;
+    /* an error: these bytes were not taken */
+    if( m->reason != Reason::None ) m->unconfirmed -= std::min<unsigned long long>( m->unconfirmed, m->inFlight );
+    m->undelivered += m->inFlight;
+    m->inFlight = 0;
+    if( m->reason == Reason::None )
+    {
+        m->reason = result == -1 ? Reason::BrokenPipe : Reason::WriteError;
+        m->undelivered += m->size;
+        m->size = 0;
+        m->head = 0;
+    }
+    m->changed.notify_all();
+    return false;
+}
+
+void writerMain( Mirror *m )
+{
+    char data[kWriteBytes];
+    for( ;; )
+    {
+        const std::size_t bytes = takeForReader( m, data );
+        if( bytes == 0 ) return;
+        for( std::size_t at = 0; at < bytes; )
+        {
+            if( !startAttempt( m ) ) return;
+            const long result = s_destinationWrite ? s_destinationWrite( m->seamStream(), data + at, bytes - at )
+                                                   : writeDestination( m->destination, data + at, bytes - at );
+            if( !account( m, result ) ) return;
+            if( result > 0 ) at += static_cast<std::size_t>( result );
+        }
+    }
+}
+
+/* ---- the process's two streams ------------------------------------------------------------------------------------- */
+
+struct Guard
+{
+    std::mutex mutex;
+    bool installed = false;
+    bool setupFailed[2] = { false, false };
+    bool setupReported[2] = { false, false };
+    std::vector<std::shared_ptr<Mirror>> mirrors;
+    Clock::duration budget = Ms( kFinalDrainMs );
+};
+
+/* Never destroyed: the drainer threads and the output of static destructors outlive every static object. */
+Guard &guard()
+{
+    static Guard *const g = new Guard;
+    return *g;
+}
+
+void makeToken( char *token )
+{
+    std::random_device random;
+    for( std::size_t at = 0; at < kTokenBytes; at += sizeof( unsigned int ) )
+    {
+        const unsigned int value = random();
+        std::memcpy( token + at, &value, std::min( sizeof value, kTokenBytes - at ) );
+    }
+    token[0] = '\0'; /* no text line holds it, so held bytes stay rare */
+}
+
+bool setUp( const std::shared_ptr<Mirror> &m, int firstFd, int secondFd )
+{
+    const bool fail = s_failNextSetup;
+    s_failNextSetup = false;
+    if( fail ) return false;
+    makeToken( m->token );
+    m->destination = duplicatePrivate( firstFd );
+    if( m->destination == kNoNative || !makeLocalPipe( &m->localRead, &m->localWrite ) ) return false;
+    m->drainerStarted = startThread( m, Role::Drainer );
+    m->writerStarted = m->drainerStarted && startThread( m, Role::Writer );
+    bool ok = m->writerStarted && putUnder( firstFd, m->localWrite );
+    if( ok && secondFd >= 0 && !putUnder( secondFd, m->localWrite ) )
+    {
+        putUnder( firstFd, m->destination );
+        ok = false;
+    }
+    if( ok ) return true;
+    {
+        std::lock_guard<std::mutex> lock( m->mutex );
+        m->finished = true;
+    }
+    m->endWriter();
+    m->endDrainer();
+    return false;
+}
+
+std::shared_ptr<Mirror> mirrorOf( Guard &g, Stream stream )
+{
+    for( const std::shared_ptr<Mirror> &m : g.mirrors )
+        if( stream == Stream::Stdout ? m->hasStdout : m->hasStderr ) return m;
+    return std::shared_ptr<Mirror>();
+}
+
+void flushStdio()
+{
+    std::fflush( stdout );
+    std::fflush( stderr );
+}
+
+/* Locked. */
+void settleAll( Guard &g )
+{
+    if( g.mirrors.empty() ) return;
+    flushStdio(); /* into the local pipes: the drainers empty them, so this ends */
+    const Clock::time_point from = Clock::now();
+    for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->settle( from + g.budget );
+    g.budget -= std::min<Clock::duration>( g.budget, Clock::now() - from );
+    for( const std::shared_ptr<Mirror> &m : g.mirrors )
+    {
+        bool retired = false;
+        {
+            std::lock_guard<std::mutex> lock( m->mutex );
+            retired = m->reason != Reason::None;
+        }
+        if( retired ) m->endWriter(); /* so the counts below are final */
+    }
+}
+
+/* Locked. */
+void finishAll( Guard &g )
+{
+    settleAll( g );
+    for( const std::shared_ptr<Mirror> &m : g.mirrors )
+    {
+        {
+            std::lock_guard<std::mutex> lock( m->mutex );
+            m->finished = true;
+            m->changed.notify_all();
+        }
+        m->endWriter();
+    }
+}
+
+} // namespace
+
+void install()
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    if( g.installed ) return;
+    g.installed = true;
+    g.budget = Ms( kFinalDrainMs );
+    for( int i = 0; i < 2; ++i ) g.setupFailed[i] = g.setupReported[i] = false;
+    const int out = descriptorOf( stdout );
+    const int err = descriptorOf( stderr );
+    const bool outPipe = isPipe( out );
+    const bool errPipe = isPipe( err );
+    if( !outPipe && !errPipe ) return;
+    flushStdio();
+    const bool shared = outPipe && errPipe && samePipe( out, err );
+    for( const bool isErr : { true, false } )
+    {
+        if( !( isErr ? errPipe : outPipe ) || ( shared && !isErr ) ) continue;
+        try
+        {
+            const std::shared_ptr<Mirror> m = std::make_shared<Mirror>();
+            m->hasStderr = isErr;
+            m->hasStdout = !isErr || shared;
+            g.mirrors.reserve( 2 ); /* nothing can throw once the descriptors are changed */
+            if( setUp( m, isErr ? err : out, shared ? out : -1 ) ) { g.mirrors.push_back( m ); continue; }
+        }
+        catch( const std::exception & ) {} /* no memory: as a failed setup */
+        /* No local pipe or thread. stderr is diagnostics: it goes to the null device, so it cannot end the export. stdout
+         * may be the event stream somebody reads, so it stays as it was. */
+        g.setupFailed[isErr ? 1 : 0] = true;
+        if( !isErr ) continue;
+        const Native nothing = openNull();
+        if( nothing != kNoNative ) putUnder( err, nothing );
+        closeNative( nothing );
+    }
+}
+
+bool installed()
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    return g.installed;
+}
+
+void settle()
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    settleAll( g );
+}
+
+bool healthy( Stream stream )
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    if( g.setupFailed[stream == Stream::Stderr ? 1 : 0] ) return false;
+    const std::shared_ptr<Mirror> m = mirrorOf( g, stream );
+    if( !m ) return true;
+    std::lock_guard<std::mutex> inner( m->mutex );
+    return m->reason == Reason::None;
+}
+
+std::vector<Trace> takeTraces()
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    std::vector<Trace> traces;
+    for( const std::shared_ptr<Mirror> &m : g.mirrors )
+    {
+        std::lock_guard<std::mutex> inner( m->mutex );
+        if( m->reason == Reason::None || m->reported ) continue;
+        m->reported = true;
+        std::string line = "[BATCH] WARNING STREAM_DISABLED stream=";
+        line += m->hasStdout && m->hasStderr ? "stdout+stderr" : m->hasStderr ? "stderr" : "stdout";
+        line += std::string( " reason=" ) + reasonText( m->reason ) + " undelivered_bytes=" + std::to_string( m->undelivered );
+        if( m->unconfirmed > 0 ) line += " unconfirmed_bytes=" + std::to_string( m->unconfirmed );
+        traces.push_back( Trace{ m->seamStream(), line + "\n" } );
+    }
+    for( int i = 0; i < 2; ++i )
+    {
+        if( !g.setupFailed[i] || g.setupReported[i] ) continue;
+        g.setupReported[i] = true;
+        /* stderr went to the null device, which counts nothing; stdout was not touched */
+        traces.push_back( Trace{ i ? Stream::Stderr : Stream::Stdout,
+            std::string( "[BATCH] WARNING STREAM_DISABLED stream=" ) + ( i ? "stderr" : "stdout" ) + " reason="
+                + reasonText( Reason::SetupFailed ) + " undelivered_bytes=" + ( i ? "unknown" : "0" ) + "\n" } );
+    }
+    return traces;
+}
+
+void finish()
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    finishAll( g );
+}
+
+void uninstall()
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    if( !g.installed ) return;
+    finishAll( g );
+    for( const std::shared_ptr<Mirror> &m : g.mirrors )
+    {
+        if( m->hasStdout ) putUnder( descriptorOf( stdout ), m->destination );
+        if( m->hasStderr ) putUnder( descriptorOf( stderr ), m->destination );
+        m->endDrainer();
+    }
+    g.mirrors.clear();
+    g.installed = false;
+}
+
+void makePrivate( int fd )
+{
+#ifdef _WIN32
+    const Native h = nativeOf( fd );
+    if( h ) SetHandleInformation( h, HANDLE_FLAG_INHERIT, 0 );
+#else
+    const int flags = fd < 0 ? -1 : ::fcntl( fd, F_GETFD );
+    if( flags >= 0 ) ::fcntl( fd, F_SETFD, flags | FD_CLOEXEC );
+#endif
+}
+
+Stats statsForTest( Stream stream )
+{
+    Guard &g = guard();
+    std::lock_guard<std::mutex> lock( g.mutex );
+    Stats stats;
+    const std::shared_ptr<Mirror> m = mirrorOf( g, stream );
+    if( !m ) return stats;
+    std::lock_guard<std::mutex> inner( m->mutex );
+    stats.attempts = m->attempts;
+    stats.delivered = m->delivered;
+    stats.writerAbandoned = m->writerAbandoned;
+    return stats;
+}
+
+void setDestinationWriteForTest( DestinationWriteFn fn ) { s_destinationWrite = fn; }
+void failNextSetupForTest( bool fail ) { s_failNextSetup = fail; }
+
+} // namespace batch_console_guard

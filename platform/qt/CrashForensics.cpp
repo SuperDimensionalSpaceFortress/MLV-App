@@ -402,9 +402,9 @@ void pruneOldLogs(const QString & logsDir, int keep)
     }
 }
 
-void writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString & message)
+bool writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString & message)
 {
-    if (g_logFilePath.isEmpty()) return;
+    if (g_logFilePath.isEmpty()) return false;
 
     const QString timestamp =
         QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
@@ -424,12 +424,13 @@ void writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString 
     QMutexLocker locker(&g_logMutex);
     QFile file(g_logFilePath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
-        return;
+        return false;
     }
     const QByteArray bytes = line.toUtf8();
-    file.write(bytes);
-    file.flush();
+    const bool written = file.write(bytes) == bytes.size();
+    const bool flushed = file.flush();
     file.close();
+    return written && flushed;
 }
 
 void messageHandler(QtMsgType type,
@@ -575,6 +576,11 @@ QString install(int argc, char * argv[])
 #endif
 
     return g_logFilePath;
+}
+
+bool appendFileOnly(const QString & record)
+{
+    return writeLogLine(QtWarningMsg, QMessageLogContext(), record.trimmed());
 }
 
 QString currentLogFilePath()

@@ -474,6 +474,7 @@ static void exitWithBatchParent()
     if( lockPath.isEmpty() || !takeBatchWorkerLock( lockPath, parent ) )
     {
         QTextStream(stderr) << "batch worker lock unavailable; export not started\n";
+        BatchLogger::finishConsole(); /* _exit runs no exit handler */
         ::_exit( 131 );
     }
 #endif
@@ -2083,6 +2084,10 @@ int main(int argc, char *argv[])
                                                &MainWindow::lookAssistSamplerReceiptXml) ? 0 : 15;
     }
 #endif
+    // BATCH-LOGGER-STDERR-READER-GONE-1: before a batch run's first output, which is the run metadata Qt's message handler
+    // writes to stderr below. Batch only: every other start keeps its console as it is.
+    if (hasBatchFlag(argc, argv)) BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
+
     bool automationSettingsDirCreated = false;
     QString automationSettingsDir;
     if (automationRun || autoSessionSmoke)

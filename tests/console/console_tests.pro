@@ -30,6 +30,7 @@ SOURCES += \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.cpp \
+    $$REPO_ROOT/src/batch/BatchConsoleGuard.cpp \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
     $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
     $$REPO_ROOT/src/batch/BatchJob.cpp \

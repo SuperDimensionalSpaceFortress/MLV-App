@@ -1,4 +1,5 @@
 #include "BatchProgressJson.h"
+#include "BatchConsoleGuard.h"
 
 #include <QElapsedTimer>
 #include <QHash>
@@ -61,6 +62,7 @@ bool BatchProgressJson::setEnabled( bool enabled )
         fflush( stdout );
         const int jsonFd = BPJ_DUP( BPJ_FILENO( stdout ) );
         if( jsonFd < 0 ) { s_enabled = false; return false; }
+        batch_console_guard::makePrivate( jsonFd ); /* an encoder that outlives this process never holds the event stream */
         FILE *json = BPJ_FDOPEN( jsonFd, "w" );
         if( !json ) { BPJ_CLOSE( jsonFd ); s_enabled = false; return false; }
         if( BPJ_DUP2( BPJ_FILENO( stderr ), BPJ_FILENO( stdout ) ) < 0 ) { fclose( json ); s_enabled = false; return false; }

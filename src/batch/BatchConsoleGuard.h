@@ -1,0 +1,86 @@
+#ifndef BATCHCONSOLEGUARD_H
+#define BATCHCONSOLEGUARD_H
+
+/* BATCH-LOGGER-STDERR-READER-GONE-1: a batch export outlives its console readers.
+ *
+ * When stdout or stderr of a batch run is a pipe, its last reader can close (POSIX: SIGPIPE ends the process at the next
+ * write) or stay open and not read (the next write waits for ever, with whatever lock the writing thread holds). Every
+ * writer of the process shares the descriptor: BatchLogger, Qt's message handler, printf and fprintf(stderr) in the engine.
+ * So the repair sits under the descriptor, not at the call sites:
+ *
+ *   any writer -> descriptor 1 or 2 -> private local pipe -> drainer thread -> bounded FIFO -> writer thread -> the reader
+ *
+ * The drainer never touches the reader's pipe, so a write to descriptor 1 or 2 always ends. Only the writer thread touches
+ * it; that thread alone has SIGPIPE blocked. No signal disposition, no other thread's mask and no flag of the inherited
+ * pipe is changed. Files, terminals and the null device are left exactly as they are.
+ *
+ * A stream that cannot be delivered is retired once: nothing more is written to its reader, the process goes on, and
+ * takeTraces() gives one line that says so. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace batch_console_guard {
+
+/* Bytes kept for a reader that is behind. A healthy reader never comes near it. */
+constexpr std::size_t kFifoBytes = 262144;
+/* How long the drainer may wait for room in a full FIFO without the reader taking kRoomRefillBytes. After that the stream
+ * is retired. So a slow reader that goes on reading only slows the writers down, as it always did, and one that takes a
+ * byte now and then cannot hold the export's threads. */
+constexpr int kRoomWaitMs = 250;
+constexpr std::size_t kRoomRefillBytes = 16384;
+/* All waiting for readers at the end of the run, both streams and every settle() together. */
+constexpr int kFinalDrainMs = 500;
+/* Extra wait, per stream, for a writer thread that was told to give up a blocked write. */
+constexpr int kWriterAbortMs = 100;
+
+enum class Stream { Stdout, Stderr };
+
+/* Puts the local pipe under stdout and stderr where they are pipes (one shared pipe when both are the same one, so their
+ * order is kept). Call before the first output and before threads start. A second call without uninstall() does nothing. */
+void install();
+bool installed();
+
+/* Flushes stdio and waits, within kFinalDrainMs for the whole run, until the readers have what was written. A stream that
+ * is not through by then is retired (backpressure). Always returns. */
+void settle();
+
+/* False once the stream was retired or could not be set up. True for a stream that is not guarded. */
+bool healthy( Stream stream );
+
+struct Trace
+{
+    Stream stream;
+    std::string line; /* ends with a newline; ASCII, no path and no user text */
+};
+/* The record of every stream that failed and was not reported yet: each stream once per run. */
+std::vector<Trace> takeTraces();
+
+/* settle(), then no more writes to the readers. Descriptors 1 and 2 stay on the local pipe and stay drained, so output
+ * from static destructors can neither block nor raise SIGPIPE. For the end of the process. */
+void finish();
+
+/* finish(), then descriptors 1 and 2 are the original ones again and both threads are gone. For a second run in one
+ * process. Write nothing to a copy of the guarded descriptors afterwards. */
+void uninstall();
+
+/* Keeps a descriptor this process made for itself out of its child processes. */
+void makePrivate( int fd );
+
+/* Test seams. */
+struct Stats
+{
+    unsigned long long attempts = 0;  /* writes to the reader that were started */
+    unsigned long long delivered = 0; /* bytes the reader's pipe took */
+    bool writerAbandoned = false;     /* the writer thread did not end within its bound */
+};
+Stats statsForTest( Stream stream );
+/* Replaces the write to the reader. Returns the bytes taken, 0 for "no room now", -1 reader gone, -2 another error. */
+typedef long ( *DestinationWriteFn )( Stream stream, const char *data, std::size_t size );
+void setDestinationWriteForTest( DestinationWriteFn fn );
+void failNextSetupForTest( bool fail );
+
+} // namespace batch_console_guard
+
+#endif // BATCHCONSOLEGUARD_H
