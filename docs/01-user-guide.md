@@ -992,8 +992,9 @@ the newest export that started one. An export that is aborted, or that runs
 with no script chosen, leaves them as they were, `tif_creation` included. A
 script that starts late can already find the files of a later export.
 
-Two environment variables belong to the export that started the script:
+Three environment variables belong to the export that started the script:
 
+- `MLVAPP_OUTPUT_FOLDER` is the absolute path of its export directory.
 - `MLVAPP_EXPORT_KIND` is `sequence` for the three sequence exports above
   and `plain` for every other export. It is also `sequence`, without a
   `tif_creation` file, when a sequence export skipped every clip.
@@ -1006,8 +1007,7 @@ Minimal hook:
 
 ```bash
 #!/bin/bash
-EXPORT_DIR=$(cat /tmp/mlvapp_path/output_folder.txt)
-echo "Exported to: $EXPORT_DIR"
+echo "Exported to: $MLVAPP_OUTPUT_FOLDER"
 cat /tmp/mlvapp_path/file_names.txt
 osascript -e 'display notification "Export finished" with title "MLV App"'
 ```

@@ -31,11 +31,14 @@ std::string readText(const QString & path)
     return file.readAll().toStdString();
 }
 
-// "kind|folders" as a script would get them.
+// "kind|output folder|TIFF folders" as a script would get them.
 std::string variablesOf(const QProcessEnvironment & environment)
 {
-    return (environment.value(QStringLiteral("MLVAPP_EXPORT_KIND"), QStringLiteral("not set")) + QLatin1Char('|')
-            + environment.value(QStringLiteral("MLVAPP_TIFF_FOLDERS"), QStringLiteral("not set"))).toStdString();
+    QStringList values;
+    for (const char * name : {"MLVAPP_EXPORT_KIND", "MLVAPP_OUTPUT_FOLDER", "MLVAPP_TIFF_FOLDERS"}) {
+        values << environment.value(QString::fromLatin1(name), QStringLiteral("not set"));
+    }
+    return values.join(QLatin1Char('|')).toStdString();
 }
 
 class RecordingScripting : public Scripting
@@ -43,7 +46,7 @@ class RecordingScripting : public Scripting
 public:
     explicit RecordingScripting(const QString & handoffFolder) : Scripting(nullptr, handoffFolder) {}
 
-    // "program arguments kind|folders" of every start
+    // "program arguments kind|output folder|TIFF folders" of every start
     QStringList starts;
 
 protected:
@@ -141,12 +144,12 @@ TEST(ScriptingHandOff, EveryExportStartsTheChosenScriptOnceWithItsOwnVariables)
     fixture.scripting.addNextScriptTiffFolder(QStringLiteral("/out/A"));
     fixture.scripting.executePostExportScript();
 
-    fixture.scripting.setExportDir(QStringLiteral("/out"));
+    fixture.scripting.setExportDir(QStringLiteral("/other"));
     fixture.scripting.setNextScriptExportKind(false);
     fixture.scripting.executePostExportScript();
 
     const QString start = QStringLiteral("/bin/bash ") + fixture.scriptName + QLatin1Char(' ');
-    ASSERT_EQ((start + QStringLiteral("sequence|/out/A;") + start + QStringLiteral("plain|")).toStdString(),
+    ASSERT_EQ((start + QStringLiteral("sequence|/out|/out/A;") + start + QStringLiteral("plain|/other|")).toStdString(),
               fixture.scripting.starts.join(QLatin1Char(';')).toStdString());
 
     fixture.scripting.setPostExportScript(QStringLiteral("None"));
@@ -157,6 +160,7 @@ TEST(ScriptingHandOff, EveryExportStartsTheChosenScriptOnceWithItsOwnVariables)
 TEST(ScriptingHandOff, TheVariablesSayWhatThisExportWrote)
 {
     qputenv("MLVAPP_EXPORT_KIND", "inherited");
+    qputenv("MLVAPP_OUTPUT_FOLDER", "/inherited");
     qputenv("MLVAPP_TIFF_FOLDERS", "/inherited");
     qputenv("MLVAPP_TEST_OTHER", "kept");
     QTemporaryDir folder;
@@ -175,14 +179,15 @@ TEST(ScriptingHandOff, TheVariablesSayWhatThisExportWrote)
     const bool otherVariableKept =
         scripting.nextScriptEnvironment().value(QStringLiteral("MLVAPP_TEST_OTHER")) == QLatin1String("kept");
     qunsetenv("MLVAPP_EXPORT_KIND");
+    qunsetenv("MLVAPP_OUTPUT_FOLDER");
     qunsetenv("MLVAPP_TIFF_FOLDERS");
     qunsetenv("MLVAPP_TEST_OTHER");
 
     ASSERT_TRUE(folder.isValid());
-    ASSERT_EQ(std::string("plain|"), plain);
-    ASSERT_EQ(std::string("sequence|"), sequenceWithoutTiff);
-    ASSERT_EQ(std::string("sequence|/out/B"), tiffSequence);
-    ASSERT_EQ(std::string("plain|"), laterPlain);
+    ASSERT_EQ(std::string("plain||"), plain);
+    ASSERT_EQ(std::string("sequence||"), sequenceWithoutTiff);
+    ASSERT_EQ(std::string("sequence||/out/B"), tiffSequence);
+    ASSERT_EQ(std::string("plain|/out|"), laterPlain);
     ASSERT_TRUE(otherVariableKept);
 }
 

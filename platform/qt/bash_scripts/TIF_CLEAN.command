@@ -30,8 +30,8 @@ exit 1
 esac
 
 #the app hands over folders only after a tif sequence, and each of them lies directly in the output folder. Another list does
-#not belong to this export
-output="$(cat /tmp/mlvapp_path/output_folder.txt)"
+#not belong to this export. The file can name the folder of a later export, so it is only for a start by hand
+output="${MLVAPP_OUTPUT_FOLDER:-$(cat /tmp/mlvapp_path/output_folder.txt)}"
 while IFS= read -r folder
 do
 case "$folder" in

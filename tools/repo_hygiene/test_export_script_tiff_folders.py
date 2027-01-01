@@ -172,7 +172,16 @@ class ScriptCase(unittest.TestCase):
             write(marker, "")
         elif marker.exists():
             marker.unlink()
-        return {"MLVAPP_EXPORT_KIND": kind, "MLVAPP_TIFF_FOLDERS": "\n".join(map(shell_path, tiff_folders))}
+        return {"MLVAPP_EXPORT_KIND": kind, "MLVAPP_OUTPUT_FOLDER": shell_path(self.out),
+                "MLVAPP_TIFF_FOLDERS": "\n".join(map(shell_path, tiff_folders))}
+
+    def a_later_export_goes_to_another_folder(self):
+        """Only the shared file names the other folder, as when its export ends before this script starts."""
+        another = self.root / "another"
+        write(another / "OLD.MOV", "movie of another export")
+        write(another / self.log, "log of another export")
+        write(self.handoff / "output_folder.txt", shell_path(another))
+        return another
 
     def bash(self, arguments, variables, folder, keys=None):
         environment = {
@@ -320,8 +329,26 @@ class BranchRows:
         self.assert_unchanged(before, foreign)
         self.assert_worked_on(new)
 
-    # Another export writes its output folder right after the script has read the one that it checks the list against.
-    def test_a_script_works_in_the_output_folder_that_it_has_checked(self):
+    def test_a_movie_export_works_in_its_own_output_folder(self):
+        write(self.out / "CLIP1.MOV", "movie")
+        variables = self.export_ends("plain", ["CLIP1"])
+        another = self.a_later_export_goes_to_another_folder()
+        before = tree(another)
+        self.run_all(variables)
+        self.assert_unchanged(before, another)
+        self.assert_worked_on(self.out / "CLIP1")
+
+    def test_a_tiff_export_works_in_its_own_output_folder(self):
+        new = self.frames("NEW")
+        variables = self.export_ends("sequence", ["NEW"], [new])
+        another = self.a_later_export_goes_to_another_folder()
+        before = tree(another)
+        self.run_all(variables)
+        self.assert_unchanged(before, another)
+        self.assert_worked_on(new)
+
+    # Started by hand, a script has only the shared file. Another export replaces it right after the script has read it.
+    def test_a_script_started_by_hand_works_in_the_output_folder_that_it_has_checked(self):
         new = self.frames("NEW")
         another = self.root / "another"
         write(another / self.log, "log of another export")
@@ -330,7 +357,9 @@ class BranchRows:
 case "$1" in */output_folder.txt) printf %s "@T@/another" > "$1" ;; esac
 """)
         before = tree(another)
-        self.launch(self.export_ends("sequence", ["NEW"], [new]))
+        variables = self.export_ends("sequence", ["NEW"], [new])
+        del variables["MLVAPP_OUTPUT_FOLDER"]
+        self.launch(variables)
         self.assert_holds(self.handoff / "output_folder.txt", shell_path(another))
         self.assert_unchanged(before, another)
         self.assertIn(f"outputpath: {shell_path(self.out)}", self.read_log().splitlines())
@@ -426,8 +455,7 @@ case "$1" in */output_folder.txt) printf %s "@T@/another" > "$1" ;; esac
         write(second / "CLIP1" / "CLIP1_000001.tiff", "finished")
         self.make_link(self.out, link)
         variables = self.export_ends("plain", ["CLIP1"])
-        write(self.handoff / "output_folder.txt", shell_path(link))
-        self.launch(variables)
+        self.launch({**variables, "MLVAPP_OUTPUT_FOLDER": shell_path(link)})
         self.program(self.root / "stubs" / "mv", """#!/bin/bash
 if ! [ -e "@T@/replaced" ]; then echo > "@T@/replaced"; rm "@T@/link"; ln -s "@T@/second" "@T@/link"; fi
 exec /usr/bin/mv "$@"
@@ -534,7 +562,7 @@ class RefusalRow:
         variables = self.export_ends("sequence", ["NEW"])
         write(self.handoff / "output_folder.txt", "")
         before = tree(self.root)
-        code, output = self.run_script({**variables, "MLVAPP_TIFF_FOLDERS": "/NEW"})
+        code, output = self.run_script({**variables, "MLVAPP_OUTPUT_FOLDER": "", "MLVAPP_TIFF_FOLDERS": "/NEW"})
         self.assert_unchanged(before, self.root)
         self.assertEqual((1, 1), (code, output.count("\n")), output)
 
@@ -703,6 +731,14 @@ class EnfuseAverageRows(RefusalRow, ScriptCase):
         before = tree(*kept)
         self.run_all(first)
         self.assert_unchanged(before, *kept)
+        self.assert_holds(self.out / "NEW.tiff", "enfused\n")
+
+    def test_a_tiff_export_is_averaged_when_a_later_export_goes_to_another_folder(self):
+        variables = self.export_ends("sequence", ["NEW"], [self.frames("NEW")])
+        another = self.a_later_export_goes_to_another_folder()
+        before = tree(another)
+        self.run_all(variables)
+        self.assert_unchanged(before, another)
         self.assert_holds(self.out / "NEW.tiff", "enfused\n")
 
     def test_other_exports_change_no_file(self):

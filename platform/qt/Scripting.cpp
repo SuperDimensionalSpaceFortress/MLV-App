@@ -108,12 +108,13 @@ QString Scripting::nextScriptTiffFolders() const
     return m_tiffFolders.join( "\n" );
 }
 
-//Get the environment of the next script. The files in /tmp/mlvapp_path belong to the newest export, these two variables to the
-//export that starts the script. Both are always set, so that no inherited value gets through
+//Get the environment of the next script. The files in /tmp/mlvapp_path belong to the newest export, these variables to the
+//export that starts the script. All are always set, so that no inherited value gets through
 QProcessEnvironment Scripting::nextScriptEnvironment() const
 {
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert( "MLVAPP_EXPORT_KIND", m_isSequence ? "sequence" : "plain" );
+    environment.insert( "MLVAPP_OUTPUT_FOLDER", m_exportDir );
     environment.insert( "MLVAPP_TIFF_FOLDERS", nextScriptTiffFolders() );
     return environment;
 }
