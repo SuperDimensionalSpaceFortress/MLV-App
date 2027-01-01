@@ -205,7 +205,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisorClip.cpp \
     $$REPO_ROOT/tests/pipeline/test_debayer_advisor_fixture.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_dynamic_pipeline.cpp \
-    $$REPO_ROOT/tests/pipeline/test_hdr_clip_probe.cpp
+    $$REPO_ROOT/tests/pipeline/test_hdr_clip_probe.cpp \
+    $$REPO_ROOT/tests/pipeline/test_process_end.cpp
 
 RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
