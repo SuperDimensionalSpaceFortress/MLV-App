@@ -22,12 +22,12 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <string>
+#include <cstring>
 
 namespace
 {
 
-const char kChildVariable[] = "MLVAPP_PROCESS_END_TEST_CHILD";
+const char kChildOption[] = "--process-end-test-child";   // followed by the mode, and nothing else on the command line
 const char kAsMain[] = "as main";         // the child ends as main() does
 const char kPlainExit[] = "plain exit";   // the child calls exit(), as main() did before the repair
 const int kChildExit = 47;
@@ -36,16 +36,25 @@ const int kStartLimitMs = 60000;          // only a failing row reaches it
 const int kPlainExitWaitMs = 2000;        // the control row waits this long for an end that must not come
 
 const char kLeaving[] = "[PROCESS-END] a thread is leaving";
-const char kLastLine[] = "[PROCESS-END] last line of main";
+const char kBuffered[] = "[PROCESS-END] last line of main, still in the buffer";
 const char kAtExit[] = "[PROCESS-END] atexit function";
 const char kStaticObject[] = "[PROCESS-END] static object destroyed";
 
 bool g_isChild = false;
 
+// Past the buffer of stdout, so the parent sees the line even if the process stays.
+void writeNow(const char *line)
+{
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD written = 0;
+    WriteFile(out, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+    WriteFile(out, "\r\n", 2, &written, nullptr);
+}
+
 // Built before main(), so the end of the process must still reach its destructor.
 struct StaticWitness
 {
-    ~StaticWitness() { if (g_isChild) std::printf("%s\n", kStaticObject); }
+    ~StaticWitness() { if (g_isChild) writeNow(kStaticObject); }
 } g_witness;
 
 HANDLE g_leaving = nullptr;
@@ -65,79 +74,82 @@ bool startLeavingThread()
 
 struct ChildRun
 {
-    bool leaving = false;   // the child said that its thread is leaving
+    bool reached = false;   // the child wrote the awaited line within kStartLimitMs
     bool ended = false;     // it ended by itself within the limit after that
+    bool removed = true;    // it is gone, by itself or by kill()
     int code = -1;
     QByteArray text;
 };
 
-ChildRun runChild(const char *mode, int limitMs)
+ChildRun runChild(const char *mode, const char *awaited, int limitMs)
 {
     QProcess child;
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    environment.insert(QString::fromLatin1(kChildVariable), QString::fromLatin1(mode));
-    child.setProcessEnvironment(environment);
     child.setProcessChannelMode(QProcess::MergedChannels);
-    child.start(QCoreApplication::applicationFilePath(), QStringList());
-    ChildRun run;
     QElapsedTimer clock;
     clock.start();
-    while (!run.leaving && clock.elapsed() < kStartLimitMs && child.state() != QProcess::NotRunning)
+    child.start(QCoreApplication::applicationFilePath(), { QString::fromLatin1(kChildOption), QString::fromLatin1(mode) });
+    ChildRun run;
+    bool running = true;
+    while (!run.reached && running && clock.elapsed() < kStartLimitMs)
     {
+        running = child.state() != QProcess::NotRunning;   // asked before the read: what a child wrote before its end is still read
         child.waitForReadyRead(200);
         run.text += child.readAll();
-        run.leaving = run.text.contains(kLeaving);
+        run.reached = run.text.contains(awaited) && clock.elapsed() < kStartLimitMs;
     }
     run.ended = child.state() == QProcess::NotRunning || child.waitForFinished(limitMs);
     if (!run.ended)
     {
         child.kill();
-        child.waitForFinished();
+        run.removed = child.waitForFinished();
     }
     else if (child.exitStatus() == QProcess::NormalExit) run.code = child.exitCode();
     run.text += child.readAll();
-    run.leaving = run.text.contains(kLeaving);
     return run;
 }
 
 } // namespace
 
-// The exit code when this process is the child of a row below, else -1.
-int processEndTestChild()
+// The exit code when this process is the child of a row below, else -1. The whole argument list decides and no environment variable does:
+// an ordinary run, which selects rows or has no arguments, is never such a child.
+int processEndTestChild(int argc, char **argv)
 {
-    const QByteArray mode = qgetenv(kChildVariable);
-    if (mode != kAsMain && mode != kPlainExit) return -1;
+    if (argc != 3 || std::strcmp(argv[1], kChildOption) != 0) return -1;
+    const bool plainExit = std::strcmp(argv[2], kPlainExit) == 0;
+    if (!plainExit && std::strcmp(argv[2], kAsMain) != 0) return -1;
     g_isChild = true;
-    std::atexit([] { std::printf("%s\n", kAtExit); });
+    std::atexit([] { writeNow(kAtExit); });
     if (!startLeavingThread()) return kNoLeavingThread;
-    std::printf("%s\n", kLeaving);
-    std::fflush(stdout);
-    std::printf("%s\n", kLastLine);   // stays in the buffer: the end of the process has to write it
-    if (mode == kPlainExit) std::exit(kChildExit);
+    writeNow(kLeaving);
+    std::printf("%s\n", kBuffered);   // the end of the process has to write it
+    if (plainExit) std::exit(kChildExit);
     return kChildExit;
 }
 
 TEST(ProcessEnd, AThreadThatIsStillLeavingDoesNotHoldTheProcess)
 {
-    const ChildRun run = runChild(kAsMain, kStartLimitMs);
+    const ChildRun run = runChild(kAsMain, kLeaving, kStartLimitMs);
     std::printf("%s", run.text.constData());
-    ASSERT_TRUE(run.leaving);
+    ASSERT_TRUE(run.removed);
+    ASSERT_TRUE(run.reached);
     ASSERT_TRUE(run.ended);
     ASSERT_EQ(kChildExit, run.code);
-    // Nothing that a process does at its end is lost: the buffer is written, atexit functions and static destructors run, in that order.
-    const int lastLine = int(run.text.indexOf(kLastLine));
+    // Nothing that a process does at its end is lost: atexit functions run, then static destructors, and the buffer is written last.
     const int atExit = int(run.text.indexOf(kAtExit));
     const int staticObject = int(run.text.indexOf(kStaticObject));
-    ASSERT_TRUE(lastLine >= 0);
-    ASSERT_TRUE(atExit > lastLine);
+    const int buffered = int(run.text.indexOf(kBuffered));
+    ASSERT_TRUE(atExit >= 0);
     ASSERT_TRUE(staticObject > atExit);
+    ASSERT_TRUE(buffered > staticObject);
 }
 
-// Without the repair the same child stays. When this row goes red the libraries have changed and the repair may not be needed any more.
+// Without the repair the same child stays, after the last code of this program has run. When this row goes red the libraries have
+// changed and the repair may not be needed any more.
 TEST(ProcessEnd, ControlAPlainExitStaysBehindThatThread)
 {
-    const ChildRun run = runChild(kPlainExit, kPlainExitWaitMs);
-    ASSERT_TRUE(run.leaving);
+    const ChildRun run = runChild(kPlainExit, kStaticObject, kPlainExitWaitMs);
+    ASSERT_TRUE(run.removed);
+    ASSERT_TRUE(run.reached);
     ASSERT_FALSE(run.ended);
 }
 
@@ -173,6 +185,6 @@ TEST(ProcessEnd, AnOrdinaryRunIsNeverTheChildOfARow)
 
 #else
 
-int processEndTestChild() { return -1; }
+int processEndTestChild(int, char **) { return -1; }
 
 #endif // Q_OS_WIN

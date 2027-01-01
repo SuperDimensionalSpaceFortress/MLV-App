@@ -550,8 +550,6 @@ TEST(DualIsoAppliedStageLog, ChildRendersUnderTheReExec)
 
 TEST(DualIsoAppliedStageLog, MarkerFollowsEachDualIsoRecordWhenTimingIsOnAndNothingWhenOff)
 {
-    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
-
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     const QString childPass = QStringLiteral("[PASS] DualIsoAppliedStageLog.ChildRendersUnderTheReExec");
@@ -651,8 +649,6 @@ TEST(DualIsoAppliedStageLog, ChildWritesTwoInterleavedGroupsUnderTheReExec)
 
 TEST(DualIsoAppliedStageLog, ConcurrentRunsKeepEachGroupWholeUnderAForcedInterleave)
 {
-    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
-
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     const QString file = dir.filePath(QStringLiteral("stage-timing-interleave.log"));

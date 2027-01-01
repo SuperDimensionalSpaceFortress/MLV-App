@@ -4312,7 +4312,7 @@ TEST(BatchRunnerCli, RenderFailureIsNotCaptured)
 {
     static const char kDirVar[] = "MLVAPP_PIPELINE_CAPTURE_DIR";
     static const char kChildVar[] = "MLVAPP_TEST_RENDER_FAILURE_CAPTURE_CHILD";
-    if( !qEnvironmentVariableIsSet(kChildVar) )
+    if( qgetenv(kChildVar) != QByteArray::number(parentProcessId()) ) /* an inherited value is not the mark of this test */
     {
         QTemporaryDir shots;
         ASSERT_TRUE(shots.isValid());
@@ -4320,7 +4320,7 @@ TEST(BatchRunnerCli, RenderFailureIsNotCaptured)
         env.insert(QString::fromLatin1(kDirVar), shots.path());
         env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL"), QStringLiteral("run"));
         env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_FRAMES"), QStringLiteral("1"));
-        env.insert(QString::fromLatin1(kChildVar), QStringLiteral("1"));
+        env.insert(QString::fromLatin1(kChildVar), QString::number(QCoreApplication::applicationPid()));
         QProcess child;
         child.setProcessEnvironment(env);
         child.setProcessChannelMode(QProcess::MergedChannels);

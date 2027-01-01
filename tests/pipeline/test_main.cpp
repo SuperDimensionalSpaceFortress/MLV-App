@@ -354,11 +354,11 @@ std::string renderFailureFilterFromTheParentTest();
 // The exit code of such a narrowed run when its tests pass: it never ends with 0, so only the parent test takes it for a pass.
 extern const int renderFailureNarrowedRunPassed;
 // test_process_end.cpp: the exit code when this process is the child of one of its rows, else -1.
-int processEndTestChild();
+int processEndTestChild(int argc, char ** argv);
 
 static int runTestProgram(int argc, char ** argv)
 {
-    const int processEndChildExit = processEndTestChild();
+    const int processEndChildExit = processEndTestChild(argc, argv);
     if (processEndChildExit >= 0) {
         return processEndChildExit;
     }
