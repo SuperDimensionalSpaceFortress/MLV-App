@@ -2443,7 +2443,8 @@ def test_r4_B1_a_frozen_future_row_cannot_hide_a_stalled_feed(tmp_path, me):
 # ---------------------------------------------------------------------------------------------------------------------------
 def _switch_attempts(stdout: str) -> list:
     """Every switch rewrite attempt of a finished driver, in order: the AB_ATTEMPT lines of its own stdout (-ReportSwitchAttempts)."""
-    return _attempt_lines("".join(line[len("AB_ATTEMPT "):] + "\n" for line in stdout.split("\n") if line.startswith("AB_ATTEMPT ")))
+    whole = stdout.split("\n")[:-1]     # a line without its end is not a record
+    return _attempt_lines("".join(line[len("AB_ATTEMPT "):] + "\n" for line in whole if line.startswith("AB_ATTEMPT ")))
 
 
 def _one_of_each(pairs):
@@ -3013,6 +3014,46 @@ def test_the_report_switch_changes_no_retry_however_much_a_record_costs(tmp_path
     moved = [line for line in lines if line.split("|")[5] != line.split("|")[6]]
     assert not moved, ("budget|write|release|jitter|cost|switch off|switch on", moved[:20])
     assert {line.split("|")[5].split()[0] for line in lines} == {"returned", "threw"}
+
+
+def test_a_record_shorter_than_the_pause_ends_no_retrying_and_starts_none_earlier(tmp_path):
+    # adversary r19 A1: both arms of the on/off comparison made the record, so neither showed what it costs. Here the other arm makes NO
+    # record. The record stood before the deadline rule: held until 40 ms, 8 ms writes, a 39 ms pause, 3 ms record, and no retry was left.
+    budgets, writes, releases, jitters, costs = (50, 89, 200), (0, 8), (13, 20, 40, 55, 70, 120, 300), (0, 10, 29), (0.5, 1, 3, 9)
+    out = _driver_cut(tmp_path, "\n".join([
+        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost; public void Add(object o) { Sim.Work(Cost); } }"
+        " public class Jit { public static int Add; public int Next(int low, int high) { return Add; } }'",
+        "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[Jit]::new()')",
+        ". ([scriptblock]::Create($fn))",
+        "$SwitchPath = 'unused'; $script:blockSec = 0",
+        "function New-SwitchText { return 'x' }",
+        "function Write-AtomicText([string]$Path, [string]$Text) { $script:starts.Add([Sim]::True); [Sim]::Work($script:writeTicks); if ([Sim]::Held()) { throw 'held' } }",
+        "function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }",
+        "function Invoke-Case($Release, $Cost, [bool]$Records) {",
+        "    [Sim]::True = 0; [Sim]::HoldFrom = 0; [Sim]::HoldTo = 10000 * $Release",
+        "    $list = [CostList]::new(); $list.Cost = [long](10000 * $Cost)",
+        "    $script:switchAttempts = if ($Records) { $list } else { $null }",
+        "    $script:starts = New-Object System.Collections.Generic.List[long]",
+        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw' }",
+        "    return ('{0} {1}' -f $r, (@($script:starts) -join ','))",
+        "}",
+        "foreach ($budget in " + ", ".join(map(str, budgets)) + ") { foreach ($write in " + ", ".join(map(str, writes)) + ") {",
+        "  foreach ($release in " + ", ".join(map(str, releases)) + ") { foreach ($jit in " + ", ".join(map(str, jitters)) + ") { foreach ($cost in " + ", ".join(map(str, costs)) + ") {",
+        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write; [Jit]::Add = $jit",
+        "    Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $budget, $write, $release, $jit, $cost, (Invoke-Case $release $cost $false), (Invoke-Case $release $cost $true))",
+        "} } } } }",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == len(budgets) * len(writes) * len(releases) * len(jitters) * len(costs), out.stdout + out.stderr
+    results = set()
+    for line in lines:
+        none, made = (field.split() for field in line.split("|")[5:])
+        starts = [[int(t) for t in field[1].split(",")] for field in (none, made)]
+        results.add(none[0])
+        assert not (none[0] == "returned" and made[0] == "threw"), ("the record ended a retrying that had succeeded", line)
+        assert all(0 <= late - early < TICK_MS for early, late in zip(*starts)), ("a retry moved: 100 ns ticks, no record|with one", line)
+    assert results == {"returned", "threw"}
 
 
 def test_the_report_switch_is_read_only_where_the_record_is_printed():
