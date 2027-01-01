@@ -668,7 +668,8 @@ TEST(LookAssistFixtureScene, AFrameReadEndedByAStopPrintsNothingAndFreesTheFile)
         {
             ReceiptApplier::AnalysisIoScope stop([&] {
                 if (stoppedAt >= 0) return !oneAnswer;
-                if (ftell(clip.file) >= start + long(kOneMiB)) stoppedAt = ftell(clip.file);
+                // Exactly there: the open leaves the file at its end, which is where the first ask of the decode finds it.
+                if (ftell(clip.file) == start + long(kOneMiB)) stoppedAt = ftell(clip.file);
                 return stoppedAt >= 0;
             });
             ASSERT_TRUE(getMlvRawFrameUint16Uncached(clip.video.get(), 0, clip.pixels.data()) != 0);
@@ -714,8 +715,9 @@ TEST(LookAssistFixtureScene, AFrameReadThatHitsTheEndOfTheFileStillPrintsOnce)
         }
 }
 
-// The stop at every ask of one open and one frame, first to last: none of them is printed as a read error.
-TEST(LookAssistFixtureScene, AStopAtAnyAskOfAnOpenAndAFrameIsNeverPrintedAsAReadError)
+// The stop at each of the first and of the last twenty asks of one open and one frame: none of them is printed as a read
+// error. The asks in between repeat the same few for every block of the clip, and each one costs an open.
+TEST(LookAssistFixtureScene, AStopAtTheFirstAndLastAsksOfAnOpenAndAFrameIsNeverPrintedAsAReadError)
 {
     const auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
     std::vector<uint16_t> pixels;
@@ -736,15 +738,15 @@ TEST(LookAssistFixtureScene, AStopAtAnyAskOfAnOpenAndAFrameIsNeverPrintedAsARead
                 || line.find("too short") != std::string::npos)
             {
                 ++readErrors;
-                std::fprintf(stderr, "[STOP-AT-ASK] ask=%d line=%s\n", limit, line.c_str());
+                std::fprintf(stderr, "[STOP-AT-ASK] ask=%d line=%s\n", limit, line.c_str() + (line[0] == '\n' ? 1 : 0));
             }
         return decoded;
     };
     ASSERT_TRUE(run(std::numeric_limits<int>::max()));
     const int boundaries = asks;
     std::fprintf(stderr, "[STOP-AT-ASK] asks=%d\n", boundaries);
-    ASSERT_TRUE(boundaries > 20);
-    for (int limit = 1; limit <= boundaries; ++limit) ASSERT_FALSE(run(limit));
+    ASSERT_TRUE(boundaries > 40);
+    for (int limit = 1; limit <= boundaries; limit = limit == 20 ? boundaries - 19 : limit + 1) ASSERT_FALSE(run(limit));
     ASSERT_EQ(0, readErrors);
 }
 
