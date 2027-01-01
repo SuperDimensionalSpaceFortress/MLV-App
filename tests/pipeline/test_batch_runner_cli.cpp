@@ -4703,7 +4703,9 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
  * routes. Read from the source: Qt allocates inside its own library, where no seam of this program can refuse a request. The whole
  * body is one guard, each route makes one call of that function, and nothing else in the runner makes the line.
  * Adversary b38d7bf4 A1 and A2: a stream that could not encode the line kept it, and failed again in its destructor or in the next
- * line, outside the guard. So the logger makes the bytes first and gives the line to no stream. */
+ * line, outside the guard. So the line has a writer of its own, which makes the bytes first and gives the line to no stream.
+ * sol r6 3: a search of that writer for the name of the stream class passed with an alias of the class and with a helper function. So
+ * its body is compared word for word too. */
 TEST(BatchRunnerCli, RawcAspectAnomalyThatCannotBeWrittenDoesNotEndTheExport)
 {
     const auto sourceOf = [](const char *path) {
@@ -4730,39 +4732,58 @@ TEST(BatchRunnerCli, RawcAspectAnomalyThatCannotBeWrittenDoesNotEndTheExport)
                           " baseName, static_cast<int>(getMlvWidth( mlvObject )), static_cast<int>(getMlvHeight( mlvObject )),"
                           " mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x,"
                           " mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y );"
-                          " if( !line.isEmpty() ) BatchLogger::err( line ); } catch( ... ) {} }"),
+                          " if( !line.isEmpty() ) BatchLogger::optionalWarning( line ); } catch( ... ) {} }"),
               bodyIn(source, QStringLiteral("static void warnOnRawcAspectAnomaly(")).toStdString());
 
-    const QString logger = bodyIn(sourceOf("src/batch/BatchLogger.cpp"), QStringLiteral("void BatchLogger::err("));
-    ASSERT_FALSE(logger.contains(QStringLiteral("QTextStream")) || logger.contains(QStringLiteral("s_logStream")));
-    ASSERT_TRUE(logger.contains(QStringLiteral("s_logFile.write( bytes );")));
+    ASSERT_EQ(std::string("{ const QByteArray bytes = line.toUtf8(); const size_t size = static_cast<size_t>( bytes.size() );"
+                          " size_t written = 0; while( written < size ) {"
+                          " const size_t now = std::fwrite( bytes.constData() + written, 1, size - written, stderr );"
+                          " if( now == 0 ) break; written += now; } std::fflush( stderr );"
+                          " if( s_recordSink && ( line.startsWith( QStringLiteral(\"[BATCH] ERROR\") )"
+                          " || line.startsWith( QStringLiteral(\"[BATCH] WARNING\") )"
+                          " || line.startsWith( QStringLiteral(\"[BATCH] RENDER_CANCELLED \") ) ) ) { s_recordSink(line); }"
+                          " if( s_logOpen ) { s_logStream.flush(); if( s_logStream.status() == QTextStream::Ok ) {"
+                          " s_logFile.write( bytes ); s_logFile.flush(); } } }"),
+              bodyIn(sourceOf("src/batch/BatchLogger.cpp"), QStringLiteral("void BatchLogger::optionalWarning(")).toStdString());
 }
 
-/* err() encodes its line itself: the log has to get the bytes that out()'s stream writes for the same text, also for half a surrogate
- * pair, and the lines of both have to stay in order. */
-TEST(BatchRunnerCli, AnErrorLineIsLoggedWithTheBytesOfAnOrdinaryLine)
+namespace {
+
+QByteArray bytesOf(const QString &path)
 {
-    const QString text = QStringLiteral("[BATCH] a%1 \\ \r\n  b\t") + QChar(0xe9) + QChar(0x2028) + QChar(0xd83d) + QChar(0xde00)
-                       + QChar(0xd83d) + QLatin1Char('x') + QChar(0xde00) + QChar(0) + QStringLiteral("\n\nend\n");
+    QFile f(path);
+    ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+    return f.readAll();
+}
+
+/* The bytes of a text in a file that is open for text. */
+QByteArray asTextFile(const QString &text)
+{
+    QByteArray bytes = text.toUtf8();
+#ifdef Q_OS_WIN
+    bytes.replace("\n", "\r\n");
+#endif
+    return bytes;
+}
+
+} // namespace
+
+/* sol r6 2: the log is one text for out() and err(). Half a surrogate pair at the end of one call waits for the other half in the next
+ * call, whichever of the two functions makes it. */
+TEST(BatchRunnerCli, ASurrogatePairSplitOverTwoLoggerCallsIsWholeInTheLog)
+{
+    typedef void (*Writer)(const QString &);
+    const Writer calls[][2] = { { &BatchLogger::err, &BatchLogger::err }, { &BatchLogger::out, &BatchLogger::err },
+                                { &BatchLogger::err, &BatchLogger::out } };
     QTemporaryDir dir;
-    const auto logOf = [&](bool errors) {
-        const QString path = QDir(dir.path()).filePath(errors ? QStringLiteral("err.log") : QStringLiteral("out.log"));
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    for( const Writer (&call)[2] : calls )
+    {
         {
             BatchCliScope scope(path);
-            for( int i = 0; i < 3; ++i )
-            {
-                BatchLogger::out(QStringLiteral("before %1\n").arg(i));
-                if( errors ) BatchLogger::err(text);
-                else BatchLogger::out(text);
-            }
-            BatchLogger::err(QString());
-            BatchLogger::out(QStringLiteral("after\n"));
+            call[0](QStringLiteral("A") + QChar(0xd83d));
+            call[1](QString(QChar(0xde00)) + QLatin1Char('\n'));
         }
-        QFile f(path);
-        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
-        return f.readAll();
-    };
-    const QByteArray ordinary = logOf(false);
-    ASSERT_TRUE(ordinary.size() > 100 && ordinary.count("before ") == 3);
-    ASSERT_TRUE(logOf(true) == ordinary);
+        ASSERT_EQ(asTextFile(QStringLiteral("A\U0001F600\n")).toHex().toStdString(), bytesOf(path).toHex().toStdString());
+    }
 }
