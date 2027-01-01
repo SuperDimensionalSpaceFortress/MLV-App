@@ -101,11 +101,11 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, fa
     out = [smoke("start", position=0, cut_in=1, cut_out=937, scale_request=1, start_serial=14, frame_telemetry=1,
                  drop_frame=drop, env_force_threads="unset", quality_mode=0),
            smoke("measured_session", id=1),
-           smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, current_position=rows, run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
+           smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, current_position=rows, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
                  first_present_ms="13.000", timeline_delta=rows, timeline_delta_abs=rows, presented_fps=whole, timeline_fps=whole,
                  native_fps="23.976", pace_fps="23.976", start_serial=14,
                  total_frames=937, first_presented_frame=0, last_presented_frame=rows - 1, scale_request_start=1,
-                 scale_request_last=1, scale_active_last=1, gui_fps_status_text="Playback: 23 fps")]
+                 scale_request_last=1, scale_active_last=1, gui_fps_status_text="Playback: 23 fps", run_nonce=NONCE)]
     if unpaced:
         out.append(smoke("pace_unpaced", active=1, drop_frame=0, run_nonce=NONCE))
     out += [smoke("pace_summary", first_present_ms="13.000", paced_elapsed_ms=f"{span}.000", pace_fps="23.976",
@@ -1104,7 +1104,8 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
             for nonce in (NONCE.upper(), "n" + NONCE, "none"):
                 with self.subTest(nonce=nonce, options=options):
                     self.assertEqual(PreparationLinesOfTheCurrentSource().verify(ending(nonce), nonce, **options), expected)
-            for nonce in ("", "0", "n", "non", NONCE[:8], NONCE[:31], NONCE + "0", "n" + NONCE[:31], "g" + NONCE[1:], NONCE.upper()):
+            for nonce in ("", "0", "n", "non", NONCE[:8], NONCE[:31], NONCE + "0", "n" + NONCE[:31], "g" + NONCE[1:], NONCE.upper(),
+                          NONCE + " unrelated=1"):      # the last one: the nonce itself, and a field after it
                 with self.subTest(nonce=nonce, options=options), self.assertRaisesRegex(ValueError, "went on and ended"):
                     PreparationLinesOfTheCurrentSource().verify(ending(nonce), **options)
 

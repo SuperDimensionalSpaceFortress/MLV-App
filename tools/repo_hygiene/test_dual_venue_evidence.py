@@ -1865,7 +1865,8 @@ class RunnerHarness:
                         manifest_nonce: str | None | bool = True, log: bool = True, result: bool = True, isolated: str | None = "run_scoped",
                         declared_log_sha: str | None = None, compose_marker: str | None = None, raw_frames: bool = False,
                         exact_summary: dict | None = None, extra_log_lines: list[str] | None = None,
-                        look_assist_state: str | None = "look_assist_enabled=1", host_load: dict | None = None) -> None:
+                        look_assist_state: str | None = "look_assist_enabled=1", host_load: dict | None = None,
+                        tail_log_lines: list[str] | None = None) -> None:
         """Write the job's artifacts the way master's generator does, INCLUDING the run's own records the receipt is re-derived
         from: the launcher's result.json (evidence.runNonce = the nonce it generated, the sha256 of the log snapshot) and
         logs/smoke-run.log (the app's playback_smoke.summary line carrying source_advanced / required_source_frames / native_fps /
@@ -1891,6 +1892,7 @@ class RunnerHarness:
         log_lines += list(extra_log_lines or [])
         log_lines += ["playback_smoke.summary session=1 reason=warmup source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
                       "playback_smoke.measured_session id=3", summary_line]
+        log_lines += list(tail_log_lines or [])   # what the app writes after the summary of the measured session
         log_bytes = ("\n".join(self.run_log_lines(log_lines)) + "\n").encode("utf-8")
         if log:
             (self.artifacts / "logs").mkdir(exist_ok=True)
@@ -2039,7 +2041,7 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
             for name, lines, extra in (("ordinary", [], []), ("ordinary with the record", handoff_lines(9), []), ("old build", [], ["-FrameHandoffs"]),
                                        ("no rows", handoff_lines(0), ["-FrameHandoffs"]), ("recorded", handoff_lines(9), ["-FrameHandoffs"])):
                 with self.subTest(backend=backend, leg=name):
-                    self.write_artifacts(line={"presented_frames": 9}, extra_log_lines=lines)
+                    self.write_artifacts(line={"presented_frames": 9}, tail_log_lines=[*lines, "interaction_trace event=play.toggled.end checked=0"])
                     proc, receipt, _ = self.run_leg("bachelor", spec, extra=["-Backend", backend, *extra])
                     self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
                     receipts[name] = receipt
@@ -18073,6 +18075,67 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
     def summary(shown: int, session: int = 3) -> str:
         return f"playback_smoke.summary session={session} reason=play-stop presented_frames={shown}"
 
+    @staticmethod
+    def columns(lines: list[str], names: str, values: str) -> list[str]:
+        """The record with more columns: names at the end of cols, values at the end of every row."""
+        return [lines[0].replace(",texture_presenter ", f",texture_presenter{names} "), *(line.replace(";", values + ";") + values for line in lines[1:])]
+
+    def judged(self, logs: list[str]) -> tuple[list[dict], dict, dict]:
+        """What the gate says of each log for a leg that was asked, of no log at all, and of a leg that was not asked. One pwsh for all."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "logs.json"
+            path.write_text(json.dumps(logs), encoding="utf-8")
+            proc, out = run_pwsh_json("$logs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($logs | ForEach-Object { Get-DvFrameHandoffsEvidence -Requested $true -LogText ([string]$_) }; "
+                                      "Get-DvFrameHandoffsEvidence -Requested $true -LogText $null; Get-DvFrameHandoffsEvidence -Requested $false -LogText '') "
+                                      "| ConvertTo-Json -Compress -AsArray", DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        *got, no_log, unasked = out
+        return got, no_log, unasked
+
+    def test_the_gate_knows_the_rows_and_columns_that_the_app_writes(self) -> None:
+        """Pass 20 on e5497ffd, A3: the limit and the columns are the recorder's own, so a change there without one here fails."""
+        header = (ROOT / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
+        module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        [columns] = re.findall(r'columns\(\)\s*\{\s*return "([^"]+)"', header)
+        self.assertEqual(re.findall(r"\$script:DvHandoffColumns = '([^']+)'", module), [columns])
+        self.assertEqual(re.findall(r"\$script:DvHandoffRowLimit = ([0-9]+)", module), re.findall(r"std::size_t limit = ([0-9]+);", header))
+        self.assertEqual(re.findall(r"std::size_t batchSize = ([0-9]+);", header), ["8"])
+
+    def test_only_the_lines_in_the_apps_order_count(self) -> None:
+        """Pass 20 on e5497ffd, A2 to A4, over 400 logs made by chance. The oracle does not read a line: the log counts when nothing is left of it but the marker, the
+        summary, the header and the batches, once each and in this order, after taking away the lines known to be another Play's or none of these, and when something follows."""
+        chance = random.Random(20270101)
+        sound = [self.MARK, self.summary(17), *handoff_lines(17)]
+        others = [*handoff_lines(9, session=2), *handoff_lines(1, session=33), self.summary(9, session=2), self.summary(1, session=33), self.AFTER,
+                  "playback_smoke.summary_bad_frames session=3 bad_frames_skipped=0 bad_frames_known=0", "playback_smoke.gpu_summary session=3 cpu_frames=17", ""]
+        bad = ["playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", "playback_smoke.summary session=2 presented_frames=9 session=3",
+               "playback_smoke.handoff_batch session=2", "playback_smoke.measured_session id=2", "PLAYBACK_SMOKE.HANDOFF_BATCH session=3 first=0 data=1", sound[1][:-1]]
+        logs, want = [], []
+        for _ in range(400):
+            lines = [*sound, self.AFTER]
+            for _ in range(chance.choice((0, 0, 1, 2))):
+                at, to, change = chance.randrange(len(lines)), chance.randrange(len(lines)), chance.choice(("swap", "drop", "twice", "bad", "cut"))
+                if change == "swap":
+                    lines[at], lines[to] = lines[to], lines[at]
+                elif change == "drop" and len(lines) > 1:
+                    del lines[at]
+                elif change == "twice":
+                    lines.insert(to, lines[at])
+                elif change == "bad":
+                    lines.insert(at, chance.choice(bad))
+                elif change == "cut":
+                    del lines[at + 1:]
+            for _ in range(chance.randrange(4)):
+                lines.insert(chance.randrange(len(lines) + 1), chance.choice(others))
+            kept = [line for line in lines if line not in others]
+            followed = "".join(lines[max([i for i, line in enumerate(lines) if line == sound[-1]], default=0) + 1:])
+            logs.append("\n".join(lines) + chance.choice(("", "\n")))
+            want.append("RECORDED" if kept == sound and followed else "NOT_RECORDED")
+        self.assertGreater(min(want.count("RECORDED"), want.count("NOT_RECORDED")), 100)
+        got = [verdict["verdict"] for verdict in self.judged(logs)[0]]
+        self.assertEqual([(w, log) for w, g, log in zip(want, got, logs) if w != g], [])
+
     def test_only_a_whole_record_of_the_measured_play_counts(self) -> None:
         good, two = handoff_lines(17), handoff_lines(2)
         framed = [f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] {line} (C:/a b/MainWindow.cpp:41313)" for line in good]
@@ -18098,19 +18161,34 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
                  "a batch before the header": (log([two[1], two[0]], 2), False), "a second batch line that is no batch": (log([*two, "playback_smoke.handoff_batch session=3 first=2 data="], 2), False),
                  # A3: a log that does not say, or says twice, which Play was measured
                  "no marker": (log(two, 2, marks=(), after=(self.summary(2, session=4),)), False), "two markers": (log(two, 2, marks=(self.MARK, "playback_smoke.measured_session id=4")), False),
-                 "the marker twice": (log(two, 2, marks=(self.MARK, self.MARK)), False), "two summaries": (log([self.summary(2), *two], 2), False)}
-        logs = [text for text, _ in cases.values()]
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "logs.json"
-            path.write_text(json.dumps(logs), encoding="utf-8")
-            proc, out = run_pwsh_json("$logs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
-                                      "@($logs | ForEach-Object { Get-DvFrameHandoffsEvidence -Requested $true -LogText ([string]$_) }; "
-                                      "Get-DvFrameHandoffsEvidence -Requested $true -LogText $null; Get-DvFrameHandoffsEvidence -Requested $false -LogText '') "
-                                      "| ConvertTo-Json -Compress -AsArray", DVE_CASES=str(path))
-        self.assertIsNotNone(out, proc.stdout + proc.stderr)
-        *got, no_log, unasked = out
-        self.assertEqual({name: (v["verdict"], v["blocks"], v["reason"] is None) for name, v in zip(cases, got)},
-                         {name: ("RECORDED", False, True) if ok else ("NOT_RECORDED", True, False) for name, (_, ok) in cases.items()})
+                 "the marker twice": (log(two, 2, marks=(self.MARK, self.MARK)), False), "two summaries": (log([self.summary(2), *two], 2), False),
+                 # pass 20 on e5497ffd. A2, the lines in another order than the app writes them, and a summary that was cut in the last line
+                 "the marker after the rows": (log(good, marks=(), after=(self.MARK, self.AFTER)), False),
+                 "the marker between the summary and the header": (log([self.MARK, *good], marks=()), False),
+                 "the summary after the rows": ("\n".join([self.MARK, *two, self.summary(2), self.AFTER]) + "\n", False),
+                 "a last summary that was cut": ("\n".join([self.MARK, *two, self.summary(2)]), False),
+                 "the summary between the header and the rows": ("\n".join([self.MARK, two[0], self.summary(2), two[1], self.AFTER]) + "\n", False),
+                 # A3, a record the app cannot have written: more rows than it keeps, a column without a name, a value it has no such number for
+                 "as many rows as the app keeps": (log(handoff_lines(4096), 4096), True), "more rows than the app keeps": (log(handoff_lines(4097), 4097), False),
+                 "columns without a name": (log(self.columns(two, ",,", ",0,0"), 2), False), "a column the app does not write": (log(self.columns(two, ",extra", ",0"), 2), False),
+                 "the columns of each build": (log(self.columns(two, ",cpu_observation,handoff_us,handoff_at_swap,render_failed", ",1,97000,1,0"), 2), True),
+                 "no render input, no engine mode": (log([two[0], two[1].replace("14,0,0,0,", "14,0,0,-1,").replace(",1,0;", ",-1,0;", 1)], 2), True),
+                 "a negative serial": (log([two[0], two[1].replace("data=14,", "data=-14,")], 2), False), "a serial with a zero before it": (log([two[0], two[1].replace("data=14,", "data=014,")], 2), False),
+                 # A4, a line that is not surely one of another Play
+                 "a batch of two Plays": (log([two[0], "playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", two[1]], 2), False),
+                 "a batch of two Plays before the header": (log(["playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", *two], 2), False),
+                 "a batch of this Play in another spelling": (log([*two, "playback_smoke.handoff_batch session=03 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0"], 2), False),
+                 "a summary of two Plays": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9 session=3", *two], 2), False),
+                 "another Play's batch between": (log([two[0], *handoff_lines(1, session=2), two[1]], 2), True)}
+        got, no_log, unasked = self.judged([text for text, _ in cases.values()])
+        reasons = {name: v["reason"] for name, v in zip(cases, got)}
+        for name, word in (("the marker after the rows", "order"), ("a last summary that was cut", "order"), ("more rows than the app keeps", "4096"),
+                           ("columns without a name", "columns"), ("a batch of two Plays", "not whole"), ("a summary of two Plays", "2 playback_smoke.summary lines")):
+            with self.subTest(reason=name):
+                self.assertIn(word, reasons[name] or "")
+        for (name, (_, ok)), v in zip(cases.items(), got, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((v["verdict"], v["blocks"], v["reason"] is None), ("RECORDED", False, True) if ok else ("NOT_RECORDED", True, False))
         self.assertEqual((no_log["verdict"], no_log["blocks"]), ("NOT_RECORDED", True))
         self.assertEqual((unasked["verdict"], unasked["blocks"], unasked["requested"]), ("NOT_REQUESTED", False, False))
 
@@ -18122,7 +18200,7 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
                 path = ev / "um-run.json"
                 path.write_text(json.dumps(dict(json.loads(path.read_text(encoding="utf-8")), frameHandoffs=asked)), encoding="utf-8")
             return ev
-        record = {"line": {"presented_frames": 17}, "extra_log_lines": handoff_lines(17)}
+        record = {"line": {"presented_frames": 17}, "tail_log_lines": [*handoff_lines(17), self.AFTER]}
         whole, old, ordinary = evidence("fh-whole", True, **record), evidence("fh-old", True), evidence("fh-ordinary", None)
         whole_unasked, odd = evidence("fh-unasked", None, **record), evidence("fh-odd", "yes", **record)
         absent = object()
@@ -18145,6 +18223,74 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
         for (name, _, _, kind, needle), got in zip(cases, self.status_batch(repo, [(receipt(ev, block), None) for _, ev, block, _, _ in cases])):
             with self.subTest(case=name):
                 self.expect(got, kind, name, needle)
+
+    def test_a_file_that_names_a_member_twice_is_refused(self) -> None:
+        """Pass 20 on e5497ffd, A1: the parser keeps the last of two members of one name, so a request given twice, the second time null, read as no request, and a
+        receipt with two blocks was judged by its last one. A request that is null was no request either. The receipt is read from its text, as its readers do."""
+        repo = self.prod_repo()
+        tail = {"line": {"presented_frames": 17}, "tail_log_lines": [*handoff_lines(17), self.AFTER]}
+        um_run = '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"MEASUREMENT_CAPTURED"%s}\n'
+        def evidence(name: str, asked: str, **options) -> Path:
+            ev = self.evidence(name, **options)
+            (ev / "um-run.json").write_bytes((um_run % asked).encode("utf-8"))
+            return ev
+        ordinary, whole = evidence("fhd-ordinary", ""), evidence("fhd-whole", ',"frameHandoffs":true', **tail)
+        block, other = json.dumps(self.BLOCK), json.dumps(dict(self.BLOCK, verdict="NOT_RECORDED"))
+        twice_true = evidence("fhd-true-true", ',"frameHandoffs":true,"frameHandoffs":true', **tail)
+        summary_twice = evidence("fhd-summary", "")
+        text = (summary_twice / "summary.json").read_text(encoding="utf-8")
+        (summary_twice / "summary.json").write_text(text[:-1] + ', "clipId": ' + json.dumps(OWNER_CLIP) + "}", encoding="utf-8")
+        cases = [("ordinary", ordinary, "", "ADVISORY", None), ("recorded", whole, f', "frameHandoffs": {block}', "ADVISORY", None),
+                 ("asked, then null", evidence("fhd-true-null", ',"frameHandoffs":true,"frameHandoffs":null'), "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("asked, then null, the name written with an escape", evidence("fhd-escape", ',"frameHandoffs":true,"frame\\u0048andoffs":null'), "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("asked twice", twice_true, f', "frameHandoffs": {block}', "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("another member twice", evidence("fhd-exit", ',"exitCode":0'), "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("a summary that names a member twice", summary_twice, "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("a request that is null", evidence("fhd-null", ',"frameHandoffs":null'), "", "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("two blocks that differ", whole, f', "frameHandoffs": {other}, "frameHandoffs": {block}', "INVALID", "RECEIPT_DUPLICATE_MEMBER"),
+                 ("two blocks that are the same", whole, f', "frameHandoffs": {block}, "frameHandoffs": {block}', "INVALID", "RECEIPT_DUPLICATE_MEMBER"),
+                 ("a block that names a member twice", whole, f', "frameHandoffs": {block[:-1]}, "verdict": "RECORDED"}}', "INVALID", "RECEIPT_DUPLICATE_MEMBER"),
+                 ("another member of the receipt twice", ordinary, ', "outcomeDetail": "unit"', "INVALID", "RECEIPT_DUPLICATE_MEMBER")]
+        path = self.tmp / "receipt-texts.json"
+        path.write_text(json.dumps([json.dumps(self.receipt_for(repo, ev))[:-1] + more + "}" for _, ev, more, _, _ in cases]), encoding="utf-8")
+        proc, out = run_pwsh_json("@(Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json | ForEach-Object {\n"
+                                  "  $v = Test-DvReceiptValid -Receipt ($_ | ConvertFrom-Json) -RepoRoot $env:DVE_REPO -ReceiptText $_\n"
+                                  "  [ordered]@{ status = $v.status; valid = $v.valid; reasons = @($v.reasons) } }) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                  DVE_CASES=str(path), DVE_REPO=str(repo.root))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (name, _, _, kind, needle), got in zip(cases, out, strict=True):
+            with self.subTest(case=name):
+                self.expect((got["status"], got["valid"], got["reasons"], []), kind, name, needle)
+
+    def test_the_one_reader_of_repeated_members(self) -> None:
+        """Get-DvJsonTextRepeatedMember over 400 texts made by chance, against Python's own parser, which shows every member of an object as it stands. Names are the
+        same whatever their letter case, as PowerShell reads them. A text that is no strict JSON is no text without a repeated member: the reader throws."""
+        chance = random.Random(20270102)
+        names = ["a", "b", "c", "frameHandoffs", "d\u00e9", ""]
+        def made(depth: int) -> str:
+            kind = 5 if depth == 4 else chance.randrange(6 if depth else 4)     # the text itself is an object
+            if kind < 4:
+                return ("1", "null", '"a"', '"x\\"a\\":1"')[kind]
+            inner = [made(depth - 1) for _ in range(chance.randrange(4))]
+            if kind == 4:
+                return "[" + ", ".join(inner) + "]"
+            return "{" + ",".join(json.dumps(chance.choice((name, name.upper()))) + ":" + value for name, value in zip(chance.choices(names, k=len(inner)), inner)) + "}"
+        def repeats(text: str) -> bool:
+            found = []
+            json.loads(text, object_pairs_hook=lambda pairs: found.append(len({name.upper() for name, _ in pairs}) < len(pairs)))
+            return any(found)
+        texts = [made(4) for _ in range(400)]
+        want = ["twice" if repeats(text) else "none" for text in texts]
+        self.assertGreater(min(want.count("twice"), want.count("none")), 40)
+        broken = ['{"a":1,/* */"a":null}', '{"a":1,}', "{'a':1}", "", "{"]
+        path = self.tmp / "texts.json"
+        path.write_text(json.dumps(texts + broken + ["[" * 200 + '{"a":1,"a":2}' + "]" * 200]), encoding="utf-8")
+        proc, out = run_pwsh_json("& (Get-Module DualVenueRunner) { @(Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json | ForEach-Object {\n"
+                                  "  try { if ($null -eq (Get-DvJsonTextRepeatedMember -Text $_)) { 'none' } else { 'twice' } } catch { 'unreadable' } }) | ConvertTo-Json -Compress -AsArray }",
+                                  DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual([(text, w, g) for text, w, g in zip(texts, want, out) if w != g], [])
+        self.assertEqual(out[len(texts):], ["unreadable"] * len(broken) + ["twice"])
 
 
 class ReconReleaseDeferredLegSpecTests(unittest.TestCase):

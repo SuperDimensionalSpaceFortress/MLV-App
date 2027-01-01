@@ -24,14 +24,14 @@ def log(n=9, pipeline=TEXTURE):
     tags = [
         "start session=1 start_serial=14 frame_telemetry=1 scale_request=1 cut_in=1 cut_out=937",
         "measured_session id=1",
-        f'summary session=1 reason=play-stop frame_telemetry=1 run_nonce={NONCE} presented_frames={n} '
+        f'summary session=1 reason=play-stop frame_telemetry=1 presented_frames={n} '
         f'elapsed_ms={13+41*(n-1)}.000 first_present_ms=13.000 timeline_delta={n} timeline_delta_abs={n} '
         f'presented_fps={fps} timeline_fps={fps} skipped_or_unpresented_frames=0 '
         'native_fps=23.976 pace_fps=23.976 fps_override=0 '
         'gui_fps_status_text="Playback: 23 fps" start_serial=14 wrapped=0 wrap_count=0 '
         'jump_to_first_count=0 restart_count=0 total_frames=937 first_presented_frame=0 '
         f'last_presented_frame={n-1} current_position={n} scale_request_start=1 scale_request_last=1 '
-        'scale_active_last=1 gpu_texture_route_scale_clamp_active=0',
+        f'scale_active_last=1 gpu_texture_route_scale_clamp_active=0 run_nonce={NONCE}',
         f"pace_summary session=1 first_present_ms=13.000 paced_elapsed_ms={41*(n-1)}.000 "
         "timeline_fps_after_first_present=24.390 presented_fps_after_first_present=24.390 "
         "pace_fps=23.976 first_present_catchup_frames=1",
@@ -600,12 +600,10 @@ class PlaybackHandoffTests(unittest.TestCase):
                 inspect(text)
 
     def test_the_start_and_summary_records_must_agree_with_each_other(self):
-        for old, new in (("run_nonce", "frame_telemetry=0 run_nonce"), ("frame_telemetry=1 run_nonce", "run_nonce"),
-                         ("run_nonce", "start_position=3 run_nonce")):
+        for old, new in (("frame_telemetry=1 presented_frames", "frame_telemetry=0 presented_frames"),
+                         ("frame_telemetry=1 presented_frames", "presented_frames"), ("run_nonce", "start_position=3 run_nonce")):
             sample = log()
             self.assertIn(old, sample)
-            if new.startswith("frame_telemetry=0"):
-                sample = sample.replace("frame_telemetry=1 run_nonce", "run_nonce")
             with self.subTest(change=new), self.assertRaises(ValueError):
                 inspect(sample.replace(old, new, 1))
 
@@ -1677,6 +1675,19 @@ class ANonceInAnotherLetterCaseIsAnotherRun(unittest.TestCase):
             self.assertNotEqual(other, text)
             with self.subTest(record=record), self.assertRaisesRegex(ValueError, why):
                 self.read(other, "unpaced", self.LOWER)
+
+    def test_a_field_after_the_nonce_is_no_line_of_the_app(self):
+        # Pass 20 on e5497ffd, A5. The app writes the nonce last in both records. A source location behind it is no field.
+        text = self.unpaced()
+        for record, why in (("summary", "wrong run"), ("pace_unpaced", "unpaced binding")):
+            def with_tail(tail):
+                return "".join(line.replace("\r\n", tail + "\r\n") if f"playback_smoke.{record} " in line else line
+                               for line in text.splitlines(keepends=True))
+            self.assertEqual(self.read(with_tail(" (C:/a b/MainWindow.cpp:40713)"), "unpaced", self.LOWER)["rows"], 2)
+            for tail in (" unrelated=1", " unrelated=", " unrelated=1 (C:/a b/MainWindow.cpp:40713)"):
+                with self.subTest(record=record, tail=tail), self.assertRaisesRegex(
+                        ValueError, f"^{why}: run_nonce is not the last field of playback_smoke.{record}"):
+                    self.read(with_tail(tail), "unpaced", self.LOWER)
 
 
 class ARenderThatFailedIsNoDelivery(unittest.TestCase):
