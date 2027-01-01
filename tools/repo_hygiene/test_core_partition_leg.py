@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -3105,8 +3106,12 @@ $global:cpF = @{ sw = New-CpWatch; firstAt = $null; exitAt = [long]::MaxValue; s
 # (the first enumeration), birth (the StartTime read), alive-read (the last read that saw the double alive), gone-read (the first one that sees it gone).
 # It is host time, so it does not move the counted clock; the CP_*_DELAY_MS knobs and the delayed case's stall are the helper's own time and do.
 function global:Wait-CpHost([string]$At) { foreach ($hp in @([string]$env:CP_HOST_PAUSE -split ',')) { $n, $v = $hp -split '='; if ($n -eq $At -and -not $global:cpF["paused-$At"]) { $global:cpF["paused-$At"] = $true; [Threading.Thread]::Sleep([int]$v) } } }
-# sol r1 on 913dd0fe (B2, the same class): a pause this fixture would not perform is refused, never run as no pause: one of its four points, 1 to 99999 ms
-foreach ($hp in @([string]$env:CP_HOST_PAUSE -split ',' | Where-Object { $_ })) { if ($hp -cnotmatch '^(enum|birth|alive-read|gone-read)=[1-9][0-9]{0,4}\z') { throw "CP_HOST_PAUSE names no pause this fixture performs: $hp" } }
+# sol r1 on 913dd0fe (B2, the same class): a pause this fixture would not perform is refused, never run as no pause: its four points, each named once (it
+# pauses once per point), the durations adding to at most 30000 ms (the driver kills the helper at 90 s)
+$cpPauses = @([string]$env:CP_HOST_PAUSE -split ',' | Where-Object { $_ })
+if (@($cpPauses | Where-Object { $_ -cnotmatch '^(enum|birth|alive-read|gone-read)=[1-9][0-9]{0,4}\z' }).Count -or
+    @($cpPauses | ForEach-Object { ($_ -split '=')[0] } | Select-Object -Unique).Count -ne $cpPauses.Count -or
+    ($cpPauses | ForEach-Object { [int]($_ -split '=')[1] } | Measure-Object -Sum).Sum -gt 30000) { throw "CP_HOST_PAUSE names a pause this fixture would not perform: $env:CP_HOST_PAUSE" }
 # CORE-PARTITION-B1-RECUR-1: a slow host (hosted Windows: the helper's Add-Type compile and topology read before its first poll) spends real time between this
 # prelude and the helper's first sighting; the knob injects that time (CP_SETUP_DELAY_MS, default none) so the fixture is proven independent of it.
 if ($env:CP_SETUP_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_SETUP_DELAY_MS) }
@@ -3471,6 +3476,8 @@ LATE_READ_SCENARIOS = {
     "host-stall-join-at-bound": {"threads": 1, "joinHoldMs": 980, "hostStall": {"at": "join", "ms": 1500}, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]},
     # the negative control of stall_faults: with no load worker there is no join, so this declared stall is never performed and must be reported
     "join-stall-never-reached": {"hostStall": {"at": "join", "ms": 900}, "procs": [_APP]},
+    # adversary A3 on 11cc1fec: the helper fails before it owns a load worker, so this hold never runs either
+    "join-hold-lost-to-an-early-failure": {"catThrow": 1, "threads": 1, "joinHoldMs": 980, "procs": [_APP]},
 }
 
 
@@ -3485,7 +3492,7 @@ def stall_faults(spec: dict, performed: list[str]) -> list[str]:
         want["helper"] = spec["helperStallMs"]
     if "joinHoldMs" in spec:
         want["join-held"] = spec["joinHoldMs"]
-    return [f"{kind}: {ms} ms declared, {got.get(kind, 'none')} performed" for kind, ms in want.items() if kind not in got or int(got[kind]) < ms * 9 // 10]
+    return [f"{kind}: {ms} ms declared, {got.get(kind, 'none')} performed" for kind, ms in want.items() if kind not in got or int(got[kind]) * 10 < ms * 9]
 _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
@@ -3524,9 +3531,11 @@ function New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
     $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
     $w }
 function Get-CpNow { $n = Get-CpUnstepped; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
-function Add-CpStall([string]$Kind, [long]$Ms) { [IO.File]::AppendAllText("$($env:CP_POLLS)stalls", "$Kind $Ms`n") }
+# evidence that cannot be written is a stall reported as not performed, never a throw into the helper (it would join its load worker a second time)
+function Add-CpStall([string]$Kind, [long]$Ms) { try { [IO.File]::AppendAllText("$($env:CP_POLLS)stalls", "$Kind $Ms`n") } catch { } }
+# a worker that did not join (Halt() false after 5000 ms) may never have run its hold, so nothing is recorded for it
 function Stop-CpLoad($Load) { $w = [Diagnostics.Stopwatch]::StartNew(); $joined = $Load.Halt()
-    if ($global:cpSpec.joinHoldMs) { Add-CpStall 'join-held' $w.ElapsedMilliseconds }
+    if ($global:cpSpec.joinHoldMs -and $joined) { Add-CpStall 'join-held' $w.ElapsedMilliseconds }
     Wait-CpHost 'join'; $global:cpMs += [long]$global:cpSpec.joinHoldMs; $joined }
 # enum, path and start hold the first pass; join holds the helper between its load worker's join returning and its next clock read, at whatever pass that is
 function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and ($At -eq 'join' -or $global:cpPoll -eq 1) -and -not $global:cpHeld) {
@@ -3584,12 +3593,16 @@ $names = @($scenarios.PSObject.Properties.Name)
 # it does not read, a stall point it does not have, or a duration that is no whole number of ms from 1 to its cap (a held join must end inside Halt()'s 5000 ms)
 $cpCaps = @{ hostStall = 10000; helperStallMs = 10000; joinHoldMs = 4000 }
 $cpKeys = 'procs', 'threads', 'sleepMs', 'stopAt', 'stepMs', 'stepFrom', 'catThrow', 'appExe', 'hostStall', 'helperStallMs', 'joinHoldMs'
+$cpPoints = 'enum', 'path', 'start', 'join'
+# Array.IndexOf, never -cnotin: that is a culture comparison, which ignores a soft hyphen or a zero-width character inside a name (adversary A2 on 11cc1fec)
 foreach ($n in $names) { $s = $scenarios.$n
     foreach ($p in $s.PSObject.Properties) {
-        if ($p.Name -cnotin $cpKeys) { throw "$n has a key this driver does not read: $($p.Name)" }
+        if ([array]::IndexOf($cpKeys, $p.Name) -lt 0) { throw "$n has a key this driver does not read: $($p.Name)" }
         if (-not $cpCaps.ContainsKey($p.Name)) { continue }
         $ms = $p.Value
-        if ($p.Name -ceq 'hostStall') { if ($p.Value.at -cnotin 'enum', 'path', 'start', 'join') { throw "$n names no stall point: $($p.Value.at)" }; $ms = $p.Value.ms }
+        if ($p.Name -ceq 'hostStall') {
+            if ($p.Value -isnot [Management.Automation.PSCustomObject] -or [array]::IndexOf($cpPoints, $p.Value.at) -lt 0) { throw "$n names no stall point: $($p.Value.at)" }
+            $ms = $p.Value.ms }
         if ($ms -isnot [long] -or $ms -lt 1 -or $ms -gt $cpCaps[$p.Name]) { throw "$n has a $($p.Name) that is no whole number of ms from 1 to $($cpCaps[$p.Name]): $ms" } } }
 for ($b = 0; $b -lt $names.Count; $b += 4) {
     $runs = @(foreach ($mode in @($names[$b..([math]::Min($b + 3, $names.Count - 1))])) {
@@ -3617,8 +3630,9 @@ for ($b = 0; $b -lt $names.Count; $b += 4) {
         if (-not $run.h.WaitForExit(120000)) { $run.h.Kill(); throw "the $($run.mode) helper did not end" }
         # a helper that published no record is reported as such, so one scenario cannot take the others down with it
         $rec = $(try { [IO.File]::ReadAllText((Join-Path $run.dir 'helper.json')) | ConvertFrom-Json } catch { $null })
-        if ($null -eq $rec) { $out[$run.mode] = [ordered]@{ exit = $run.h.ExitCode; record = $false }; continue }
-        if ($scenarios.($run.mode).catThrow) { $out[$run.mode] = [ordered]@{ exit = $run.h.ExitCode; record = $true; errors = @($rec.errors) }; continue }
+        $stalls = @(if (Test-Path -LiteralPath (Join-Path $run.dir 'pollsstalls')) { [IO.File]::ReadAllLines((Join-Path $run.dir 'pollsstalls')) })
+        if ($null -eq $rec) { $out[$run.mode] = [ordered]@{ exit = $run.h.ExitCode; record = $false; stalls = $stalls }; continue }
+        if ($scenarios.($run.mode).catThrow) { $out[$run.mode] = [ordered]@{ exit = $run.h.ExitCode; record = $true; errors = @($rec.errors); stalls = $stalls }; continue }
         # CORE-PARTITION-PREDECESSOR-CLOCK-STEP-1: the runner's window is the one a runner reports: launched 0.2 s before the app's start (the first 5000
         # recorded; the launch +1 s when none is) and its exit stamped when the job wrote the stop, the stop enumeration's stamp (none: no end, which the
         # verdict refuses as measured-window-unknown)
@@ -3635,7 +3649,7 @@ for ($b = 0; $b -lt $names.Count; $b += 4) {
             others = @(@($rec.others) | Where-Object { $null -ne $_ -and $null -eq $_.unidentified } | ForEach-Object { $_.pid })
             unidentified = @(@($rec.others) | Where-Object { $null -ne $_ -and $null -ne $_.unidentified } | ForEach-Object { $_.pid })
             by = $by; sessions = $rec.load.sessions; loadSec = $rec.load.seconds; vwhy = [string]$v.why; bench = $s.benchAffinityApplied; why = [string]$s.corePartitionNullReasons; skew = $rec.clockSkewMaxMs
-            stalls = @(if (Test-Path -LiteralPath (Join-Path $run.dir 'pollsstalls')) { [IO.File]::ReadAllLines((Join-Path $run.dir 'pollsstalls')) })
+            stalls = $stalls
             polls = @([IO.File]::ReadAllLines((Join-Path $run.dir 'polls')) | ForEach-Object { [int64]$_ })
             pollsMs = @([IO.File]::ReadAllLines((Join-Path $run.dir 'pollsms')) | ForEach-Object { [int64]$_ })
             appSampleMs = @(@($rec.samples) | Where-Object { $null -ne $_ -and $_.app } | ForEach-Object { [int64]$_.m })
@@ -4053,6 +4067,7 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
                 rec = case["by"]["5000"]
                 why = "coverage-endpoint-gap" if 20 + hold > 1000 else ""
                 self.assertEqual([rec["goneMs"] - rec["aliveMs"], case["vwhy"]], [20 + hold, why], case)
+                self.assertIs(rec["loadJoined"], True, case)
 
     def test_a_declared_stall_the_helper_never_performed_is_reported(self) -> None:
         """sol r1 on 913dd0fe (B2): a named stall control can pass only if the stall happened. late_read asserts stall_faults for every scenario; here a declared
@@ -4062,6 +4077,45 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
         self.assertEqual(stall_faults(spec, case["stalls"]), ["join: 900 ms declared, none performed"], case)
         self.assertEqual(stall_faults({"joinHoldMs": 1000, "helperStallMs": 800}, ["join-held 899", "helper 800"]), ["join-held: 1000 ms declared, 899 performed"])
         self.assertEqual(stall_faults({"hostStall": {"at": "enum", "ms": 1}}, []), ["enum: 1 ms declared, none performed"])
+        # adversary A7 on 11cc1fec: the tenth is exact, never floored
+        self.assertEqual(stall_faults({"hostStall": {"at": "enum", "ms": 1}}, ["enum 0"]), ["enum: 1 ms declared, 0 performed"])
+        for ms in range(1, 2001):
+            for got in (ms * 9 // 10 - 1, ms * 9 // 10, ms * 9 // 10 + 1):
+                self.assertEqual(bool(stall_faults({"joinHoldMs": ms}, [f"join-held {got}"])), Fraction(got, ms) < Fraction(9, 10), (ms, got))
+
+    def test_every_declared_stall_of_the_late_read_batch_was_performed(self) -> None:
+        """Adversary A3 on 11cc1fec: a test that reads a scenario's raw result (a helper that fails early) skips late_read's check, so the whole batch is judged
+        here. Only the two negative controls may report a stall that was not performed."""
+        self.late_read("control")
+        result = type(self)._late_read_result
+        faults = {mode: found for mode, spec in LATE_READ_SCENARIOS.items() if (found := stall_faults(spec, result[mode].get("stalls", [])))}
+        self.assertEqual(faults, {"join-stall-never-reached": ["join: 900 ms declared, none performed"],
+                                  "join-hold-lost-to-an-early-failure": ["join-held: 980 ms declared, none performed"]})
+
+    def test_the_late_read_join_records_a_hold_only_when_the_join_succeeded(self) -> None:
+        """Adversary A1 on 11cc1fec: a worker not scheduled for Halt()'s 5000 ms never ran its hold, yet 'join-held 5000' passed as the proof. The driver's own
+        prelude, sliced out of it, judges a load whose Halt() returns each answer; A8: evidence that cannot be written must not throw into the helper."""
+        m = re.search(r"\$prelude = @'\n(.*?)\n'@", LATE_READ_DRIVER, re.S)
+        self.assertIsNotNone(m, "the late-read driver's prelude changed shape")
+        prelude, script = self.tmp / "late-read-join-prelude.ps1", self.tmp / "late-read-join.ps1"
+        prelude.write_text(m.group(1), encoding="utf-8")
+        script.write_text("""$env:CP_SPEC = '{"joinHoldMs":980,"procs":[]}'; $env:CP_LAUNCH_TICKS = '0'
+. ([scriptblock]::Create([IO.File]::ReadAllText($env:CP_PRELUDE)))
+$out = [ordered]@{}
+foreach ($answer in 'joined', 'timedOut', 'unwritable') {
+    $env:CP_POLLS = Join-Path $env:CP_DIR $(if ($answer -eq 'unwritable') { 'no-such-directory\\polls' } else { $answer })
+    $load = [pscustomobject]@{ answer = $answer -ne 'timedOut' }; $load | Add-Member -MemberType ScriptMethod -Name Halt -Value { $this.answer }
+    $threw = $false; $got = $null; try { $got = Stop-CpLoad $load } catch { $threw = $true }
+    $file = "$($env:CP_POLLS)stalls"
+    $out[$answer] = [ordered]@{ threw = $threw; joined = $got; recorded = @(if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllLines($file) | ForEach-Object { ($_ -split ' ')[0] } }) }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_PRELUDE": str(prelude), "CP_DIR": str(self.tmp)})
+        self.assertEqual(proc.returncode, 0, proc.stdout[-1500:] + proc.stderr[-1500:])
+        self.assertEqual(json.loads(proc.stdout.strip().splitlines()[-1]),
+                         {"joined": {"threw": False, "joined": True, "recorded": ["join-held"]}, "timedOut": {"threw": False, "joined": False, "recorded": []},
+                          "unwritable": {"threw": False, "joined": True, "recorded": []}})
 
     def test_the_late_read_driver_refuses_a_stall_it_would_not_perform(self) -> None:
         """sol r1 on 913dd0fe (B2): a declared stall with no duration slept 0 ms and passed as the ordinary outcome, and 2147483648 failed only at its cast. The
@@ -4084,6 +4138,17 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
         bad_shapes = [{"hostStall": {"at": at}} for at in ("enum", "path", "start", "join")]
         bad_shapes += [{"hostStall": h} for h in (None, {}, [], 0, False, {"ms": 900}, {"at": "START", "ms": 900}, {"at": "poll", "ms": 900})]
         bad_shapes += [{"hostStal": {"at": "enum", "ms": 900}}, {"helperStall": 900}, {"joinHold": 900}]
+        # adversary A2 and A4 on 11cc1fec: a culture comparison ignores a soft hyphen or a zero-width character, so every key and point is tried with one inside
+        # it; a one-element list projects its member's properties and passed as the object
+        for ignorable in ("\u00ad", "\u200b", "\u200d", "\ufeff"):
+            for key in caps:
+                at = rng.randint(1, len(key) - 1)
+                value = {"at": "path", "ms": 900} if key == "hostStall" else 900
+                bad_shapes.append({key[:at] + ignorable + key[at:]: value})
+            for point in ("enum", "path", "start", "join"):
+                at = rng.randint(1, len(point) - 1)
+                bad_shapes.append({"hostStall": {"at": point[:at] + ignorable + point[at:], "ms": 900}})
+        bad_shapes += [{"hostStall": [{"at": "path", "ms": 900}]}, {"hostStall": {"at": ["path"], "ms": 900}}]
         rows += [{"row": {"procs": [], **shape}} for shape in bad_shapes]
         want += ["refused"] * len(bad_shapes)
         rows += [{name: spec} for name, spec in LATE_READ_SCENARIOS.items()]  # the control: every scenario the driver runs
@@ -4139,6 +4204,16 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
         self.assertIsNotNone(m, "the B1 driver's prelude changed shape")
         good = ["", "alive-read=7000", "enum=2500,birth=2500,gone-read=2500", "birth=2500,alive-read=2500"]
         bad = ["enum", "enum=", "enum=0", "enum=-1", "enum=1.5", "enm=2500", "join=2500", "enum=2147483648", "enum=2500;birth=2500", "enum=2500,birth"]
+        # adversary A5 and A6 on 11cc1fec: a point named twice pauses once, and pauses adding to more than 30000 ms do not fit the driver's 90 s kill
+        bad += ["enum=1,enum=2500", "enum=99999", "enum=50000,birth=50000", "enum=15000,birth=15001"]
+        good += ["enum=30000", "enum=15000,birth=15000"]
+        rng, points = random.Random(1105), ("enum", "birth", "alive-read", "gone-read")
+        for _ in range(60):
+            pairs = [(rng.choice(points), rng.choice((1, 2500, 15000, 15001, 30000, 30001, rng.randint(1, 40000)))) for _ in range(rng.randint(1, 4))]
+            row = ",".join(f"{point}={ms}" for point, ms in pairs)
+            performed = len({point for point, _ in pairs}) == len(pairs) and sum(ms for _, ms in pairs) <= 30000
+            (good if performed else bad).append(row)
+        good, bad = list(dict.fromkeys(good)), list(dict.fromkeys(bad))
         prelude, listed, script = (self.tmp / f"b1-pause{ext}" for ext in ("-prelude.ps1", ".json", ".ps1"))
         prelude.write_text(m.group(1), encoding="utf-8")
         listed.write_text(json.dumps(good + bad), encoding="utf-8")
