@@ -2078,7 +2078,7 @@ QByteArray queueWithWarningKeys()
          + entry( "done", "none", "" ) + ","
          + entry( "failed", "good", "\"warnings\":[\"first\",\"second\"],\"warningCount\":7," ) + ","
          + entry( "paused", "types", "\"warnings\":5,\"warningCount\":\"x\"," ) + ","
-         + entry( "queued", "mixed", "\"warnings\":[1,{},\"\",null],\"warningCount\":-3," ) + ","
+         + entry( "queued", "mixed", "\"warnings\":[1,{},\"\",null,\" \\t\"],\"warningCount\":-3," ) + ","
          + entry( "cancelled", "many", "\"warnings\":[" + many + "],\"warningCount\":1e300," ) + "]}";
 }
 
@@ -2142,6 +2142,56 @@ TEST(BatchManager, TheWarningsOfAQueueFileAreBounded)
         ASSERT_TRUE(!entry.contains( QStringLiteral("warnings") ));
         ASSERT_TRUE(!entry.contains( QStringLiteral("warningCount") ));
     }
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r2 (adversary 63ef992a A4): a warning is kept as the child sent it. A path may end
+// in a space, and without it the text names another file. A warning with no text but spaces is still none.
+TEST(BatchManager, AWarningKeepsThePathThatEndsInASpace)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString id = QStringLiteral("space");
+    ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 5, &error ));
+    m.store().find( id )->state = QueuedJobState::Running;
+    const QString text = QStringLiteral("dark frame file not found, subtraction off: /d/dark frame ");
+    emit m.pool().jobEvent( id, warningEvent( text ) );
+    emit m.pool().jobEvent( id, warningEvent( QStringLiteral("  ") ) );
+    emit m.pool().jobFinished( id, 0, false );
+    const QJsonObject entry = savedEntry( store.path(), id );
+    ASSERT_EQ(1, entry.value( QStringLiteral("warningCount") ).toInt());
+    ASSERT_TRUE(entry.value( QStringLiteral("warnings") ).toArray().at( 0 ).toString() == text);
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r2 (adversary 63ef992a A5): a file name may hold a line break (POSIX). Texts that
+// differ only there stay different in the tooltip, each on one line.
+TEST(BatchManager, WarningsThatDifferInALineBreakLookDifferent)
+{
+    QueuedJob q;
+    for( const char *name : { "A B", "A\nB", "A\rB", "A\r\nB" } )
+        ASSERT_TRUE(BatchJobStore::applyEvent( &q, warningEvent( QStringLiteral("not found: /d/") + QString::fromLatin1( name ) ) ));
+    const QStringList lines = BatchJobStore::rowToolTip( q ).split( QLatin1Char('\n') );
+    ASSERT_EQ(5, (int)lines.size());
+    const QSet<QString> shown( lines.constBegin() + 1, lines.constEnd() );
+    ASSERT_EQ(4, (int)shown.size());
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r2 (adversary 63ef992a A6): a tooltip whose first line holds a known tag is read as
+// rich text, and then a tag inside a file name is not shown. With warnings the tooltip is rich text with its texts escaped.
+TEST(BatchManager, TheToolTipShowsMarkupInAWarningAsText)
+{
+    QueuedJob q;
+    q.message = QStringLiteral("exit 4: cannot open /d/<b>first");
+    ASSERT_TRUE(BatchJobStore::applyEvent( &q, warningEvent( QStringLiteral("not found: /d/<b>second & third") ) ));
+    const QString tip = BatchJobStore::rowToolTip( q );
+    ASSERT_TRUE(!tip.contains( QStringLiteral("<b>") ));
+    ASSERT_TRUE(tip.startsWith( QStringLiteral("<p ") ));
+    ASSERT_TRUE(tip.contains( QStringLiteral("exit 4: cannot open /d/&lt;b&gt;first\n") ));
+    ASSERT_TRUE(tip.contains( QStringLiteral("not found: /d/&lt;b&gt;second &amp; third") ));
+    /* the Message cell is plain text and shows the same characters */
+    ASSERT_TRUE(BatchJobStore::rowText( q ).endsWith( QStringLiteral("not found: /d/<b>second & third") ));
 }
 
 // BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a pin of the source text, because the panel needs a window: the Message cell
