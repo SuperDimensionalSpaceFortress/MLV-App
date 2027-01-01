@@ -2383,7 +2383,8 @@ static QString mlvAppUpdateReleasesUrl()
 static void recordUpdateCheck( const QDate &day )
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    if( StartupUpdateCheck::recordsDay( day, set.value( "lastUpdateCheck" ).toString(), QDate::currentDate() ) )
+    const QString recorded = set.value( "lastUpdateCheck" ).toString();
+    if( StartupUpdateCheck::recordsDay( day, recorded, QDate::currentDate() ) )
         set.setValue( "lastUpdateCheck", day.toString() );
 }
 
@@ -3213,14 +3214,16 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
         }
     }
 
-    //Update check, if autocheck enabled, once a day
+    //Update check, if autocheck enabled, once a day; never in an automated run (StartupUpdateCheck::atLaunch)
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    QString date = set.value( "lastUpdateCheck", QString( "" ) ).toString();
-    if( ui->actionAutoCheckForUpdates->isChecked() && date != QDate::currentDate().toString() )
-    {
-        m_startupCheck.schedule();
-        armStartupUpdateCheck();
-    }
+    // Read first: today's date is taken after the stored day, also when the read runs past midnight.
+    const QString recorded = set.value( "lastUpdateCheck", QString( "" ) ).toString();
+    const StartupUpdateCheck::Launch launch = m_startupCheck.atLaunch( StartupUpdateCheck::automatedRun( automation_settings::isolated() ),
+                                                                      ui->actionAutoCheckForUpdates->isChecked(),
+                                                                      recorded, QDate::currentDate() );
+    if( launch == StartupUpdateCheck::Launch::Due ) armStartupUpdateCheck();
+    if( launch == StartupUpdateCheck::Launch::AutomatedRun )
+        qInfo().noquote() << "startup_update_check.skipped reason=automated_run";
 
     //Temp invisible
     ui->label_GammaText->setVisible( false );
@@ -28626,14 +28629,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
-    job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
-    if( job.requireDarkFrame )
-    {
-        job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
-        if( !job.receipt.darkFrameDigest().isEmpty()
-            && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
-            job.expectedDarkFrame.clear();
-    }
+    DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
     const auto sampledDarkFrame = job.expectedDarkFrame;
     const bool requireDarkFrame = job.requireDarkFrame;
     const auto sampledSourceStamp = job.expectedSourceStamp;
