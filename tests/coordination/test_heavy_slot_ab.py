@@ -4102,6 +4102,29 @@ def test_a_process_wide_pause_is_not_a_feed_that_stands_still(tmp_path, monkeypa
         assert finding == ("rows" if second else "host-too-slow"), (finding, told)
 
 
+def test_a_still_feed_is_confirmed_exactly_at_its_bound_of_looks_wherever_the_pause_ends(tmp_path, monkeypatch):
+    # the writer gets its turn `looks` looks of 50 ms after a pause of the whole process ends: one look short of the bound is a slow host,
+    # the bound and beyond is a feed that stands still. Pauses end at the limit, just past it and long past it.
+    for resumed_at in (300_000, 300_001, 301_000, 900_000):
+        for looks in range(0, 2 * SLOW_HOST_STILL_LOOKS + 1):
+            class Paused(_SlowDriver):
+                def feed_moved_at(self, resumed_at=resumed_at, looks=looks):
+                    now = self.clock.ms
+                    return (now if now < 269_800 else 269_800 if now < resumed_at + looks * 50 else now) / 1000
+
+            class Jump(_Clock):
+                def sleep(self, seconds, resumed_at=resumed_at):
+                    super().sleep(seconds)
+                    if 269_800 < self.ms < resumed_at:
+                        self.ms = resumed_at
+
+            clock = Jump()
+            fake = Paused(tmp_path / uuid.uuid4().hex[:8], clock)
+            monkeypatch.setattr(sys.modules[__name__], "time", clock)
+            finding, told = _await_second_row(fake, fake)
+            assert finding == ("feed-still" if looks >= SLOW_HOST_STILL_LOOKS else "host-too-slow"), (resumed_at, looks, finding, told)
+
+
 @pytest.mark.parametrize("denials", [1, LOG_READ_TRIES - 1, LOG_READ_TRIES])
 def test_a_log_read_that_is_denied_for_a_moment_is_tried_again(monkeypatch, denials):
     # sol r18: a sharing violation between two driver writes escaped the live observer and failed a healthy driver
