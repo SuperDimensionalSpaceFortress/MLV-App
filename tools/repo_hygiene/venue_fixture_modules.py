@@ -25,38 +25,42 @@ _SIBLING_DATA = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'([A-Za-z0-9_
 
 # CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1: a row that needs its real child cut AFTER the child did something (printed its job id, submitted) cannot give the cap a fixed number of
 # seconds from the launch: on a busy host pwsh alone outlasts it and the child is cut before the event (hosted run 53127902246: a 10 s cap, no submit). The cap of such a row runs on
-# a clock this fixture controls: it reads 0 until the child has added bytes to its marker file, and real time from then on. The product's cap logic is the code under test and is
-# unchanged; only its two module-private seams (VenueChain.psm1 New-VenueBoundedClock, Wait-VenueBoundedExit) are replaced, in the process of a scratch runner copy.
-# CAP_GUARD_SEC only ends a hang: a child that neither writes its marker nor exits is cut then, with a TEST_CAP_GUARD line on stderr, and the row fails on its missing marker.
+# a clock this fixture controls: it stands at 0 until the child has added bytes to its marker file, and then steps to exactly the bound the product waits for (adversary A2: no real
+# second is in the cap, so neither a late look at the marker nor the poll can lengthen or shorten it). The product's cap logic is the code under test and is unchanged; only its two
+# module-private seams (VenueChain.psm1 New-VenueBoundedClock, Wait-VenueBoundedExit) are replaced, in the process of a scratch runner copy.
+# CAP_GUARD_SEC (real time) only ends a hang: a child that neither writes its marker nor exits is killed then and the call THROWS, so the chain never records the TIMEOUT the row asks
+# for, whatever the child writes afterwards (adversary A3).
 CAP_GUARD_SEC = 240
 CHAIN_MODULE_READY = "[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })\n"
-_CAP_AT_MARKER = r"""& (Get-Module VenueChain) { param($MarkerPath, $GuardSec)   # TEST FIXTURE: the cap starts when the child has written its marker
+_CAP_AT_MARKER = r"""& (Get-Module VenueChain) { param($MarkerPath, $GuardSec)   # TEST FIXTURE: the cap passes when the child has written its marker
     $script:TestCapMarker = $MarkerPath; $script:TestCapGuardSec = $GuardSec
     function script:Get-TestCapMarkerLength { $f = [IO.FileInfo]::new($script:TestCapMarker); if ($f.Exists) { $f.Length } else { 0 } }   # no handle is opened: the child's own append is never refused
     function script:New-VenueBoundedClock {
-        $c = [pscustomobject]@{ before = (Get-TestCapMarkerLength); launched = [Diagnostics.Stopwatch]::StartNew(); cap = $null }
-        Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value {
-            if ($null -eq $this.cap) {
-                if ((Get-TestCapMarkerLength) -le $this.before) {
-                    if ($this.launched.Elapsed.TotalSeconds -lt $script:TestCapGuardSec) { return [TimeSpan]::Zero }
-                    [Console]::Error.WriteLine("TEST_CAP_GUARD the child neither wrote its marker nor ended in $($script:TestCapGuardSec) s: $($script:TestCapMarker)")
-                }
-                $this.cap = [Diagnostics.Stopwatch]::StartNew()
-            }
-            $this.cap.Elapsed
-        }
+        $c = [pscustomobject]@{ nowMs = 0.0; before = (Get-TestCapMarkerLength); launched = [Diagnostics.Stopwatch]::StartNew() }
+        Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds($this.nowMs) }
+        $script:TestCapClock = $c
         $c
     }
     function script:Wait-VenueBoundedExit { param($Process, [scriptblock]$Clock, [double]$BoundMs)
-        while ($true) { if ([double](& $Clock) -ge $BoundMs) { return $false }; if ($Process.WaitForExit(25)) { return $true } }
+        $c = $script:TestCapClock
+        while ($true) {
+            if ($c.nowMs -ge $BoundMs) { return $false }
+            if ((Get-TestCapMarkerLength) -gt $c.before) { $c.nowMs = $BoundMs; return $false }
+            if ($Process.WaitForExit(25)) { return $true }
+            if ($c.launched.Elapsed.TotalSeconds -ge $script:TestCapGuardSec) {
+                try { $Process.Kill($true); [void]$Process.WaitForExit(15000) } catch { $null = $_ }
+                throw "TEST_CAP_GUARD the child neither wrote its marker nor ended in $($script:TestCapGuardSec) s: $($script:TestCapMarker)"
+            }
+        }
     }
 } '@@MARKER@@' @@GUARD@@
 """
 
 
 def cap_starts_at_marker(marker: Path) -> str:
-    """The PowerShell statement that puts every later Invoke-VenueBoundedProcess call of its process on a clock that starts when `marker` grows (run it after VenueChain.psm1 is imported)."""
-    return _CAP_AT_MARKER.replace("@@MARKER@@", str(marker).replace("'", "''")).replace("@@GUARD@@", str(CAP_GUARD_SEC))
+    """The PowerShell statement that puts every later Invoke-VenueBoundedProcess call of its process on a clock that reaches the cap when `marker` grows (run it after VenueChain.psm1 is
+    imported). Use a cap of 5 s or more: under 5 s the product lists the processes before the kill, out of the same 15 s cleanup budget the child's output is read in."""
+    return _CAP_AT_MARKER.replace("@@GUARD@@", str(CAP_GUARD_SEC)).replace("@@MARKER@@", str(marker).replace("'", "''"))
 
 
 def edit_copy(copy: Path, old: str, new: str) -> Path:

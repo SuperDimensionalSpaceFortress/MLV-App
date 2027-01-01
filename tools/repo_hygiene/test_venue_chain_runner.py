@@ -404,7 +404,8 @@ class VenueChainRunnerTests(unittest.TestCase):
     # the deadline such a row launches with: past run_chain's own 300 s limit, so only the event ends the wait.
     EVENT_DEADLINE_SEC = 600
     CLAIM_HELD_LOGGED = "; $lastHolder = $lineKey }\n"
-    DEADLINE_AFTER_CLAIM_HELD = "; $lastHolder = $lineKey; $deadline = [DateTime]::UtcNow.AddSeconds(3) }   # TEST FIXTURE: the deadline is 3 s after the chain is seen waiting\n"
+    DEADLINE_AFTER_CLAIM_HELD = ("; $lastHolder = $lineKey; if (-not $eventDeadlineSet) { $eventDeadlineSet = $true; $deadline = [DateTime]::UtcNow.AddSeconds(3) } }"
+                                 "   # TEST FIXTURE: the deadline is 3 s after the chain is FIRST seen waiting (a holder renewing its claim never moves it again)\n")
     LEG_LAUNCH = "            $legCaptured = @(& $pwshExe @lArgs 2>&1)\n"
     DEADLINE_AT_LEG_LAUNCH = "            $deadline = [DateTime]::UtcNow   # TEST FIXTURE: the deadline passes as the leg starts, so the leg ends past it\n" + LEG_LAUNCH
 
@@ -3029,11 +3030,11 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # ---------------------------------------------------------------- VENUE-UM-SUPP-REMOTE-IDENTITY-AND-CACHE-BOUND-1 (a): a killed client's remote job outlives it
     JOB_ID = "dve-sp-a-ultra-magnus-cpu-20261021000000"
 
-    def run_capped_chain(self, run_dir: Path, specs: list[Path], marker: Path, cap_sec: int, env: dict, leg_script: Path | None = None) -> subprocess.CompletedProcess:
-        """A chain whose supplementary cap starts when the ultra-magnus child has written `marker` (cap_starts_at_marker), so the cap measures the child's silence and never its start. Each
-        later offer's cap waits for its own new bytes, so a child that ends normally is never cut. The chain's deadline and this call's limit are past the fixture's hang guard."""
+    def run_capped_chain(self, run_dir: Path, specs: list[Path], marker: Path, env: dict, leg_script: Path | None = None) -> subprocess.CompletedProcess:
+        """A chain whose supplementary cap passes when the ultra-magnus child has written `marker` (cap_starts_at_marker), never because its start was slow. Each later offer's cap waits for
+        its own new bytes, so a child that ends normally is never cut. The chain's deadline and this call's limit are past the fixture's hang guard."""
         runner = self.mutated_runner(CHAIN_MODULE_READY, CHAIN_MODULE_READY + cap_starts_at_marker(marker), 1)
-        args = self.chain_args(run_dir, specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", str(cap_sec), runner=runner, deadline_sec=900)
+        args = self.chain_args(run_dir, specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "5", runner=runner, deadline_sec=900)
         if leg_script is not None:
             args[args.index("-LegScript") + 1] = str(leg_script)
         r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=env)
@@ -3041,22 +3042,32 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         return r
 
     def test_the_marker_clock_starts_the_cap_at_the_childs_event_and_still_ends_a_silent_child(self) -> None:
-        """CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1, the fixture itself, on the product's Invoke-VenueBoundedProcess with a 1 s cap and children that start slowly (3 s): the plain clock cuts
-        the child before it speaks (the flake); on the marker clock it is cut after its marker; one that ends by itself is never cut; one that does neither is cut by the guard and says so."""
+        """CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1, the fixture itself, on the product's Invoke-VenueBoundedProcess. Plain clock: a child slower than its 1 s cap is cut before it speaks (the
+        flake). Marker clock: a slow child is cut after it spoke, with the call's clock at exactly the 5 s bound (adversary A2: no real second is in the cap); one that ends by itself
+        is never cut; one that does neither is killed by the guard, which THROWS, so a hang is never the TIMEOUT a row asks for, even if the marker is written later (A3)."""
         speaks, silent, ends = self.case / "speaks.txt", self.case / "silent.txt", self.case / "ends.txt"
-        call = ("$r = Invoke-VenueBoundedProcess -FilePath '" + str(PWSH) + "' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{body}') -TimeoutSec 1\n"
+        load = f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+        call = ("$r = Invoke-VenueBoundedProcess -FilePath '" + str(PWSH) + "' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{body}') -TimeoutSec {cap}\n"
                 "\"{name} timedOut=$($r.timedOut) exit=$($r.exit) out=$($r.stdout.Trim())\"\n")
-        speak = f"Start-Sleep 3; ''said''; Add-Content -LiteralPath ''{speaks}'' -Value x; Start-Sleep 600"
-        script = (f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + call.format(name="plain", body=speak)
-                  + cap_starts_at_marker(speaks) + call.format(name="speaks", body=speak)
-                  + cap_starts_at_marker(ends) + call.format(name="ends", body="Start-Sleep 3; ''done''; exit 3"))
+        speak = f"''said''; Add-Content -LiteralPath ''{speaks}'' -Value x; Start-Sleep 600"
+        # (adversary A1: under a 5 s cap the process listing runs BEFORE the kill and may take seconds, here 4, so the plain child must stay silent for longer than any listing)
+        slow_listing = ("& (Get-Module VenueChain) { $script:realSnap = (Get-Item function:Get-AttrCudaProcessTreeSnapshot).ScriptBlock\n"
+                        "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) Start-Sleep -Seconds 4; & $script:realSnap @PSBoundParameters } }\n")
+        script = (load + slow_listing + call.format(name="plain", cap=1, body="Start-Sleep 60; " + speak)
+                  + load + cap_starts_at_marker(speaks) + call.format(name="speaks", cap=5, body="Start-Sleep 3; " + speak)
+                  + "\"clock=$(& (Get-Module VenueChain) { $script:TestCapClock.Elapsed.TotalMilliseconds })\"\n"
+                  + cap_starts_at_marker(ends) + call.format(name="ends", cap=5, body="Start-Sleep 3; ''done''; exit 3"))
         with unittest.mock.patch.object(venue_fixture_modules, "CAP_GUARD_SEC", 2):
-            script += cap_starts_at_marker(silent) + call.format(name="silent", body="Start-Sleep 600")
+            script += cap_starts_at_marker(silent) + "try {\n" + call.format(name="silent", cap=5, body="$PID; Start-Sleep 600") + "} catch { \"silent threw $($_.Exception.Message)\" }\n"
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["plain timedOut=True exit= out=", "speaks timedOut=True exit= out=said", "ends timedOut=False exit=3 out=done", "silent timedOut=True exit= out="], r.stderr)
-        self.assertEqual(r.stderr.count("TEST_CAP_GUARD "), 1, r.stderr)
-        self.assertIn(str(silent), r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["plain timedOut=True exit= out=", "speaks timedOut=True exit= out=said", "clock=5000", "ends timedOut=False exit=3 out=done",
+                                                 f"silent threw TEST_CAP_GUARD the child neither wrote its marker nor ended in 2 s: {silent}"], r.stderr)
+
+    def test_the_marker_clock_watches_the_path_it_was_given(self) -> None:
+        """Adversary A5: a path that holds the template's own guard token was rewritten, so the clock watched another file than the child writes."""
+        odd = self.case / "@@GUARD@@" / "it's.marker"
+        self.assertIn("} '" + str(odd).replace("'", "''") + f"' {venue_fixture_modules.CAP_GUARD_SEC}\n", cap_starts_at_marker(odd))
 
     def hang_env(self, **extra: str) -> dict:
         return self.env(FAKE_UM_HANG_LEAF="sp-a.json", FAKE_UM_SHARE=str(self.um_share), FAKE_UM_HANG_MARKER=str(self.case / "um-hang.marker"), **extra)
@@ -3065,7 +3076,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         rd = self.case / "lane-RJBUSY"
         # -SupplementaryHeldSec 0: each leg is offered on ultra-magnus BEFORE Bachelor runs it too, so two legs give three offers: sp-a (held: its client hangs and is killed),
         # sp-b (held: its remote job unproven -> busy), sp-b again after its Bachelor leg, which is what lands sp-a's remote job result in the share (-> reconciled, runs).
-        r = self.run_capped_chain(rd, self.specs, self.case / "um-hang.marker", 3, self.hang_env(FAKE_UM_JOB_ID=self.JOB_ID, FAKE_JOB_DONE_ON_LEG="sp-b.json"))
+        r = self.run_capped_chain(rd, self.specs, self.case / "um-hang.marker", self.hang_env(FAKE_UM_JOB_ID=self.JOB_ID, FAKE_JOB_DONE_ON_LEG="sp-b.json"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # a supplementary never moves the chain exit code
         self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "ultra-magnus"), ("sp-a.json", "bachelor"), ("sp-b.json", "bachelor"), ("sp-b.json", "ultra-magnus")])
         res = chain_result(r.stdout)
@@ -3087,7 +3098,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def run_timeout_with_unwritable_output(self, name: str, **env_extra: str) -> tuple:
         rd = self.case / name
         (rd / "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt").mkdir(parents=True)
-        r = self.run_capped_chain(rd, self.specs, self.case / "um-hang.marker", 3, self.hang_env(**env_extra))
+        r = self.run_capped_chain(rd, self.specs, self.case / "um-hang.marker", self.hang_env(**env_extra))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return rd, chain_result(r.stdout)["supplementary"], "\n".join(self.chain_log(rd))
 
@@ -3165,7 +3176,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             f"-ReceiptRoot '{h.receipts}' -OfflineTestMode -UmRunScript '{um_stub}' -GeneratorScript '{h.gen}' -WorkDir '{h.tmp / 'work'}' -ConsentPath '{h.consent}' "
             f"-RepoRoot '{ROOT}' -Actor unit-test\nexit 0\n", encoding="utf-8")
         rd = self.case / "lane-REALLEG"
-        r = self.run_capped_chain(rd, [spec], um_log, 5, self.env(DVE_STUB=str(stub_cfg), FAKE_UM_STUB_LOG=str(um_log), FAKE_UM_SHARE=str(self.um_share)), leg_script=wrapper)
+        r = self.run_capped_chain(rd, [spec], um_log, self.env(DVE_STUB=str(stub_cfg), FAKE_UM_STUB_LOG=str(um_log), FAKE_UM_SHARE=str(self.um_share)), leg_script=wrapper)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         sup = chain_result(r.stdout)["supplementary"]
         leg_out = next(rd.glob("leg-*-ultra-magnus-supplementary.out.txt"), None)
