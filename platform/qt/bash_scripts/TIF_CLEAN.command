@@ -130,9 +130,10 @@ folder="${item%%.*}"
 case "$item" in
 ''|*[/[:space:]\*\?\[\\]*) ;;
 *)
-if cd "$out" && [ -z "$(find "$folder/" -maxdepth 1 -iname '*.tif' 2>/dev/null)" ]
+#a folder that cannot be listed can hold tif files. The movie moves last, when the folder is open
+if cd "$out" && { ! [ -e "$folder" ] || { older="$(find "$folder/" -maxdepth 1 -iname '*.tif')" && [ -z "$older" ]; }; }
 then
-mkdir -p "$folder" && mv "$item" "$folder" && cd "$folder" && return 0
+mkdir -p "$folder" && cd "$folder" && mv "$out/$item" . && return 0
 fi
 ;;
 esac
@@ -522,7 +523,8 @@ then
 #rm -r ../$(cat /tmp/TIFCLEAN | head -1 | cut -d '/' -f2 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 fi
-else
+elif [ $kind = plain ]
+then
 #a later export can have written a movie with this name
 mv -n *.{mov,MOV} ../
 fi

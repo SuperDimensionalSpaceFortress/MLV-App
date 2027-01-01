@@ -18,7 +18,8 @@
 
 
 #Scripts for testing purposes
-#Drop HDR MOV files into a folder and run the script i terminal from within the folder with MOV files. Hit enter when prompted
+#The app starts this script after an export. To run it by hand on the MOV files in the folder of the last export, type
+#MLVAPP_EXPORT_KIND=plain bash HDR_MOV.command in a terminal. Hit enter when prompted
 
 #!/bin/bash
 #the app says what it exported. The files in /tmp/mlvapp_path can already belong to a later export
@@ -133,9 +134,10 @@ folder="${item%%.*}"
 case "$item" in
 ''|*[/[:space:]\*\?\[\\]*) ;;
 *)
-if cd "$out" && [ -z "$(find "$folder/" -maxdepth 1 -iname '*.tif' 2>/dev/null)" ]
+#a folder that cannot be listed can hold tif files. The movie moves last, when the folder is open
+if cd "$out" && { ! [ -e "$folder" ] || { older="$(find "$folder/" -maxdepth 1 -iname '*.tif')" && [ -z "$older" ]; }; }
 then
-mkdir -p "$folder" && mv "$item" "$folder" && cd "$folder" && return 0
+mkdir -p "$folder" && cd "$folder" && mv "$out/$item" . && return 0
 fi
 ;;
 esac
@@ -330,7 +332,7 @@ then
 #rm -r ../$(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 else
-mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
+mv -n *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 #rm -r ../$(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 fi
@@ -538,7 +540,7 @@ then
 #rm -r ../$(cat /tmp/HDRMOVab | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 else
-mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
+mv -n *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 #rm -r ../$(cat /tmp/HDRMOVab | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 fi
@@ -747,7 +749,7 @@ then
 #rm -r ../$(cat /tmp/HDRMOVac | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 else
-mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
+mv -n *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 #rm -r ../$(cat /tmp/HDRMOVac | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 fi
@@ -957,7 +959,7 @@ then
 #rm -r ../$(cat /tmp/HDRMOVad | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 else
-mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
+mv -n *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 #rm -r ../$(cat /tmp/HDRMOVad | head -1 | cut -d "." -f1)
 echo "excluded due to unknown issue"
 fi

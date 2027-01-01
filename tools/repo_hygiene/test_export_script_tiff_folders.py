@@ -206,7 +206,9 @@ class ScriptCase(unittest.TestCase):
         return output
 
     def run_all(self, variables):
-        return self.run_script(variables)[1] + self.run_workers()
+        code, output = self.run_script(variables)
+        self.assertEqual(0, code, output)
+        return output + self.run_workers()
 
     def assert_unchanged(self, before, *paths):
         after = tree(*paths)
@@ -315,6 +317,33 @@ class BranchRows:
         self.run_all(self.export_ends("plain", ["CLIP3"]))
         self.assert_holds(self.out / "OLD.A.MOV", "movie")
         self.assert_worked_on(self.out / "OLD")
+
+    # Two movies in one folder go back together. A later export has written a new one with the name of the second.
+    def test_a_movie_that_goes_back_does_not_replace_a_newer_one(self):
+        write(self.out / "OLD.A.MOV", "movie")
+        write(self.out / "OLD" / "OTHER.MOV", "older movie")
+        self.run_script(self.export_ends("plain", ["CLIP3"]))
+        write(self.out / "OTHER.MOV", "newer movie")
+        self.run_workers()
+        self.assert_holds(self.out / "OLD.A.MOV", "movie")
+        self.assert_holds(self.out / "OTHER.MOV", "newer movie")
+        self.assert_holds(self.out / "OLD" / "OTHER.MOV", "older movie")
+
+    def movie_stays_when(self, program, text):
+        write(self.out / "CLIP1.MOV", "movie")
+        self.run_script(self.export_ends("plain", ["CLIP1"]))
+        self.program(self.root / "stubs" / program, text)
+        before = tree(self.out / "CLIP1.MOV")
+        self.run_workers()
+        self.assert_unchanged(before, self.out / "CLIP1.MOV")
+        self.assertIn("kept: CLIP1.MOV", (self.out / self.log).read_text(encoding="utf-8", errors="replace"))
+
+    def test_a_movie_stays_when_its_folder_cannot_be_listed(self):
+        (self.out / "CLIP1").mkdir()
+        self.movie_stays_when("find", "#!/bin/bash\nexit 1\n")
+
+    def test_a_movie_stays_when_its_folder_cannot_be_opened(self):
+        self.movie_stays_when("mkdir", "#!/bin/bash\nexit 0\n")
 
     def test_a_worker_of_a_movie_export_ignores_the_variables_it_is_started_with(self):
         older = self.frames("OLD1")
@@ -429,15 +458,14 @@ class TifCleanRows(BranchRows, RefusalRow, ScriptCase):
     log = "TIFCLEAN_LOG.txt"
     leftover = "TIFCLEAN"
 
-    # The list of clips is the one of the later export, so the script puts back the movie that it finds in its folder.
-    def test_an_older_movie_in_the_folder_does_not_replace_a_newer_one(self):
+    # The list of clips is the one of the later export. The movie was not put into the folder by this script.
+    def test_an_older_movie_in_a_tiff_folder_stays_there(self):
         new = self.frames("NEW")
         write(new / "CLIP9.MOV", "older movie")
         first = self.export_ends("sequence", ["NEW"], [new])
-        write(self.out / "CLIP9.MOV", "newer movie")
         self.export_ends("plain", ["CLIP9"])
         self.run_all(first)
-        self.assert_holds(self.out / "CLIP9.MOV", "newer movie")
+        self.assertFalse((self.out / "CLIP9.MOV").exists())
         self.assert_holds(new / "CLIP9.MOV", "older movie")
         self.assert_worked_on(new)
 
