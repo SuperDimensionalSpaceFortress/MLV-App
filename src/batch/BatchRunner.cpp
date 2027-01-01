@@ -2967,7 +2967,11 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * video_index scanning) but BEFORE the export call. */
     knowReceiptStrings( receipt, mlvPath ); /* F5: the dark-frame warnings ReceiptApplier prints */
     const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    const int pixelCheckOfTheReceipt = receipt->dualIsoPixelCheck();
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
+    /* AUTO-DISO-PIXEL-RESCUE-1: this export found the clip, so its receipt did not hold the forced mode */
+    const bool foundByThisExport = pixelCheckOfTheReceipt != dualisopixels::Found
+                                && receipt->dualIsoPixelCheck() == dualisopixels::Found;
 
     if( !ReceiptApplier::matchesDarkFrame( *receipt, mlvObject ) )
     {
@@ -3058,9 +3062,24 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         /* r17b (adversary 9d33bd0c A1) + r18 (Codex K6): before crediting any existing DNGs under a matching record,
          * confirm every credited frame carries the expected IFD0 BlackLevel/WhiteLevel pair (catches 1-frame wrong
          * DNGs, uniformly wrong prefixes, and mixed frames). */
+        /* AUTO-DISO-PIXEL-RESCUE-1 r22: with an automatic pattern, a frame too weak to show its row phase takes the phase of the frame merged
+         * before it (dualiso.c). A resume skips those frames and the record does not hold their phase, so a clip that this export found gets
+         * no credit, not even for a complete set: it can come from exports of two ranges. Each frame of a fixed pattern or of "Auto Detect
+         * Every Frame" decides alone. A receipt that already holds the forced mode keeps its credit, as on master. */
+        bool rowPhaseUnknown = false;
+        const auto levelsChanged = [&]
+        {
+            if( rowPhaseUnknown ) return QStringLiteral("no reason=dual_iso_row_phase_of_finished_frames_unknown");
+            return priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs");
+        };
         if( !priorRecord.empty() && priorRecord == levelsRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
         {
-            if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
+            if( foundByThisExport && forcedClipIsMerged && forcedMatch.pattern == 0 )
+            {
+                rowPhaseUnknown = true;
+                priorRecord = "row-phase-unknown";
+            }
+            else if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
                                        &frozenExpectedBlack, &frozenExpectedWhite ) )
             {
                 priorRecord = "levels-unreadable";
@@ -3100,7 +3119,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             }
             BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=none cutIn=%2 partialsRemoved=%3 levels_changed=%4\n")
                        .arg( baseName, QString::number( cutIn ), QString::number( resumePartialsRemoved ),
-                             priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+                             levelsChanged() ));
         }
         else if( effectiveCutIn > cutIn )
         {
@@ -3118,7 +3137,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=%2 cutIn=%3 partialsRemoved=%4 levels_changed=%5\n")
                            .arg( baseName, QString::number( resumeFirstMissing ), QString::number( cutIn ),
                                  QString::number( resumePartialsRemoved ),
-                                 priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+                                 levelsChanged() ));
                 effectiveCutIn = cutIn;
             }
         }
@@ -3164,7 +3183,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             if( framesRemoved > 0 )
                 BatchLogger::out(QStringLiteral("[BATCH] RAW_LEVELS_RECORD %1 frames_removed=%2 levels_changed=%3\n")
                            .arg( baseName, QString::number( framesRemoved ),
-                                 priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+                                 levelsChanged() ));
             if( !publishRecord )
             {
                 /* r15 (sol r14 B1 / B3): frames outside the requested range stay, and they were written under other or
