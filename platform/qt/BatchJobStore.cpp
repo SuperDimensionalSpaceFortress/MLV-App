@@ -579,11 +579,15 @@ QString onOneLine( QString text )
     return text;
 }
 
-/* The same for the tooltip, as rich text, where each kind of line break has a sign of its own, underlined. An escaped text
- * holds no tag, so a sign that is part of a file name is not underlined: two texts that differ look different. */
+/* The same for the tooltip, as rich text, where each kind of line break has a sign of its own on a red ground. An escaped
+ * text holds no tag, so a sign that is part of a file name never has that ground. It is a colour and not an underline or a
+ * weight, because the font of the tooltip can have those itself. */
 QString warningAsRichText( const QString &text )
 {
-    const auto sign = []( ushort code ) -> QString { return QStringLiteral("<u>") + QChar( code ) + QStringLiteral("</u>"); };
+    const auto sign = []( ushort code ) -> QString
+    {
+        return QStringLiteral("<span style=\"background-color:#b00020;color:#ffffff\">") + QChar( code ) + QStringLiteral("</span>");
+    };
     QString html = text.toHtmlEscaped();
     html.replace( QChar( 0x000A ), sign( 0x240A ) ); /* SYMBOL FOR LINE FEED */
     html.replace( QChar( 0x000D ), sign( 0x240D ) ); /* SYMBOL FOR CARRIAGE RETURN */
