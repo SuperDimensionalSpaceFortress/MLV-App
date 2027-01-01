@@ -33,7 +33,7 @@ const char kPlainExit[] = "plain exit";   // the child calls exit(), as main() d
 const int kChildExit = 47;
 const int kNoLeavingThread = 48;
 const int kStartLimitMs = 60000;          // only a failing row reaches it
-const int kPlainExitWaitMs = 5000;
+const int kPlainExitWaitMs = 2000;        // the control row waits this long for an end that must not come
 
 const char kLeaving[] = "[PROCESS-END] a thread is leaving";
 const char kLastLine[] = "[PROCESS-END] last line of main";
