@@ -4044,7 +4044,7 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
     def test_auto_next_fallback_clears_both_curves_and_syncs_before_inline_completion(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
         for receipt, count in (("activeReceipt", 2), ("receipt", 1)):
-            starts = code.split(f"m_lookAssistSafetyFallbackReceipts.insert( {receipt} );")[1:]
+            starts = code.split(f"{receipt}->setLookAssistFellBack( true );")[1:]
             branches = [s.split("return;", 1)[0] for s in starts
                         if f"{receipt}->setLookAssistGradeLanded( true );" in s[:600]]
             self.assertEqual(len(branches), count)

@@ -1259,6 +1259,7 @@ private:
     void applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame );
     bool drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs = nullptr );
     void invalidateLookAssistAsyncOnManualEdit( const char *control );
+    bool markLookAssistManualEdit( const char *control );
     void markManualRawLevelsUserOwned();
     void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial, LookAdmission allowed );
     void clearLookAssistPendingAfterPlay();
@@ -1428,12 +1429,12 @@ private:
     int m_dynamicPendingTrimLaunchTemp = 6000;
     int m_dynamicPendingTrimLaunchTint = 0;
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
-    QSet<const void *> m_lookAssistSafetyFallbackReceipts;
     // Landed grades that the other Dynamic mode would make differently, each with the sliders it left (LookAssistPreset::dependsOnDynamic).
     QHash<const void *, QString> m_lookAssistDependsOnDynamic;
     bool m_lastLookAssistDependsOnDynamic = false;
     bool m_lookToggleRenderIdle = false;   // only during the regrade of a click on Dynamic, which has waited for the render already
     const void *m_dynamicRegradeReceipt = nullptr;   // whose grade the last such regrade asked for; compared only
+    const void *m_keptEditedGradeReceipt = nullptr;   // whose edited grade this visit took over without a new analysis; compared only
     bool activeLookIsDynamic() const;
     QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
@@ -1475,12 +1476,15 @@ private:
         m_dynamicLookAssistSampler.cancel();
         releaseDynamicAutoCalibrationWaitProgress();
         clearDynamicPendingTrim();
-        if( receipt ) receipt->setLookAssistKeyframes( QString() );
+        if( receipt )
+        {
+            receipt->setLookAssistKeyframes( QString() );
+            receipt->setLookAssistFellBack( false );
+        }
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
         m_dynamicGpuConfigCache.clear();
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
-        m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
         m_lookAssistAnalysisCache.invalidateReceipt( receipt );
     }
@@ -2783,6 +2787,9 @@ private:
     bool addClipToExportQueue( int row, QString fileName );
     void previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );
     void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
+    bool keptGradeIsActive( void ) const;
+    QString lookFlavorForReport( void ) const;
+    bool nextClipLookMayBecomeReady( void );
     void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
     void setPreviewMode( void );
     double getFramerate( void );
@@ -2892,6 +2899,7 @@ private:
     void captureLookAssistBaseline( ReceiptSettings *receipt );
     void restoreLookAssistBaseline( ReceiptSettings *receipt );
     void restoreLookAssistBaselineGradationCurve( ReceiptSettings *receipt );
+    void keepEditedLookGrade( ReceiptSettings *receipt );
     QString applyLookAssistFilmGrade( ReceiptSettings *receipt, lookassist::LookAssistScene scene,
                                       lookassist::LookAssistFlavor flavor );
     void applyLookAssistToReceipt( ReceiptSettings *receipt,

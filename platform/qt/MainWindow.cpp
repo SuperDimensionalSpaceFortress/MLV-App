@@ -20,6 +20,7 @@
 #include "ExportProcess.h"
 #include "ExportReceiptClone.h"
 #include "HdrClipProbe.h"
+#include "KeptGradeSteps.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
 #include <QScopeGuard>
@@ -10906,6 +10907,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         if( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
          && m_playbackQualityAutoDecisionReason
                 == PlaybackQualityAutoDecisionReason::WarmupHq
+         && !keptGradeIsActive()
          && !m_lastLookAssistDiagnosticsValid
          && playback_frame_range::lookAssistSettleNeedsOwnPlay( m_programmaticPlayLedger.admitted ) )
         {
@@ -10986,7 +10988,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         lookAssistClock.start();
         while( lookAssistClock.elapsed() < 8000
             && ui->checkBoxLookAssistEnable->isChecked()
-            && !m_lastLookAssistDiagnosticsValid )
+            && !m_lastLookAssistDiagnosticsValid
+            && !keptGradeIsActive() )
         {
             if( !profileReady( &lookAssistSettleSmokeFailure ) ) return false;
             qApp->processEvents( QEventLoop::AllEvents, profileSlice( 10 ) );
@@ -11000,7 +11003,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         if( !profileReady( &lookAssistSettleSmokeFailure ) ) return false;
         lookAssistSettleSmokeStable =
             !ui->checkBoxLookAssistEnable->isChecked()
-            || m_lastLookAssistDiagnosticsValid;
+            || m_lastLookAssistDiagnosticsValid
+            || keptGradeIsActive();
         if( !lookAssistSettleSmokeStable )
         {
             lookAssistSettleSmokeFailure =
@@ -11976,21 +11980,49 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     auto *receipt = ACTIVE_RECEIPT;
     look.enabled = receipt->lookAssistEnabled() && !export_receipt::isLookAssistDisabledByEnv();
     if( !look.enabled ) return look;
-    look.gradeLanded = receipt->lookAssistGradeLanded();
+    look.gradeLanded = receipt->lookAssistGradeLanded() || m_keptEditedGradeReceipt == receipt;
     look.busy = m_lookAssistPump.sessionOpen()
         || ( m_cutInLookPending && m_cutInLookPending == m_lookAssistDeferredGeneration )
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
         || m_lookAssistFallbackRetryInProgress;
-    look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1;
-    look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
+    // A kept grade is complete with the curve it was saved with, or with none. A curve that lies outside the clip or the cut is
+    // none of these frames': an automated start is refused at once, because no sample is coming.
+    const auto keptComplete = [&]()
+    {
+        if( m_keptEditedGradeReceipt != receipt ) return false;
+        lookassist::LookAssistKeyframeCurve own;
+        if( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &own ) ) return true;
+        const int frames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+        const auto cut = playback_frame_range::engineCutRangeForPlay(
+            ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
+            !f3CutRangeRepairDisabledByEnvironment() );
+        return look_assist_lifecycle::keptCurveServesCut( own, frames, cut.cutIn - 1, cut.cutOut - 1 );
+    };
+    look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1 && !keptComplete();
+    look.safetyFallback = receipt->lookAssistFellBack();
     look.curveApplied = m_activeDynamicLookReceipt == receipt
         && hasMeasuredLookCurve( m_activeDynamicLookCurve )
         && m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() );
-    look.gradeChanged = !look.curveApplied && m_activeDynamicLookReceipt == receipt
-        && measuredLookCurveGrade( m_activeDynamicLookCurve ) == look_assist_lifecycle::SampledGrade::Changed;
+    look.gradeChanged = !look.curveApplied && ( m_keptEditedGradeReceipt == receipt || ( m_activeDynamicLookReceipt == receipt
+        && measuredLookCurveGrade( m_activeDynamicLookCurve ) == look_assist_lifecycle::SampledGrade::Changed ) );
     look.setDynamicWork( m_dynamicLookAssistSampler.isSamplingInFlight(), isDynamicAutoCalibrationWaitActive(),
                          m_failedAutomatedLookGeneration, m_dynamicLookAssistSampler.generation() );
     return look;
+}
+
+// The clip on screen has the edited grade that was saved with it. Nothing was analysed for it, so it has no diagnostics.
+bool MainWindow::keptGradeIsActive() const
+{
+    return SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
+        && m_keptEditedGradeReceipt == ACTIVE_RECEIPT;
+}
+
+// The look on screen, for the reports of a run: none before a grade landed and after one that fell back to the baseline.
+QString MainWindow::lookFlavorForReport() const
+{
+    const bool shown = keptGradeIsActive() ? ACTIVE_RECEIPT->lookAssistGradeLanded() && !ACTIVE_RECEIPT->lookAssistFellBack()
+                                           : m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback;
+    return shown && !m_lookAssistFlavorOutcome.appliedName().isEmpty() ? m_lookAssistFlavorOutcome.appliedName() : QStringLiteral("none");
 }
 
 // One clock spans GUI preflight, settle, synchronous logging and Play.
@@ -12083,7 +12115,7 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
     const auto *clip = m_pMlvObject;
     const int position = ui->horizontalSliderPosition->value();
     bool requested = false;
-    if( refreshDiagnostics && !initial.failed && !m_lastLookAssistDiagnosticsValid && !initial.busy
+    if( refreshDiagnostics && !keptGradeIsActive() && !initial.failed && !m_lastLookAssistDiagnosticsValid && !initial.busy
         && automatedLookBudgetAvailable() )
     {
         // Setup and any synchronous delivery count against this same deadline.
@@ -12181,7 +12213,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         QSignalBlocker blocker( ui->checkBoxLookAssistEnable );
         ui->checkBoxLookAssistEnable->setChecked( false );
         m_lastLookAssistDiagnosticsValid = false;
-        m_lookAssistSafetyFallbackReceipts.clear();
+        for( int i = 0; i < SESSION_CLIP_COUNT; ++i ) GET_RECEIPT(i)->setLookAssistFellBack( false );
         m_lookAssistFallbackRetryAttemptedReceipts.clear();
         m_lookAssistFallbackRetryQueues.clear();
         m_lookAssistApplied.clear();
@@ -12526,7 +12558,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         }
         if( smokeExpired() ) return 14;
         const bool prepared = waitForAutomatedLookAssist( "gui-smoke", &lookAssistWaitMs, true );
-        if( !prepared || !smokeTarget.matches( automatedLookTarget() ) || !m_lastLookAssistDiagnosticsValid )
+        if( !prepared || !smokeTarget.matches( automatedLookTarget() )
+            || ( !m_lastLookAssistDiagnosticsValid && !keptGradeIsActive() ) )
         {
             recordAutomatedLookRefusal( "gui-smoke", !prepared ? m_lastPlayGateRefusalMessage
                 : QStringLiteral("LOOK_ASSIST_TARGET_OR_DIAGNOSTICS_CHANGED") );
@@ -12708,10 +12741,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             .arg( bool01( m_renderThreadUsing16BitPreview ) )
             .arg( m_lastQueuedPlaybackProcessingReason )
             .arg( gpuPreviewProcessingRejectReason )
-            .arg( m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback
-                  && !m_lookAssistFlavorOutcome.appliedName().isEmpty()
-                  ? m_lookAssistFlavorOutcome.appliedName()
-                  : QStringLiteral("none") ) );
+            .arg( lookFlavorForReport() ) );
 
     const int settleMs = qMax( 0, options.settleMs );
     const int settleCpuStableMs = qMax( 0, options.settleCpuStableMs );
@@ -19192,6 +19222,7 @@ void MainWindow::openSession(QString fileNameSession)
                         SESSION_LAST_CLIP->setMark( mark );
 
                         readXmlElementsFromFile( &Rxml, SESSION_LAST_CLIP, versionMasxml );
+                        look_assist_lifecycle::resolveSessionManualEdit( *SESSION_LAST_CLIP );
                         // r3 (key3 INV-2, Dot B3): a failed open takes no settings, thumbnail or active row from
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
@@ -19272,6 +19303,9 @@ void MainWindow::saveSession(QString fileName)
         xmlWriter.writeAttribute( "mark", QString( "%1" ).arg( GET_RECEIPT(i)->mark() ) );
         ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( *GET_RECEIPT(i), rawlevels::levelsOwnership( GET_RECEIPT(i) ) );
         writeXmlElementsToFile( &xmlWriter, &saved );
+        // Only here: the shared writer also makes the .marxml export and the grade that a sample is bound to.
+        if( saved.lookAssistEnabled() && saved.lookAssistBaselineValid() )
+            xmlWriter.writeTextElement( "lookAssistManualEdit", look_assist_lifecycle::sessionManualEdit( saved ) );
         xmlWriter.writeEndElement();
     }
     xmlWriter.writeEndElement();
@@ -19325,6 +19359,7 @@ void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )
         return;
     }
     *receipt = loaded;
+    receipt->setLookAssistManualEdit( 0 );   // a template says nothing about an edit of this clip
 
     //Never change RAW Black and White Level, reset CutIn/Out
     // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): nor their provenance (another clip's ownership / stamp)
@@ -19382,6 +19417,7 @@ void MainWindow::on_actionImportReceipt_triggered()
                                .arg( reason ) );
         return;
     }
+    imported.setLookAssistManualEdit( 0 );   // a template says nothing about an edit of this clip
     *m_pReceiptClipboard = imported;
     m_pCopyMask->exec();
     ui->actionPasteReceipt->setEnabled( true );
@@ -19442,6 +19478,7 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     //Compatibility for Cam Matrix (files without the tag will disable it
     receipt->setCamMatrixUsed( 0 );
     receipt->setLookAssistGradeLanded( false );
+    receipt->setLookAssistManualEdit( -1 );
     receipt->setLookAssistFlavor( QString() );
     receipt->setLookAssistDynamic( false );
     receipt->setLookAssistKeyframes( QString() );
@@ -19896,6 +19933,11 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistKeyframes" ) )
         {
             receipt->setLookAssistKeyframes( lookassist::canonicalizeLookAssistKeyframes( Rxml->readElementText() ) );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "lookAssistManualEdit" ) )
+        {
+            receipt->setLookAssistManualEdit( look_assist_lifecycle::sessionManualEditValue( Rxml->readElementText() ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineValid" ) )
@@ -20403,20 +20445,16 @@ bool MainWindow::isFileInSession(QString fileName)
 //paste the clipboard to the clip in row
 void MainWindow::pasteReceiptFromClipboardTo(int row)
 {
+    // r4 (adversary A2): while detached, the loaded clip is not this row's; the receipt keeps the paste and the
+    // sliders take it when the clip opens, so nothing sanitizes it against another clip now. The same while an
+    // import has made its new row active and the earlier clip is still the loaded one (addFileToSession pumps events).
+    const bool onSliders = row == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( "paste-receipt" );
     //Save current settings into receipt
-    if( row == SESSION_ACTIVE_CLIP_ROW )
-    {
-        setReceipt( GET_RECEIPT(row) );
-    }
+    if( onSliders ) setReceipt( GET_RECEIPT(row) );
     //Each selected clip gets the copied receipt
     replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true );
     //If the actual is selected (may have changed since copy action), set sliders and get receipt
-    // r4 (adversary A2): while detached, the loaded clip is not this row's; the receipt keeps the paste and the
-    // sliders take it when the clip opens, so nothing sanitizes it against another clip now.
-    if( row == SESSION_ACTIVE_CLIP_ROW && !m_slidersDetachedFromReceipt )
-    {
-        setSliders( GET_RECEIPT(row), true );
-    }
+    if( onSliders ) setSliders( GET_RECEIPT(row), true );
 }
 
 //Set the edit sliders to settings
@@ -20432,6 +20470,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     }
     invalidateGpuPreviewProcessingConfigCache();
     m_setSliders = true;
+    m_keptEditedGradeReceipt = nullptr;
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
     ++m_lookLabelSlidersApplied;   // r16 (adversary r15 1834b72e A1): a regrade, so a kept look label re-derives (sameGrade)
@@ -20451,7 +20490,9 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     ui->horizontalSliderPivot->setValue( receipt->pivot() );
     if( receipt->temperature() == -1 ) {
         //Init Temp read from the file when imported and loaded very first time completely
+        ReceiptSettings unresolved = *receipt;
         setWhiteBalanceFromMlv( receipt );
+        export_receipt::moveKeptCurveWithPaste( receipt, unresolved );   // white balance as shot was pasted onto a kept grade
     }
     if( receipt->camMatrixUsed() == -1 ) {
         //Init cameramatrix = off for mcraw and else cameramatrix = on
@@ -20997,10 +21038,9 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     {
         activeReceiptAtLoad = ACTIVE_RECEIPT;
     }
-    const bool deferLookAssistUntilBaselineFrame =
-        export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt )
-        && activeReceiptAtLoad
-        && receipt == activeReceiptAtLoad;
+    const kept_grade::SliderLook sliderLook = kept_grade::sliderLook( m_fileLoaded, receipt, activeReceiptAtLoad );
+    const bool keepEdited = sliderLook.keep;
+    const bool deferLookAssistUntilBaselineFrame = sliderLook.onFrame;
 
     m_lastLookAssistDiagnosticsValid = false;
     // LOOK-FULLSCREEN-PARITY-1 r11 (adversary r10 A1 on 0b840efd): the baseline goes back below, so the screen shows the
@@ -21011,7 +21051,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     // while the outcome stays here. The mark is the outcome's (keyed by this receipt), so the next landing forgets it
     // (sol + fable r9: an async result already in flight when this runs must still be named when it lands).
     bool baselineRestoredUngraded = false;
-    if( export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt ) )
+    if( keepEdited ) keepEditedLookGrade( receipt );
+    else if( export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt ) )
     {
         if( receipt->lookAssistBaselineValid() )
         {
@@ -21256,12 +21297,20 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                             m_playbackQualityAutoDecisionSampleCount ) ) );
 
                 if( !baselineAllowed() ) return;
-                applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame );
-                if( m_lastLookAssistFrameReadyAborted ) return;
-                m_lookAssistApplied.markApplied( ACTIVE_RECEIPT );
-                syncLookAssistDerivedUiToReceipt( ACTIVE_RECEIPT );
-                setReceipt( ACTIVE_RECEIPT );
-                requestFrameRefresh( true, "look-assist-baseline-frame-ready" );
+                kept_grade::gradeOnFrame(
+                    m_lookAssistApplied,
+                    [this]() { return ACTIVE_RECEIPT; },
+                    [this, analysisFrame]()
+                    {
+                        applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame );
+                        return !m_lastLookAssistFrameReadyAborted;
+                    },
+                    [this]()
+                    {
+                        syncLookAssistDerivedUiToReceipt( ACTIVE_RECEIPT );
+                        setReceipt( ACTIVE_RECEIPT );
+                        requestFrameRefresh( true, "look-assist-baseline-frame-ready" );
+                    } );
             } );
         };
 
@@ -21363,6 +21412,7 @@ void MainWindow::captureLookAssistBaseline( ReceiptSettings *receipt )
     // A fresh baseline starts with no Film curve on record (a recorded one is put back first, so it is never mistaken
     // for the user's curve).
     restoreLookAssistBaselineGradationCurve( receipt );
+    m_keptEditedGradeReceipt = nullptr;
     receipt->setLookAssistBaselineExposure( receipt->exposure() );
     receipt->setLookAssistBaselineContrast( receipt->contrast() );
     receipt->setLookAssistBaselinePivot( receipt->pivot() );
@@ -21396,6 +21446,7 @@ void MainWindow::captureLookAssistBaseline( ReceiptSettings *receipt )
 void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
 {
     if( !receipt || !receipt->lookAssistBaselineValid() ) return;
+    m_keptEditedGradeReceipt = nullptr;
     look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
 
     receipt->setExposure( receipt->lookAssistBaselineExposure() );
@@ -21428,6 +21479,7 @@ void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
     toolButtonChromaSmoothChanged();
     restoreLookAssistBaselineGradationCurve( receipt );
     receipt->setLookAssistGradeLanded( false );
+    receipt->setLookAssistManualEdit( 0 );
 }
 
 // The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the user's
@@ -21443,6 +21495,30 @@ void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *recei
     receipt->setGradationCurve( curve );
     receipt->setLookAssistBaselineGradationCurve( QString() );
     ui->labelCurves->setConfiguration( curve );
+}
+
+// The sliders already show the receipt's edited grade, so no control changes. The baseline stays on the receipt: switching Look
+// Assist off goes back to it, but only from a grade that landed. An edit made before that has no look under it.
+void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )
+{
+    m_keptEditedGradeReceipt = receipt;
+    m_lastLookAssistWbBounds = LookAssistWhiteBalanceBounds();   // the bounds of another clip never shape a sample of this one
+    m_lastLookAssistAnalysisFrame = -1;                          // nor does a report name its frame
+    const QString named = receipt->lookAssistFlavor();
+    const QString flavor = named.isEmpty() ? lookAssistFlavorName( currentLookAssistFlavor() ) : named;
+    labelFollowsActiveSliders( receipt );
+    if( receipt->lookAssistGradeLanded() )
+        m_lookAssistFlavorOutcome.landed( receipt, flavor, receipt->lookAssistFellBack() );
+    else m_lookAssistFlavorOutcome.baselineRestored( receipt );
+    m_lookAssistApplied.markApplied( receipt );
+    updateLookLabel();
+    syncLookAssistDerivedUiToReceipt( receipt );
+    logInteractionEvent(
+        QStringLiteral("look_assist.setSliders.keep_manual_edit"),
+        QStringLiteral("flavor=%1 dynamic=%2 curve=%3")
+            .arg( flavor )
+            .arg( bool01( receipt->lookAssistDynamic() ) )
+            .arg( bool01( m_activeDynamicLookReceipt == receipt ) ) );
 }
 
 // Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over the finished balance, on the receipt and on the curve widget
@@ -21633,10 +21709,22 @@ void MainWindow::invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, c
                          QStringLiteral("reason=%1 generation=%2").arg( QString::fromLatin1( reason ) ).arg( generation ) );
 }
 
+// A change by hand makes the grade the user's, so nothing but a new grade that the user asks for may replace it.
+bool MainWindow::markLookAssistManualEdit( const char *control )
+{
+    if( m_setSliders || m_lookAssistProgrammaticSliderUpdateDepth > 0 ) return false;
+    if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT ) return false;
+    if( !look_assist_lifecycle::isGradeControl( control ) || !ACTIVE_RECEIPT->lookAssistEnabled()
+     || !receiptOwnedByLoadedClip( "look-assist-manual-edit" ) ) return false;
+    ACTIVE_RECEIPT->setLookAssistManualEdit( 1 );
+    return true;
+}
+
 void MainWindow::invalidateLookAssistAsyncOnManualEdit( const char *control )
 {
     if( m_setSliders || m_lookAssistProgrammaticSliderUpdateDepth > 0 ) return;
     if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT ) return;
+    markLookAssistManualEdit( control );
     ++m_lookAssistManualEditSerial;
     clearLookAssistPendingAfterPlay();
     if( control && ( qstrcmp( control, "raw_black" ) == 0 || qstrcmp( control, "raw_white" ) == 0 ) )
@@ -22064,10 +22152,7 @@ void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFra
     m_lookAssistDependsOnDynamic.insert( receipt, cached.dependsOnDynamic ? lookAssistSliderState() : QString() );
 
     const LookAssistFlavor flavor = currentLookAssistFlavor();
-    if( cached.safetyFallback )
-        m_lookAssistSafetyFallbackReceipts.insert( receipt );
-    else
-        m_lookAssistSafetyFallbackReceipts.remove( receipt );
+    receipt->setLookAssistFellBack( cached.safetyFallback );
 
     labelFollowsActiveSliders( receipt );
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), cached.safetyFallback );
@@ -24206,7 +24291,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         return;
                     }
                     m_lastLookAssistSafetyFallback = true;
-                    m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
+                    activeReceipt->setLookAssistFellBack( true );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
                     clearLookAssistProgress();
@@ -24309,7 +24394,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         return;
                     }
                     m_lastLookAssistSafetyFallback = true;
-                    m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
+                    activeReceipt->setLookAssistFellBack( true );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
                     clearLookAssistProgress();
@@ -24362,7 +24447,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     return;
                 }
 
-                m_lookAssistSafetyFallbackReceipts.remove( activeReceipt );
+                activeReceipt->setLookAssistFellBack( false );
                 activeReceipt->setExposure   ( r.preset.exposure );
                 activeReceipt->setContrast   ( r.preset.contrast );
                 activeReceipt->setPivot      ( r.preset.pivot );
@@ -25760,7 +25845,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( m_lastLookAssistPostGreenArtifactMeanAxis, 0, 'f', 3 )
                 .arg( m_lastLookAssistPostVisibleGreenAxis, 0, 'f', 3 ) );
         m_lastLookAssistSafetyFallback = true;
-        m_lookAssistSafetyFallbackReceipts.insert( receipt );
+        receipt->setLookAssistFellBack( true );
         labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
         // The baseline sliders are back: the receipt must not keep naming the selected (Cinematic) flavor over them.
         m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );
@@ -25800,7 +25885,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     }
     dumpFinalPicture( receipt->exposure(), retreatKept ? QStringLiteral("retreat") : QStringLiteral("keep") );   // 793-F1
 
-    m_lookAssistSafetyFallbackReceipts.remove( receipt );
+    receipt->setLookAssistFellBack( false );
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     receipt->setLookAssistGradeLanded( true );
@@ -26158,6 +26243,7 @@ void MainWindow::captureReceiptControls( ReceiptSettings *receipt )
 void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings *receiptSource, bool paste)
 {
     Ui::ReceiptCopyMaskDialog *cdui = m_pCopyMask->ui;
+    ReceiptSettings beforePaste = *receiptTarget;
 
     if( paste && cdui->checkBoxExposure->isChecked() )   receiptTarget->setExposure( receiptSource->exposure() );
     if( paste && cdui->checkBoxContrast->isChecked() )   receiptTarget->setContrast( receiptSource->contrast() );
@@ -26277,13 +26363,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     {
         receiptTarget->setLookAssistEnabled( receiptSource->lookAssistEnabled() );
         invalidateLookAssistAsyncOnDisable( receiptTarget, "disabled_paste" );   // r15 (sol r14 B1): no-op unless pasted off
-        receiptTarget->setLookAssistFlavor(
-            look_assist_lifecycle::flavorForReceiptCopy(
-                receiptSource->lookAssistFlavor(),
-                receiptSource->lookAssistBaselineValid(),
-                receiptSource->lookAssistGradeLanded() ) );
-        receiptTarget->setLookAssistDynamic( receiptSource->lookAssistDynamic() );
-        receiptTarget->setLookAssistKeyframes( QString() );
+        kept_grade::takePastedLook( receiptTarget, receiptSource, m_lookAssistApplied );
         if( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard ) )
         {
             receiptTarget->setLookAssistKeyframes( receiptSource->lookAssistKeyframes() );
@@ -26302,6 +26382,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
             receiptTarget->setLookAssistBaselineStretchY( receiptSource->lookAssistBaselineStretchY() );
         }
     }
+    if( paste ) export_receipt::moveKeptCurveWithPaste( receiptTarget, beforePaste );
     {
         const export_receipt::LookAssistPasteMask lookAssistPasteMask{
             cdui->checkBoxExposure->isChecked(),
@@ -26317,15 +26398,18 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
             cdui->checkBoxRawWhiteLevel->isChecked(),
             cdui->checkBoxRawCorrectEnable->isChecked()
         };
+        // Single values pasted onto a kept grade are one more edit: what lies under it stays. The look of another receipt cleared the
+        // mark above.
+        const bool pasteUnderGrade = paste && !look_assist_lifecycle::keepsEditedGrade( *receiptTarget );
         receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste(
             receiptTarget->lookAssistGradeLanded(),
             receiptSource->lookAssistGradeLanded(),
             receiptTarget == receiptSource,
-            paste,
+            pasteUnderGrade,
             lookAssistPasteMask ) );
         if( paste && lookAssistPasteMask.touchesAnyLookAssistField() && receiptTarget != receiptSource )
         {
-            m_lookAssistSafetyFallbackReceipts.remove( receiptTarget );
+            if( pasteUnderGrade ) receiptTarget->setLookAssistFellBack( false );
             m_lookAssistAnalysisCache.invalidateReceipt( receiptTarget );
         }
     }
@@ -26557,21 +26641,25 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
             rowReceipt->lookAssistEnabled(),
             rowReceipt->lookAssistGradeLanded(),
             rowWasNeverLoaded );
-        const bool safetyFallbackLanded =
-            m_lookAssistSafetyFallbackReceipts.contains( rowReceipt );
         const bool freezeLookAssist = export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
             baseFreezeLookAssist,
             rowReceipt->lookAssistEnabled(),
             rowReceipt->lookAssistDynamic(),
             rowReceipt->lookAssistKeyframes(),
-            safetyFallbackLanded );
+            rowReceipt->lookAssistFellBack() );
         export_receipt::copyLookAssistAndRawLevelsForExport( receipt, rowReceipt, freezeLookAssist );
+        if( look_assist_lifecycle::exportsFixedGrade(
+                *rowReceipt, !lookassist::canonicalizeLookAssistKeyframes( rowReceipt->lookAssistKeyframes() ).isEmpty(),
+                rowReceipt == ACTIVE_RECEIPT && m_keptEditedGradeReceipt != rowReceipt
+                    && ( m_dynamicPendingTrimReceipt == rowReceipt || isDynamicAutoCalibrationWaitActive() ) ) )
+            receipt->setLookAssistDynamic( false );
         if( !freezeLookAssist
          && rowReceipt == ACTIVE_RECEIPT
          && rowReceipt->lookAssistEnabled()
          && rowReceipt->lookAssistDynamic()
          && lookassist::canonicalizeLookAssistKeyframes( rowReceipt->lookAssistKeyframes() ).isEmpty()
-         && m_dynamicPendingTrimReceipt == rowReceipt )
+         && m_dynamicPendingTrimReceipt == rowReceipt
+         && !look_assist_lifecycle::keepsEditedGrade( *rowReceipt ) )   // that clone holds the edited values: a trim would count twice
         {
             const export_receipt::DynamicPendingTrimDelta pendingTrim =
                 export_receipt::computeDynamicPendingTrimDelta(
@@ -26734,7 +26822,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
 {
     if( !clip || !clip->getReceipt() || clip->getPath().isEmpty() ) return;
     ReceiptSettings *clipReceipt = clip->getReceipt();
-    if( !clipReceipt->lookAssistEnabled() || clipReceipt->lookAssistGradeLanded() )
+    if( !clipReceipt->lookAssistEnabled() || clipReceipt->lookAssistGradeLanded()
+     || look_assist_lifecycle::keepsEditedGrade( *clipReceipt ) )   // the picture of a kept grade is the clip's own
     {
         return;
     }
@@ -26760,7 +26849,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
                 m_preGradedThumbnailClips.insert( result.clipPtrKey );
-                if( targetReceipt->lookAssistGradeLanded() ) return;
+                if( targetReceipt->lookAssistGradeLanded() || look_assist_lifecycle::keepsEditedGrade( *targetReceipt ) ) return;
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
@@ -29727,8 +29816,8 @@ void MainWindow::on_horizontalSliderContrastGradient_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderTemperature_valueChanged(int position)
 {
-    invalidateLookAssistAsyncOnManualEdit( "temperature" );
     const int dTemp = position - m_lastSliderTemperatureValue;
+    if( dTemp != 0 ) invalidateLookAssistAsyncOnManualEdit( "temperature" );   // the eyedropper calls this when it changed nothing, too
     m_lastSliderTemperatureValue = position;
     if( !m_setSliders && m_lookAssistProgrammaticSliderUpdateDepth == 0 && dTemp != 0 )
     {
@@ -29751,8 +29840,8 @@ void MainWindow::on_horizontalSliderTemperature_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderTint_valueChanged(int position)
 {
-    invalidateLookAssistAsyncOnManualEdit( "tint" );
     const int dTint = position - m_lastSliderTintValue;
+    if( dTint != 0 ) invalidateLookAssistAsyncOnManualEdit( "tint" );
     m_lastSliderTintValue = position;
     if( !m_setSliders && m_lookAssistProgrammaticSliderUpdateDepth == 0 && dTint != 0 )
     {
@@ -33640,6 +33729,7 @@ void MainWindow::on_actionResetReceipt_triggered()
     ACTIVE_RECEIPT->setLookAssistFlavor( receipt->lookAssistFlavor() );
     ACTIVE_RECEIPT->setLookAssistBaselineValid( receipt->lookAssistBaselineValid() );
     ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
+    ACTIVE_RECEIPT->setLookAssistManualEdit( 0 );
     ACTIVE_RECEIPT->setLookAssistBaselineExposure( receipt->lookAssistBaselineExposure() );
     ACTIVE_RECEIPT->setLookAssistBaselineContrast( receipt->lookAssistBaselineContrast() );
     ACTIVE_RECEIPT->setLookAssistBaselinePivot( receipt->lookAssistBaselinePivot() );
@@ -34404,7 +34494,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 st->snapClipName = ACTIVE_CLIP ? ACTIVE_CLIP->getName() : QString::number( row );
                 st->snapLookText = lookText;
                 st->snapPipeline = m_pPlaybackInfoStatus ? m_pPlaybackInfoStatus->text() : QString();
-                st->snapIsFallback = m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT )
+                st->snapIsFallback = ACTIVE_RECEIPT->lookAssistFellBack()
                                   || lookText.contains( QStringLiteral( "Baseline" ), Qt::CaseInsensitive );
                 st->snapKeyframes = static_cast<int>( m_activeDynamicLookCurve.keyframes.size() );
                 st->snapDropped = m_dropFrameRun.dropped;
@@ -34475,6 +34565,13 @@ void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendi
     } );
 }
 
+// A kept grade that failed gets no new sample, so there is nothing to wait for.
+bool MainWindow::nextClipLookMayBecomeReady()
+{
+    const auto look = automatedLookState();
+    return !look.ready() && !( look.failed && keptGradeIsActive() ) && m_nextClipAdmission.remainingMs() > 0;
+}
+
 void MainWindow::scheduleAutoPlayNextClip( void )
 {
     const auto origin = automatedLookTarget();
@@ -34500,7 +34597,7 @@ void MainWindow::scheduleAutoPlayNextClip( void )
         m_autoPlayNextWaitingForLookAssist = true;
         m_autoPlayNextPendingReceipt = pendingReceipt;
         m_nextClipTarget = automatedLookTarget();
-        if( !automatedLookState().ready() && m_nextClipAdmission.remainingMs() > 0 )
+        if( nextClipLookMayBecomeReady() )
         {
             const QString msg = tr( "Analyzing Look Assist for next clip..." );
             if( isFullScreen() )
@@ -40962,11 +41059,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
             identity.lookAssist = lookNow.on;
             identity.lookAssistLanded = lookNow.landed;
             identity.lookAssistDynamic = lookNow.dynamic;
-            identity.lookAssistFlavor =
-                  m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback
-                  && !m_lookAssistFlavorOutcome.appliedName().isEmpty()
-                  ? m_lookAssistFlavorOutcome.appliedName()
-                  : QStringLiteral("none");
+            identity.lookAssistFlavor = lookFlavorForReport();
         }
         const log_line_field::RunSizes sizes = playbackSmokeRunSizes();
         identity.renderSizeLast = sizes.render;
@@ -43066,6 +43159,9 @@ void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 //Chroma Smooth changed
 void MainWindow::toolButtonChromaSmoothChanged( void )
 {
+    // A grade that is still being made stops for this edit, as after a slider edit.
+    if( markLookAssistManualEdit( "chroma_smooth" ) && !ACTIVE_RECEIPT->lookAssistGradeLanded() )
+        invalidateLookAssistAsyncOnManualEdit( "chroma_smooth" );
     // The new grade of a click on Dynamic would put the baseline over this choice: it is not made, as after a slider edit.
     if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
      && ACTIVE_RECEIPT == m_dynamicRegradeReceipt && ACTIVE_RECEIPT->lookAssistRegradePending() )
@@ -44172,7 +44268,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     m_activeDynamicLookCurve.keyframes.clear();
     m_activeDynamicLookReceipt = nullptr;
     ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
-    m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
+    ACTIVE_RECEIPT->setLookAssistFellBack( false );
     m_lookAssistFallbackRetryAttemptedReceipts.remove( ACTIVE_RECEIPT );
     m_lookAssistFallbackRetryQueues.remove( ACTIVE_RECEIPT );
     if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
@@ -44467,7 +44563,7 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
     const bool samples = !dependsOnMode && export_receipt::shouldStartDynamicLookAssistOnToggle(
         checked,
         ACTIVE_RECEIPT->lookAssistEnabled(),
-        m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ),
+        ACTIVE_RECEIPT->lookAssistFellBack(),
         export_receipt::isLookAssistDisabledByEnv() );
     constexpr int kToggleDrainBoundMs = 2000;   // as for the Look Assist check box
     int waitedMs = 0;
@@ -44518,6 +44614,7 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         releaseDynamicAutoCalibrationWaitProgress();
         clearDynamicPendingTrim();
         ACTIVE_RECEIPT->setLookAssistDynamic( checked );
+        m_keptEditedGradeReceipt = nullptr;
         logInteractionEvent(
             QStringLiteral("look_assist.dynamic.toggle"),
             QStringLiteral("checked=%1 look_assist_enabled=%2 frame=%3")

@@ -531,7 +531,8 @@ TEST(ClipOpenAbortR4Wiring, PasteAndResetWhileDetachedNeverTouchTheLoadedClip)
     const QString paste = bodyBetween(source, QStringLiteral("void MainWindow::pasteReceiptFromClipboardTo(int row)"),
                                       QStringLiteral("void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)"));
     ASSERT_FALSE(paste.isEmpty());
-    ASSERT_TRUE(paste.contains(QStringLiteral("if( row == SESSION_ACTIVE_CLIP_ROW && !m_slidersDetachedFromReceipt )")));
+    // one guard for the save and for the sliders: APasteOntoARowThatIsNotLoadedLeavesTheSlidersAlone pins the whole function
+    ASSERT_TRUE(paste.contains(QStringLiteral("row == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( \"paste-receipt\" );")));
     const QString reset = bodyBetween(source, QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()"),
                                       QStringLiteral("ReceiptSettings *receipt = new ReceiptSettings(); //default"));
     // r5: the reset guard is the one ownership predicate (attached AND the loaded clip is the active row's)
@@ -540,6 +541,28 @@ TEST(ClipOpenAbortR4Wiring, PasteAndResetWhileDetachedNeverTouchTheLoadedClip)
                                            QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"));
     ASSERT_TRUE(importBody.contains(QStringLiteral(
         "if( !keptPrevious ) m_slidersDetachedFromReceipt = true;")));
+}
+
+// LOOK-ASSIST-REOPEN-KEEPS-MANUAL-EDIT-1 r17 (sol r16 blocker 2): clip A is loaded, and an import has made the new row B active. A
+// paste that arrives in the event pump of addFileToSession goes to B's receipt only. Put on the sliders, it graded A's picture, and
+// when the import was refused the next save wrote it into A's receipt. The whole function is compared, so a call that cannot be
+// reached, or a second one without the guard, turns this red.
+TEST(ClipOpenAbortR4Wiring, APasteOntoARowThatIsNotLoadedLeavesTheSlidersAlone)
+{
+    // attached sliders, a loaded clip, an active receipt: only whose clip is loaded decides
+    ASSERT_FALSE(activeReceiptOwnsLoadedClip(false, true, true, false));   // B active, A loaded
+    ASSERT_TRUE(activeReceiptOwnsLoadedClip(false, true, true, true));     // the clip on screen
+    ASSERT_FALSE(activeReceiptOwnsLoadedClip(true, true, true, true));     // detached, as before
+
+    QString paste = bodyBetween(mainWindowSource(), QStringLiteral("void MainWindow::pasteReceiptFromClipboardTo(int row)"),
+                                QStringLiteral("void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)"));
+    paste.remove(QRegularExpression(QStringLiteral("//[^\\n]*")));
+    ASSERT_EQ(std::string("void MainWindow::pasteReceiptFromClipboardTo(int row) { "
+                          "const bool onSliders = row == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( \"paste-receipt\" ); "
+                          "if( onSliders ) setReceipt( GET_RECEIPT(row) ); "
+                          "replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true ); "
+                          "if( onSliders ) setSliders( GET_RECEIPT(row), true ); }"),
+              paste.simplified().toStdString());
 }
 
 // A3: the retry budget is per job: abort, completion and a new batch all reset it, and a retry timer from an
@@ -907,6 +930,7 @@ TEST(ClipOpenAbortR5Wiring, EveryDirectActiveReceiptWriteConsultsTheOwnershipPre
         {"startDynamicLookAssistSamplingForReceipt", "receiptOwnedByLoadedClip( \"look-assist-dynamic-apply\" )"},
         {"applyDynamicLookAssistManualOffset", "receiptOwnedByLoadedClip( \"look-assist-dynamic-offset\" )"},
         {"markManualRawLevelsUserOwned", "receiptOwnedByLoadedClip( \"raw-levels-manual-slider\" )"},
+        {"markLookAssistManualEdit", "receiptOwnedByLoadedClip( \"look-assist-manual-edit\" )"},
     };
     // write no loaded-clip data: the smoke harness forces Look Assist off; a new row's fresh receipt is marked forced
     const QStringList exempt = {QStringLiteral("runGuiPlaybackSmoke"), QStringLiteral("addFileToSession")};

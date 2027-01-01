@@ -277,6 +277,15 @@ inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint
         && curve.keyframes.front().frameIndex < last && curve.keyframes.back().frameIndex > first;
 }
 
+// An automated start takes the curve of a kept grade as it is only if it shapes the frames that play. Keys that all lie outside the
+// clip or the cut give every one of them the same value. One key, or a cut of one frame, has one value anyway.
+template<class Curve>
+inline bool keptCurveServesCut( const Curve &curve, qint64 frames, qint64 first, qint64 last )
+{
+    return savedCurveFitsClip( curve, frames )
+        && ( curve.keyframes.size() == 1 || first == last || curveSpansCut( curve, frames, first, last ) );
+}
+
 // A slider can hit a limit, then return to its starting point. The
 // edited keys already include every clamped step, even for zero net
 // movement. Only the same ticket and original key positions qualify.
@@ -566,6 +575,81 @@ inline void baselineCaptured( Receipt &r )
 {
     r.setLookAssistBaselineValid( true );
     r.setLookAssistRegradePending( true );
+    r.setLookAssistManualEdit( 0 );
+}
+
+// The controls whose change by hand makes a grade the user's. RAW black and white are not among them: they have an owner of their own.
+inline bool isGradeControl( const char *name )
+{
+    for( const char *control : { "exposure", "contrast", "pivot", "temperature", "tint", "vibrance", "shadows", "highlights", "chroma_smooth" } )
+        if( qstrcmp( name, control ) == 0 ) return true;
+    return false;
+}
+
+// What the user edited by hand is never replaced by opening, switching, renaming or exporting: such a receipt keeps its sliders.
+template<class Receipt>
+inline bool keepsEditedGrade( Receipt &r )
+{
+    return r.lookAssistEnabled() && r.lookAssistBaselineValid() && r.lookAssistManualEdit() == 1;
+}
+
+// A kept grade without a curve is exported with the fixed values that the window shows. Only a clip that is still waiting for its
+// curve in the running visit gets one from the export.
+template<class Receipt>
+inline bool exportsFixedGrade( Receipt &r, bool hasCurve, bool curveStillComing )
+{
+    return keepsEditedGrade( r ) && !hasCurve && !curveStillComing;
+}
+
+// What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed, 3 an edited
+// grade that is the baseline, because the safety fallback put it back. The window counts that one as landed. Until the next grade
+// lands, the receipt still says that the last one fell back; an edit made then lies over no grade.
+template<class Receipt>
+inline const char *sessionManualEdit( Receipt &r )
+{
+    return r.lookAssistManualEdit() != 1 ? "0" : !r.lookAssistGradeLanded() ? "2" : r.lookAssistFellBack() ? "3" : "1";
+}
+
+// Any other text says nothing, like a file without the element.
+inline int sessionManualEditValue( const QString &text )
+{
+    const QString value = text.trimmed();
+    return value.size() == 1 && value.at( 0 ) >= QLatin1Char( '0' ) && value.at( 0 ) <= QLatin1Char( '3' ) ? value.at( 0 ).unicode() - '0' : -1;
+}
+
+// A baseline temperature of 0 or less has not been resolved yet, so temperature and tint say nothing.
+template<class Receipt>
+inline bool differsFromBaseline( Receipt &r )
+{
+    return r.exposure() != r.lookAssistBaselineExposure() || r.contrast() != r.lookAssistBaselineContrast()
+        || r.pivot() != r.lookAssistBaselinePivot() || r.vibrance() != r.lookAssistBaselineVibrance()
+        || r.shadows() != r.lookAssistBaselineShadows() || r.highlights() != r.lookAssistBaselineHighlights()
+        || r.chromaSmooth() != qBound( 0, r.lookAssistBaselineChromaSmooth(), 3 )
+        || ( r.lookAssistBaselineTemperature() > 0
+             && ( r.temperature() != r.lookAssistBaselineTemperature() || r.tint() != r.lookAssistBaselineTint() ) );
+}
+
+// Every look moves contrast, pivot, shadows and highlights together, so one of them alone was moved by hand. A saved curve, or a
+// gradation curve to go back to, is there only after a landing.
+template<class Receipt>
+inline bool holdsALook( Receipt &r )
+{
+    return !r.lookAssistKeyframes().isEmpty() || !r.lookAssistBaselineGradationCurve().isEmpty()
+        || int( r.contrast() != r.lookAssistBaselineContrast() ) + int( r.pivot() != r.lookAssistBaselinePivot() )
+         + int( r.shadows() != r.lookAssistBaselineShadows() ) + int( r.highlights() != r.lookAssistBaselineHighlights() ) > 1;
+}
+
+// A session file that does not say whether its grade was edited: saved values that differ from the baseline stay.
+template<class Receipt>
+inline void resolveSessionManualEdit( Receipt &r )
+{
+    const int said = r.lookAssistManualEdit();
+    if( said == -1 )
+        r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
+    else if( said > 1 ) r.setLookAssistManualEdit( 1 );
+    if( said == 2 || ( said == -1 && r.lookAssistManualEdit() == 1 && !holdsALook( r ) ) ) r.setLookAssistGradeLanded( false );
+    r.setLookAssistFellBack( said == 3 );
+    if( said == 3 ) r.setLookAssistKeyframes( QString() );   // a fallback has no curve, and nothing would check one
 }
 
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
@@ -574,7 +658,8 @@ inline void baselineCaptured( Receipt &r )
 template<class Receipt, class Owned>
 inline Receipt sessionReceipt( Receipt r, const Owned &owned )
 {
-    if( r.lookAssistRegradePending() && r.lookAssistEnabled() && r.lookAssistBaselineGradationCurve().isEmpty()
+    if( r.lookAssistRegradePending() && r.lookAssistManualEdit() != 1
+     && r.lookAssistEnabled() && r.lookAssistBaselineGradationCurve().isEmpty()
      && r.exposure() == r.lookAssistBaselineExposure() && r.contrast() == r.lookAssistBaselineContrast()
      && r.pivot() == r.lookAssistBaselinePivot() && r.temperature() == r.lookAssistBaselineTemperature()
      && r.tint() == r.lookAssistBaselineTint() && r.vibrance() == r.lookAssistBaselineVibrance()
@@ -747,7 +832,7 @@ struct AutomatedLook
     bool curveApplied = false;
     bool safetyFallback = false;
     bool failed = false;
-    bool gradeChanged = false;   // the delivered curve was measured on another grade
+    bool gradeChanged = false;   // the delivered curve was measured on another grade, or a kept one belongs to a longer clip
 
     // Sampling and the Dual ISO calibration wait ahead of it both hold the
     // gate. A request refused at the current sampler generation closes it.

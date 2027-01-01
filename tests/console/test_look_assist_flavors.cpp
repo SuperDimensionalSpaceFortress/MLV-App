@@ -624,7 +624,7 @@ TEST(LookAssistFlavors, EveryReceiptStampAndEveryAnalysisOutcomeGoesThroughTheHo
     // The outcome is recorded at the sync result, the sync fallback, and both async sites -- the same call the
     // venue telemetry reads -- and it starts empty each analysis.
     ASSERT_EQ( 1, window.count( QStringLiteral("m_lookAssistFlavorOutcome.begin();") ) );
-    ASSERT_EQ( 6, window.count( QStringLiteral("m_lookAssistFlavorOutcome.landed(") ) );   // sync x2, async x3, cache hit x1
+    ASSERT_EQ( 7, window.count( QStringLiteral("m_lookAssistFlavorOutcome.landed(") ) );   // sync x2, async x3, cache hit x1, kept edit x1
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.appliedName()") ) );
@@ -656,7 +656,7 @@ TEST(LookAssistFlavors, GuiSelectorAndEnvironmentBothReachTheAnalysis)
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("gpu_preview_processing_reject_reason=%47 \"\n            \"look_assist_flavor=%48\"") ) );
     // The venue report names a flavor only for a look that is on screen: not after the safety fallback restored the baseline.
-    ASSERT_TRUE( window.contains( QStringLiteral(".arg( m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback\n                  && !m_lookAssistFlavorOutcome.appliedName().isEmpty()\n                  ? m_lookAssistFlavorOutcome.appliedName()") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral(": m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback;\n    return shown && !m_lookAssistFlavorOutcome.appliedName().isEmpty() ? m_lookAssistFlavorOutcome.appliedName()") ) );
 
     // Changing the selector re-runs Look Assist the way switching it on does; it persists as an app setting
     // (default Classic) and a receipt that declares a flavor shows it.
@@ -2371,13 +2371,15 @@ TEST(LookAssistFlavors, DefaultLookProfilePastingLegacyGradedClassicDoesNotFallB
                look_assist_lifecycle::flavorForReceiptCopy( QStringLiteral("classic"), false, false ).toStdString() );
     ASSERT_TRUE( look_assist_lifecycle::flavorForReceiptCopy( QString(), false, false ).isEmpty() );
 
-    // Wiring pin: replaceReceipt resolves source flavor through flavorForReceiptCopy.
+    // Wiring pin: replaceReceipt resolves source flavor through flavorForReceiptCopy, in the step that takes the pasted look.
     const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
     const int replaceAt = window.indexOf( QStringLiteral("void MainWindow::replaceReceipt(") );
     const int replaceEnd = window.indexOf( QStringLiteral("bool MainWindow::addClipToExportQueue("), replaceAt );
     ASSERT_TRUE( replaceAt > 0 && replaceEnd > replaceAt );
     const QString replaceBody = window.mid( replaceAt, replaceEnd - replaceAt );
-    ASSERT_TRUE( replaceBody.contains( QStringLiteral("look_assist_lifecycle::flavorForReceiptCopy(") ) );
+    ASSERT_TRUE( replaceBody.contains( QStringLiteral("kept_grade::takePastedLook( receiptTarget, receiptSource, m_lookAssistApplied );") ) );
+    ASSERT_TRUE( readSource( QStringLiteral("platform/qt/KeptGradeSteps.h") ).contains(
+        QStringLiteral("target->setLookAssistFlavor( look_assist_lifecycle::flavorForReceiptCopy(") ) );
 }
 
 TEST(LookAssistFlavors, DefaultLookProfileSyncsComboImmediatelyForUntouchedOpenClip)

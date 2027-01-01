@@ -446,6 +446,7 @@ HEADERS += MainWindow.h \
            PlaybackSwapInterval.h \
            ExportReceiptClone.h \
            HdrClipProbe.h \
+           KeptGradeSteps.h \
            LookLabelPolicy.h \
            RawLevelsAutoButton.h \
            ViewerIdlePolicy.h \

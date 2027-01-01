@@ -1203,7 +1203,7 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     // Blocker #2 + Majors #3, #4, #5 + r4/r5 source pins in MainWindow.cpp.
     ASSERT_TRUE(mwSource.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_exportPendingDynamicTrims")));
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove( receiptTarget )")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("receiptTarget->setLookAssistFellBack( false )")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_exportQueue.first()->isExportSnapshot()")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_lastLookAssistSafetyFallback")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("avfDynamicActive")));
@@ -1264,9 +1264,9 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     const int toggleEnd = mwSource.indexOf(QStringLiteral("void MainWindow::on_checkBoxLutEnable_clicked("), togglePos);
     ASSERT_TRUE(toggleEnd > togglePos);
     const QString toggleBody = mwSource.mid(togglePos, toggleEnd - togglePos);
-    ASSERT_FALSE(toggleBody.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove(")));
+    ASSERT_FALSE(toggleBody.contains(QStringLiteral("setLookAssistFellBack(")));
     ASSERT_TRUE(toggleBody.contains(QStringLiteral("export_receipt::shouldStartDynamicLookAssistOnToggle(")));
-    ASSERT_TRUE(toggleBody.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT )")));
+    ASSERT_TRUE(toggleBody.contains(QStringLiteral("ACTIVE_RECEIPT->lookAssistFellBack()")));
 
     const int resetPos = mwSource.indexOf(QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()"));
     ASSERT_TRUE(resetPos >= 0);
@@ -1287,7 +1287,7 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     const QString helperBody = mwHeaderSource.mid(helperPos, helperEnd - helperPos);
     ASSERT_TRUE(helperBody.contains(QStringLiteral("receipt->setLookAssistKeyframes( QString() );")));
     ASSERT_TRUE(helperBody.contains(QStringLiteral("m_activeDynamicLookCurve.keyframes.clear();")));
-    ASSERT_TRUE(helperBody.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove( receipt );")));
+    ASSERT_TRUE(helperBody.contains(QStringLiteral("receipt->setLookAssistFellBack( false );")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt(")));
 
     const QString batchPath = repo_file_path(QStringLiteral("src/batch/BatchRunner.cpp"));
