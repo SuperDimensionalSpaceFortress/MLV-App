@@ -16,6 +16,7 @@
 //                                    unset = a fresh directory under the system temp location, removed at exit.
 
 #include <QDir>
+#include <QFileInfo>
 #include <QSettings>
 #include <QString>
 #include <QUuid>
@@ -43,7 +44,7 @@ inline QString storeFile() { return storeFileRef(); }
 
 inline QString storeFileIn( const QString &dir ) { return QDir( dir ).filePath( QStringLiteral( "MLVApp.ini" ) ); }
 
-// Returns the directory in use, or an empty string when it could not be created (the caller fails closed).
+// Returns the directory in use (absolute, also for a relative request), or an empty string when it could not be created (the caller fails closed).
 // `created` is set when this call made a fresh directory of its own (the caller removes that one at exit).
 inline QString isolate( const QString &requestedDir, bool *created = nullptr )
 {
@@ -55,6 +56,9 @@ inline QString isolate( const QString &requestedDir, bool *created = nullptr )
             + QUuid::createUuid().toString( QUuid::WithoutBraces );
         ownDir = true;
     }
+    // The app changes its working folder later, and the store must stay where it is. A path that is absolute stays as written.
+    const QString absolute = QFileInfo( dir ).absoluteFilePath();
+    if( absolute != QDir::cleanPath( dir ) ) dir = absolute;
     if( !QDir().mkpath( dir ) ) return QString();
     storeFileRef() = storeFileIn( dir );
     isolatedFlag() = true;

@@ -2849,6 +2849,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     mapSettings.reset();
     if( !programFolder.entered )
         qWarning().noquote() << "The program folder could not be made the working folder:" << QCoreApplication::applicationDirPath();
+    if( !programFolder.marksSaved )
+        qWarning().noquote() << "The settings could not keep which pixel maps came along from" << programFolder.from;
     for( const QString &name : programFolder.differing )
         qWarning().noquote() << "Pixel map not taken from" << programFolder.from << "because the program folder has another one:" << name;
     for( const QString &name : programFolder.notCopied )
