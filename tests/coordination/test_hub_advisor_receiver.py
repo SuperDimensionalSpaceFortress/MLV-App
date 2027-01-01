@@ -529,14 +529,14 @@ class AnswerTests(ReceiverCase):
         self.read(now=45)
         self.assertEqual(self.open_asks(), [self.A])
         self.hub.write(50, self.B, ASK % "B")
-        self.hub.write(60, 100000004, ANSWER % "the question above", author=HUB)   # A or B?
+        self.hub.write(60, 100000004, ANSWER % "the question above", author=HUB)   # names none
         self.read(now=65)
         self.hub.write(70, self.B, NOTE % "B")
         self.hub.write(80, 100000004, ANSWER % "the question above" + " ", author=HUB)
         self.read(now=85)
         self.assertEqual(self.open_asks(), [self.A])
 
-    def test_answer_that_could_have_meant_two_asks_stays_nobodys_after_later_edits(self):
+    def test_answer_that_names_no_ask_stays_nobodys_after_later_edits(self):
         self.hub.write(10, self.A, ASK % "A")
         self.hub.write(20, 100000003, ANSWER % self.A, author=HUB)
         self.hub.write(30, self.A, ASK % "A, edited")
@@ -553,7 +553,7 @@ class AnswerTests(ReceiverCase):
         self.read(now=15)
         self.hub.write(20, self.A, NOTE % "A")
         self.hub.write(25, self.B, ASK % "B")
-        self.hub.write(30, 100000003, ANSWER % "the question above", author=HUB)
+        self.hub.write(30, 100000003, ANSWER % self.B, author=HUB)
         self.read(now=35)
         self.assertEqual(self.open_asks(), [])
         self.hub.write(40, self.A, ASK % "A")
@@ -565,7 +565,7 @@ class AnswerTests(ReceiverCase):
         rng = random.Random(20270101)
         asks, answers = range(100000001, 100000004), (100000005, 100000006)
         given = 0
-        for history in range(200):
+        for history in range(300):
             hub, conn = FakeGitHub(), ar.open_state(Path(":memory:"), REPO, T0)
             before, trail = {}, []
             for step in range(1, 13):
@@ -622,9 +622,10 @@ class AnswerTests(ReceiverCase):
 
     def test_what_an_answer_names(self):
         for body, closes in (
-            ("ACK: Answering #issuecomment-777. Owner will review tonight.", False), ("ACK: Plan by 202612311200. Owner will review tonight.", True),
-            ("ACK: run 41636891010 is mine, answering %s." % self.A, True), ("ACK: see run 41636891010.", False), ("ACK: noon, 20261231.", True),
-            ("ACK: the fakeissuecomment-999999999suffix parser, by noon.", True), ("ACK: the fakeissuecomment-777 parser, by noon.", True), ("ACK: see issuecomment-" + "1" * 4301, True),
+            ("ACK: Answering #issuecomment-777. Owner will review tonight.", False), ("ACK: Plan by 202612311200. Owner will review tonight.", False),
+            ("ACK: run 41636891010 is mine, answering %s." % self.A, True), ("ACK: see run 41636891010.", False),
+            ("ACK: the fakeissuecomment-%ssuffix parser, by noon." % self.A, False), ("ACK: the fakeissuecomment-%s parser, by noon." % self.A, False),
+            ("ACK: see issuecomment-" + "1" * 4301, False), ("ACK: see issuecomment-%s, by noon." % self.A, True),
             ("ACK: see https://github.com/x/y/pull/1#issuecomment-999999999", False),
         ):
             with self.subTest(body):
@@ -638,7 +639,7 @@ class AnswerTests(ReceiverCase):
     def test_answer_stays_with_its_ask_when_a_note_becomes_an_ask_later(self):
         self.hub.write(10, self.A, ASK % "A")
         self.hub.write(20, self.B, NOTE % "B")
-        self.hub.write(30, 100000003, ANSWER % "the question above", author=HUB)
+        self.hub.write(30, 100000003, ANSWER % f"{self.A} and {self.B}", author=HUB)
         self.read(now=100)
         self.hub.write(105, self.B, ASK % "B")
         self.read(now=110)
@@ -689,11 +690,7 @@ class AnswerTests(ReceiverCase):
         self.hub.write(15, 100000003, ANSWER % "the question above", author=HUB)
         self.hub.write(20, self.B, ASK % "B")
         self.read(now=1000)
-        self.assertEqual(self.open_asks(), [self.B])
-        self.hub.write(1010, 100000004, ASK % "C")
-        self.hub.write(1020, 100000005, ANSWER % "the question above", author=HUB)   # B or C?
-        self.read(now=1100)
-        self.assertEqual(self.open_asks(), [self.B, 100000004])
+        self.assertEqual(self.open_asks(), [self.A, self.B])   # also while only one ask stood
 
     def test_answer_that_could_have_meant_two_asks_is_not_given_to_one_after_an_edit(self):
         self.two_asks()
@@ -712,7 +709,7 @@ class AnswerTests(ReceiverCase):
         self.hub.write(110, self.A, ASK % "A, and one thing more")
         self.read(now=200)
         self.assertEqual((self.open_asks(), self.ask(self.A)["answer_written_at"]), ([self.A], None))
-        self.hub.write(210, 100000004, ANSWER % "the question above", author=HUB)
+        self.hub.write(210, 100000004, ANSWER % self.A, author=HUB)
         self.read(now=300)
         self.assertEqual((self.open_asks(), self.ask(self.A)["answer_comment_id"]), ([], 100000004))
 
@@ -1140,7 +1137,7 @@ class ProvenanceTests(ReceiverCase):
             closed += len(by_late)
             full.close()
             late.close()
-        self.assertGreater(closed, 400)
+        self.assertGreater(closed, 200)
 
     def test_answer_that_becomes_an_ask_gives_up_what_it_answered(self):
         self.hub.write(10, self.A, ASK % "A")
@@ -1179,7 +1176,7 @@ class WordingTests(unittest.TestCase):
         rng = random.Random(1263)
         known = {100000001, 100000002}
         for _ in range(800):
-            parts, want, foreign = ["ACK: by noon."], set(), False
+            parts, want = ["ACK: by noon."], set()
             for _ in range(rng.randint(1, 4)):
                 number = rng.choice((100000001, 100000002, 999999999))
                 mine = rng.random() < 0.5
@@ -1193,11 +1190,7 @@ class WordingTests(unittest.TestCase):
                 parts.append(written)
                 if mine:
                     want.add(number)
-                else:
-                    foreign = True
-            got = ar.cited_ids(" ".join(parts), known, REPO)
-            self.assertEqual(got - {0}, want, parts)
-            self.assertEqual(0 in got, foreign, parts)   # a foreign citation still says: this answer is meant elsewhere
+            self.assertEqual(ar.cited_ids(" ".join(parts), known, REPO), want, parts)
 
 
 class BoundaryTests(unittest.TestCase):
@@ -1329,7 +1322,7 @@ class SecondPassTests(ReceiverCase):
     def test_only_links_to_comments_name_comments(self):
         api = f"https://api.github.com/repos/{REPO}/issues/comments/777"
         for body, want in ((f"ACK: I will inspect https://github.com/{REPO}/actions/runs/41636891010 by noon.", set()),
-                           (f"ACK: I will resolve {api} by noon.", {777}), (f"ACK: see https://github.com/{REPO}/pull/1#discussion_r5 by noon.", {0})):
+                           (f"ACK: I will resolve {api} by noon.", {777}), (f"ACK: see https://github.com/{REPO}/pull/1#discussion_r5 by noon.", set())):
             with self.subTest(body):
                 self.assertEqual(ar.cited_ids(body, {self.A}, REPO), want)
 
@@ -1464,7 +1457,7 @@ class ThirdPassTests(ReceiverCase):
         self.hub.write(300, self.B, NOTE % "formerly B")
         self.hub.spoil[2] = lambda raw: b""
         self.report(now=1000)
-        self.assertIn("status=complete reason=- new=0 open=1 ", self.report(now=1020)[1])
+        self.assertIn("status=complete reason=- new=0 open=1 ", self.report(now=1020)[1])   # B asks no more, A is not answered
 
     def test_link_cites_only_the_comment_it_leads_to(self):
         for tail in ("actions/runs/42?example=issuecomment-%d", "pull/99#issuecomment-%d", "pull/1#issuecomment-%dgarbage"):
@@ -1796,6 +1789,165 @@ class FourthPassTests(ReceiverCase):
         self.assertEqual(self.asks(), [self.A])
         self.read(now=ar.KEEP_DAYS * 86400 + 400)
         self.assertEqual(self.asks(), [])
+
+
+class FifthPassTests(ReceiverCase):
+    """The findings of the adversary pass on 78bc12b9."""
+
+    A, B, C, D = 100000001, 100000002, 100000003, 100000004
+
+    def closed_by(self, body):
+        """Whether this reply closes the only ask of its thread."""
+        hub, conn = FakeGitHub(), ar.open_state(Path(":memory:"), REPO, T0)
+        self.addCleanup(conn.close)
+        hub.write(10, self.A, ASK % "A")
+        hub.write(20, self.C, body, author=HUB)
+        hub.now = 1000
+        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+        return conn.execute("SELECT answer_comment_id FROM asks").fetchall() == [(self.C,)]
+
+    def test_pages_from_copies_of_different_age_close_nothing(self):
+        self.hub.write(5, self.A, ASK % "A")
+        self.hub.write(20, self.B, ASK % "B")
+        self.hub.write(40, self.C, "ACK: Plan by noon.", author=HUB)
+        for k in range(98):
+            self.hub.write(21 + k // 2, 200000000 + k, NOTE % k)
+        self.hub.write(70, 300000000, NOTE % "last")
+        self.hub.write(150, self.B, "No request now.")
+        lags = iter((0, 120))
+        self.hub.lag = lambda: next(lags, 0)
+        for now in (200, 220):
+            self.report(now=now)
+            self.assertIn(self.A, self.open_asks())
+
+    def test_answer_beside_an_ask_that_a_full_second_hides_closes_nothing(self):
+        self.hub.write(5, self.A, ASK % "A")
+        for k in range(100):
+            self.hub.write(10, 200000000 + k, NOTE % k)
+        self.hub.write(10, 300000000, ASK % "hidden")
+        self.hub.write(20, self.C, "ACK: Plan by noon.", author=HUB)
+        self.assertIn("reason=crowded-second", self.report(now=1000)[1])
+        self.assertEqual(self.open_asks(), [self.A])
+
+    def test_row_of_the_page_before_with_a_new_time_is_no_new_row(self):
+        for label, moved in (("the anchor", (200000099,)), ("an earlier row", (200000099, 200000005))):
+            with self.subTest(label):
+                self.hub = FakeGitHub()
+                conn = ar.open_state(Path(":memory:"), REPO, T0)
+                self.addCleanup(conn.close)
+                for k in range(100):
+                    self.hub.write(10 + k, 200000000 + k, ASK % k)
+                self.hub.write(110, self.B, ASK % "on the second page")
+
+                def second(raw, moved=moved):
+                    rows = [dict(self.hub.comments(1000)[n]) for n in moved]
+                    rows[-1]["updated_at"] = ar.iso(at(111))
+                    return answer(rows, at(1000))
+
+                self.hub.spoil[2] = second
+                self.hub.now = 1000
+                with self.assertRaises(ar.Unknown) as caught:
+                    ar.read_pass(conn, REPO, self.hub.fetch, {HUB}, self.hub.clock)
+                self.assertEqual(caught.exception.reason, "page-missing")
+                self.hub.now = 1020
+                ar.read_pass(conn, REPO, self.hub.fetch, {HUB}, self.hub.clock)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks WHERE comment_id = ?", (self.B,)).fetchone(), (1,))
+
+    def test_note_that_becomes_an_ask_in_the_second_of_an_answer_is_open(self):
+        for reply in ("ACK: Plan by noon.", ANSWER % self.A):
+            with self.subTest(reply):
+                hub, conn = FakeGitHub(), ar.open_state(Path(":memory:"), REPO, T0)
+                self.addCleanup(conn.close)
+                hub.write(10, self.A, "Status only.")
+                hub.write(10, self.C, reply, author=HUB)
+                for now in (10, 11):
+                    hub.now = now
+                    ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+                    hub.write(10, self.A, "Dot: ACK required. Plan by noon.")
+                self.assertEqual(conn.execute("SELECT answer_comment_id FROM asks").fetchall(), [(None,)])
+
+    def test_edit_of_one_answer_does_not_move_another_one(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(11, self.B, ASK % "B")
+        self.hub.write(20, self.C, f"ACK: Plan for {self.A} by noon.", author=HUB)
+        self.hub.write(20, self.D, "ACK: Plan for the other item by noon.", author=HUB)
+        self.read(now=20)
+        self.hub.write(20, self.C, f"ACK: Plan for {self.B} by noon.", author=HUB)
+        self.read(now=21)
+        self.assertEqual((self.open_asks(), self.ask(self.B)["answer_comment_id"]), ([self.A], self.C))
+
+    def test_which_replies_close_the_only_ask(self):
+        there = f"https://github.com/{REPO}/pull/1#issuecomment-{self.A}"
+        for body, closes in (
+            (f"ACK: Plan for [the inline review](/{REPO}/pull/1#discussion_r1234567890) by noon.", False),
+            (f"ACK: Plan for [the other thread](/{REPO}/pull/2#issuecomment-{self.A}) by noon.", False),
+            (f"ACK: Plan for [the other thread](../pull/2#issuecomment-{self.A}) by noon.", False),
+            (f"ACK: Plan for /{REPO}/pull/2#issuecomment-{self.A} by noon.", False),
+            (f"ACK: Plan for [the item][x] by noon.\n\n- Another note.\n\n    [x]: {there}", False),
+            (f"    ACK: Plan for #issuecomment-{self.A} by noon.", False),
+            (f"ACK: Received and forwarded. Details pending. #issuecomment-{self.A}", False),
+            (f"ACK: Received {self.A}. :thumbsup:", False),
+            (f"ACK: Plan by noon.\n\n<!-- mlvapp-cos-reply:v1 ask={self.A} -->", False),   # named limit
+            ("ACK: Plan by noon.", False),                                                 # named limit
+            (f"ACK: Plan for [this](/{REPO}/pull/1#issuecomment-{self.A}) by noon.", True),
+            (f"ACK: Plan for [this](#issuecomment-{self.A}) by noon.", True), (f"ACK: Plan for {there} by noon.", True),
+            (f"\r\n  ACK: Plan for #issuecomment-{self.A} by noon.", True),
+        ):
+            with self.subTest(body):
+                self.assertEqual(self.closed_by(body), closes)
+
+    def test_ask_between_marks_that_are_no_fence_and_with_unseen_characters(self):
+        for body, want in (
+            ("    ```\n\nDot: ACK required. Plan by noon.\n\n    ```", "dot"), ("- ```\n  log\nDot: ACK required\n```\nlog\n```", "dot"),
+            ("    > done\nDot: ACK required", "dot"), ("```\nlog\n    ```\nDot: ACK required\n```", None),
+            ("## Gr\u200bok CoS ask", "grok"), ("## Gr&#8203;ok CoS ask", "grok"), ("## Grok CoS asks\uff0dtracker", None),
+        ):
+            with self.subTest(body):
+                self.assertEqual(ar.advisor_asking(body), want)
+
+    def test_ask_that_comes_back_asks_since_then(self):
+        for when, body in ((10, "Dot: ACK required. Original request."), (30, "No request now."), (50, "Dot: ACK required. New request.")):
+            self.hub.write(when, self.A, body)
+            self.report(now=when)
+        self.assertEqual((self.ask(self.A)["asked_at"], self.open_asks()), (ar.iso(at(50)), [self.A]))
+
+    def test_passes_go_on_when_nobody_reads_the_output(self):
+        class Gone(io.StringIO):
+            def flush(self):
+                raise BrokenPipeError(32, "pipe closed")
+
+        for more, passes in (((), 1), (("--until-stopped",), 3)):
+            with self.subTest(more):
+                hub, pauses, out = FakeGitHub(), [], Gone()
+                hub.now = 1000
+
+                def sleep(seconds, pauses=pauses):
+                    pauses.append(seconds)
+                    if len(pauses) == 3:
+                        raise KeyboardInterrupt
+
+                with tempfile.TemporaryDirectory(prefix="advisor-receiver-test-") as tmp, mock.patch.object(ar, "gh_fetch", lambda repo: hub.fetch), \
+                        contextlib.redirect_stdout(out):
+                    code = ar.main(["--repo", REPO, "--state-db", str(Path(tmp) / "s.sqlite3"), "--answer-login", HUB, "--start-at", ar.iso(T0), *more], sleep=sleep)
+                self.assertEqual((code, hub.calls, out.getvalue().count("status=")), (20, passes, 1))
+
+    def test_stop_right_after_a_transaction_has_begun_leaves_none_open(self):
+        class Stopping:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def execute(self, sql, *more):
+                done = self.conn.execute(sql, *more)
+                if sql.startswith("BEGIN"):
+                    raise KeyboardInterrupt
+                return done
+
+        with self.assertRaises(KeyboardInterrupt), ar.transaction(Stopping(self.conn)):
+            self.fail("not reached")
+        self.assertFalse(self.conn.in_transaction)
 
 
 if __name__ == "__main__":
