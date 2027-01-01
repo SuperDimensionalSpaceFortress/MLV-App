@@ -1403,7 +1403,7 @@ ReceiptSettings refusedReceipt()
     return receipt;
 }
 
-// The keys that setReceipt() leaves in the active receipt when these controls are on screen, in its order.
+// A model of setReceipt() with Look Assist and Dynamic on: the keys it leaves in the active receipt with this dark frame on screen.
 QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int mode = 1, const QString &name = kDarkFrame)
 {
     const int savedMode = receipt.darkFrameEnabled();
@@ -1426,7 +1426,7 @@ QString windowSource()
 
 } // namespace
 
-// Another picture under the same name, and no grade on screen: the saved keys were measured with a dark frame that is gone.
+// Two whole digests, another picture under the same name, and no grade has landed: the saved keys count as those of the dark frame before.
 TEST(LookAssistDynamic, SavedKeysOfAnotherDarkFrameGoWhileNoGradeHasLanded)
 {
     ASSERT_TRUE(keysAfterSave(refusedReceipt(), kDigestB).isEmpty());
@@ -1437,12 +1437,12 @@ TEST(LookAssistDynamic, SavedKeysStayWhenNothingSaysThatTheirDarkFrameIsGone)
     const std::string kept = kDynamicKeys.toStdString();
     ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestA).toStdString());
 
-    // A grade that landed was made with the dark frame on screen, or the user keeps it.
+    // Once a grade has landed, this decision does not judge the keys.
     ReceiptSettings landed = refusedReceipt();
     landed.setLookAssistGradeLanded(true);
     ASSERT_EQ(kept, keysAfterSave(landed, kDigestB).toStdString());
 
-    // Another file was chosen on purpose.
+    // Another file name is taken as the user's own choice.
     ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestB, 1, kOtherDarkFrame).toStdString());
 
     // A receipt from before the digest was saved.
@@ -1458,7 +1458,8 @@ TEST(LookAssistDynamic, SavedKeysStayWhenNothingSaysThatTheirDarkFrameIsGone)
     ASSERT_EQ(kept, keysAfterSave(refusedReceipt(), kDigestB, 2).toStdString());
 }
 
-// Blanks around the saved digest and capital letters are no other picture. The next capture writes the digest in the usual form.
+// White space in the saved digest and capital letters are no other picture. A capture that can read the loaded dark frame writes its digest
+// in the usual form. One that finds the lock taken keeps the saved text under the same file name.
 TEST(LookAssistDynamic, SavedKeysStayWhenTheSameDigestIsWrittenInAnotherWay)
 {
     const std::string kept = kDynamicKeys.toStdString();
@@ -1496,8 +1497,8 @@ TEST(LookAssistDynamic, SavedKeysStayWhenADigestIsDamaged)
     }
 }
 
-// The digest is left over in a receipt that did not use the external dark frame. The clip still opens with it on screen when the saved mode
-// is none of the known ones, because the file name selects that button. The app never writes such a receipt.
+// The digest is left over in a receipt that did not use the external dark frame. With a mode that the app does not know (3 here) the clip can
+// still open with it on screen, because the file name selects that button. The app writes no digest beside any mode but 1.
 TEST(LookAssistDynamic, SavedKeysStayWhenTheReceiptDidNotUseItsExternalDarkFrame)
 {
     for (int mode : {-1, 0, 2, 3})
@@ -1508,7 +1509,7 @@ TEST(LookAssistDynamic, SavedKeysStayWhenTheReceiptDidNotUseItsExternalDarkFrame
     }
 }
 
-// Every place of a digest, changed in every way that matters. What each change means is known from how it was made.
+// Every place of one digest, with the changes named below. What each change means is known from how it was made.
 TEST(LookAssistDynamic, OnlyAWholeDigestOfAnotherPictureDropsTheSavedKeys)
 {
     const std::string kept = kDynamicKeys.toStdString();
@@ -1542,7 +1543,8 @@ TEST(LookAssistDynamic, OnlyAWholeDigestOfAnotherPictureDropsTheSavedKeys)
     }
 }
 
-// captureReceiptControls() writes the new name and digest over the old ones, and the keys are written from the active curve.
+// captureReceiptControls() can write another name and digest over the old ones, and the keys are written from the active curve. This row
+// reads the source text of the window and does not run it.
 TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOne)
 {
     const QString window = windowSource();
@@ -1566,9 +1568,9 @@ TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOn
     ASSERT_TRUE(drop > capture && match > drop && keys > match);
 }
 
-/* A click on Dynamic after a refused open samples with the dark frame on screen. When a render had the lock at every save until then, the
- * receipt still names the one before, and the next save would take the new keys for the old ones. The file name goes in with the digest: a
- * capture that cannot read the digest keeps the saved one only under the same name. */
+/* Dynamic switched off and on again after a refused open can sample with the dark frame on screen. When a render had the lock at every save
+ * until then, the receipt still names the one before, and a later save could take the new keys for the old ones. The file name goes in with
+ * the digest: a capture that cannot read the digest keeps the saved one only under the same name. The window is checked by its source text. */
 TEST(LookAssistDynamic, ADeliveredCurveBringsItsDarkFrameIntoTheReceipt)
 {
     const QString window = windowSource();

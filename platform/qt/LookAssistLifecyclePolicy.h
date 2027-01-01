@@ -950,12 +950,12 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
     return selectedFlavorName;
 }
 
-/*! Asked by setReceipt() after it has saved the controls. The Dynamic keys were measured with the external dark frame that the receipt
- *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and the open refused
- *  the grade for it, the receipt must not name the new picture over the old keys: the next open and batch would take them as measured.
- *  A grade that landed keeps its keys, because it was made with the picture on screen or the user kept it. Another file name is the
- *  user's own choice. White space or capital letters in a digest are no other picture. One that is missing, could not be read or is
- *  damaged decides nothing, nor does one in a receipt that did not use the external dark frame (savedMode). */
+/*! Asked by setReceipt() after it has saved the controls. The Dynamic keys count as measured with the external dark frame that the receipt
+ *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and no grade has landed,
+ *  as after an open that refused it, the receipt must not name the new picture over the old keys: the next open and batch could take them
+ *  as measured with it. Once a grade has landed, the keys are not judged here. Another file name is taken as the user's own choice.
+ *  White space or capital letters in a digest are no other picture. One that is missing, could not be read or is damaged decides
+ *  nothing, nor does one in a receipt that did not use the external dark frame (savedMode). */
 template<class Receipt>
 inline bool curveOfAnotherDarkFrame( Receipt &r, int savedMode, const QString &savedName, const QString &savedDigest )
 {

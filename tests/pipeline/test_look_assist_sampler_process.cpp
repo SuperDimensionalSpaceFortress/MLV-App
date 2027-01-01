@@ -1911,9 +1911,9 @@ TEST(LookAssistSamplerProcess, ADarkFrameReplacedAtTheSamePathIsRefused)
     ASSERT_TRUE(Sampler::darkFrameId(open.clip) == shown);   // the one on screen is still the first
 }
 
-/* The whole way of the saved keys when the dark frame is replaced under its name: the clip is opened again, its grade is refused, the
- * receipt is saved with the digest of the new picture, and batch reads that file. Batch accepts the new dark frame then, so it must not
- * find the keys that were measured with the old one. */
+/* The way of the saved keys when the dark frame is replaced under its name, without the window: the clip is opened again, its digest no longer
+ * fits, a model of the save names the new picture, and the loader of batch reads a receipt that the row writes itself. The dark frame check
+ * of batch accepts the new picture then, so batch must not find the keys that were measured with the old one. */
 TEST(LookAssistSamplerProcess, ASaveAfterARefusedOpenLeavesNoCurveOfTheOldDarkFrame)
 {
     if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
@@ -1957,7 +1957,7 @@ TEST(LookAssistSamplerProcess, ASaveAfterARefusedOpenLeavesNoCurveOfTheOldDarkFr
     ASSERT_FALSE(digestB.isEmpty() || digestB == receipt.darkFrameDigest());
     ASSERT_FALSE(ReceiptApplier::matchesDarkFrame(receipt, again.clip));   // the refusal
 
-    // The save, as in MainWindow::setReceipt().
+    // The save, modelled on MainWindow::setReceipt().
     const int savedMode = receipt.darkFrameEnabled();
     const QString savedName = receipt.darkFrameFileName();
     const QString savedDigest = receipt.darkFrameDigest();

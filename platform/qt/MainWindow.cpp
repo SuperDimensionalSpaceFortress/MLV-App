@@ -25998,7 +25998,7 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // r3 (adversary 64a60a72 A2): after a prep-refused open the sliders can describe no receipt
     // (reset values, or an export job's settings); nothing is saved from them until setSliders runs.
     if( m_slidersDetachedFromReceipt ) return;
-    // The capture below names the external dark frame that is loaded now. The saved Dynamic keys belong to the one named before it.
+    // The capture below names the external dark frame that is loaded now, if it can read it. The saved Dynamic keys go with the one before.
     const int savedDarkMode = receipt->darkFrameEnabled();
     const QString savedDarkName = receipt->darkFrameFileName();
     const QString savedDarkDigest = receipt->darkFrameDigest();
@@ -28751,9 +28751,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 return;
             }
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
-            // The keys and the dark frame that they were measured with go into the receipt together. While it still named the one before, the
-            // next setReceipt() would take these keys for the old ones. The check above has compared this digest with the clip on screen.
-            // The file name goes in too: a capture that cannot read the digest drops the saved one under another name.
+            // Keys that were measured now bring their dark frame into the receipt; kept saved edits do not. While it still named the one
+            // before, a later setReceipt() could take these keys for the old ones. The check above has compared this digest with the clip on
+            // screen. The file name goes in too: a capture that cannot read the digest drops the saved one under another name.
             if( requireDarkFrame && !keptSavedEdit )
             {
                 ACTIVE_RECEIPT->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() );
