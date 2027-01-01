@@ -216,6 +216,73 @@ std::string endRow( const EndRow &row )
     return wrong;
 }
 
+/* ---- the readers' cutoff, while the other stream's marker is waited for ---- */
+
+struct CutoffRow { bool lateIsErr; int opens; int held; int ownHeld; };
+
+/* One stream's reader takes nothing before `opens`, and everything at once from then on. The other one's reader is quick, and
+ * its drainer is held up for `held` ms; the first one's for `ownHeld`. The first settle() stops waiting for readers at 360 ms:
+ * 500 without the 50 for the markers, four fifths of that. Returns what is wrong. */
+std::string cutoffRow( const CutoffRow &row )
+{
+    const int cutoff = ( kFinalDrainMs - kMarkerMs ) * 4 / 5;
+    Clock::s_now = at( 0 );
+    Guard &g = guard();
+    g.installed = true;
+    g.mirrors = { stream( true ), stream( false ) };
+    g.budget = Ms( kFinalDrainMs );
+    const std::size_t late = row.lateIsErr ? 0 : 1;
+    int lastTaken = 0;
+    for( const std::shared_ptr<Mirror> &m : g.mirrors ) if( !writeLocal( m->localWrite, "one line\n", 9 ) ) return "no local write";
+    s_next = [&]( Clock::time_point until )
+    {
+        Clock::time_point next = until;
+        for( std::size_t i = 0; i < 2; ++i )
+        {
+            Mirror &m = *g.mirrors[i];
+            const Clock::time_point drains = at( i == late ? row.ownHeld : row.held );
+            if( localPipeHasBytes( m ) )
+            {
+                if( Clock::now() >= drains )
+                {
+                    char data[16384];
+                    const long got = readLocal( m.localRead, data, sizeof data );
+                    m.absorb( data, static_cast<std::size_t>( got ) );
+                    return;
+                }
+                next = std::min( next, drains );
+            }
+            if( m.size == 0 || m.writerStops() ) continue;
+            const Clock::time_point opens = at( i == late ? row.opens : 0 );
+            if( Clock::now() >= opens )
+            {
+                readerTakesOne( m );
+                lastTaken = std::max( lastTaken, msOf( Clock::now().time_since_epoch() ) );
+                return;
+            }
+            next = std::min( next, opens );
+        }
+        Clock::s_now = next;
+    };
+    settle();
+    std::string wrong;
+    const int ended = msOf( Clock::now().time_since_epoch() );
+    if( ended > cutoff + kMarkerMs ) wrong += "waited " + std::to_string( ended ) + " ms; ";
+    if( lastTaken > cutoff ) wrong += "a reader was written to at " + std::to_string( lastTaken ) + " ms; ";
+    for( std::size_t i = 0; i < 2; ++i )
+    {
+        const Mirror &m = *g.mirrors[i];
+        const int ready = i == late ? std::max( row.opens, row.ownHeld ) : row.held;
+        const std::string name = i == late ? "the late stream" : "the other stream";
+        if( ready < cutoff && m.reason != Reason::None ) wrong += name + " was given up although it was through at " + std::to_string( ready ) + " ms; ";
+        if( ready > cutoff && m.reason == Reason::None ) wrong += name + " was kept although it was not through before " + std::to_string( ready ) + " ms; ";
+        if( m.markerSeen && m.delivered + m.undelivered != 9 ) wrong += name + " has a wrong count; ";
+    }
+    g.mirrors.clear();
+    g.installed = false;
+    return wrong;
+}
+
 /* prints the first few, fails on any */
 void report( const char *sweep, int points, const std::vector<std::string> &wrong )
 {
@@ -245,6 +312,28 @@ TEST(BatchConsoleGuardTiming, ASlowReaderHasItsWholeAllowanceAfterEveryRefill)
                                        + std::to_string( spacing ) + " lag=" + std::to_string( lag ) + ": " + problem );
                 }
     report( "room", points, wrong );
+}
+
+/* No stream's reader gets more time because the other stream's marker is late, whichever of the two is settled first. */
+TEST(BatchConsoleGuardTiming, AWaitForAMarkerGivesNoReaderMoreTime)
+{
+    using namespace batch_console_guard;
+    int points = 0;
+    std::vector<std::string> wrong;
+    for( const bool lateIsErr : { false, true } )
+        for( int opens = 0; opens <= 500; opens += 20 )
+            for( int held = 0; held <= 500; held += 20 )
+                for( const int ownHeld : { 0, 100, 359, 361, 405 } )
+                    for( const int besides : { -1, 1 } ) /* on both sides of each step, and so of the 360 and the 410 ms */
+                    {
+                        ++points;
+                        const CutoffRow row = { lateIsErr, std::max( 0, opens + besides ), std::max( 0, held + besides ), ownHeld };
+                        const std::string problem = cutoffRow( row );
+                        if( !problem.empty() )
+                            wrong.push_back( std::string( "late=" ) + ( lateIsErr ? "stderr" : "stdout" ) + " opens=" + std::to_string( row.opens )
+                                           + " held=" + std::to_string( row.held ) + " ownHeld=" + std::to_string( ownHeld ) + ": " + problem );
+                    }
+    report( "cutoff", points, wrong );
 }
 
 /* All waiting at the end of a run fits 500 ms, and a stream counts as delivered only when its text was seen and taken. */

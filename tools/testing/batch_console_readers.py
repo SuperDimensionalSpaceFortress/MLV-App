@@ -62,6 +62,50 @@ __attribute__((constructor)) static void early(void)
         if (write(2, "E\n", 2) != 2 || write(1, "O\n", 2) != 2) return;
 }
 """
+# a library in whose process there is neither a file in memory nor a null device. Its initialiser opens $EARLY_INPUT, and at the end of
+# the process it says in $EARLY_RESULT whether its descriptor is still that file. (No getenv() in open(): that runs before libc is ready.)
+NO_NULL_DEVICE = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define OPEN(name) \
+    int name(const char *path, int flags, ...) \
+    { \
+        va_list more; \
+        va_start(more, flags); \
+        const int mode = flags & (O_CREAT | O_TMPFILE) ? va_arg(more, int) : 0; \
+        va_end(more); \
+        if (strcmp(path, "/dev/null") == 0) { errno = ENOENT; return -1; } \
+        return (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode); \
+    }
+OPEN(open)
+OPEN(open64)
+int memfd_create(const char *name, unsigned int flags) { (void)name; (void)flags; errno = EPERM; return -1; }
+static int input = -1;
+static struct stat before;
+__attribute__((constructor)) static void early(void)
+{
+    input = open(getenv("EARLY_INPUT"), O_RDONLY);
+    fstat(input, &before);
+}
+__attribute__((destructor)) static void late(void)
+{
+    struct stat now;
+    const int same = fstat(input, &now) == 0 && now.st_ino == before.st_ino && now.st_dev == before.st_dev;
+    const int result = open(getenv("EARLY_RESULT"), O_WRONLY | O_CREAT, 0600);
+    char said[] = "?? ?\n";
+    said[0] = (char)('0' + input / 10 % 10);
+    said[1] = (char)('0' + input % 10);
+    said[3] = same ? 'y' : 'n';
+    if (write(result, said, 5) == 5) close(result);
+}
+"""
 # starts argv[1] where memfd_create is refused (a sandbox), with the library above
 NO_MEMORY_FILE = r"""
 #include <errno.h>
@@ -394,6 +438,16 @@ class Rows:
                        environment=refused_file, through=launcher)
             self.check(f"no file in memory, both on one pipe, reader {kind}", ["--batch", "--log", "{log}"], 2, log_body=logged, out=kind,
                        err="same", trace="stream=stdout+stderr reason=setup_failed", environment=refused_file, through=launcher)
+        bare = self.compile("no_null_device.c", NO_NULL_DEVICE, "cc", "-shared", "-fPIC")
+        for out, err, trace in (("gone", "read", ("stream=stderr reason=setup_failed", "stream=stdout reason=setup_failed")),
+                                ("gone", "same", "stream=stdout+stderr reason=setup_failed")):
+            name = f"no null device either, stdout gone, stderr {err}"
+            said = self.base / f"early-result-{err}.txt"
+            self.check(name, helped, 0, log_body=self.help, trace=trace, out=out, err=err,
+                       environment={"LD_PRELOAD": str(bare), "EARLY_INPUT": str(Path(__file__).resolve()), "EARLY_RESULT": str(said)})
+            result = said.read_text("utf-8") if said.is_file() else "nothing"
+            self.verdict(f"{name}, the library's file", [] if result.endswith(" y\n") and int(result[:2]) > 2 else ["it was closed or took a console's number"],
+                         got=result)
         for name, err, size, trace in (("early text", "read", 1048577, None), ("early text, reader full", "full", 1048577, "stream=stderr reason=backpressure")):
             run = self.check(name, ["--batch", "--log", "{log}"], 2, log_body=logged, trace=trace, err=err,
                              environment={"LD_PRELOAD": str(library), "EARLY_BYTES": str(size)})
