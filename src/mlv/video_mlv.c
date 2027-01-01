@@ -260,6 +260,8 @@ static uint64_t file_get_pos(FILE *stream)
 #else
 #define DEBUG(CODE)
 #endif
+/* A read that the analysis budget stopped is no read error: nothing is printed for it. */
+#define DEBUG_READ_ERROR(CODE) DEBUG( if (!mlvAnalysisStopped()) { CODE } )
 
 #ifdef __WIN32
 #define FMT_SIZE "%u"
@@ -3455,7 +3457,7 @@ static int mlv_walk_read(FILE * file, uint64_t pos, void * buf, size_t want, int
 static int mlv_walk_read_failed(mlvObject_t * video, char * error_message)
 {
     if (error_message) snprintf(error_message, 256, "Could not read a block header (read error):  %.200s", video->path);
-    DEBUG( printf("\n%s\n", error_message ? error_message : ""); )
+    DEBUG_READ_ERROR( printf("\n%s\n", error_message ? error_message : ""); )
     if (!mlvAnalysisStopped()) --video->filenum;
     return MLV_ERR_IO;
 }
@@ -4772,7 +4774,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         g_mlv_last_raw_uint16_copy_ms = 0.0;
         if (ret != 0)
         {
-            DEBUG( printf("DNG folder decode error for frame %llu\n", (unsigned long long)frameIndex); )
+            DEBUG_READ_ERROR( printf("DNG folder decode error for frame %llu\n", (unsigned long long)frameIndex); )
             /* r1 adversary A5: the DNG reader's status does not separate allocation or a sharing-denied open from
              * bad bytes, so a folder frame is never marked BAD (no registry change for DNG folders). */
             return MLV_RAW_DECODE_RESOURCE_FAILURE;
@@ -4874,7 +4876,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
 
         if (mlvAnalysisRead(&item, sizeof(mr_item_t), 1, file) != 1)
         {
-            DEBUG( printf("Frame header read error\n"); )
+            DEBUG_READ_ERROR( printf("Frame header read error\n"); )
             free(raw_frame);
             const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
             pthread_mutex_unlock(video->main_file_mutex + chunk);
@@ -4914,7 +4916,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         }
         if (mlvAnalysisRead(raw_frame, frame_size, 1, file) != 1)
         {
-            DEBUG( printf("Frame data read error\n"); )
+            DEBUG_READ_ERROR( printf("Frame data read error\n"); )
             free(raw_frame);
             const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
             pthread_mutex_unlock(video->main_file_mutex + chunk);
@@ -5006,7 +5008,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         const double disk_read_start = mlv_stage_timing_now();
         if (mlvAnalysisRead(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, file) != 1)
         {
-            DEBUG( printf("Frame header read error\n"); )
+            DEBUG_READ_ERROR( printf("Frame header read error\n"); )
             free(raw_frame);
             const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
             pthread_mutex_unlock(video->main_file_mutex + chunk);
@@ -5026,7 +5028,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             }
             if(mlvAnalysisRead(raw_frame, frame_size, 1, file) != 1)
             {
-                DEBUG( printf("Frame data read error lj92\n"); )
+                DEBUG_READ_ERROR( printf("Frame data read error lj92\n"); )
                 free(raw_frame);
                 const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
@@ -5154,7 +5156,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             }
             if(mlvAnalysisRead(raw_frame, frame_size, 1, file) != 1)
             {
-                DEBUG( printf("Frame data read error jpeg2k\n"); )
+                DEBUG_READ_ERROR( printf("Frame data read error jpeg2k\n"); )
                 free(raw_frame);
                 const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
@@ -5210,7 +5212,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             if(packed_frame_size > raw_frame_capacity - 4u
                || mlvAnalysisRead(raw_frame, packed_frame_size, 1, file) != 1)
             {
-                DEBUG( printf("Frame data read error none\n"); )
+                DEBUG_READ_ERROR( printf("Frame data read error none\n"); )
                 free(raw_frame);
                 const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
@@ -11830,7 +11832,7 @@ static int load_mapp(mlvObject_t * video)
     mapp_header_t mapp_header = { 0 };
     if ( mlvAnalysisRead(&mapp_header, sizeof(mapp_header_t), 1, mappf) != 1 )
     {
-        DEBUG( printf("Could not read header from %s\n", mapp_filename); )
+        DEBUG_READ_ERROR( printf("Could not read header from %s\n", mapp_filename); )
         goto mapp_error;
     }
     DEBUG( printf("Header loaded from %s\n", mapp_filename); )
@@ -11882,7 +11884,7 @@ static int load_mapp(mlvObject_t * video)
     ret += mlvAnalysisRead(&(video->camid), sizeof(camera_id_t), 1, mappf);
     if(ret != 14)
     {
-        DEBUG( printf("ret = %d, could not read metadata from %s\n", ret, mapp_filename); )
+        DEBUG_READ_ERROR( printf("ret = %d, could not read metadata from %s\n", ret, mapp_filename); )
         goto mapp_error;
     }
     DEBUG( printf("Metadata loaded from %s\n", mapp_filename); )
@@ -11901,7 +11903,7 @@ static int load_mapp(mlvObject_t * video)
 
         if ( mlvAnalysisRead(video->video_index, video_index_size, 1, mappf) != 1 )
         {
-            DEBUG( printf("Could not read video index from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( printf("Could not read video index from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("Video index loaded from %s\n", mapp_filename); )
@@ -11932,7 +11934,7 @@ static int load_mapp(mlvObject_t * video)
 
         if ( mlvAnalysisRead(video->audio_index, audio_index_size, 1, mappf) != 1 )
         {
-            DEBUG( printf("Could not read audio index from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( printf("Could not read audio index from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("Audio index loaded from %s\n", mapp_filename); )
@@ -11952,7 +11954,7 @@ static int load_mapp(mlvObject_t * video)
 
         if ( mlvAnalysisRead(video->vers_index, vers_index_size, 1, mappf) != 1 )
         {
-            DEBUG( printf("Could not read VERS index from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( printf("Could not read VERS index from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("VERS index loaded from %s\n", mapp_filename); )
@@ -11966,7 +11968,7 @@ static int load_mapp(mlvObject_t * video)
         video->audio_data = malloc(mapp_header.audio_size);
         if ( mlvAnalysisRead(video->audio_data, mapp_header.audio_size, 1, mappf) != 1 )
         {
-            DEBUG( printf("Could not read audio data from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( printf("Could not read audio data from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("Audio data loaded from %s\n", mapp_filename); )
@@ -12864,7 +12866,7 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
         mr_decoder_close(ctx);
         mr_decoder_free(ctx);
         sprintf(error_message, "Could not open file:  %s", video->path);
-        DEBUG( printf("\n%s\n", error_message); )
+        DEBUG_READ_ERROR( printf("\n%s\n", error_message); )
         return MLV_ERR_OPEN; // can not open file
     }
 
@@ -13132,7 +13134,7 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
         dng_sequence_free(seq);
         free(seq);
         snprintf(error_message, 256, "No readable CinemaDNG frames in folder:  %.195s", video->path);
-        DEBUG( printf("\n%s\n", error_message); )
+        DEBUG_READ_ERROR( printf("\n%s\n", error_message); )
         return MLV_ERR_OPEN;
     }
     video->dng_sequence = seq;
@@ -13570,7 +13572,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         if ( mlvAnalysisRead(&block_header, sizeof(mlv_hdr_t), 1, video->file[i]) != 1 )
         {
             sprintf(error_message, "File is too short to be a valid MLV:  %s", video->path);
-            DEBUG( printf("\n%s\n", error_message); )
+            DEBUG_READ_ERROR( printf("\n%s\n", error_message); )
             if (!mlvAnalysisStopped()) --video->filenum;
             return MLV_ERR_INVALID;
         }
@@ -13680,7 +13682,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if (resync_status < 0)
                 {
                     if (error_message) snprintf(error_message, 256, "Could not read past a damaged block (memory or read error):  %.190s", video->path);
-                    DEBUG( printf("\n%s\n", error_message ? error_message : ""); )
+                    DEBUG_READ_ERROR( printf("\n%s\n", error_message ? error_message : ""); )
                     if (!mlvAnalysisStopped()) --video->filenum;
                     return MLV_ERR_IO;
                 }
