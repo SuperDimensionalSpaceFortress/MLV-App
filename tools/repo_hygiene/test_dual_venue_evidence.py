@@ -18101,6 +18101,38 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
         self.assertEqual(re.findall(r"\$script:DvHandoffColumns = '([^']+)'", module), [columns])
         self.assertEqual(re.findall(r"\$script:DvHandoffRowLimit = ([0-9]+)", module), re.findall(r"std::size_t limit = ([0-9]+);", header))
         self.assertEqual(re.findall(r"std::size_t batchSize = ([0-9]+);", header), ["8"])
+        # the adversary pass on cc9063ab, A1: the largest value of each column is that of its type in Row, or the last name of its enumeration
+        row = re.search(r"struct Row\n\{(.*?)\n\};", header, re.S)[1]
+        types = [kind for kind, names in re.findall(r"^    ((?:std::)?\w+) ([^;]+);", row, re.M) for _ in names.split(",")]
+        def last(source: str, pattern: str) -> int:
+            [names] = re.findall(pattern, (ROOT / source).read_text(encoding="utf-8"))
+            return names.count(",")
+        presenters = last("platform/qt/PlaybackFrameHandoff.h", r"enum class Presenter \{([^}]+)\}")
+        largest = {"std::uint64_t": 2**64 - 1, "std::uint32_t": 2**32 - 1, "std::int64_t": 2**63 - 1, "int": 2**31 - 1, "bool": 1, "Presenter": presenters}
+        want = dict(zip(columns.split(","), (largest[kind] for kind in types), strict=True))
+        want["pipeline"] = last("platform/qt/MainWindowGpuPreviewPolicy.h", r"enum class GpuPlaybackPipelineStatus\s*\{([^}]+)\}")
+        want["cpu_observation"] = last("src/mlv/video_mlv.h", r"enum \{( MLV_CPU_[^}]+)\}")
+        [maxima] = re.findall(r"\$script:DvHandoffMaxima = '([^']+)'", module)
+        self.assertEqual(dict(zip(columns.split(","), map(int, maxima.split(",")), strict=True)), want)
+
+    def test_a_value_counts_only_when_its_column_can_hold_it(self) -> None:
+        """The adversary pass on cc9063ab, A1: render_failed=2, pipeline=5 or a request past 32 bits counted. Every column at its largest value, one past it, far past
+        it, one less, and below zero, in the first row and in the last. Only an unknown render input and engine mode are -1."""
+        names = ("serial", "display", "request", "render_input", "image_w", "image_h", "recon_texture_w", "recon_texture_h", "scale", "pipeline", "engine_mode",
+                 "texture_presenter", "cpu_observation", "handoff_us", "handoff_at_swap", "render_failed")
+        i32, i64 = 2**31 - 1, 2**63 - 1
+        largest = (2**64 - 1, 2**64 - 1, 2**32 - 1, i64, i32, i32, i32, i32, i32, 4, i32, 7, 4, i64, 1, 1)
+        header, batch = self.columns(handoff_lines(2), ",cpu_observation,handoff_us,handoff_at_swap,render_failed", ",1,97000,1,0")
+        front, data = batch.split(" data=")
+        cases = []
+        for i, (name, top) in enumerate(zip(names, largest, strict=True)):
+            for at in (0, 1):
+                for value, ok in ((top, True), (top - 1, True), (top + 1, False), (top * 10, False), (0, True), (-1, name in ("render_input", "engine_mode")), (-2, False)):
+                    rows = [row.split(",") for row in data.split(";")]
+                    rows[at][i] = str(value)
+                    cases.append((f"{name}={value} in row {at}", "\n".join([self.MARK, self.summary(2), header, f"{front} data={';'.join(map(','.join, rows))}", self.AFTER]) + "\n", ok))
+        got = self.judged([log for _, log, _ in cases])[0]
+        self.assertEqual([name for (name, _, ok), v in zip(cases, got, strict=True) if (v["verdict"] == "RECORDED") != ok], [])
 
     def test_only_the_lines_in_the_apps_order_count(self) -> None:
         """Pass 20 on e5497ffd, A2 to A4, over 400 logs made by chance. The oracle does not read a line: the log counts when nothing is left of it but the marker, the
@@ -18110,7 +18142,8 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
         others = [*handoff_lines(9, session=2), *handoff_lines(1, session=33), self.summary(9, session=2), self.summary(1, session=33), self.AFTER,
                   "playback_smoke.summary_bad_frames session=3 bad_frames_skipped=0 bad_frames_known=0", "playback_smoke.gpu_summary session=3 cpu_frames=17", ""]
         bad = ["playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", "playback_smoke.summary session=2 presented_frames=9 session=3",
-               "playback_smoke.handoff_batch session=2", "playback_smoke.measured_session id=2", "PLAYBACK_SMOKE.HANDOFF_BATCH session=3 first=0 data=1", sound[1][:-1]]
+               "playback_smoke.handoff_batch session=2", "playback_smoke.handoff_batch session=2 first=0 data=1", "playback_smoke.measured_session id=2",
+               "playback_smoke.summary session=2 presented_frames=9 (session=3)", "playback_smoke.summary session=2 presented_frames=9 (session=3:7)", "PLAYBACK_SMOKE.HANDOFF_BATCH session=3 first=0 data=1", sound[1][:-1]]
         logs, want = [], []
         for _ in range(400):
             lines = [*sound, self.AFTER]
@@ -18185,6 +18218,15 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
                  "counts with a zero before them": (log([two[0].replace("seen=2 rows=2", "seen=02 rows=02"), two[1]], 2), False),
                  "a number seen with a zero before it": (log([two[0].replace("seen=2 rows=2", "seen=02 rows=2"), two[1]], 2), False),
                  "a number shown with a sign": (log(two, 2).replace("presented_frames=2", "presented_frames=+2"), False),
+                 # the adversary pass on cc9063ab, A2: a line of another Play that lost its tail, or that is not whole
+                 "another Play's summary that lost its tail": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9 (session=3)", *two], 2), False),
+                 "another Play's summary with a field in its location": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9 (session=3:7)", *two], 2), False),
+                 "another Play's batch with a field in its location": (log([two[0], handoff_lines(1, session=2)[1] + " (session=3:7)", two[1]], 2), False),
+                 "another Play's batch of one number": (log([two[0], "playback_smoke.handoff_batch session=2 first=0 data=1", two[1]], 2), False),
+                 "another Play's batch of nine rows": (log([two[0], "playback_smoke.handoff_batch session=2 first=0 data=" + ";".join(["1,1,1,1,1,1,0,0,1,0,1,0"] * 9), two[1]], 2), False),
+                 "another Play's batch past the rows the app keeps": (log([two[0], handoff_lines(1, session=2)[1].replace("first=0", "first=4096"), two[1]], 2), False),
+                 "another Play's lines, framed": (log([f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] {line} (C:/a b/MainWindow.cpp:41313)"
+                                                       for line in (self.summary(9, session=2), *handoff_lines(9, session=2))] + two, 2), True),
                  "another Play's batch between": (log([two[0], *handoff_lines(1, session=2), two[1]], 2), True)}
         got, no_log, unasked = self.judged([text for text, _ in cases.values()])
         reasons = {name: v["reason"] for name, v in zip(cases, got)}
