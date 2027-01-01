@@ -2810,7 +2810,8 @@ bool writeDisoReceipt(const QString &path, const DisoMatch &m)
      || !set("dualIsoPattern", 0, m.pattern) || !set("dualIsoEvCorrection", 1, m.ev) || !set("dualIsoBlackDelta", -1, m.black)
      || !set("dualIsoInterpolation", 1, m.interpolation) || !set("dualIsoAliasMap", 0, m.aliasMap)
      || !set("dualIsoFrBlending", 0, m.fullRes) || !set("chromaSmooth", 0, m.chroma) ) return false;
-    text.replace("</receipt>", QByteArray(m.unasked ? "" : "    <dualIsoPixelCheck>2</dualIsoPixelCheck>\n") + "    <lookAssistEnabled>"
+    /* 0 is a clip that was not asked yet; a receipt without the field counts as decided */
+    text.replace("</receipt>", QByteArray("    <dualIsoPixelCheck>") + (m.unasked ? "0" : "2") + "</dualIsoPixelCheck>\n    <lookAssistEnabled>"
                                    + (m.lookAssist ? "1" : "0") + "</lookAssistEnabled>\n</receipt>");
     QFile f(path);
     return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text) == text.size();
