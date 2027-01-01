@@ -3335,12 +3335,15 @@ private:
 #endif
 };
 
-/* The clock of the partial's removal, faked: a failed try takes tryMs, a wait takes what was asked for plus overshootMs (it ends
- * late), and the program that holds the file lets go at releaseAt (0: it never held it, -1: it never lets go). The read after a
- * wait costs nothing, every other read but the first follows a failed try. No real time passes. */
+/* The clock of the partial's removal, faked: a failed try takes tryMs, a look at the file that still finds it takes lookMs, a wait
+ * takes what was asked for plus overshootMs (it ends late), and the program that holds the file lets go at releaseAt (0: it never
+ * held it, -1: it never lets go). The first read and the read after a wait cost nothing; of the others, the first follows a failed
+ * try and the second the look after it. No real time passes. */
 struct FakeRemoval
 {
     qint64 tryMs = 0;
+    qint64 lookMs = 0;
+    bool looks = false; /* the next read without a wait follows a look, not a try */
     qint64 overshootMs = 0;
     qint64 releaseAt = 0;
     bool cancelToo = false; /* exportPlainClip: the user cancels while the frame fails */
@@ -3350,14 +3353,14 @@ struct FakeRemoval
     int waits = 0;
     RemovalBlock block;
     QString heldPath;
-    qint64 deletedAt = -1; /* the program that holds deletedPath removes it itself then, -1: never */
-    QString deletedPath;
+    qint64 deletedAt = -1; /* the program that holds the file removes it itself then, -1: never */
+    QString deletedPath;   /* that file, heldPath when empty */
     void advance(qint64 ms)
     {
         now += ms;
         const bool deletes = deletedAt >= 0 && now >= deletedAt;
         if( deletes || (releaseAt >= 0 && now >= releaseAt) ) block.release();
-        if( deletes ) QFile::remove(deletedPath);
+        if( deletes ) QFile::remove(deletedPath.isEmpty() ? heldPath : deletedPath);
     }
 };
 FakeRemoval *s_fakeRemoval = nullptr;
@@ -3400,7 +3403,9 @@ struct FakeRemovalScope
     {
         s_fakeRemoval = removal;
         clock.nowMs = []() -> qint64 {
-            if( s_fakeRemoval->clockReads++ > 0 && !s_fakeRemoval->waited ) s_fakeRemoval->advance(s_fakeRemoval->tryMs);
+            const bool follows = s_fakeRemoval->clockReads++ > 0 && !s_fakeRemoval->waited; /* a try or a look */
+            if( follows ) s_fakeRemoval->advance(s_fakeRemoval->looks ? s_fakeRemoval->lookMs : s_fakeRemoval->tryMs);
+            s_fakeRemoval->looks = follows && !s_fakeRemoval->looks;
             s_fakeRemoval->waited = false;
             return s_fakeRemoval->now;
         };
@@ -3444,6 +3449,9 @@ ScalePoolRun failedScalePoolStartWith(FakeRemoval &removal)
     ASSERT_EQ(1, static_cast<int>(linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size()));
     ASSERT_EQ(run.filesLeft, static_cast<int>(kept.size()));
     ASSERT_TRUE(kept.isEmpty() || kept.first().contains(QFileInfo(removal.heldPath).fileName()));
+    const int exitLine = static_cast<int>(run.log.indexOf(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. ")));
+    ASSERT_TRUE(exitLine >= 0);
+    ASSERT_TRUE(kept.isEmpty() || run.log.indexOf(kept.first()) > exitLine); /* the error comes first */
     return run;
 }
 
@@ -3495,6 +3503,16 @@ void holdAtTheFirstFrame(const QString &line)
 }
 
 const QString kKeptLine = QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=");
+const QString kKeptNote = QStringLiteral(" (could not be removed; may still be there)");
+
+/* The path in a kept-file record: all that stands between its start and the note at its end. Null when it has not that form. */
+QString keptPathIn(const QString &record, const QString &start)
+{
+    const QString text = record.trimmed();
+    if( !text.startsWith(start) || !text.endsWith(kKeptNote) ) return QString();
+    return text.mid(start.size(), text.size() - start.size() - kKeptNote.size());
+}
+
 bool s_loseTheKeptLine = false; /* no memory for the kept-file line: it throws inside the call that makes and writes it (loseTheLine) */
 int s_keptLinesLost = 0;
 
@@ -3510,7 +3528,8 @@ void recordOfAFailedExit(const QString &record)
 
 /* failedCall: 1-based AMaZE call that fails, 0 for none. forcedHqRawFailure: forced dual ISO HQ and every raw read fails.
  * removal: another program opens the partial while the frame fails (the hook runs on the rendering thread), as it says.
- * failedExit: no render fails; the other program opens the partial after the first frame instead (holdAtTheFirstFrame). */
+ * failedExit: no render fails; the other program opens the partial after the first frame instead (holdAtTheFirstFrame). The output
+ * folder's name then holds the kept-file line's own note, which is part of the path and not its end. */
 PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRawFailure = false, FakeRemoval *removal = nullptr,
                             FailedExit failedExit = FailedExit::None)
 {
@@ -3521,7 +3540,7 @@ PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRa
     QTemporaryDir dir;
     const QString clip = fixtureCopyNamed(dir, QStringLiteral("plain")); /* a named copy; its bytes are replaced below */
     const QString receipt = QDir(dir.path()).filePath(QStringLiteral("plain.marxml"));
-    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out") + (failedExit == FailedExit::None ? QString() : kKeptNote));
     const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
     ASSERT_TRUE(!clip.isEmpty() && QDir().mkpath(out));
     ASSERT_TRUE(writePlainClip(clip, emptyFrame) && writePlainReceipt(receipt, forcedHqRawFailure));
@@ -3779,9 +3798,10 @@ struct FailedExitRun
     int errors = 0;         /* the line of the exit the run is meant for */
     QStringList kept;       /* the kept-file lines */
     QString keptPath;       /* the whole path in the first of them */
-    bool keptFirst = false; /* the kept-file line stands before the exit's line */
+    bool errorFirst = false; /* the exit's line stands before the kept-file line */
+    bool errorEventFirst = false; /* and its event before the kept file's */
     int keptEvents = 0;     /* the warning events of a kept file */
-    int keptEventsOfThePath = 0; /* and those with that path */
+    QString keptEventPath;  /* the whole path in the last of them */
     bool threw = false;     /* the run ended with an exception, not with an exit code */
     int linesLost = 0;
 };
@@ -3815,21 +3835,26 @@ FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt, bool loseTheK
     run.linesLost = s_keptLinesLost;
     run.errors = static_cast<int>(linesStartingWith(run.r.log, errorLine).size());
     run.kept = linesStartingWith(run.r.log, kKeptLine);
-    run.keptFirst = !run.kept.isEmpty() && run.r.log.indexOf(kKeptLine) < run.r.log.indexOf(errorLine);
-    if( !run.kept.isEmpty() ) run.keptPath = run.kept.first().mid(kKeptLine.size()).section(QStringLiteral(" (could not be removed)"), 0, 0);
+    run.errorFirst = run.errors > 0 && !run.kept.isEmpty() && run.r.log.indexOf(errorLine) < run.r.log.indexOf(kKeptLine);
+    if( !run.kept.isEmpty() ) run.keptPath = keptPathIn(run.kept.first(), kKeptLine);
+    bool errorEvent = false;
     for( const QJsonObject &event : s_events )
     {
+        const QString name = event.value(QStringLiteral("event")).toString();
         const QString message = event.value(QStringLiteral("message")).toString();
-        if( event.value(QStringLiteral("event")).toString() != QStringLiteral("warning")
-            || !message.contains(QStringLiteral("RENDER_PARTIAL_KEPT")) ) continue;
+        if( name == QStringLiteral("error") && errorLine.startsWith(QStringLiteral("[BATCH] ERROR: ") + message.section(QStringLiteral(". "), 0, 0)) )
+            errorEvent = true;
+        if( name != QStringLiteral("warning") || !message.startsWith(QStringLiteral("RENDER_PARTIAL_KEPT ")) ) continue;
         ++run.keptEvents;
-        if( !run.keptPath.isEmpty() && message.contains(run.keptPath) ) ++run.keptEventsOfThePath;
+        run.errorEventFirst = errorEvent;
+        run.keptEventPath = keptPathIn(message, QStringLiteral("RENDER_PARTIAL_KEPT path="));
     }
-    std::printf("[FAILED-EXIT] %s let go at %lld ms: held=%d threw=%d exit=%d finals=%d partials=%d error_lines=%d kept_lines=%d kept_first=%d "
-                "kept_events=%d with_path=%d lines_lost=%d waits=%d fake_ms=%lld\n", run.name, static_cast<long long>(releaseAt),
-                run.heldPath.isEmpty() ? 0 : 1, run.threw ? 1 : 0, run.r.exitCode, run.r.finals, run.r.partials, run.errors,
-                static_cast<int>(run.kept.size()), run.keptFirst ? 1 : 0, run.keptEvents, run.keptEventsOfThePath, run.linesLost, run.waits,
-                static_cast<long long>(run.fakeMs));
+    std::printf("[FAILED-EXIT] %s let go at %lld ms: held=%d threw=%d exit=%d finals=%d partials=%d error_lines=%d kept_lines=%d error_first=%d "
+                "kept_events=%d error_event_first=%d line_path=%d event_path=%d lines_lost=%d waits=%d fake_ms=%lld\n", run.name,
+                static_cast<long long>(releaseAt), run.heldPath.isEmpty() ? 0 : 1, run.threw ? 1 : 0, run.r.exitCode, run.r.finals,
+                run.r.partials, run.errors, static_cast<int>(run.kept.size()), run.errorFirst ? 1 : 0, run.keptEvents,
+                run.errorEventFirst ? 1 : 0, run.keptPath == run.heldPath ? 1 : 0, run.keptEventPath == run.heldPath ? 1 : 0, run.linesLost,
+                run.waits, static_cast<long long>(run.fakeMs));
     return run;
 }
 
@@ -3857,6 +3882,8 @@ TEST(BatchRunnerCli, AFailedExitRemovesAPartialThatIsHeldForAMoment)
     }
 }
 
+/* r2 (sol r1 1): the exit's own error comes before the new warning, in the log and in the events, so a stderr that nobody reads and
+ * that had room for the error before still takes it. */
 TEST(BatchRunnerCli, AFailedExitNamesAPartialThatStaysHeld)
 {
     if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
@@ -3868,10 +3895,11 @@ TEST(BatchRunnerCli, AFailedExitNamesAPartialThatStaysHeld)
         ASSERT_EQ(0, run.r.finals);
         ASSERT_EQ(1, run.r.partials);
         ASSERT_EQ(1, static_cast<int>(run.kept.size()));
-        ASSERT_EQ(QDir::cleanPath(run.heldPath).toStdString(), QDir::cleanPath(run.keptPath).toStdString()); /* the file, not just its name */
-        ASSERT_TRUE(run.keptFirst);
         ASSERT_EQ(1, run.keptEvents);
-        ASSERT_EQ(1, run.keptEventsOfThePath);
+        ASSERT_TRUE(run.errorFirst);
+        ASSERT_TRUE(run.errorEventFirst);
+        ASSERT_EQ(QDir::cleanPath(run.heldPath).toStdString(), QDir::cleanPath(run.keptPath).toStdString()); /* the file, not just its name */
+        ASSERT_EQ(QDir::cleanPath(run.heldPath).toStdString(), QDir::cleanPath(run.keptEventPath).toStdString());
         ASSERT_TRUE(run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
         ASSERT_EQ(2000, static_cast<int>(run.fakeMs)); /* it tried up to the bound, and no longer */
     }
@@ -3995,8 +4023,8 @@ TEST(BatchRunnerCli, ScalePoolStart_AFailedStartKeepsTheRemovalsBound)
     }
 }
 
-/* TIMING_SWEEP: the removal alone, over how long the file is held (0 to 2500 ms and for good), how long one try takes, and how
- * late a wait ends (sol r5: asked for 1 ms at 1999 ms, awake at 2015 ms). Here a try starts at the reading before it, so none starts
+/* TIMING_SWEEP: the removal alone, over how long the file is held (0 to 2500 ms and for good), how long one try takes, how long the
+ * look after it takes, and how late a wait ends (sol r5: asked for 1 ms at 1999 ms, awake at 2015 ms). Here a try starts at the reading before it, so none starts
  * later than 2000 ms after the first: the loop does not know when the file is let go, so a try after the bound would remove the file
  * that is let go at 2001 ms. */
 TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
@@ -4018,6 +4046,7 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
     struct LateWait { qint64 overshoot; qint64 lost; };
     for( const LateWait &late : { LateWait{ 0, 1 }, LateWait{ 1, step + 1 }, LateWait{ 15, step + 15 }, LateWait{ 100, step + 100 } } )
     for( const qint64 tryMs : { 0, 7, 170, 340, 680 } ) /* 170, 340, 680: the overrun may grow with one try, never faster */
+    for( const qint64 lookMs : { 0, 40, 700, 1400 } )   /* and the same for one look */
     {
         qint64 longest = 0;
         for( const qint64 releaseAt : releases )
@@ -4027,6 +4056,7 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
             f.close();
             FakeRemoval removal;
             removal.tryMs = tryMs;
+            removal.lookMs = lookMs;
             removal.overshootMs = late.overshoot;
             removal.releaseAt = releaseAt;
             if( releaseAt != 0 ) ASSERT_TRUE(removal.block.hold(path));
@@ -4038,13 +4068,13 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
             const bool gone = !QFileInfo::exists(path);
             bool right = gone ? answer == path : answer.isEmpty(); /* a kept file is never answered as removed */
             if( releaseAt == 0 ) right = right && gone && removal.waits == 0 && removal.now == 0; /* the normal case: no wait */
-            if( releaseAt > 0 && releaseAt <= bound - tryMs - late.lost ) right = right && gone;
+            if( releaseAt > 0 && releaseAt <= bound - tryMs - lookMs - late.lost ) right = right && gone;
             if( releaseAt < 0 || releaseAt > bound ) right = right && !gone;
             if( gone && releaseAt > 0 )
-                right = right && removal.now >= releaseAt && removal.now <= releaseAt + tryMs + step + late.overshoot;
+                right = right && removal.now >= releaseAt && removal.now <= releaseAt + tryMs + lookMs + step + late.overshoot;
             if( gone && removal.now > bound ) { right = false; ++afterBound; } /* this try started after the bound */
             if( !gone ) right = right && removal.now >= bound;
-            right = right && removal.now <= bound + qMax(tryMs, late.overshoot);
+            right = right && removal.now <= bound + qMax(qMax(tryMs, lookMs), late.overshoot); /* one of them was running, never two */
             if( removal.now > longest ) longest = removal.now;
             if( !right ) ++wrong;
             if( gone ) ++removedPoints;
@@ -4052,8 +4082,9 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
             removal.block.release();
             ASSERT_TRUE(gone || QFile::remove(path));
         }
-        std::printf("[RENDER-FAILURE] removal sweep: waits end %lld ms late, one try %lld ms, longest removal %lld ms\n",
-                    static_cast<long long>(late.overshoot), static_cast<long long>(tryMs), static_cast<long long>(longest));
+        std::printf("[RENDER-FAILURE] removal sweep: waits end %lld ms late, one try %lld ms, one look %lld ms, longest removal %lld ms\n",
+                    static_cast<long long>(late.overshoot), static_cast<long long>(tryMs), static_cast<long long>(lookMs),
+                    static_cast<long long>(longest));
     }
     std::printf("[RENDER-FAILURE] removal sweep: points=%d removed=%d wrong=%d removed_after_bound=%d\n", points, removedPoints,
                 wrong, afterBound);
@@ -4090,7 +4121,7 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBoundBetweenTwoMilliseconds)
                     f.guardAt = f.now;
                     f.advanceTo(f.now + f.gap);
                 }
-                else f.tried(); /* this reading follows a try that failed */
+                else f.tried(); /* this reading follows a try that failed, or the look after it, which changes nothing here */
                 f.waited = false;
                 return reading;
             };
@@ -4156,8 +4187,11 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBoundBetweenTwoMilliseconds)
     ASSERT_TRUE(namedOnce);
 }
 
-/* sol r6 blocker 2: seen at 1999 ms, removed by its holder at 2001 ms, awake at 2015 ms, and the log said the file was kept. What the
- * line says has to be true after the last wait: one line for a file that is still there, none for one that is gone. */
+/* sol r6 blocker 2: the log named a file as kept that its holder had removed. A file seen gone is never named. TIMING_SWEEP,
+ * BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1 r2 (sol r1 3): the look that made this true after the last wait started after the bound, and a
+ * look at a share can take half a minute. None may start then: the last look before the bound decides, and the line says that the
+ * file may still be there. So every run that ends after the bound has its one line, also for a file that went in the meantime; a run
+ * without one asked again. The same when the first try alone ends at the bound or later, here with a file that was gone before. */
 TEST(BatchRunnerCli, APartialThatIsGoneIsNotNamedAsKept)
 {
     if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
@@ -4166,30 +4200,37 @@ TEST(BatchRunnerCli, APartialThatIsGoneIsNotNamedAsKept)
     const QString folder = QDir(dir.path()).filePath(QStringLiteral("out"));
     const QString logPath = QDir(dir.path()).filePath(QStringLiteral("gone.log"));
     ASSERT_TRUE(QDir().mkpath(folder));
-    struct Point { qint64 tryTakes; qint64 late; qint64 deletedAt; QString name; bool there; bool named; };
+    const qint64 bound = 2000;
+    struct Point { qint64 tryTakes; qint64 lookTakes; qint64 late; qint64 deletedAt; QString name; bool there; bool named; qint64 ended; };
     QList<Point> points;
     {
         BatchCliScope log(logPath);
-        for( const qint64 tryTakes : { 0, 1999 } ) /* 1999: the first try fails at 1999 ms, as in sol's input */
+        for( const qint64 tryTakes : { 0, 1999, 2000, 2500 } ) /* 1999: the first try fails at 1999 ms, as in sol's input */
+        for( const qint64 lookTakes : { 0, 1, 30, 2100 } )
         for( const qint64 late : { 0, 15 } )
-        for( const qint64 deletedAt : { -1, 1, 1000, 1998, 1999, 2000, 2001, 2014, 2015, 2016, 3000 } )
+        for( const qint64 deletedAt : { -1, 0, 1, 1000, 1998, 1999, 2000, 2001, 2014, 2015, 2016, 3000 } ) /* 0: before the first try */
         {
-            Point p{ tryTakes, late, deletedAt, QStringLiteral("held-%1.mlvapp-partial-1-1.mp4").arg(points.size()), false, false };
+            Point p{ tryTakes, lookTakes, late, deletedAt, QStringLiteral("held-%1.mlvapp-partial-1-1.mp4").arg(points.size()), false, false, 0 };
             const QString path = QDir(folder).filePath(p.name);
-            QFile f(path);
-            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
-            f.close();
             FakeRemoval removal;
             removal.tryMs = tryTakes;
+            removal.lookMs = lookTakes;
             removal.overshootMs = late;
             removal.releaseAt = -1;
             removal.deletedAt = deletedAt;
             removal.deletedPath = path;
-            ASSERT_TRUE(removal.block.hold(path));
+            if( deletedAt != 0 )
+            {
+                QFile f(path);
+                ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+                f.close();
+                ASSERT_TRUE(removal.block.hold(path));
+            }
             {
                 FakeRemovalScope clock(&removal);
                 p.named = !BatchRunner::removeRenderedPartialForTests(path).isEmpty();
             }
+            p.ended = qMax(removal.now, tryTakes); /* a quiet end reads no clock after its look, which then began no earlier */
             p.there = QFileInfo::exists(path);
             points << p;
             removal.block.release();
@@ -4197,21 +4238,54 @@ TEST(BatchRunnerCli, APartialThatIsGoneIsNotNamedAsKept)
         }
     }
     const QStringList kept = linesStartingWith(readText(logPath), QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path="));
-    int wrong = 0, falseLines = 0, there = 0;
+    int wrong = 0, seenGone = 0, looksAfterBound = 0, there = 0;
     for( const Point &p : points )
     {
         const int lines = static_cast<int>(kept.filter(p.name).size());
         if( p.there ) ++there;
-        if( !p.there && lines > 0 ) ++falseLines;
-        if( lines != (p.there ? 1 : 0) || p.named ) ++wrong; /* another program removed it, so it is never answered as removed */
-        if( p.tryTakes == 1999 && p.late == 15 )
+        if( lines == 0 ) ++seenGone;
+        if( lines == 0 && p.ended >= bound ) ++looksAfterBound;
+        /* a line: no earlier than the bound, and never for a file that a look before the bound could not find */
+        const bool goneInTime = p.deletedAt >= 0 && p.deletedAt <= 1000 && p.tryTakes == 0 && p.lookTakes < bound;
+        if( lines > 1 || (lines == 1 && (p.ended < bound || goneInTime)) || (lines == 0 && p.there) ) ++wrong;
+        if( p.named ) ++wrong; /* another program removed it, so it is never answered as removed */
+        if( p.tryTakes == 1999 && p.lookTakes == 0 && p.late == 15 )
             std::printf("[RENDER-FAILURE] seen at 1999 ms, deleted at %lld, awake at 2015: there=%d kept_lines=%d\n",
                         static_cast<long long>(p.deletedAt), p.there ? 1 : 0, lines);
     }
-    std::printf("[RENDER-FAILURE] kept lines: points=%d still_there=%d false_lines=%d wrong=%d\n", static_cast<int>(points.size()), there,
-                falseLines, wrong);
-    ASSERT_TRUE(there > 0 && there < points.size());
+    std::printf("[RENDER-FAILURE] kept lines: points=%d still_there=%d seen_gone=%d looks_after_bound=%d wrong=%d\n",
+                static_cast<int>(points.size()), there, seenGone, looksAfterBound, wrong);
+    ASSERT_EQ(384, static_cast<int>(points.size()));
+    ASSERT_TRUE(there > 0 && seenGone > 0);
+    ASSERT_EQ(0, looksAfterBound);
     ASSERT_EQ(0, wrong);
+}
+
+/* The two older exits that name the removal in their own record, with a file whose holder removes it as the bound is reached: the look
+ * after the bound changed neither the exit code nor the record (none: this run removed nothing), so both stay what they were. */
+TEST(BatchRunnerCli, AnOlderExitWhosePartialGoesAtTheBoundKeepsItsRecord)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    for( const bool cancelToo : { false, true } )
+    {
+        FakeRemoval removal;
+        removal.releaseAt = -1;
+        removal.deletedAt = 2000;
+        removal.cancelToo = cancelToo;
+        const PlainExport r = exportPlainClip(2, -1, false, &removal);
+        const QStringList record = linesStartingWith(r.log, cancelToo ? QStringLiteral("[BATCH] RENDER_CANCELLED plain ")
+                                                                      : QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain "));
+        std::printf("[RENDER-FAILURE] gone at the bound cancel=%d: held=%d exit=%d finals=%d partials=%d records=%d fake_ms=%lld\n",
+                    cancelToo ? 1 : 0, removal.heldPath.isEmpty() ? 0 : 1, r.exitCode, r.finals, r.partials, static_cast<int>(record.size()),
+                    static_cast<long long>(removal.now));
+        ASSERT_FALSE(removal.heldPath.isEmpty());
+        ASSERT_EQ(4, r.exitCode);
+        ASSERT_EQ(0, r.finals);
+        ASSERT_EQ(0, r.partials);
+        ASSERT_EQ(1, static_cast<int>(record.size()));
+        ASSERT_TRUE(record.first().trimmed().endsWith(QStringLiteral(" frames=1/3 partial_removed=none")));
+        ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+    }
 }
 
 /* The same with the real clock, once: the waits are real and they end. The file is let go after 10 s, so a loop that does not
