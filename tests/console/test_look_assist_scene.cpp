@@ -457,7 +457,7 @@ TEST(LookAssistScene, PrivateSolveAndWorkerRejectUnmatchedDarkCalibration)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto worker = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") );
-    ASSERT_TRUE( gui.contains( "ReceiptApplier::snapshotLiveDarkFrame( job.receipt," ) );
+    ASSERT_TRUE( worker.contains( "ReceiptApplier::snapshotLiveDarkFrame( job.receipt," ) );
     ASSERT_TRUE( gui.contains( "ReceiptApplier::snapshotLiveDarkFrame( grade," ) );
     ASSERT_TRUE( gui.contains( "expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() )" ) );
     ASSERT_FALSE( gui.contains( "&& !privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt )" ) );
@@ -8093,8 +8093,40 @@ TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTh
     const QString controls = between( "void MainWindow::captureReceiptControls( ReceiptSettings *receipt )", "receipt->setDarkFrameEnabled(" );
     for( const QString &text : { handler, start, controls } )
         ASSERT_FALSE( text.contains( QStringLiteral("ReceiptApplier::loadedDarkFrameDigest(") ) );
-    for( const QString &text : { start, controls } )
-        ASSERT_EQ( 1, text.count( QStringLiteral("DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject )") ) );
+    ASSERT_EQ( 1, controls.count( QStringLiteral("DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject )") ) );
+    // The start has it from fillDarkFrame(), which the pipeline tests run. What the window does around that call is held by its text only:
+    // the call stands here once, on the job, and nothing else here names the dark frame of the job by these words. Not seen are a change of
+    // the job under another name, a shorter scope of the click's read, and a condition before the restart after the wait for the match.
+    ASSERT_EQ( 1, start.count( QStringLiteral(
+        "lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve ); "
+        "DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text() ); "
+        "const auto sampledDarkFrame = job.expectedDarkFrame; const bool requireDarkFrame = job.requireDarkFrame;") ) );
+    for( const char *once : { "fillDarkFrame(", "job.expectedDarkFrame", "job.requireDarkFrame" } )
+        ASSERT_EQ( 1, start.count( QString::fromLatin1( once ) ) );
+    const QString submit = between( "DynamicLookAssistSampler::IsolatedSampler childSampler;", "this, [this, launchExp," );
+    ASSERT_TRUE( submit.endsWith( QStringLiteral("m_dynamicLookAssistSampler.start( std::move( job ), ") ) );
+    ASSERT_FALSE( submit.contains( QStringLiteral("DarkFrame") ) );
+    // Reads of the digest of the clip, counted by the names of its readers; the darkFrameDigest() of a receipt or of a RawRead, with no
+    // argument, is none. The start reads it once, in fillDarkFrame(). The function that calls that names a reader in one other place, where
+    // the completion callback compares, and the controls that the start copies name one once. Each function is counted as a whole, so a
+    // read before the call, at the submission or in a capture is seen. Not counted: what other functions that these call read.
+    const int fillFrom = sampler.indexOf( QStringLiteral("static void fillDarkFrame(") );
+    const int fillTo = sampler.indexOf( QStringLiteral("static bool usableCalibration("), fillFrom );
+    ASSERT_TRUE( fillFrom > 0 && fillTo > fillFrom );
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto wholeFunction = [&]( const char *signature ) {
+        const int begin = window.indexOf( QString::fromLatin1( signature ) );
+        const int end = window.indexOf( QStringLiteral("\n}"), begin );
+        ASSERT_TRUE( begin > 0 && end > begin );
+        return window.mid( begin, end - begin ).simplified();
+    };
+    const QString launcher = wholeFunction( "void MainWindow::startDynamicLookAssistSamplingForReceipt(" );
+    const QRegularExpression digestRead(
+        QStringLiteral("\\b(darkFrameDigest|loadedDarkFrameDigest|lockedDarkFrameDigest)\\b(?!\\s*\\(\\s*\\))") );
+    ASSERT_EQ( 1, sampler.mid( fillFrom, fillTo - fillFrom ).count( digestRead ) );
+    ASSERT_EQ( 1, launcher.count( digestRead ) );
+    ASSERT_EQ( 1, launcher.count( QStringLiteral("sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject )") ) );
+    ASSERT_EQ( 1, wholeFunction( "void MainWindow::captureReceiptControls(" ).count( digestRead ) );
     ASSERT_EQ( 1, sampler.count( QStringLiteral(
         "if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrameDigest; return ReceiptApplier::loadedDarkFrameDigest( clip );") ) );
 }
