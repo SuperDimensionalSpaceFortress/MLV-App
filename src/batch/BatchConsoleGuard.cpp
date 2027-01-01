@@ -52,8 +52,9 @@ bool waitUntil( std::condition_variable &changed, std::unique_lock<std::mutex> &
 }
 #endif
 
-/* One write to the reader takes at most this much, and never more than one line. So a line that fits is delivered before
- * a longer one behind it blocks, and a write that has to be given up leaves few bytes unaccounted for. */
+/* One write to the reader takes at most this much, and never more than one line (a part of one when the drainer has read no more
+ * of it yet). So a line that fits is delivered before a longer one behind it blocks, and a write that has to be given up leaves
+ * few bytes unaccounted for. */
 const std::size_t kWriteBytes = 4096;
 const std::size_t kTokenBytes = 32;
 
@@ -92,7 +93,8 @@ bool writeLocal( Native h, const char *data, std::size_t size )
     return WriteFile( h, data, static_cast<DWORD>( size ), &done, nullptr ) && done == size;
 }
 
-/* bytes taken, 0 no room now, -1 reader gone, -2 another error. CancelSynchronousIo ends a blocked call (0). */
+/* bytes taken, 0 no room now, -1 reader gone, -2 another error. CancelSynchronousIo ends a blocked call (kWriteCancelled): it
+ * says 0 bytes then, also when the reader had taken some of them. */
 long writeDestination( Native h, const char *data, std::size_t size )
 {
     DWORD done = 0;
@@ -101,9 +103,9 @@ long writeDestination( Native h, const char *data, std::size_t size )
         if( done == 0 ) Sleep( 10 ); /* a PIPE_NOWAIT pipe that is full */
         return static_cast<long>( done );
     }
-    if( done > 0 ) return static_cast<long>( done );
     const DWORD error = GetLastError();
-    if( error == ERROR_OPERATION_ABORTED ) return 0;
+    if( error == ERROR_OPERATION_ABORTED ) return kWriteCancelled;
+    if( done > 0 ) return static_cast<long>( done );
     if( error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA || error == ERROR_PIPE_NOT_CONNECTED ) return -1;
     return -2;
 }
@@ -206,8 +208,9 @@ bool writeLocal( Native fd, const char *data, std::size_t size )
 }
 
 /* bytes taken, 0 no room now, -1 reader gone, -2 another error. Called on the writer thread only. Cancellation is on for
- * exactly the two calls that can wait, and nothing with a destructor is alive in this frame or its caller's: macOS ends a
- * cancelled thread without unwinding it. SIGPIPE is blocked in this thread, so a gone reader is EPIPE; the signal stays
+ * exactly the one call that can wait for the reader: a thread that ends in it says nothing about its bytes, and the poll after a
+ * write that took none ends by itself, within kWriterAbortMs. Nothing with a destructor is alive in this frame or its caller's:
+ * macOS ends a cancelled thread without unwinding it. SIGPIPE is blocked in this thread, so a gone reader is EPIPE; the signal stays
  * pending on the thread and goes with it. (macOS: withoutPipeSignal.) */
 long writeDestination( Native fd, const char *data, std::size_t size )
 {
@@ -215,12 +218,12 @@ long writeDestination( Native fd, const char *data, std::size_t size )
     pthread_setcancelstate( PTHREAD_CANCEL_ENABLE, &before );
     const ssize_t done = ::write( fd, data, size );
     const int error = errno;
+    pthread_setcancelstate( PTHREAD_CANCEL_DISABLE, &before );
     if( done < 0 && ( error == EAGAIN || error == EWOULDBLOCK ) ) /* the parent made its pipe non-blocking */
     {
         struct pollfd wait = { fd, POLLOUT, 0 };
         if( ::poll( &wait, 1, 50 ) > 0 ) ::poll( nullptr, 0, 5 ); /* room, but not for a whole write: no spin */
     }
-    pthread_setcancelstate( PTHREAD_CANCEL_DISABLE, &before );
     if( done >= 0 ) return static_cast<long>( done );
     if( error == EAGAIN || error == EWOULDBLOCK || error == EINTR ) return 0;
     return error == EPIPE ? -1 : -2;
@@ -428,13 +431,15 @@ struct Mirror
     Stream seamStream() const { return hasStderr ? Stream::Stderr : Stream::Stdout; }
     bool writerStops() const { return reason != Reason::None || finished; }
 
-    /* Locked. Nothing is written to the reader after this; a write that is under way is given up. */
+    /* Locked. Nothing is written to the reader after this; a write that is under way is given up. Until it says what was taken
+     * (account), nobody knows that of its bytes; those that wait for a write that will not start are lost. */
     void retire( Reason why )
     {
         if( reason != Reason::None ) return;
         reason = why;
         undelivered += size;
-        unconfirmed += inFlight;
+        ( inAttempt ? unconfirmed : undelivered ) += inFlight;
+        if( !inAttempt ) inFlight = 0;
         size = 0;
         head = 0;
         changed.notify_all();
@@ -724,24 +729,24 @@ bool account( Mirror *m, long result )
 {
     std::lock_guard<std::mutex> lock( m->mutex );
     m->inAttempt = false;
-    if( result > 0 )
+    if( result == kWriteCancelled ) return m->reason == Reason::None; /* its bytes stay unconfirmed */
+    const std::size_t taken = result > 0 ? std::min( static_cast<std::size_t>( result ), m->inFlight ) : 0;
+    m->inFlight -= taken;
+    m->delivered += taken;
+    if( m->reason == Reason::None && result >= 0 )
     {
-        const std::size_t taken = std::min( static_cast<std::size_t>( result ), m->inFlight );
-        m->inFlight -= taken;
-        m->delivered += taken;
-        if( m->reason != Reason::None ) m->unconfirmed -= std::min<unsigned long long>( m->unconfirmed, taken );
-        else if( ( m->takenSinceRefill += taken ) >= kRoomRefillBytes || ( m->inFlight == 0 && m->size == 0 ) )
+        if( taken == 0 ) return true;
+        if( ( m->takenSinceRefill += taken ) >= kRoomRefillBytes || ( m->inFlight == 0 && m->size == 0 ) )
         {
             m->roomWaitLeft = Ms( kRoomWaitMs );
             m->refilledAt = Clock::now();
             m->takenSinceRefill = 0;
         }
         m->changed.notify_all();
-        return m->reason == Reason::None;
+        return true;
     }
-    if( result == 0 ) return m->reason == Reason::None;
-    /* an error: these bytes were not taken */
-    if( m->reason != Reason::None ) m->unconfirmed -= std::min<unsigned long long>( m->unconfirmed, m->inFlight );
+    /* retired meanwhile, or an error: what this write did not take is lost, and that is known now */
+    m->unconfirmed = 0;
     m->undelivered += m->inFlight;
     m->inFlight = 0;
     if( m->reason == Reason::None )
@@ -980,12 +985,12 @@ void settle( bool last )
     settleAll( g, last );
 }
 
-bool healthy( Stream stream )
+bool neverWaits( Stream stream )
 {
     Guard &g = guard();
     std::lock_guard<std::mutex> lock( g.mutex );
     const std::shared_ptr<Mirror> m = mirrorOf( g, stream );
-    if( !m ) return true;
+    if( !m ) return isDiskFile( descriptorOf( stream == Stream::Stdout ? stdout : stderr ) );
     std::lock_guard<std::mutex> inner( m->mutex );
     return m->reason == Reason::None;
 }

@@ -21,11 +21,16 @@
  * A stream that cannot be delivered is retired once: no further write to its reader is started, the process goes on, and
  * takeTraces() gives one line that says so. A write that was already decided on is given up too. On Windows that has a limit:
  * nothing makes the decision and WriteFile one step, so when a reader that took nothing comes back just then, one last write
- * (one line, or 4096 bytes of a longer one) can still reach it. It is never more than that one, and as long as nobody knows
- * whether it went through it is counted in unconfirmed_bytes.
+ * (one line, or 4096 bytes of a longer one) can still reach it. It is never more than that one. unconfirmed_bytes counts the
+ * bytes of a write that was under way when its stream was given up and that never said what the reader took. A write that
+ * Windows cancels never does: it reports no bytes, also when the reader had taken some.
+ *
+ * A line reaches the reader whole, but not always in one write: the drainer can read its start before the rest was written.
+ * Another process that writes to the same pipe can then get its own text in between.
  *
  * When the local pipe or a thread cannot be made, the stream goes to the null device and is retired the same way, stdout too:
- * the run is worth more than its console. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
+ * the run is worth more than its console. When it is memory that runs out while a stream is set up, its record can be missing.
+ * Used by BatchLogger only; no Qt here, so the unit also builds alone. */
 
 #include <cstddef>
 #include <string>
@@ -45,7 +50,8 @@ constexpr std::size_t kRoomRefillBytes = 16384;
  * what is written after a stuck one used its share, and the last one all of it. */
 constexpr int kFinalDrainMs = 500;
 constexpr int kMarkerMs = 50;
-/* Extra wait, per stream, for a writer thread that was told to give up a blocked write. */
+/* Extra wait, per stream, for a writer thread that was told to give up a blocked write. On Windows it can be twice this, about
+ * 200 ms: once until the thread says that it is done or is ended from here, and once until the system says that it is gone. */
 constexpr int kWriterAbortMs = 100;
 
 enum class Stream { Stdout, Stderr };
@@ -67,8 +73,9 @@ void holdEarlyOutput();
  * may use all the time that is left. */
 void settle( bool last = false );
 
-/* False once the stream was retired or could not be set up. True for a stream that is not guarded. */
-bool healthy( Stream stream );
+/* True when a write to the stream cannot wait for a reader: the stream is guarded and was not retired, or it is a file on a disk.
+ * A terminal is neither: nobody guards it, and a write to it waits when it is not read. */
+bool neverWaits( Stream stream );
 
 struct Trace
 {
@@ -100,7 +107,9 @@ struct Stats
     bool writerAbandoned = false;     /* the writer thread did not end within its bound */
 };
 Stats statsForTest( Stream stream );
-/* Replaces the write to the reader. Returns the bytes taken, 0 for "no room now", -1 reader gone, -2 another error. */
+/* Replaces the write to the reader. Returns the bytes taken, 0 for "no room now", -1 reader gone, -2 another error, or
+ * kWriteCancelled: it was given up, and nobody knows what was taken. */
+constexpr long kWriteCancelled = -3;
 typedef long ( *DestinationWriteFn )( Stream stream, const char *data, std::size_t size );
 void setDestinationWriteForTest( DestinationWriteFn fn );
 void failSetupForTest( bool fail );

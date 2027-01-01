@@ -53,14 +53,15 @@ static void writeToEach(const QString &record, Sink sink, Console console)
     if( sinkFailure ) std::rethrow_exception(sinkFailure);
 }
 
-/* The record of a failed stream: file only. True when a console stream had to take it. */
+/* The record of a failed stream: file only. True when a console stream had to take it. That one must not be able to wait, for it
+ * would stop the run that the guard has just saved; with no such stream the record is dropped. */
 static bool recordFailedStream(const QString &record, batch_console_guard::Stream failed, bool lastResort)
 {
     if( s_logKeeps && writeLog(record) ) return false;
     if( s_fileOnlyRecord && s_fileOnlyRecord(record) ) return false;
     const bool toStdout = failed == batch_console_guard::Stream::Stderr;
     if( !lastResort || ( toStdout && s_progressSink ) /* stdout is the event stream */
-     || !batch_console_guard::healthy(toStdout ? batch_console_guard::Stream::Stdout : batch_console_guard::Stream::Stderr) ) return false;
+     || !batch_console_guard::neverWaits(toStdout ? batch_console_guard::Stream::Stdout : batch_console_guard::Stream::Stderr) ) return false;
     QTextStream other(toStdout ? stdout : stderr);
     other << record;
     other.flush();

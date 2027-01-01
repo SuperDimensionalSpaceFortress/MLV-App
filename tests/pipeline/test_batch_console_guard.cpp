@@ -270,11 +270,11 @@ int s_lateBy = 20; /* ms */
 long lateWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
 {
     if( stream == batch_console_guard::Stream::Stdout ) return static_cast<long>(size);
-    while( batch_console_guard::healthy(batch_console_guard::Stream::Stderr) ) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    while( batch_console_guard::neverWaits(batch_console_guard::Stream::Stderr) ) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     std::this_thread::sleep_for(std::chrono::milliseconds(s_lateBy));
     DWORD done = 0;
     if( WriteFile(s_reader, data, static_cast<DWORD>(size), &done, nullptr) ) return static_cast<long>(done);
-    return GetLastError() == ERROR_OPERATION_ABORTED ? 0 : -1;
+    return GetLastError() == ERROR_OPERATION_ABORTED ? batch_console_guard::kWriteCancelled : -1;
 }
 #endif
 
@@ -411,7 +411,7 @@ int batchConsoleTestChild(int argc, char **argv)
     {
         BatchLogger::err(QString::fromLatin1(kError));
         BatchLogger::shutdown();
-        const bool kept = batch_console_guard::healthy(batch_console_guard::Stream::Stdout);
+        const bool kept = batch_console_guard::neverWaits(batch_console_guard::Stream::Stdout);
         writeFile(QDir(folder).filePath(QStringLiteral("result.txt")), (kept ? "kept " : "given up ") + QByteArray::fromStdString(s_taken));
         return 2;
     }

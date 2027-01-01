@@ -30,7 +30,8 @@ public:
      * "[BATCH] WARNING STREAM_DISABLED stream=stderr reason=broken_pipe undelivered_bytes=122", never an event: in the
      * --log file, or, when that is absent, closed, failed or not a regular file, through fileOnlyRecord, which must not
      * write to the console and returns false when it kept nothing. With neither, the record goes to the other console
-     * stream if that one is healthy and is not the event stream; else nothing is left that could keep it.
+     * stream if a write to that one cannot wait (it is guarded and did not fail, or it is a file; never a terminal) and it is not
+     * the event stream; else the record is dropped.
      * The end of the process is covered too (std::atexit); call finishConsole() before _exit(). */
     static void guardConsole(bool (*fileOnlyRecord)(const QString &record));
     static void finishConsole();
