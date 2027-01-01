@@ -6258,7 +6258,15 @@ def run_pwsh_json(script: str, **env: str):
         return proc, None
 
 
-def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> Iterator[concurrent.futures.Future[dict]]:
+def evidence_failfast(test: unittest.TestCase) -> bool:
+    # unittest exposes failfast on the current result. If another runner does
+    # not provide that information, do not start speculative calls.
+    result = getattr(getattr(test, "_outcome", None), "result", None)
+    return getattr(result, "failfast", True)
+
+
+def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]], *,
+                               failfast: bool = False) -> Iterator[tuple[int, concurrent.futures.Future[dict]]]:
     """Overlap independent, read-only calls. Keep a fresh pwsh, environment and timeout per case."""
     script = ("$s = $env:DVE_SPEC | ConvertFrom-Json\n"
               f"({function} -Spec $s -LogText $env:DVE_LOG) | ConvertTo-Json -Compress")
@@ -6274,14 +6282,54 @@ def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> 
             exc.add_note(f"{function} case {index}/{len(cases)}")
             raise
 
-    # Submit the whole table before yielding. Retrieve each result inside its named
-    # subTest, in input order, before pool shutdown waits for the slower readers.
+    # Each caller retrieves the result inside its named subTest. In failfast
+    # mode the caller must finish that assertion before the next submission.
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as pool:
-        jobs = [pool.submit(read, row) for row in enumerate(cases, 1)]
-        yield from jobs
+        if failfast:
+            for i, case in enumerate(cases):
+                yield i, pool.submit(read, (i + 1, case))
+            return
+
+        jobs = {}
+        dispatch_error = None
+        try:
+            for i, case in enumerate(cases):
+                jobs[pool.submit(read, (i + 1, case))] = i
+        except Exception as exc:
+            # Report the readers already submitted before propagating a dispatch error.
+            dispatch_error = exc
+        if dispatch_error is None and len(jobs) != len(cases):
+            raise AssertionError(f"{function}: expected one worker result per case")
+        for job in concurrent.futures.as_completed(tuple(jobs)):
+            yield jobs.pop(job), job
+        if dispatch_error is not None:
+            raise dispatch_error
+        if jobs:
+            raise AssertionError(f"{function}: missing verdicts for rows {sorted(jobs.values())}")
 
 
 class IsolatedEvidenceVerdictTests(unittest.TestCase):
+    def test_dispatch_error_preserves_submitted_failures_and_still_fails_the_table(self) -> None:
+        failed = concurrent.futures.Future()
+        failed.set_exception(AssertionError("reader failed"))
+        with unittest.mock.patch.object(concurrent.futures, "ThreadPoolExecutor") as executor:
+            executor.return_value.__enter__.return_value.submit.side_effect = [failed, RuntimeError("dispatch")]
+            results = isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", [({}, "a"), ({}, "b")])
+            with self.assertRaisesRegex(AssertionError, "reader failed"):
+                next(results)[1].result()
+            with self.assertRaisesRegex(RuntimeError, "dispatch"):
+                next(results)
+
+    def test_slow_first_reader_cannot_hide_a_completed_second_failure(self) -> None:
+        slow, failed = concurrent.futures.Future(), concurrent.futures.Future()
+        failed.set_exception(AssertionError("second reader failed"))
+        with unittest.mock.patch.object(concurrent.futures, "ThreadPoolExecutor") as executor:
+            executor.return_value.__enter__.return_value.submit.side_effect = [slow, failed]
+            results = iter(isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", [({}, "a"), ({}, "b")]))
+            self.assertEqual(next(results), (1, failed))
+            slow.set_result({})
+            self.assertEqual(list(results), [(0, slow)])
+
     def test_a_completed_failure_is_visible_before_waiting_for_later_cases(self) -> None:
         first, last = concurrent.futures.Future(), concurrent.futures.Future()
         first.set_exception(AssertionError("first reader failed"))
@@ -6290,13 +6338,13 @@ class IsolatedEvidenceVerdictTests(unittest.TestCase):
             pool.__enter__.return_value.submit.side_effect = [first, last]
             results = iter(isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", [({}, "a"), ({}, "b")]))
             with self.assertRaisesRegex(AssertionError, "first reader failed"):
-                next(results).result()
+                next(results)[1].result()
             pool.__exit__.assert_not_called()
             last.set_result({})
-            self.assertEqual([job.result() for job in results], [{}])
+            self.assertEqual([job.result() for _, job in results], [{}])
             pool.__exit__.assert_called_once()
 
-    def test_bad_process_and_wrong_answer_are_both_reported_by_name(self) -> None:
+    def run_prep_probe(self, *, failfast):
         # Exercise the actual assertion loop with two synthetic results, even on hosts without pwsh.
         prep = PrepConflatedMoveEvidenceTests
 
@@ -6311,24 +6359,36 @@ class IsolatedEvidenceVerdictTests(unittest.TestCase):
             wrong = {"verdict": "HONOURED", "blocks": False, "observed": 1}
             return subprocess.CompletedProcess([], 0, "", ""), None if json.loads(DVE_SPEC) else wrong
 
-        with unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", side_effect=read):
+        with unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", side_effect=read) as run:
             result = unittest.TestResult()
+            result.failfast = failfast
             Probe().run(result)
+            return result, run.call_count
+
+    def test_failfast_stops_after_the_first_failed_case(self) -> None:
+        result, calls = self.run_prep_probe(failfast=True)
+        self.assertTrue(result.shouldStop)
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(calls, 1)
+
+    def test_bad_process_and_wrong_answer_are_both_reported_by_name(self) -> None:
+        result, calls = self.run_prep_probe(failfast=False)
+        self.assertEqual(calls, 2)
         self.assertEqual(result.errors, [])
         self.assertEqual(len(result.failures), 2)
-        for (case, _), spec in zip(result.failures, (prep.ON, {}), strict=True):
-            self.assertIn(f"spec={spec!r}", str(case))
+        for spec in (PrepConflatedMoveEvidenceTests.ON, {}):
+            self.assertTrue(any(f"spec={spec!r}" in str(case) for case, _ in result.failures))
 
-    def test_executor_uses_available_cores_up_to_four(self) -> None:
+    def test_executor_uses_configured_cpu_count_up_to_four(self) -> None:
         for cores, workers in ((None, 1), (2, 2), (16, 4)):
             with self.subTest(cores=cores), unittest.mock.patch.object(os, "cpu_count", return_value=cores), \
                     unittest.mock.patch.object(concurrent.futures, "ThreadPoolExecutor", wraps=concurrent.futures.ThreadPoolExecutor) as executor, \
                     unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", return_value=(subprocess.CompletedProcess([], 0), {})):
                 pending = isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", [({}, "log")] * 9)
-                self.assertEqual([job.result() for job in pending], [{}] * 9)
+                self.assertEqual([job.result() for _, job in pending], [{}] * 9)
                 executor.assert_called_once_with(max_workers=workers)
 
-    def test_each_call_gets_its_own_inputs_and_returns_in_case_order(self) -> None:
+    def test_each_call_gets_its_own_inputs_and_returns_its_case_index(self) -> None:
         cases = [({"leg": i}, f"line {i}\n") for i in range(9)]
 
         def read(script, *, DVE_SPEC, DVE_LOG):
@@ -6336,21 +6396,27 @@ class IsolatedEvidenceVerdictTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0), {"spec": json.loads(DVE_SPEC), "log": DVE_LOG}
 
         with unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", side_effect=read) as run:
-            rows = [job.result() for job in isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases)]
+            rows = sorted((i, job.result()) for i, job in isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases))
         self.assertEqual(run.call_count, len(cases))
-        self.assertEqual(rows, [{"spec": spec, "log": log} for spec, log in cases])
+        self.assertEqual(rows, [(i, {"spec": spec, "log": log}) for i, (spec, log) in enumerate(cases)])
 
     def test_a_failed_or_missing_verdict_cannot_be_hidden_by_other_workers(self) -> None:
         ok = subprocess.CompletedProcess([], 0, "", "")
         bad = subprocess.CompletedProcess([], 1, "", "failed")
         for failure in ((bad, {"blocks": True}), (ok, None), (ok, []),
                         subprocess.TimeoutExpired("pwsh", 600), concurrent.futures.CancelledError()):
-            with self.subTest(failure=failure), unittest.mock.patch.object(
-                    sys.modules[__name__], "run_pwsh_json", side_effect=[(ok, {}), failure, (ok, {})]):
+            def read(script, *, DVE_SPEC, DVE_LOG):
+                if DVE_LOG != "bad":
+                    return ok, {}
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+
+            with self.subTest(failure=failure), unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", side_effect=read):
                 with self.assertRaises(type(failure) if isinstance(failure, Exception) else AssertionError) as raised:
-                    for job in isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [({}, "line")] * 3):
+                    for _, job in isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [({}, "a"), ({}, "bad"), ({}, "c")]):
                         job.result()
-                self.assertRegex(raised.exception.__notes__[-1], r"Get-DvPrepConflatedMoveEvidence case [123]/3")
+                self.assertEqual(raised.exception.__notes__[-1], "Get-DvPrepConflatedMoveEvidence case 2/3")
 
 
 def run_pwsh_evidence_cases(function: str, cases: list[tuple[dict, str]]) -> tuple[subprocess.CompletedProcess, list | None]:
@@ -21160,8 +21226,8 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
 
     def leg_verdicts(self, log_for_wake):
         cases = [(spec, log_for_wake(self.leg_wake(wake))) for _, spec, wake in self.LEG_WAKES]
-        verdicts = isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases)
-        return zip((leg for leg, _, _ in self.LEG_WAKES), verdicts, strict=True)
+        for index, job in isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases, failfast=evidence_failfast(self)):
+            yield self.LEG_WAKES[index][0], job
 
     def assert_every_leg_blocks(self, log_for_wake, token: str, **sub) -> None:
         for leg, job in self.leg_verdicts(log_for_wake):
@@ -21649,8 +21715,9 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
         cases = [(name, spec, self.log(canonical, mangle(conflicting)))
                  for name, mangle in self.NUMERIC_SPELLINGS
                  for spec, canonical, conflicting in ((self.ON, self.route("1"), self.route("0")), ({}, self.route("0"), self.route("1")))]
-        verdicts = isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [(spec, log) for _, spec, log in cases])
-        for (name, spec, _), job in zip(cases, verdicts, strict=True):
+        inputs = [(spec, log) for _, spec, log in cases]
+        for index, job in isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", inputs, failfast=evidence_failfast(self)):
+            name, spec, _ = cases[index]
             with self.subTest(case=name, spec=spec):
                 v = job.result()
                 self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
@@ -21659,8 +21726,9 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
     def test_a_numeric_spelling_alone_is_unreadable_for_every_leg(self) -> None:
         cases = [(name, spec, value, self.log(mangle(self.route(value))))
                  for name, mangle in self.NUMERIC_SPELLINGS for spec in (self.ON, {}) for value in ("0", "1")]
-        verdicts = isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [(spec, log) for _, spec, _, log in cases])
-        for (name, spec, value, _), job in zip(cases, verdicts, strict=True):
+        inputs = [(spec, log) for _, spec, _, log in cases]
+        for index, job in isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", inputs, failfast=evidence_failfast(self)):
+            name, spec, value, _ = cases[index]
             with self.subTest(case=name, spec=spec, value=value):
                 v = job.result()
                 self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
