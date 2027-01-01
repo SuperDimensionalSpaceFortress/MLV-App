@@ -363,6 +363,83 @@ bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
     return false;
 }
 
+/* ---- ETTR sky recovery (LOOK-ASSIST-ETTR-SKY-1); the contract is in the header. ---- */
+static const double kEttrMinEv100 = 11.0;           // recorded EV100 or its f/1.0 bound
+static const double kEttrMaxClip = 0.002;           // share of clipped luma, and of pixels above video white
+static const double kEttrMaxChannelClip = 0.005;    // share of pixels with one clipped channel
+static const double kEttrMinMedian = 16.0;          // exclusive: at or below video black there is no mid-tone to lift
+static const double kEttrMaxMedian = 72.0;
+static const double kEttrMaxProvenMedian = 40.0;    // with proven daylight and a small sky
+static const double kEttrMinP95 = 140.0;            // a broad sky; not asked when daylight is proven
+static const double kEttrMinP99 = 190.0;
+static const double kEttrMaxP99 = 245.0;
+static const double kEttrMinSpread = 80.0;          // p95 over the median
+
+// The luma statistics the recovery reads: the display meter when it read a picture, otherwise the RAW thumbnail.
+static const LookAssistStats &lookAssistEttrLuma( const LookAssistStats &stats, const LookAssistStats *displayStats )
+{
+    return ( displayStats && displayStats->median != 0.0 ) ? *displayStats : stats;
+}
+
+static bool lookAssistEttrHighlightsUnclipped( const LookAssistStats &s )
+{
+    // Written so that a value that is not a number fails: a share is within 0 and its limit, or the frame is refused.
+    return s.clipHigh >= 0.0 && s.clipHigh <= kEttrMaxClip
+        && s.aboveVideoWhite >= 0.0 && s.aboveVideoWhite <= kEttrMaxClip
+        && s.channelClipHigh >= 0.0 && s.channelClipHigh <= kEttrMaxChannelClip;
+}
+
+bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
+                                        const LookAssistStats &stats,
+                                        const LookAssistStats *displayStats,
+                                        bool floorLiftedNight,
+                                        bool flatNoiseFloor,
+                                        bool highKeyScene )
+{
+    if( highKeyScene || floorLiftedNight || flatNoiseFloor ) return false;
+    // Night, lamp light and a window-lit room are not an underexposed sky, whatever exposure was recorded.
+    if( scene == LookAssistScene::Night || scene == LookAssistScene::ArtificialLights || stats.windowLitInteriorEvidence )
+        return false;
+    // A recorded exposure below daylight says the frame is dim, not underexposed on purpose.
+    const bool recordedDaylight = std::isfinite( stats.sceneEv100 ) && stats.sceneEv100 >= kEttrMinEv100;
+    if( stats.hasSceneEv100 && !recordedDaylight ) return false;
+
+    const LookAssistStats &luma = lookAssistEttrLuma( stats, displayStats );
+    if( !std::isfinite( luma.median ) || !std::isfinite( luma.p95 ) || !std::isfinite( luma.p99 ) ) return false;
+    if( !lookAssistEttrHighlightsUnclipped( stats ) || !lookAssistEttrHighlightsUnclipped( luma ) ) return false;
+    if( luma.median <= kEttrMinMedian || luma.median > kEttrMaxMedian ) return false;
+    if( luma.p99 < kEttrMinP99 || luma.p99 > kEttrMaxP99 ) return false;
+    if( luma.p95 - luma.median < kEttrMinSpread ) return false;
+
+    // Case B: a broad bright sky.
+    if( luma.p95 >= kEttrMinP95 ) return true;
+    // Case A: a small sky over a darker body, only when the exposure and the rendered picture both prove daylight.
+    const bool boundDaylight = stats.hasSceneEv100Bound && std::isfinite( stats.sceneEv100Bound )
+                            && stats.sceneEv100Bound >= kEttrMinEv100;
+    return ( stats.hasSceneEv100 || boundDaylight )
+        && stats.daylightPictureEvidence
+        && luma.median <= kEttrMaxProvenMedian;
+}
+
+LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
+                                                            const LookAssistStats &stats,
+                                                            const LookAssistStats *displayStats,
+                                                            bool floorLiftedNight,
+                                                            bool flatNoiseFloor,
+                                                            bool highKeyScene )
+{
+    LookAssistEttrSkyRecovery out;
+    if( !lookAssistIsEttrSkyProtectedScene( scene, stats, displayStats, floorLiftedNight, flatNoiseFloor, highKeyScene ) )
+        return out;
+
+    // The darker the mid-tones, the stronger the pull: full strength at a median of 20, none at 76.
+    const double midDeficit = qBound( 0.0, ( 76.0 - lookAssistEttrLuma( stats, displayStats ).median ) / 56.0, 1.0 );
+    out.applied = true;
+    out.targetHighlights = -35 - qRound( 15.0 * midDeficit );
+    out.targetShadows = 16 + qRound( 14.0 * midDeficit );
+    return out;
+}
+
 LookAssistScene classifyLookAssistScene( const LookAssistStats &stats )
 {
     if( ( stats.p95 >= 220.0 || stats.clipHigh > 0.015 ) && !lookAssistIsHighKeyScene( stats ) )
@@ -4489,9 +4566,27 @@ QString lookAssistSelectorValueForReceipt( const QString &receiptValue, LookAssi
     return lookAssistFlavorName( resolved.flavor );
 }
 
+// The one place that lays the ETTR sky recovery over the two sliders. It only lifts shadows and only lowers highlights; what
+// the sliders held before is kept for a flavor that is laid over later.
+static void lookAssistLayEttrSkyRecovery( LookAssistPreset *preset )
+{
+    if( !preset->ettrSkyRecovery ) return;
+    preset->shadowsWithoutEttrSky = preset->shadows;
+    preset->highlightsWithoutEttrSky = preset->highlights;
+    preset->shadows = qMax( preset->shadows, preset->ettrSkyTargetShadows );
+    preset->highlights = qMin( preset->highlights, preset->ettrSkyTargetHighlights );
+}
+
 void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scene, LookAssistFlavor flavor )
 {
     if( !preset || flavor == LookAssistFlavor::Classic ) return;
+    // A finished Classic preset (the window's sync path, the manual-lens daylight preset) already holds the recovery. The row
+    // goes onto the sliders without it, and the recovery is laid again at the end.
+    if( preset->ettrSkyRecovery )
+    {
+        preset->shadows = preset->shadowsWithoutEttrSky;
+        preset->highlights = preset->highlightsWithoutEttrSky;
+    }
     // Exposure is deliberately absent: the white-balance refinement renders the picture at the preset's exposure,
     // and the scene limits (Night >= 0, BrightSun <= 0) are Classic's own, already applied. Re-clamping here once
     // turned a BrightSun exposure of 114 into 0.
@@ -4516,6 +4611,7 @@ void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scen
     preset->shadows = qBound( -100, preset->shadows, 100 );
     preset->highlights = qBound( -100, preset->highlights, 100 );
     preset->vibrance = qBound( -100, preset->vibrance, 100 );
+    lookAssistLayEttrSkyRecovery( preset );
 }
 
 // The Film grade: the ONE strength table, one row per scene in LookAssistScene order (docs/look-assist-flavors.md,
@@ -5275,6 +5371,17 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
     // The only flavor code in this function: Classic never enters it. Tone sliders only; exposure and the white
     // balance deltas above are left exactly as the analysis made them.
     lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+
+    // After every adjustment above, the flavor included: the recovery moves a slider only where the preset does not already
+    // pull harder, so it never lowers shadows and never raises highlights. BrightSun caps the shadow TARGET at 6, its own
+    // limit above, not the slider: shadows that a flavor lifted past 6 stay where the flavor put them.
+    const LookAssistEttrSkyRecovery ettrSkyRecovery = lookAssistComputeEttrSkyRecovery(
+        scene, stats, displayStats, floorLiftedNightThumbnail, flatNoiseFloorThumbnail, highKeyScene );
+    preset.ettrSkyRecovery = ettrSkyRecovery.applied;
+    preset.ettrSkyTargetHighlights = ettrSkyRecovery.targetHighlights;
+    preset.ettrSkyTargetShadows = scene == LookAssistScene::BrightSun ? qMin( ettrSkyRecovery.targetShadows, 6 )
+                                                                      : ettrSkyRecovery.targetShadows;
+    lookAssistLayEttrSkyRecovery( &preset );
 
     preset.contrast = qBound( -100, preset.contrast, 100 );
     preset.pivot = qBound( 0, preset.pivot, 100 );
