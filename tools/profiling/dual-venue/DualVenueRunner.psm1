@@ -1874,6 +1874,27 @@ function Get-DvUnpacedEvidence {
 # has the first 12, 13, 14, 15 or 16 of them (playback_handoffs.py COLUMNS to RENDER_COLUMNS). And how many rows the app keeps (Recorder::limit).
 $script:DvHandoffColumns = 'serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us,handoff_at_swap,render_failed'
 $script:DvHandoffRowLimit = 4096
+# The largest value of each of those columns: its type in PlaybackFrameHandoff.h Row, or the last name of its enumeration (pipeline, texture_presenter, cpu_observation).
+$script:DvHandoffMaxima = '18446744073709551615,18446744073709551615,4294967295,9223372036854775807,2147483647,2147483647,2147483647,2147483647,2147483647,4,2147483647,7,4,9223372036854775807,1,1'
+
+function Get-DvCountPattern {
+    <#
+    .SYNOPSIS
+    PLAYBACK-FRAME-HANDOFF-LAND-1 r43 (the adversary pass on cc9063ab, A1): the pattern of the whole numbers from 0 to Max, written without a sign or a zero before them.
+    Compared as text, digit by digit, so no number is too large for it. Max is written the same way and is 1 or more.
+    #>
+    param([Parameter(Mandatory)][string]$Max)
+    $n = $Max.Length
+    $parts = @('0')
+    if ($n -gt 1) { $parts += "[1-9][0-9]{0,$($n - 2)}" }
+    # as many digits as Max: the same up to digit i, then a smaller one, then any
+    for ($i = 0; $i -lt $n; $i++) {
+        $low = $(if ($i -eq 0) { 1 } else { 0 })
+        $digit = [int][string]$Max[$i]
+        if ($digit -gt $low) { $parts += $Max.Substring(0, $i) + "[$low-$($digit - 1)][0-9]{$($n - $i - 1)}" }
+    }
+    '(?:' + (@($parts) + $Max -join '|') + ')'
+}
 
 function Get-DvFrameHandoffsEvidence {
     <#
@@ -1886,7 +1907,8 @@ function Get-DvFrameHandoffsEvidence {
     first summary when there is no marker, and the first of two markers); the rows are as many as the frames of that summary (A1); each batch is whole, so every row has
     a number for every column of the header, and something follows the line (A2: a last line can be cut, whoever added its line end; the app writes on after its rows).
     r43 (pass 20 on e5497ffd): a record the app cannot have written does not count: the marker, the summary and the record in another order, more rows than it keeps, a
-    column or a value it does not write, or a batch or summary line that is neither this Play's nor wholly another's.
+    column or a value it does not write, or a batch or summary line that is neither this Play's nor wholly another's. The adversary pass on cc9063ab: a value is one
+    its own column can hold (A1), and a line that lost its tail, or whose cut location names a field, or a batch that is not whole, is not wholly another's (A2).
     A leg that was not asked never blocks. Pure and shared: the runner gates on it, and Test-DvReceiptValid re-derives a receipt's frameHandoffs block from it.
     #>
     param([Parameter(Mandatory)][bool]$Requested, [AllowNull()][AllowEmptyString()][string]$LogText)
@@ -1902,12 +1924,13 @@ function Get-DvFrameHandoffsEvidence {
         $known = @($script:DvHandoffColumns.Split(','))
         $session = [regex]::Escape([string]$read.fields['session'])
         $bodies = Get-DvLogRecordBodies -LogText $LogText
+        $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)   # index for index with the bodies
+        $uncut = { param([int]$at) -not $bodies[$at].EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -and (Get-DvLogRecordDiscardedText -Line $rawLines[$at]).IndexOf('=') -lt 0 }
         # how many records name the measured Play, and how many sum it up (in any case, as the session readers find theirs), and the line of each, and of the header.
         # A summary or a batch of another Play is passed over only when the whole line is one: its one session is another, written as the app writes it.
         $invariant = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
         $another = ' session=(?!' + $session + ' )(?:0|[1-9][0-9]{0,19}) '
         $otherSummary = [regex]::new($script:DvRecordStart + 'playback_smoke\.summary' + $another + '(?!.*(?<!' + $script:DvNameChar + ')[sS][eE][sS][sS][iI][oO][nN](?!' + $script:DvNameChar + '))', $invariant)
-        $otherBatch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch' + $another + 'first=(?:0|[1-9][0-9]{0,9}) data=[0-9,;-]+\z', $invariant)
         $header = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoffs session=' + $session + ' ', $invariant)
         $marks = 0
         $summaries = 0
@@ -1920,7 +1943,7 @@ function Get-DvFrameHandoffsEvidence {
             $m = $marker.Match($body)
             if (-not $m.Success) { continue }
             if ($m.Groups['mark'].Success) { $marks++; $markAt = $i }
-            elseif (-not $otherSummary.IsMatch($body)) { $summaries++; $summaryAt = $i }
+            elseif (-not ($otherSummary.IsMatch($body) -and (& $uncut $i))) { $summaries++; $summaryAt = $i }
         }
         $shown = (Get-DvSmokeSummaryFields -LogText $LogText).fields['presented_frames']
         if ($read.unreadable) { $reason = "the measured session's playback_smoke.handoffs record is unreadable ($($read.count) records)" }
@@ -1934,9 +1957,12 @@ function Get-DvFrameHandoffsEvidence {
         elseif ($columns.Count -lt 12 -or $columns.Count -gt $known.Count -or ($columns -join ',') -cne ($known[0..($columns.Count - 1)] -join ',')) { $reason = "playback_smoke.handoffs names columns this reader does not know (cols=$($columns -join ','))" }
         else {
             # the batches in the app's order: after the header, each starts at the count of the rows before it and holds eight rows, or the rest
-            # a value is a count without a sign or a zero before it; only render_input and engine_mode can be -1, for unknown (playback_handoffs.py takes the same)
-            $row = @(foreach ($column in $columns) { $(if ($column -cin @('render_input', 'engine_mode')) { '(?:-1|0|[1-9][0-9]{0,18})' } else { '(?:0|[1-9][0-9]{0,18})' }) }) -join ','
-            $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + $session + ' first=(?<first>0|[1-9][0-9]{0,9}) data=(?<data>' + $row + '(?:;' + $row + '){0,7})\z', $invariant)
+            # a value is a count that its column can hold, without a sign or a zero before it; only render_input and engine_mode can be -1, for unknown
+            $maxima = @($script:DvHandoffMaxima.Split(','))
+            $row = @(for ($c = 0; $c -lt $columns.Count; $c++) { $(if ($columns[$c] -cin @('render_input', 'engine_mode')) { '(?:-1|' + (Get-DvCountPattern -Max $maxima[$c]) + ')' } else { Get-DvCountPattern -Max $maxima[$c] }) }) -join ','
+            $data = 'first=(?<first>' + (Get-DvCountPattern -Max ([string]($script:DvHandoffRowLimit - 1))) + ') data=(?<data>' + $row + '(?:;' + $row + '){0,7})\z'
+            $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + $session + ' ' + $data, $invariant)
+            $otherBatch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch' + $another + $data, $invariant)
             $batch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch(?!' + $script:DvNameChar + ')', $script:DvCi)
             $last = $bodies.Count - 1
             while ($last -ge 0 -and [string]::IsNullOrWhiteSpace($bodies[$last])) { $last-- }
@@ -1945,7 +1971,7 @@ function Get-DvFrameHandoffsEvidence {
             for ($i = 0; $i -le $last -and $null -eq $broken; $i++) {
                 $body = $bodies[$i]
                 if ($body.IndexOf('playback_smoke.hand', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-                if (-not $batch.IsMatch($body) -or $otherBatch.IsMatch($body)) { continue }
+                if (-not $batch.IsMatch($body) -or ($otherBatch.IsMatch($body) -and (& $uncut $i))) { continue }
                 $m = $rowLine.Match($body)
                 if ($i -eq $last) { $broken = 'the log ends at the next one, which may be cut short' }
                 elseif ($i -lt $headerAt) { $broken = 'one stands before the header' }
