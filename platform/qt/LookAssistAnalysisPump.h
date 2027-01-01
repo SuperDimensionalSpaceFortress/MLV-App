@@ -267,18 +267,18 @@ public:
         hold( [this, work]() { runOrHold( work ); } );
     }
 
-    // The same for work that would wait for something without a limit. As long as that is busy, the work comes back on a later turn of
-    // the event loop, so the window never waits here. Nothing that is thrown gets out. When there is no memory to come back with, or the
-    // work itself throws, lost runs instead of it or after it.
+    // The same for work that would wait for something without a limit. As long as that is busy, or a session is open, the work comes back
+    // on a later turn of the event loop, so the window never waits here. It is not held for the landing: giving held work out takes
+    // memory once more, outside of this guard. Nothing that is thrown gets out. When there is no memory to come back with, or the work
+    // itself throws, lost runs instead of it or after it. Each turn asks a new copy of busy, so busy keeps nothing in itself.
     template <typename Busy, typename Work, typename Lost>
     void runWhenIdle( QObject *context, Busy busy, Work work, Lost lost )
     {
-        const auto again = [this, context, busy, work, lost]() { runWhenIdle( context, busy, work, lost ); };
         const bool done = look_assist_lifecycle::deliver( [&]()
         {
-            if( sessionOpen() ) hold( again );
-            else if( busy() ) QTimer::singleShot( kTurnWaitMs, context, again );
-            else work();
+            if( !sessionOpen() && !busy() ) work();
+            else QTimer::singleShot( kTurnWaitMs, context,
+                                     [this, context, busy, work, lost]() { runWhenIdle( context, busy, work, lost ); } );
         } );
         if( !done ) look_assist_lifecycle::deliver( lost );
     }

@@ -25932,19 +25932,24 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             LookAssistKeyframeCurve sampledCurve;
             // No question for the time: an export has no deadline, and it needs the whole analysis.
             const ReceiptApplier::DecoderThrow decoder;
-            const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
-                                                                                 m_pProcessingObject,
-                                                                                 cutIn0,
-                                                                                 cutOut0,
-                                                                                 anchorKf,
-                                                                                 m_lastLookAssistWbBounds,
-                                                                                 colorDownscaleFactor,
-                                                                                 1,
-                                                                                 LookAssistDynamicConfig(),
-                                                                                 &sampledCurve, nullptr, nullptr, {},
-                                                                                 nullptr, nullptr, nullptr, receipt )
-                                   && !sampledCurve.isEmpty();
-            if( decoder.threw() ) m_lookAssistPump.noteFailedCall();   // the grade stays, and exportHandler samples no second time
+            bool sampledOk = false;
+            // Not in the pump, so what it throws ends here.
+            const bool ended = look_assist_lifecycle::deliver( [&]()
+            {
+                sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                                                                          m_pProcessingObject,
+                                                                          cutIn0,
+                                                                          cutOut0,
+                                                                          anchorKf,
+                                                                          m_lastLookAssistWbBounds,
+                                                                          colorDownscaleFactor,
+                                                                          1,
+                                                                          LookAssistDynamicConfig(),
+                                                                          &sampledCurve, nullptr, nullptr, {},
+                                                                          nullptr, nullptr, nullptr, receipt )
+                            && !sampledCurve.isEmpty();
+            } );
+            if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();   // the grade stays, and exportHandler samples no second time
             export_receipt::DynamicPendingTrimDelta pendingTrim;
             const auto pendingTrimIt = m_exportPendingDynamicTrims.find( receipt );
             if( pendingTrimIt != m_exportPendingDynamicTrims.end() )
@@ -26851,8 +26856,11 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 }
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
-                m_preGradedThumbnailClips.insert( result.clipPtrKey );
-                if( targetReceipt->lookAssistGradeLanded() ) return;
+                if( targetReceipt->lookAssistGradeLanded() )
+                {
+                    m_preGradedThumbnailClips.insert( result.clipPtrKey );
+                    return;
+                }
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
@@ -26863,6 +26871,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     Qt::SmoothTransformation ) );
                 pic.setDevicePixelRatio( devicePixelRatio() );
                 m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+                // Counted only now: when the picture finds no memory, the app goes on, and the clip has no graded one.
+                m_preGradedThumbnailClips.insert( result.clipPtrKey );
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
@@ -35934,20 +35944,25 @@ void MainWindow::exportHandler( void )
                 // No question for the time: an export has no deadline, and it needs the whole analysis.
                 // After an apply that threw there is no other measurement in its place.
                 const ReceiptApplier::DecoderThrow decoder;
-                const bool sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore
-                                       && ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
-                                                                                     m_pProcessingObject,
-                                                                                     cutIn0,
-                                                                                     cutOut0,
-                                                                                     anchorKf,
-                                                                                     m_lastLookAssistWbBounds,
-                                                                                     ds,
-                                                                                     1,
-                                                                                     lookassist::LookAssistDynamicConfig(),
-                                                                                     &exportCurve, nullptr, nullptr, {},
-                                                                                     nullptr, nullptr, nullptr, m_exportQueue.first() )
-                                       && !exportCurve.isEmpty();
-                if( decoder.threw() ) m_lookAssistPump.noteFailedCall();
+                bool sampledOk = false;
+                // Not in the pump, so what it throws ends here.
+                const bool ended = look_assist_lifecycle::deliver( [&]()
+                {
+                    sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore
+                                && ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                                                                                 m_pProcessingObject,
+                                                                                 cutIn0,
+                                                                                 cutOut0,
+                                                                                 anchorKf,
+                                                                                 m_lastLookAssistWbBounds,
+                                                                                 ds,
+                                                                                 1,
+                                                                                 lookassist::LookAssistDynamicConfig(),
+                                                                                 &exportCurve, nullptr, nullptr, {},
+                                                                                 nullptr, nullptr, nullptr, m_exportQueue.first() )
+                                && !exportCurve.isEmpty();
+                } );
+                if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();
                 export_receipt::DynamicPendingTrimDelta pendingTrim;
                 const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );
                 if( pendingTrimIt != m_exportPendingDynamicTrims.end() )
@@ -35996,6 +36011,10 @@ void MainWindow::exportHandler( void )
             {
                 logInteractionEvent( QStringLiteral("export.job_failed"),
                                      QStringLiteral("reason=analysis_exception job=%1 jobs=%2").arg( jobNumber ).arg( numberOfJobs ) );
+            } );
+            // In a guard of its own: a record that finds no memory does not take the message with it.
+            look_assist_lifecycle::deliver( [&]()
+            {
                 QMessageBox::warning( this, tr( "Export" ),
                                       tr( "%1 was not exported: the Look Assist analysis of the clip failed." )
                                       .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() ) );
