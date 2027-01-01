@@ -2495,8 +2495,8 @@ TEST(LookAssistSamplerProcess, ARefusedAllocationOfTheWorkerLeavesAFileWithoutKe
     ASSERT_TRUE(unfinished > 6);
 }
 
-// The same for the threads that sample beside each other. Each allocation of the first of two is refused once, beginning with its buffer
-// for a picture. The other one stops too, and there is no curve.
+// The same for the threads that sample beside each other. Each allocation of the first of two is refused once. Today that is one, its
+// buffer for a picture. The other one stops too, and there is no curve.
 TEST(LookAssistSamplerProcess, ARefusedAllocationOfASamplingThreadGivesNoCurve)
 {
     if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
@@ -2541,7 +2541,7 @@ TEST(LookAssistSamplerProcess, ARefusedAllocationOfASamplingThreadGivesNoCurve)
         ASSERT_EQ(!refused, !curve.isEmpty());
     }
     std::printf("%d refused allocations\n", nth - 2);
-    ASSERT_TRUE(nth - 2 >= 3);
+    ASSERT_TRUE(nth - 2 >= 1);
 }
 #endif
 
