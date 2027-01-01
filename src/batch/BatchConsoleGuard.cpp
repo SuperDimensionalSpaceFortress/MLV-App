@@ -327,7 +327,8 @@ struct Mirror
         abortWriter();
     }
 
-    /* Locked. Ends a write that waits for the reader; harmless when there is none. */
+    /* Locked. Ends a write that waits for the reader; harmless when there is none. The thread is alive here: it sets
+     * writerDone under this lock before it ends. */
     void abortWriter()
     {
         if( !writerStarted || writerDone ) return;
@@ -452,7 +453,7 @@ struct Mirror
 #ifdef _WIN32
     static void reap( HANDLE thread, bool done ) { if( done ) WaitForSingleObject( thread, 1000 ); }
 #else
-    static void reap( pthread_t thread, bool done ) { if( done ) pthread_join( thread, nullptr ); else pthread_detach( thread ); }
+    static void reap( pthread_t, bool ) {} /* created detached: nothing to collect */
 #endif
 };
 
@@ -510,7 +511,15 @@ bool startThread( const std::shared_ptr<Mirror> &mirror, Role role )
 {
     ThreadStart *start = new ThreadStart{ mirror, role };
     pthread_t thread;
-    if( pthread_create( &thread, nullptr, &batchConsoleGuardThreadMain, start ) != 0 ) { delete start; return false; }
+    pthread_attr_t attributes;
+    bool started = pthread_attr_init( &attributes ) == 0;
+    if( started )
+    {
+        started = pthread_attr_setdetachstate( &attributes, PTHREAD_CREATE_DETACHED ) == 0
+               && pthread_create( &thread, &attributes, &batchConsoleGuardThreadMain, start ) == 0;
+        pthread_attr_destroy( &attributes );
+    }
+    if( !started ) { delete start; return false; }
     ( role == Role::Writer ? mirror->writer : mirror->drainer ) = thread;
     return true;
 }

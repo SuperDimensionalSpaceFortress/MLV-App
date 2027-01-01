@@ -213,7 +213,12 @@ int childReuse(const QString &folder)
             closeEnd(reader);
         }
     }
-    const int after = openHandles();
+    int after = openHandles();
+    for( int i = 0; i < 100 && after > before + 2; ++i ) /* a thread of the last run may still let go of its pipe */
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        after = openHandles();
+    }
     if( before < 0 || after > before + 2 ) wrong += "handles " + QByteArray::number(before) + " -> " + QByteArray::number(after);
     writeFile(QDir(folder).filePath(QStringLiteral("result.txt")), wrong.isEmpty() ? QByteArray("ok") : wrong);
     closeFd(saved);
