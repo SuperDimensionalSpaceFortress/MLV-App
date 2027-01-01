@@ -2,7 +2,9 @@
 
     python3 tools/testing/batch_console_readers.py --app <path to the built app>
 
-Each row starts the app once with native pipes. No clip, no export, no window: every row ends at the argument checks.
+Each row starts the app once with native pipes. No clip, no export, no window: every row ends at the argument checks. The
+last POSIX rows need a C and a C++ compiler (``cc``, ``c++``): a library that writes before ``main()``, and the guard alone in a
+process that has no descriptor left.
 
 * ``gone``: the last reader of the pipe is closed before the app starts.
 * ``full``: the pipe is filled until it takes nothing more, set back to blocking, and its reader stays open and never reads.
@@ -34,6 +36,68 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ROW_SECONDS = 20.0  # an app start on a hosted runner; a blocked row is ended here
 ERROR = "[BATCH] ERROR: --input and --output are required.\n\n"
 TRACE = "[BATCH] WARNING STREAM_DISABLED "
+GUARD = Path(__file__).resolve().parents[2] / "src" / "batch"
+
+# a library whose initialiser writes EARLY_BYTES to stderr, in lines of 4096
+EARLY_WRITER = r"""
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+__attribute__((constructor)) static void early(void)
+{
+    static char line[4096];
+    const char *bytes = getenv("EARLY_BYTES");
+    long left = bytes ? atol(bytes) : 0;
+    memset(line, 'e', sizeof line);
+    line[sizeof line - 1] = '\n';
+    while (left > 0)
+    {
+        const ssize_t done = write(2, line, left < (long)sizeof line ? (size_t)left : sizeof line);
+        if (done <= 0) return;
+        left -= done;
+    }
+}
+"""
+# the guard with argv[1] descriptors left: stdout is a full pipe, stderr a file
+FEW_DESCRIPTORS = r"""
+#include "BatchConsoleGuard.h"
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+int main(int, char **argv)
+{
+    struct rlimit limit;
+    getrlimit(RLIMIT_NOFILE, &limit);
+    limit.rlim_cur = 64;
+    setrlimit(RLIMIT_NOFILE, &limit);
+    std::vector<int> taken;
+    for (int fd; (fd = open("/dev/null", O_RDONLY)) >= 0;) taken.push_back(fd);
+    for (int n = std::atoi(argv[1]); n > 0; --n) { close(taken.back()); taken.pop_back(); }
+    batch_console_guard::install();
+    const std::string help(100000, 'h');
+    for (std::size_t at = 0; at < help.size();)
+    {
+        const ssize_t done = write(1, help.data() + at, help.size() - at);
+        if (done <= 0) break;
+        at += static_cast<std::size_t>(done);
+    }
+    batch_console_guard::finish();
+    for (const batch_console_guard::Trace &trace : batch_console_guard::takeTraces()) std::fputs(trace.line.c_str(), stderr);
+    return 0;
+}
+"""
+# another process on the same pipe, SIGPIPE at its default: exit 7 when its write is an error, ended by the signal otherwise
+OTHER_WRITER = """import os, signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+try:
+    os.write(1, b"x")
+except BrokenPipeError:
+    os._exit(7)
+"""
 
 
 def full_pipe() -> tuple[int, int]:
@@ -86,7 +150,7 @@ class Run:
     read-end (the read end of stdout's pipe: a descriptor that takes no output)."""
 
     def __init__(self, app: str, arguments: list[str], root: Path, *, out: str = "read", err: str = "read",
-                 sigpipe: str = "default", environment: dict[str, str] | None = None) -> None:
+                 sigpipe: str = "default", environment: dict[str, str] | None = None, leads_session: bool = False) -> None:
         self.forensics = root / "forensics"
         self.forensics.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
@@ -110,7 +174,10 @@ class Run:
         stderr = stdout if err == "same" else os.dup(readers["out"].fd) if err == "read-end" else end(err, "err")
 
         def before_exec() -> None:
-            os.setpgid(0, 0)  # a group and no session: the app's worker start makes its own group, which a session leader cannot
+            if leads_session:
+                os.setsid()
+            else:
+                os.setpgid(0, 0)  # the app's worker start makes its own group, which a session leader cannot
             signal.signal(signal.SIGPIPE, signal.SIG_IGN if sigpipe == "ignored" else signal.SIG_DFL)
 
         extra = {"preexec_fn": before_exec, "restore_signals": False} if POSIX else {}
@@ -122,7 +189,7 @@ class Run:
         self.timed_out = False
         self.stuck_in = ""
         try:
-            child.wait(ROW_SECONDS)
+            child.wait(max(0.0, started + ROW_SECONDS - time.monotonic()))  # the start counts too
         except subprocess.TimeoutExpired:
             self.timed_out = True
             self.stuck_in = where_it_waits(child.pid)
@@ -192,6 +259,66 @@ class Rows:
         self.row(name, run, problems, log)
         return run
 
+    def verdict(self, name: str, problems: list[str], **seen: object) -> None:
+        self.count += 1
+        self.red += bool(problems)
+        print(json.dumps({"row": name, "verdict": "RED" if problems else "GREEN", "problems": problems, **seen}), flush=True)
+
+    def compile(self, name: str, source: str, *command: str) -> Path:
+        text, built = self.base / name, self.base / (name + ".out")
+        text.write_text(source, "utf-8")
+        subprocess.run([*command, str(text), "-o", str(built)], check=True, timeout=120, creationflags=_NO_WINDOW)
+        return built
+
+    def few_descriptors(self) -> None:
+        """Whatever number of descriptors is left, the full pipe does not stay under stdout."""
+        program = self.compile("few.cpp", FEW_DESCRIPTORS, "c++", "-std=c++17", "-pthread", f"-I{GUARD}", str(GUARD / "BatchConsoleGuard.cpp"))
+        for left in range(9):
+            reader, writer = full_pipe()
+            said = self.base / f"few-{left}.txt"
+            problems = []
+            with said.open("wb") as stderr:
+                try:
+                    code = subprocess.run([str(program), str(left)], stdin=subprocess.DEVNULL, stdout=writer, stderr=stderr, timeout=10,
+                                          creationflags=_NO_WINDOW).returncode
+                    if code != 0:
+                        problems.append(f"ended with {code}")
+                except subprocess.TimeoutExpired:
+                    problems.append("did not end")
+            os.close(reader)
+            os.close(writer)
+            record = said.read_text("utf-8", "replace")
+            if record.count(TRACE + "stream=stdout reason=") != 1:
+                problems.append("expected one record of stdout")
+            self.verdict(f"{left} descriptors left", problems, record=record[:200])
+
+    def shared_pipe(self) -> None:
+        """macOS: a batch run that ends leaves the other processes on its readers' pipe as safe as they were with it."""
+        reader, writer = os.pipe()
+        root = self.base / "shared-pipe"
+        root.mkdir()
+        env = {**os.environ, "HOME": str(root), "MLVAPP_CRASH_FORENSICS_LOG_DIR": str(root), "QT_QPA_PLATFORM": "offscreen"}
+        first = subprocess.run([self.app, "--batch", "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=writer, env=env,
+                               cwd=root, timeout=ROW_SECONDS, creationflags=_NO_WINDOW).returncode
+        os.close(reader)
+        second = subprocess.run([sys.executable, "-c", OTHER_WRITER], stdin=subprocess.DEVNULL, stdout=writer, timeout=ROW_SECONDS,
+                                creationflags=_NO_WINDOW).returncode
+        os.close(writer)
+        self.verdict("another process on the same pipe", [] if (first, second) == (0, 7) else ["it lost its protection"], first=first, second=second)
+
+    def before_main(self, logged: str) -> None:
+        """Linux: a library writes to stderr before main(), more than any pipe holds, or just before a worker's start is refused."""
+        library = self.compile("early.c", EARLY_WRITER, "cc", "-shared", "-fPIC")
+        for name, err, size, trace in (("early text", "read", 1048577, None), ("early text, reader full", "full", 1048577, "stream=stderr reason=backpressure")):
+            run = self.check(name, ["--batch", "--log", "{log}"], 2, log_body=logged, trace=trace, err=err,
+                             environment={"LD_PRELOAD": str(library), "EARLY_BYTES": str(size)})
+            if err == "read" and (run.err.count("e" * 4095 + "\n") != size // 4096 or not run.err.endswith(logged)):
+                self.verdict(name + ", the reader", ["it did not get all of it"], got=len(run.err))
+        refused = self.check("a session leader is no worker", ["--batch"], 131, log_body=None, trace=None, leads_session=True,
+                             environment={"LD_PRELOAD": str(library), "EARLY_BYTES": "819200", "MLVAPP_BATCH_PARENT_PID": str(os.getpid())})
+        if refused.err.count("e" * 4095 + "\n") != 200:
+            self.verdict("a session leader is no worker, the reader", ["it did not get all of it"], got=len(refused.err))
+
     def all(self) -> int:
         usage = ["--batch", "--log", "{log}"]
         control, log, _ = self.start("control", usage)
@@ -251,6 +378,12 @@ class Rows:
             if not run.err.endswith(logged):
                 self.red += 1
                 print(json.dumps({"row": f"json stdout {kind} stderr", "verdict": "RED"}), flush=True)
+        if POSIX:
+            self.few_descriptors()
+        if sys.platform == "darwin":
+            self.shared_pipe()
+        if sys.platform.startswith("linux"):
+            self.before_main(logged)
         print(json.dumps({"rows": self.count, "red": self.red, "platform": sys.platform}), flush=True)
         return 1 if self.red else 0
 

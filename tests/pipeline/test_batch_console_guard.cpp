@@ -127,11 +127,7 @@ void putUnderStderr(int fd) { ::dup2(fd, STDERR_FILENO); }
 int fdOf(End e) { return e; }
 QByteArray inheritedState()
 {
-    QByteArray state = "flags " + QByteArray::number(::fcntl(STDERR_FILENO, F_GETFL) & ~O_ACCMODE);
-#ifdef F_GETNOSIGPIPE
-    state += " nosigpipe " + QByteArray::number(::fcntl(STDERR_FILENO, F_GETNOSIGPIPE));
-#endif
-    return state;
+    return "flags " + QByteArray::number(::fcntl(STDERR_FILENO, F_GETFL) & ~O_ACCMODE);
 }
 /* the signal state of the calling thread and of the process */
 QByteArray signalState()
@@ -196,6 +192,19 @@ long partialWrite(batch_console_guard::Stream stream, const char *data, std::siz
     s_taken.append(data, part);
     s_room -= part;
     return static_cast<long>(part);
+}
+
+/* stderr's reader takes nothing; stdout's takes nothing in the first 88 ms, of the 100 that are left then */
+std::chrono::steady_clock::time_point s_stdoutOpens;
+long lateStdoutWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if( stream == batch_console_guard::Stream::Stderr ) return 0;
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if( s_stdoutOpens == std::chrono::steady_clock::time_point() ) s_stdoutOpens = now + std::chrono::milliseconds(88);
+    if( now < s_stdoutOpens ) return 0;
+    s_taken.append(data, size);
+    return static_cast<long>(size);
 }
 
 /* stderr's reader takes nothing; stdout's is healthy and needs 30 ms for a write */
@@ -269,12 +278,13 @@ int childReuse(const QString &folder)
 
 #ifdef Q_OS_WIN
 HANDLE s_reader = nullptr;
+int s_lateBy = 20; /* ms */
 /* A writer thread that is held up between the decision to write and the write, until the stream was retired. */
 long lateWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
 {
     if( stream == batch_console_guard::Stream::Stdout ) return static_cast<long>(size);
     while( batch_console_guard::healthy(batch_console_guard::Stream::Stderr) ) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(s_lateBy));
     DWORD done = 0;
     if( WriteFile(s_reader, data, static_cast<DWORD>(size), &done, nullptr) ) return static_cast<long>(done);
     return GetLastError() == ERROR_OPERATION_ABORTED ? 0 : -1;
@@ -379,8 +389,9 @@ int batchConsoleTestChild(int argc, char **argv)
 
     if( scenario == QStringLiteral("no-setup") ) batch_console_guard::failSetupForTest(true);
 #ifdef Q_OS_WIN
-    if( scenario == QStringLiteral("late-write") )
+    if( scenario.startsWith(QStringLiteral("late-write")) )
     {
+        if( scenario == QStringLiteral("late-write-resumed") ) s_lateBy = 1100; /* the reader has come back by then */
         DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &s_reader, 0, FALSE, DUPLICATE_SAME_ACCESS);
         batch_console_guard::setDestinationWriteForTest(&lateWrite);
     }
@@ -393,6 +404,7 @@ int batchConsoleTestChild(int argc, char **argv)
         batch_console_guard::setDestinationWriteForTest(&partialWrite);
     }
     if( scenario == QStringLiteral("slow-stdout") ) batch_console_guard::setDestinationWriteForTest(&slowStdoutWrite);
+    if( scenario == QStringLiteral("late-stdout") ) batch_console_guard::setDestinationWriteForTest(&lateStdoutWrite);
     BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
     CrashForensics::install(argc, argv);
 
@@ -409,7 +421,7 @@ int batchConsoleTestChild(int argc, char **argv)
     BatchLogger::init(log);
     if( scenario == QStringLiteral("engine") ) return childEngine();
     if( scenario == QStringLiteral("children") ) return childWithChildren(argc, argv, folder);
-    if( scenario == QStringLiteral("slow-stdout") )
+    if( scenario == QStringLiteral("slow-stdout") || scenario == QStringLiteral("late-stdout") )
     {
         BatchLogger::err(QString::fromLatin1(kError));
         BatchLogger::shutdown();
@@ -418,7 +430,7 @@ int batchConsoleTestChild(int argc, char **argv)
         return 2;
     }
     if( scenario == QStringLiteral("busy") ) return childBusyAtTheEnd(folder);
-    if( scenario == QStringLiteral("late-write") )
+    if( scenario.startsWith(QStringLiteral("late-write")) )
     {
         for( int i = 0; i < 4000; ++i ) std::fprintf(stderr, "%s", padded(QStringLiteral("late %1 ").arg(i).toLatin1().constData(), 100).toLatin1().constData());
         std::this_thread::sleep_for(std::chrono::milliseconds(1600)); /* the reader comes back meanwhile */
@@ -594,7 +606,7 @@ struct Row
                 if( i ) r.stderrEndMs = clock.elapsed();
             });
         }
-        r.ended = started && child.waitForFinished(static_cast<int>(seconds * 1000 - clock.elapsed()));
+        r.ended = started && child.waitForFinished(static_cast<int>(std::max<qint64>(0, seconds * 1000 - clock.elapsed())));
         r.ms = clock.elapsed();
         if( !r.ended )
         {
@@ -663,13 +675,14 @@ struct Fault { Reads reads; const char *trace; };
 const Fault kFaults[] = { { Reads::Gone, "stream=stderr reason=broken_pipe" }, { Reads::Stuck, "stream=stderr reason=backpressure" } };
 
 /* one export into the row's folder */
-struct Exported { ConsoleRun run; QString folder; /* its random name */ QByteArray bytes; int finals = 0; int others = 0; };
+struct Exported { ConsoleRun run; bool json = false; QString folder; /* its random name */ QByteArray bytes; int finals = 0; int others = 0; };
 Exported exportWith(const char *scenario, Reads err, bool json)
 {
     Row row;
     row.err = err;
     row.json = json;
     Exported e;
+    e.json = json;
     e.folder = QFileInfo(row.dir.path()).fileName();
     e.run = row.run(scenario, 30);
     QDirIterator it(QDir(row.dir.path()).filePath(QStringLiteral("out")), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
@@ -684,17 +697,21 @@ Exported exportWith(const char *scenario, Reads err, bool json)
     return e;
 }
 
-/* The same records in the same order. The folder's random name, the partial file's and every number (times, sizes) may differ;
- * the rows assert the counts that matter by themselves. */
+/* Without what differs between two runs: the folder's random name, the partial file's, and elapsed times. */
+QString comparable(const Exported &of, const QByteArray &bytes)
+{
+    QString text = QString::fromUtf8(bytes);
+    text.replace(of.folder, QStringLiteral("<folder>"));
+    text.replace(QRegularExpression(QStringLiteral("[^\\s\"/\\\\]*mlvapp-partial[^\\s\"/\\\\]*")), QStringLiteral("<partial>"));
+    text.replace(QRegularExpression(QStringLiteral("elapsed=\\d+(\\.\\d+)?")), QStringLiteral("elapsed=#"));
+    return text;
+}
+
+/* The same events with the same content (--progress-json), and the same records in the same order. */
 void assertSameRecords(const Exported &control, const Exported &e)
 {
-    const auto records = [](const Exported &of) {
-        QString text = QString::fromUtf8(of.run.log);
-        text.replace(of.folder, QStringLiteral("<folder>"));
-        text.replace(QRegularExpression(QStringLiteral("[^\\s\"/\\\\]*mlvapp-partial[^\\s\"/\\\\]*")), QStringLiteral("<partial>"));
-        text.replace(QRegularExpression(QStringLiteral("\\d+(\\.\\d+)?")), QStringLiteral("#"));
-        return text.split(QLatin1Char('\n'));
-    };
+    if( control.json ) ASSERT_TRUE(eventsOf(comparable(control, control.run.out).toUtf8()) == eventsOf(comparable(e, e.run.out).toUtf8()));
+    const auto records = [](const Exported &of) { return comparable(of, of.run.log).split(QLatin1Char('\n')); };
     const QStringList expected = records(control);
     const QStringList found = records(e);
     for( qsizetype i = 0; i < std::max(expected.size(), found.size()); ++i )
@@ -830,6 +847,23 @@ TEST(BatchConsoleGuard, TheRecordHasTimeToReachASlowerReader)
     ASSERT_TRUE(r.result.startsWith("kept " + QByteArray(kTrace) + "stream=stderr reason=backpressure ") && r.result.count('\n') == 1);
 }
 
+/* The record nobody else can keep may use all that is left of the 500 ms. 10 ms are little on a busy machine: one of five. */
+TEST(BatchConsoleGuard, TheLastRecordMayUseAllTheTimeThatIsLeft)
+{
+    bool kept = false;
+    for( int i = 0; i < 5 && !kept; ++i )
+    {
+        Row row;
+        row.withLog = false;
+        row.noForensics = true;
+        const ConsoleRun r = row.run("late-stdout", 5);
+        ASSERT_TRUE(r.ended);
+        ASSERT_EQ(2, r.code);
+        kept = r.result.startsWith("kept " + QByteArray(kTrace) + "stream=stderr reason=backpressure ") && r.result.count('\n') == 1;
+    }
+    ASSERT_TRUE(kept);
+}
+
 /* 2>&1: one reader for both streams, one guard, one record. */
 TEST(BatchConsoleGuard, TwoStreamsOnOnePipeFailAsOne)
 {
@@ -875,13 +909,16 @@ TEST(BatchConsoleGuard, TwoStuckReadersCostOneBudget)
 TEST(BatchConsoleGuard, NothingReachesAReaderThatWasGivenUp)
 {
 #ifdef Q_OS_WIN
-    Row row;
-    row.err = Reads::Resumes;
-    const ConsoleRun r = row.run("late-write", 10);
-    ASSERT_TRUE(r.ended);
-    ASSERT_EQ(2, r.code);
-    assertOneTrace(r, "stream=stderr reason=backpressure");
-    ASSERT_TRUE(!r.err.isEmpty() && r.err.count('f') == r.err.size()); /* what filled the pipe, and nothing of the run */
+    for( const char *scenario : { "late-write", "late-write-resumed" } )
+    {
+        Row row;
+        row.err = Reads::Resumes;
+        const ConsoleRun r = row.run(scenario, 10);
+        ASSERT_TRUE(r.ended);
+        ASSERT_EQ(2, r.code);
+        assertOneTrace(r, "stream=stderr reason=backpressure");
+        ASSERT_TRUE(!r.err.isEmpty() && r.err.count('f') == r.err.size()); /* what filled the pipe, and nothing of the run */
+    }
 #else
     SKIP_TEST("POSIX gives up a write with pthread_cancel, which also ends one that has not started");
 #endif
@@ -998,7 +1035,6 @@ TEST(BatchConsoleGuard, AGeneratedExportIsTheSameFile)
             ASSERT_EQ(1, static_cast<int>(e.run.log.count("[BATCH] COMPLETE files=1 succeeded=1 failed=0 ")));
             assertSameRecords(control, e);
             assertOneTrace(e.run, fault.trace);
-            if( json ) ASSERT_EQ(eventsOf(control.run.out).size(), eventsOf(e.run.out).size());
         }
     }
 }
@@ -1022,7 +1058,6 @@ TEST(BatchConsoleGuard, AFailedGeneratedExportFailsTheSameWay)
             ASSERT_EQ(1, static_cast<int>(e.run.log.count("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
             assertSameRecords(control, e);
             assertOneTrace(e.run, fault.trace);
-            if( json ) ASSERT_EQ(eventsOf(control.run.out).size(), eventsOf(e.run.out).size());
         }
     }
 }
