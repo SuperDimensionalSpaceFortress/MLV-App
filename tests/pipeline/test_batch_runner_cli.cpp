@@ -4698,3 +4698,32 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
                           " ratio=1.667 header_shape=0.480 (from the clip header; the export size can differ)"),
               withSize.first().toStdString());
 }
+
+/* sol r5 blocker 1: a failed allocation while the line was put together or written left the function and ended the export on both
+ * routes. Read from the source: Qt allocates inside its own library, where no seam of this program can refuse a request. The whole
+ * body is one guard, each route makes one call of that function, and nothing else in the runner makes the line. */
+TEST(BatchRunnerCli, RawcAspectAnomalyThatCannotBeWrittenDoesNotEndTheExport)
+{
+    QString source = readText(repo_file_path(QStringLiteral("src/batch/BatchRunner.cpp")));
+    source.remove(QLatin1Char('\r'));
+    const auto bodyOf = [&source](const QString &head) {
+        const qsizetype at = source.indexOf(head);
+        const qsizetype open = at < 0 ? -1 : source.indexOf(QStringLiteral("\n{\n"), at);
+        const qsizetype end = open < 0 ? -1 : source.indexOf(QStringLiteral("\n}\n"), open);
+        ASSERT_TRUE(end > 0 && source.count(head) == 1);
+        return source.mid(open + 1, end + 2 - open - 1).simplified();
+    };
+    const QString call = QStringLiteral("warnOnRawcAspectAnomaly( mlvObject, baseName );");
+    ASSERT_EQ(1, static_cast<int>(bodyOf(QStringLiteral("int BatchRunner::exportRenderedVideoFile(")).count(call)));
+    ASSERT_EQ(1, static_cast<int>(bodyOf(QStringLiteral("ProcessResult BatchRunner::exportSingleFile(")).count(call)));
+    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("warnOnRawcAspectAnomaly(")))); /* the function and the two calls */
+
+    const QString body = bodyOf(QStringLiteral("static void warnOnRawcAspectAnomaly("));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("rawcAspectAnomalyLine("))));
+    ASSERT_TRUE(body.contains(QStringLiteral("rawcAspectAnomalyLine(")) && body.contains(QStringLiteral("BatchLogger::err( line );")));
+    const QString guardEnd = QStringLiteral("} catch( ... ) {} }");
+    ASSERT_TRUE(body.startsWith(QStringLiteral("{ try { ")));
+    ASSERT_TRUE(body.endsWith(guardEnd));
+    /* No brace closes the guard before its end. */
+    ASSERT_EQ(-1, static_cast<int>(body.mid(8, body.size() - 8 - guardEnd.size()).indexOf(QLatin1Char('}'))));
+}
