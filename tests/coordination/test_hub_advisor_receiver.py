@@ -2,12 +2,14 @@
 import contextlib
 import datetime as dt
 import email.utils
+import errno
 import importlib.util
 import io
 import itertools
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -194,6 +196,9 @@ class UnknownTests(ReceiverCase):
         "address of another comment": lambda raw: raw.replace(b"#issuecomment-1", b"#issuecomment-2", 1),
         "odd author": lambda raw: raw.replace(b'"user": {"login": "adviser-account"}', b'"user": false', 1),
         "older than asked for": lambda raw: raw.replace(b'"updated_at": "2026-12-31', b'"updated_at": "2026-12-30', 1),
+        "link that cannot be read": lambda raw: with_links("; rel="),
+        "text that is null": lambda raw: re.sub(rb'"body": "[^"]*"', b'"body": null', raw, count=1),
+        "edited before it was written": lambda raw: raw.replace(b'"created_at": "2026-12-31', b'"created_at": "2027-01-01', 1),
     }
 
     def test_answer_that_cannot_be_read_is_unknown_and_the_place_stays(self):
@@ -943,6 +948,306 @@ class TimingSweepTests(unittest.TestCase):
         # the same check beyond the bound: copies older than the settling time do lose comments, so an empty set above means something
         self.assertTrue(any(simulate(random.Random(k), 3 * ar.SETTLE_SEC, 20, 1) for k in range(10)))
         self.assertTrue(any(simulate(random.Random(k), 60, 20, 1, settle_sec=0) for k in range(10)))
+
+
+class CoverageTests(ReceiverCase):
+    def test_empty_next_page_is_unknown_and_the_place_stays_before_what_was_not_read(self):
+        for k in range(150):
+            self.hub.write(10 + k, 100000000 + k, ASK % k)
+        self.hub.spoil[2] = lambda raw: answer([], at(1000))
+        code, line = self.report(now=1000)
+        self.assertEqual(code, 20, line)
+        self.assertIn("status=unknown reason=page-missing new=100 open=UNKNOWN", line)
+        self.assertEqual(self.place(), ar.iso(at(109)))
+        self.assertIn("status=complete reason=- new=50 open=150 ", self.report()[1])
+
+    def test_full_second_that_was_read_already_does_not_block(self):
+        """`since` reaches one second back; a full second there is before the start or before the reading place."""
+        for k in range(100):
+            self.hub.write(9, 100000000 + k, ASK % k)
+        self.hub.write(11, 100000901, ASK % "in scope")
+        conn = ar.open_state(Path(":memory:"), REPO, at(10))
+        self.addCleanup(conn.close)
+        self.hub.now = 1000
+        ar.read_pass(conn, REPO, self.hub.fetch, {HUB}, self.hub.clock)
+        self.assertEqual([n for (n,) in conn.execute("SELECT comment_id FROM asks")], [100000901])
+
+    def test_link_header_against_the_relations_it_was_built_from(self):
+        """Generated headers: a next page is seen exactly when `next` was put there; a header that cannot be read is UNKNOWN."""
+        rng = random.Random(1263)
+        row = FakeGitHub()
+        row.write(10, 100000001, ASK % 1)
+        rows = list(row.comments(10).values())
+        for case in range(600):
+            rels = [rng.choice(("next", "prev", "last", "first", "nextpage")) for _ in range(rng.randint(1, 4))]
+            entries = []
+            for rel in rels:
+                value = rng.choice((f'"{rel}"', rel, f'"{rel} x"'))
+                extra = rng.choice(("", '; title="a, b; rel=next"', "; type=x"))
+                entries.append(f"<https://api.github.com/x?a=1,2&page=2>{extra}; rel{rng.choice(('=', ' = '))}{value}")
+            good = case % 2 == 0
+            if not good:
+                broken = rng.randrange(len(entries))
+                entries[broken] = rng.choice(('<u>; rel=', "<u>", 'u; rel="next"', '<u>; rel="', '<u>; rel=""', "<u> rel=next"))
+            header = rng.choice((", ", "\r\nLink: ")).join(entries)                    # one header, or one each
+            raw = answer(rows, at(100)).replace(b"\r\n\r\n", f"\r\nLink: {header}\r\n\r\n".encode("ascii"), 1)
+            if good:
+                self.assertEqual(ar.parse_page(raw, REPO, T0, 100).more, "next" in rels, header)
+            else:
+                with self.assertRaises(ar.Unknown, msg=header):
+                    ar.parse_page(raw, REPO, T0, 100)
+
+    def test_stored_status_is_not_complete_beside_a_half_read_list(self):
+        self.hub.write(10, 100000000, ASK % 0)
+        self.assertEqual(self.report(now=1000)[0], 0)
+        for k in range(1, 151):
+            self.hub.write(2000 + k, 100000000 + k, ASK % k)
+
+        def stop(raw):
+            raise KeyboardInterrupt
+
+        self.hub.spoil[self.hub.calls + 2] = stop
+        with self.assertRaises(KeyboardInterrupt):
+            self.report(now=3000)
+        self.assertGreater(len(self.asks()), 1)
+        self.assertEqual(self.conn.execute("SELECT last_status, last_reason FROM places").fetchone(), ("unknown", "pass-not-finished"))
+
+    def test_state_behind_a_full_second_stays_bounded_whatever_the_age_of_a_copy(self):
+        """The place stays at the full second. Rows of deleted comments still go once no copy of GitHub can be that old,
+        and no sooner: an older copy, of any age up to the settling time, never brings an old text back."""
+        for age in range(0, ar.SETTLE_SEC + 1, 5):
+            with self.subTest(age=age):
+                hub, conn = FakeGitHub(), ar.open_state(Path(":memory:"), REPO, T0)
+                for k in range(100):
+                    hub.write(10, 100000000 + k, NOTE % k)
+                sizes = []
+                for turn in range(1, 9):
+                    now = 500 * turn
+                    hub.write(now - 200, 200000000 + turn, NOTE % turn)
+                    hub.now = now
+                    with self.assertRaises(ar.Unknown):
+                        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+                    sizes.append(conn.execute("SELECT COUNT(*) FROM versions WHERE comment_id >= 200000000").fetchone()[0])
+                    hub.write(now + 1, 200000000 + turn, None)
+                self.assertLessEqual(max(sizes), 1, sizes)
+                hub.write(5000, 200000999, ASK % "old")
+                hub.write(5010, 200000999, NOTE % "withdrawn")
+                for now, lag in ((5011, 0), (5009 + age, age)):
+                    hub.now, hub.lag = now, lambda lag=lag: lag
+                    with self.assertRaises(ar.Unknown):
+                        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0], 0)
+                # past the bound the row is gone and an older copy is believed: the check above can fail
+                hub.write(6000, 200000998, ASK % "old")
+                hub.write(6010, 200000998, NOTE % "withdrawn")
+                for now, lag in ((6200, 0), (6200, 191)):
+                    hub.now, hub.lag = now, lambda lag=lag: lag
+                    with self.assertRaises(ar.Unknown):
+                        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0], 1)
+                conn.close()
+
+
+class ProvenanceTests(ReceiverCase):
+    A, B = 100000001, 100000002
+
+    def answered_at(self, number):
+        return self.ask(number)["answer_written_at"]
+
+    def test_answer_first_read_after_an_edit_is_not_dated_back(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, 100000003, NOTE % "x", author=HUB)
+        self.hub.write(40, 100000003, ANSWER % self.A, author=HUB)
+        self.read(now=60)
+        self.assertEqual(self.answered_at(self.A), ar.iso(at(40)))
+
+    def test_answer_first_read_after_an_edit_is_not_missed_in_the_second_of_its_ask(self):
+        self.hub.write(10, self.A, NOTE % "x", author=HUB)
+        self.hub.write(10, self.B, ASK % "B")
+        self.hub.write(40, self.A, ANSWER % self.B, author=HUB)
+        self.read(now=60)
+        self.assertEqual((self.open_asks(), self.answered_at(self.B)), ([], ar.iso(at(40))))
+
+    def test_answer_first_read_after_an_edit_takes_nothing_it_may_not_have_meant(self):
+        for label, events in (
+            ("the ask was edited after the answer was written", ((10, self.A, ASK % "A"), (20, self.B, ANSWER % self.A), (30, self.A, ASK % "A2"), (40, self.B, ANSWER % self.A + " "))),
+            ("no ask stood when it was written", ((5, self.B, ANSWER % "the question above"), (10, self.A, ASK % "A"), (40, self.B, ANSWER % "the question above" + " "))),
+            ("two asks stood when it was written", ((10, self.A, ASK % "A"), (11, 100000004, ASK % "C"), (20, self.B, ANSWER % "the question above"),
+                                                   (30, 100000005, ANSWER % 100000004), (40, self.B, ANSWER % "the question above" + " "))),
+            ("the other ask was a note or an ask, unread", ((10, self.A, ASK % "A"), (20, 100000004, NOTE % "C"), (30, self.B, ANSWER % "the question above"), (40, 100000004, ASK % "C"))),
+        ):
+            with self.subTest(label):
+                self.hub = FakeGitHub()
+                conn = ar.open_state(Path(":memory:"), REPO, T0)
+                for when, number, body in events:
+                    self.hub.write(when, number, body, author=ADVISER if body.startswith(("Dot", "build")) else HUB)
+                self.hub.now = 60
+                ar.read_pass(conn, REPO, self.hub.fetch, {HUB}, self.hub.clock)
+                self.assertIsNone(conn.execute("SELECT answer_comment_id FROM asks WHERE comment_id = ?", (self.A,)).fetchone()[0])
+                conn.close()
+
+    def test_reading_late_never_closes_an_ask_that_reading_at_once_leaves_open(self):
+        """Differential: the same histories read after every event, and read at random times only. A comment is edited once
+        at most and no ask is withdrawn, so that all a late reader can lack is what an edited comment said when written.
+        A second edit loses a text in between for good, and no reader can tell when it went."""
+        rng = random.Random(1263)
+        asks, answers = (100000001, 100000002, 100000003), (100000005, 100000006, 100000007)
+        closed = 0
+        for history in range(1500):
+            hub = FakeGitHub()
+            full, late = (ar.open_state(Path(":memory:"), REPO, T0) for _ in range(2))
+            writes, asking, trail = dict.fromkeys(asks + answers, 0), set(), []
+            for step in range(1, 13):
+                hub.now = 10 * step
+                number = rng.choice([n for n, count in writes.items() if count < 2])
+                writes[number] += 1
+                if number in asks:
+                    author, body = ADVISER, ASK % step if number in asking or rng.random() < 0.8 else NOTE % step
+                    if body.startswith("Dot"):
+                        asking.add(number)
+                else:
+                    author = HUB
+                    body = rng.choice((ANSWER % rng.choice(asks), ANSWER % "the question above", ANSWER % "the question above", NOTE % step))
+                hub.write(hub.now, number, body, author=author)
+                trail.append((hub.now, number, body[:24]))
+                ar.read_pass(full, REPO, hub.fetch, {HUB}, hub.clock)
+                if rng.random() < 0.2 or step == 12:
+                    ar.read_pass(late, REPO, hub.fetch, {HUB}, hub.clock)
+            sql = "SELECT comment_id FROM asks WHERE answer_comment_id IS NOT NULL"
+            by_full, by_late = ({n for (n,) in conn.execute(sql)} for conn in (full, late))
+            self.assertEqual(by_late - by_full, set(), f"history={history} {trail}")
+            closed += len(by_late)
+            full.close()
+            late.close()
+        self.assertGreater(closed, 500)
+
+    def test_answer_that_becomes_an_ask_gives_up_what_it_answered(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, self.B, ANSWER % self.A, author=HUB)
+        self.read(now=25)
+        self.assertEqual(self.open_asks(), [])
+        self.hub.write(30, self.B, ASK % "B", author=HUB)
+        self.read(now=35)
+        self.assertEqual(self.open_asks(), [self.A, self.B])
+
+
+class WordingTests(unittest.TestCase):
+    def test_quoted_text_asks_nothing(self):
+        ask = ASK % 1
+        for body in ("- > " + ask, "1. > " + ask, "  * > " + ask, "-   - > " + ask, "    > " + ask, "See:\n```\n" + ask + "\n```\nHandled.",
+                     "~~~text\n" + ask + "\n~~~"):
+            with self.subTest(body):
+                self.assertIsNone(ar.advisor_asking(body))
+        for body in ("```\nlog\n```\n" + ask, "````\n```\nlog\n````\n" + ask, "```\nnever closed\n" + ask, "```x``` broke. " + ask):
+            with self.subTest(body):
+                self.assertEqual(ar.advisor_asking(body), "dot")
+
+    def test_bare_receipt_answers_nothing_and_a_plan_that_speaks_of_one_does(self):
+        for body, want in (
+            ("ACK: Seen.", None), ("ACK: received, thanks!", None), ("ACK: noted", None), ("ACK: OK.", None), ("DISTINGUISH: Noted.", None), ("ACK: \U0001F44D", None),
+            ("ACK: Seen. The repair lands by noon.", "ACK"), ("ACK: noted in card X, owner is the hub.", "ACK"),
+            ('ACK: I will fix the label "delivery receipt only" by noon.', "ACK"), ("ACK: I will drop `delivery receipt only` by noon.", "ACK"),
+            ("ACK: I will remove the delivery receipt only path by noon.", "ACK"), ("ACK: repair by noon.\n> delivery receipt only.", "ACK"),
+            ("ACK: forwarded; delivery receipt only.", None), ('ACK: "delivery receipt".', None),
+        ):
+            with self.subTest(body):
+                self.assertEqual(ar.answer_kind(body), want)
+
+    def test_citations_against_the_comments_they_were_built_from(self):
+        """Generated answers: a link of this repository cites its comment; a link of another repository cites nothing known here."""
+        rng = random.Random(1263)
+        known = {100000001, 100000002}
+        for _ in range(800):
+            parts, want, foreign = ["ACK: by noon."], set(), False
+            for _ in range(rng.randint(1, 4)):
+                number = rng.choice((100000001, 100000002, 999999999))
+                mine = rng.random() < 0.5
+                repo = rng.choice((REPO, REPO.upper())) if mine else rng.choice(("other-org/other-repo", REPO + "-fork", "x/" + REPO.split("/")[1]))
+                link = rng.choice((f"https://github.com/{repo}/pull/9#issuecomment-{number}", f"https://github.com/{repo}/issues/9#issuecomment-{number}",
+                                   f"github.com/{repo}/pull/9#issuecomment-{number}", f"https://api.github.com/repos/{repo}/issues/comments/{number}"))
+                parts.append(rng.choice((link, f"[here]({link})", f"<{link}>", f"see {link}.")))
+                if mine:
+                    want.add(number)
+                else:
+                    foreign = True
+            got = ar.cited_ids(" ".join(parts), known, REPO)
+            self.assertEqual(got - {0}, want, parts)
+            self.assertEqual(0 in got, foreign, parts)   # a foreign citation still says: this answer is meant elsewhere
+
+
+class BoundaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="advisor-receiver-test-")
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.db = self.dir / "state.sqlite3"
+
+    def run_main(self, *more, db=None, login=HUB):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = ar.main(["--repo", REPO, "--state-db", str(db or self.db), "--answer-login", login, "--start-at", ar.iso(T0), *more])
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue()
+
+    def test_login_that_no_account_can_have_is_refused(self):
+        for login in ("(deleted account)", "", "a b", "-x"):
+            with self.subTest(login):
+                self.assertEqual(self.run_main(login=login), (2, ""))
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_state_path_that_is_no_file_is_refused(self):
+        (self.dir / "folder").mkdir()
+        for db in (self.dir.anchor + "x" + os.sep + "..", self.dir / "folder", self.dir / "folder" / ".."):
+            with self.subTest(str(db)):
+                self.assertEqual(self.run_main(db=db), (2, ""))
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["folder"])
+
+    def test_database_that_holds_only_a_view_is_not_taken_over(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db)
+        conn.execute("CREATE VIEW dashboard AS SELECT 1")
+        conn.commit()
+        conn.close()
+        before = self.db.read_bytes()
+        self.assertEqual(self.run_main(), (3, "ADVISOR_RECEIVER_REFUSED reason=foreign-state\n"))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_lock_that_fails_is_not_taken_for_another_receiver(self):
+        if os.name == "nt":
+            import msvcrt as module
+            name = "locking"
+        else:
+            import fcntl as module
+            name = "flock"
+        with mock.patch.object(module, name, side_effect=OSError(errno.ENOLCK, "no locks available")):
+            code, out = self.run_main()
+        self.assertEqual(code, 20, out)
+        self.assertIn("status=unknown reason=state-failed new=UNKNOWN open=UNKNOWN", out)
+
+    def test_state_that_fails_to_close_keeps_the_exit_code_and_frees_the_lock(self):
+        real, taken = ar.open_state, []
+
+        class Closing:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def close(self):
+                self.conn.close()
+                raise OSError("close failed")
+
+        real_lock = ar.take_lock
+        hub = FakeGitHub()
+        hub.now = 1000
+        with mock.patch.object(ar, "open_state", lambda *a: Closing(real(*a))), mock.patch.object(ar, "gh_fetch", lambda repo: hub.fetch), \
+                mock.patch.object(ar, "take_lock", lambda path: taken.append(real_lock(path)) or taken[-1]):
+            code, out = self.run_main()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(taken[0].closed)
 
 
 if __name__ == "__main__":
