@@ -112,8 +112,10 @@ PINNED_STOP_STATEMENTS = {
         "m_automationVerdict.resolve( autoplayState );",
         # r2 (fable H3): the refusal exits with qApp->exit( 14 ) -- never qApp->quit(), which in Qt 6 sends the close event
         # (and, before r2, its blocking save-session prompt) -- so an unattended refused autoplay really exits non-zero.
-        "m_automationVerdict.fail(); if( autoplayExit ) QTimer::singleShot( 400, this, [](){ "
-        "qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } ); return;",
+        # ASYNC-SINGLEFRAME-1141-1 r14: it still exits 14, but after a single-frame export that is open by then.
+        "m_automationVerdict.fail(); if( autoplayExit ) QTimer::singleShot( 400, this, [this](){ "
+        "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, [](){ "
+        "qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } ); } ); return;",
     ),
     # r2 (fable H3): an automation run never blocks on the save-session prompt (the latch is sticky: armed() outlives a
     # Reached verdict). Without this guard qApp->quit() / a close event waits on a dialog nobody can answer.
@@ -601,7 +603,8 @@ _PREPROCESSOR_RESPELL = re.compile(r"%:|\?\?[=/'()!<>\-]|\\[ \t\r]*$|[\x00-\x08\
 _EVENT_POST = re.compile(r"\b(postEvent|sendEvent|sendSpontaneousEvent|notify)\b")
 # The event dispatches that exist today: MyApplication's event filter forwarding to the main window, and the two
 # Look Assist analysis holds, which re-post at landing a clone of an event the user or the OS already delivered
-# (LookAssistAnalysisPump.h: held input; MainWindow.cpp: a held FileOpen). Neither makes up an event.
+# (LookAssistAnalysisPump.h: held input; MainWindow.cpp: a held FileOpen, made again from its file name). Neither makes up a
+# request that nobody made.
 # r3: the two local std::function callables NAMED notify are mentions too, pinned by file and count (reviewed: neither
 # dispatches a QEvent): FocusPixelMapManager.cpp's download-ready callback (parameter, capture, call) and
 # SyncDownloadWaiter.h's resolve callable (declaration, hand-off to connectReady).

@@ -953,10 +953,15 @@ TEST(ExportRenderFailureWiring, SingleFrameExportStopsBeforeItsSave)
         QStringLiteral("void SingleFrameExportDialog::exportViaQt()"),
         QStringLiteral("void SingleFrameExportDialog::exportDng()"))));
     ASSERT_TRUE(writerStopsOnAFailedRender(body, QStringLiteral("voidSingleFrameExportDialog::exportViaQt()"),
-        QStringLiteral("getMlvProcessedFrame8(m_pMlvObject,"), 0,
-        QStringLiteral("if(mlvLastFrameRenderFailed()){free(pRawImage);QMessageBox::critical("),
-        QStringLiteral("return;}"),
+        QStringLiteral("getMlvProcessedFrame8(pMlvObject,"), 0,
+        // ASYNC-SINGLEFRAME-1141-1: the export worker renders, so it asks there; the dialog shows its result as the error.
+        QStringLiteral("if(mlvLastFrameRenderFailed()){res.title=errSaveTitle;res.message=errSaveMsg;"),
+        QStringLiteral("returnres;}"),
         QStringLiteral(".save(fileName,")));
+    // The status belongs to the thread that rendered: nothing between the render and the question.
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "getMlvProcessedFrame8(pMlvObject,frameNr,pRawImage.get(),1);if(mlvLastFrameRenderFailed()){")));
+    ASSERT_TRUE(body.contains(QStringLiteral("constQStringerrSaveMsg=tr(\"Couldnotsave:%1\\n\").arg(fileName);")));
 }
 
 // adversary b09d8b4f A3 / d392e150 A1: a batch in which a render failed runs no post-export script and is not "ready".
@@ -971,7 +976,8 @@ TEST(ExportRenderFailureWiring, AFailedRenderEndsTheBatchWithoutTheSuccessAction
                                            QStringLiteral("//Play button pressed"));
     ASSERT_TRUE(handler.contains(QStringLiteral("m_exportAbortPressed=false;m_exportRenderFailed=false;")));
     const int failed = handler.indexOf(QStringLiteral("if(m_exportRenderFailed&&!m_exportAbortPressed){"));
-    const int success = handler.indexOf(QStringLiteral("}elseif(!m_exportAbortPressed){m_pScripting->executePostExportScript();"));
+    // ASYNC-SINGLEFRAME-1141-1: batchEnding answers for an abort and for a job that ended early (test_export_clip_hold.cpp).
+    const int success = handler.indexOf(QStringLiteral("}else{if(ending.runPostExportScript)m_pScripting->executePostExportScript();"));
     ASSERT_TRUE(failed >= 0 && success > failed);
     ASSERT_EQ(1, countOccurrences(handler, QStringLiteral("executePostExportScript(")));
 }

@@ -7616,7 +7616,8 @@ TEST(LookAssistScene, ACalibrationRefreshStartsNothingAtOrAfterTheDeadline)
         "if( step == look_assist_lifecycle::RefreshStep::Drop ) return; "
         "if( step == look_assist_lifecycle::RefreshStep::Draw ) { markChanged(); timerFrameEvent(); return; }") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy );") ) );
-    ASSERT_EQ( 1, body.count( QStringLiteral("const bool busy = m_frameStillDrawing || m_lookAssistPump.sessionOpen() || m_dontDraw || m_inOpeningProcess || !m_exportQueue.empty();") ) );
+    // ASYNC-SINGLEFRAME-1141-1: a single-frame export holds the clip as an analysis does, so clipIsHeld() asks for both.
+    ASSERT_EQ( 1, body.count( QStringLiteral("const bool busy = m_frameStillDrawing || m_lookAssistPump.clipIsHeld() || m_dontDraw || m_inOpeningProcess || !m_exportQueue.empty();") ) );
     // Every other refresh is decided as before, and only the calibration wait gives a last moment.
     ASSERT_TRUE( body.contains( QStringLiteral(
         "else if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() ) { return; } "
@@ -8632,8 +8633,10 @@ TEST(LookAssistScene, APatternChosenDuringARenderReachesTheDecoderWhenThatRender
 {
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
     ASSERT_EQ( 1, src.count( QStringLiteral(
-        "m_pendingDualIsoPattern = m_fileLoaded && m_frameStillDrawing ? index : -1; "
-        "if( !m_fileLoaded || m_frameStillDrawing ) return; drainLookAssistWorkers( \"dual_iso_pattern_edit\" );") ) );
+        // ASYNC-SINGLEFRAME-1141-1 r30: decoderEditWaits is a frame that draws, or a single-frame export.
+        "const bool waits = export_clip_hold::decoderEditWaits( m_lookAssistPump, m_frameStillDrawing ); "
+        "m_pendingDualIsoPattern = m_fileLoaded && waits ? index : -1; "
+        "if( !m_fileLoaded || waits ) return; drainLookAssistWorkers( \"dual_iso_pattern_edit\" );") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral(
         "void MainWindow::applyPendingDualIsoPattern() { "
         "if( m_pendingDualIsoPattern < 0 || !m_fileLoaded || m_frameStillDrawing ) return; "
@@ -10320,7 +10323,7 @@ TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
 
     // P0-6 + P1-13: Play-race guards + resumePendingLookAssistAfterPlayStop / executePendingLookAssistResume wired into
     // on_actionPlay_toggled(!checked), invoking applyLookAssistFromFrameReady directly (bypassing WarmupHq catch-22)
-    // with resumeGen + m_lookAssistPump.hold(...) deferral if a pump session is open.
+    // with resumeGen + m_lookAssistPump.hold(...) deferral if a pump session or a single-frame export has the clip.
     ASSERT_TRUE( window.count( QStringLiteral("look_assist_lifecycle::shouldSkipDueToPlayback(") ) >= 6 );
     ASSERT_TRUE( window.count( QStringLiteral("scheduleLookAssistAfterPlay(") ) >= 6 );
     ASSERT_TRUE( window.contains( QStringLiteral("reason=playing_at_delivery generation=%1") ) );
@@ -10329,7 +10332,7 @@ TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
     const QString resumeBody = window.mid( resumeFn, applyFromReady - resumeFn );
     ASSERT_TRUE( resumeBody.contains( QStringLiteral("const uint64_t resumeGen = ++m_lookAssistDeferredGeneration;") ) );
     ASSERT_TRUE( resumeBody.contains( QStringLiteral("|| m_lookAssistDeferredGeneration != resumeGen") ) );
-    ASSERT_TRUE( resumeBody.contains( QStringLiteral("if( m_lookAssistPump.sessionOpen() )\n    {\n        m_lookAssistPump.hold(") ) );
+    ASSERT_TRUE( resumeBody.contains( QStringLiteral("if( m_lookAssistPump.clipIsHeld() )\n    {\n        m_lookAssistPump.hold(") ) );
     ASSERT_TRUE( resumeBody.contains( QStringLiteral("applyLookAssistFromFrameReady( ACTIVE_RECEIPT, stoppedFrame );") ) );
     ASSERT_FALSE( resumeBody.contains( QStringLiteral("on_checkBoxLookAssistEnable_clicked( true )") ) );
     const int playToggled = window.indexOf( QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)") );

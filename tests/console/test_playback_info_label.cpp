@@ -573,7 +573,7 @@ TEST(PlaybackInfoLabel, R2A1DeferredRelabelHasItsOwnMonotonicGate)
     ASSERT_TRUE(flush.contains(QStringLiteral("updatePlaybackInfoLabel();")));
     // Every tick, right after the Look Assist pump's return and before any other early return of the tick.
     const QString tick = functionBody(source, QStringLiteral("void MainWindow::timerFrameEvent("));
-    const int pumpAt = tick.indexOf(QStringLiteral("if( m_lookAssistPump.sessionOpen() ) return;"));
+    const int pumpAt = tick.indexOf(QStringLiteral("if( m_lookAssistPump.clipIsHeld() ) return;"));
     const int flushAt = tick.indexOf(QStringLiteral("flushPlaybackInfoIfDue();"));
     ASSERT_TRUE(pumpAt >= 0);
     ASSERT_TRUE(flushAt > pumpAt);

@@ -33,6 +33,7 @@
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
+#include "ExportClipHold.h"
 #include "LookAssistLifecyclePolicy.h"
 #include "ModalPromptHold.h"
 #include "PromptGates.h"
@@ -1102,6 +1103,7 @@ private:
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
+    bool m_exportJobFailed = false;   // a job of this batch ended early and wrote no clip (export_clip_hold::batchEnding)
     bool m_exportRenderFailed = false; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame of this batch could not be rendered
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
@@ -1232,6 +1234,7 @@ private:
     int m_lookAssistApplyTimingDepth = 0;
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
+    export_clip_hold::OpenRequests m_openRequests;   // the files the system asks to open (event()), one at a time
     // Open while the Transcode and Import dialog runs: prompts that arrive by themselves wait for its import.
     ModalPromptHold m_modalPromptHold;
     // Those prompts go through here: they wait for that import, for an analysis and for any other running work.
@@ -2499,6 +2502,7 @@ private:
     QString m_defaultReceiptFileName;
     ReceiptSettings *m_pReceiptClipboard;
     QVector<ReceiptSettings*> m_exportQueue;
+    export_clip_hold::AbandonedJobs<ReceiptSettings> m_exportAbandonedJobs;
     SessionModel* m_pModel;
     QSortFilterProxyModel* m_pProxyModel;
     QItemSelectionModel* m_pSelectionModel;
@@ -2684,6 +2688,7 @@ private:
     void openSession(QString fileNameSession );
     void saveSession( QString fileName );
     void applyEffectiveDualIsoPlaybackSettings( void );
+    void settleClipAfterPlayStop( void );
     /* Phase 4E: Playback Quality dial helpers. */
     void initPlaybackQualityFromSettings( void );
     void initPlaybackPreviewModeFromSettings( void );

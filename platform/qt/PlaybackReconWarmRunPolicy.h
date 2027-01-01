@@ -99,10 +99,22 @@ inline const char *reasonName( Reason reason )
 constexpr int kMaxPosts = 60;
 constexpr int kRepostDelayMs = 500;
 
+/*! Asked before every post, whoever posts: the prewarm, the repost timer, or a post that waited for an export. */
+inline bool postsRemain( int postsSoFar )
+{
+    return postsSoFar < kMaxPosts;
+}
+
+/*! A warm that was dropped from the queue never ran, so its post is given back and the clip can still be warmed. */
+inline int postsAfterDrop( int postsSoFar, int droppedWarms )
+{
+    return postsSoFar > droppedWarms ? postsSoFar - droppedWarms : 0;
+}
+
 /*! A skipped warm is re-posted only when real work was in the way and posts remain. */
 inline bool repostAfterSkip( Reason reason, int postsSoFar )
 {
-    return reason == Reason::RealRequestPending && postsSoFar < kMaxPosts;
+    return reason == Reason::RealRequestPending && postsRemain( postsSoFar );
 }
 
 /*! The GUI's AMaZE step into the staged slot runs only for a warm of the current clip, while paused; every other
