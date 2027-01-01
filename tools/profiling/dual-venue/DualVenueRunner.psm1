@@ -4605,8 +4605,15 @@ function Read-DvEvidenceSet {
             $parsed = @{}
             foreach ($pair in @(@('summaryJsonSha256', 'summary'), @('evidenceManifestSha256', 'manifest'), @('resultJsonSha256', 'result'), @('umRunJsonSha256', 'umRun'), @('contactFramesJsonSha256', 'contactFrames'))) {
                 if (-not $bytes.ContainsKey($pair[0])) { continue }
-                try { $parsed[$pair[1]] = (ConvertTo-DvText $bytes[$pair[0]]) | ConvertFrom-Json -ErrorAction Stop }
+                $twice = $null
+                try {
+                    $text = ConvertTo-DvText $bytes[$pair[0]]
+                    $twice = Get-DvJsonTextRepeatedMember -Text $text
+                    $parsed[$pair[1]] = $text | ConvertFrom-Json -ErrorAction Stop
+                }
                 catch { $invalid.Add("EVIDENCE_UNPARSABLE: $($script:EvidenceFileMap[$pair[0]]) is not valid JSON") }
+                # PLAYBACK-FRAME-HANDOFF-LAND-1 r43 (pass 20 on e5497ffd, A1): `"frameHandoffs":true,"frameHandoffs":null` read as a leg that was not asked
+                if ($null -ne $twice) { $invalid.Add("EVIDENCE_DUPLICATE_MEMBER: $($script:EvidenceFileMap[$pair[0]]) names '$(ConvertTo-DvEscapedText $twice)' more than once in one object; ConvertFrom-Json keeps only the last, so the file contradicts itself") }
             }
             if ($invalid.Count -eq 0) {
                 $res.summary = $parsed['summary']; $res.result = $parsed['result']; $res.umRun = $parsed['umRun']
@@ -8055,6 +8062,11 @@ function Test-DvReceiptValid {
     if ($textFacts.unreadable) { $invalid.Add('DISPLAY_PATH_TEXT_UNREADABLE: the receipt text is not strict JSON the display-path reader can inspect (System.Text.Json default options: depth 64, no comments, an object root), so a duplicate venue or venue.displayPath member cannot be ruled out') }
     # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A6): the same for the playbackDebayer block (text the reader cannot inspect is INVALID above)
     if (Test-DvReceiptTextRepeatsDebayer -ReceiptText $ReceiptText) { $invalid.Add('PLAYBACK_DEBAYER_DUPLICATE_MEMBER: the receipt text names playbackDebayer, or a member of it, more than once; ConvertFrom-Json keeps only the last, so the receipt contradicts itself') }
+    # PLAYBACK-FRAME-HANDOFF-LAND-1 r43 (pass 20 on e5497ffd, A1): and for every other member (text the reader cannot inspect is INVALID above)
+    if (-not [string]::IsNullOrEmpty($ReceiptText) -and -not $textFacts.unreadable) {
+        $twice = Get-DvJsonTextRepeatedMember -Text $ReceiptText
+        if ($null -ne $twice) { $invalid.Add("RECEIPT_DUPLICATE_MEMBER: the receipt text names '$(ConvertTo-DvEscapedText $twice)' more than once in one object; ConvertFrom-Json keeps only the last, so the receipt contradicts itself") }
+    }
 
     $subject = Get-DvProp $Receipt 'subject'
     $clipId = [string](Get-DvProp $subject 'clipId')
@@ -8348,12 +8360,12 @@ function Test-DvReceiptValid {
             if ($unpacedVerdict.blocks) { $invalid.Add("UNPACED_NOT_HONOURED: $($unpacedVerdict.reason); a paced run is no throughput measurement") }
             # PLAYBACK-FRAME-HANDOFF-LAND-1 r40: a leg that was asked for the frame hand-off record must be backed by the hashed run log. The switch is the runner's own: no spec
             # and no summary names it, but the hashed um-run.json does (adversary pass on a82b6f47, A5). So a receipt whose block is gone, null or given twice is found out, and
-            # so is a block for a leg that was not asked. A receipt and an um-run.json that both do not have the member are an ordinary leg.
-            $storedFrameHandoffs = Get-DvProp $Receipt 'frameHandoffs'
-            $askedFrameHandoffs = Get-DvProp $ev.umRun 'frameHandoffs'
-            $receiptNamesHandoffs = $(if ($Receipt -is [System.Collections.IDictionary]) { $Receipt.Contains('frameHandoffs') } else { $null -ne $Receipt.PSObject.Properties['frameHandoffs'] })
-            if ($receiptNamesHandoffs -or $null -ne $askedFrameHandoffs) {
-                if (-not ($askedFrameHandoffs -is [bool] -and $askedFrameHandoffs)) { $invalid.Add('FRAME_HANDOFFS_NOT_FROM_EVIDENCE: the hashed um-run.json does not say that the leg was asked for the frame hand-off record') }
+            # so is a block for a leg that was not asked. A receipt and an um-run.json that both do not have the member are an ordinary leg; one that is there and null is not.
+            $storedHandoffs = @(Get-DvObjectMembersNamed $Receipt 'frameHandoffs')
+            $askedHandoffs = @(Get-DvObjectMembersNamed $ev.umRun 'frameHandoffs')
+            if ($storedHandoffs.Count -gt 0 -or $askedHandoffs.Count -gt 0) {
+                $storedFrameHandoffs = $(if ($storedHandoffs.Count -eq 1) { $storedHandoffs[0].Value } else { $null })
+                if (-not ($askedHandoffs.Count -eq 1 -and $askedHandoffs[0].Value -is [bool] -and $askedHandoffs[0].Value)) { $invalid.Add('FRAME_HANDOFFS_NOT_FROM_EVIDENCE: the hashed um-run.json does not say that the leg was asked for the frame hand-off record') }
                 $frameHandoffsVerdict = Get-DvFrameHandoffsEvidence -Requested $true -LogText $ev.logText
                 if ($frameHandoffsVerdict.blocks) { $invalid.Add("FRAME_HANDOFFS_NOT_RECORDED: $($frameHandoffsVerdict.reason); a leg without the evidence it was asked for does not pass") }
                 foreach ($f in @('requested', 'rows', 'verdict')) {
@@ -9244,6 +9256,36 @@ $script:TailCreditPaintBases = @('gl_window_paint', 'gl_viewport_paint', 'pixmap
 $script:CriteriaDerivedOnlyMetrics = @('conformTailUnpaintedAtCloseFrames', 'conformTailInFlightCreditedFrames', 'conformTailInFlightCreditNote',
     'conformFrozenTailFrames', 'conformTailAllowanceFrames', 'conformPaintStepsImpliedMaxJump')
 
+function Get-DvJsonRepeatedMember {
+    # PLAYBACK-FRAME-HANDOFF-LAND-1 r43: the one reader of repeated members. The name of a member that some object, at any depth under -Element, holds more than once
+    # (letter case ignored, as Get-DvProp reads names; JSON escapes decoded), or $null. ConvertFrom-Json keeps only the last of them. An empty name is a name, so compare
+    # the answer with $null. Throws on a name that cannot be read back (an escaped lone surrogate): no repeat can be ruled out.
+    param([System.Text.Json.JsonElement]$Element)
+    $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+    $pending.Push($Element)
+    while ($pending.Count -gt 0) {
+        $el = $pending.Pop()
+        if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+            $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($p in $el.EnumerateObject()) {
+                $name = $p.Name
+                if ($null -eq $name) { throw 'a member name cannot be read back' }
+                if (-not $names.Add($name)) { return $name }
+                $pending.Push($p.Value)
+            }
+        }
+        elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
+    }
+    $null
+}
+
+function Get-DvJsonTextRepeatedMember {
+    # Get-DvJsonRepeatedMember over a text. Strict JSON, to the depth that ConvertFrom-Json reads (1024). Throws on a text it cannot read, so that is never "none".
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text, [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024 })
+    try { Get-DvJsonRepeatedMember -Element $doc.RootElement } finally { $doc.Dispose() }
+}
+
 function ConvertFrom-DvStrictJsonBytes {
     <#
     .SYNOPSIS
@@ -9262,19 +9304,7 @@ function ConvertFrom-DvStrictJsonBytes {
         $doc = [System.Text.Json.JsonDocument]::Parse($text)
         try {
             if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
-            $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
-            $pending.Push($doc.RootElement)
-            while ($pending.Count -gt 0) {
-                $el = $pending.Pop()
-                if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-                    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-                    foreach ($p in $el.EnumerateObject()) {
-                        if (-not $names.Add($p.Name)) { return $null }
-                        $pending.Push($p.Value)
-                    }
-                }
-                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
-            }
+            if ($null -ne (Get-DvJsonRepeatedMember -Element $doc.RootElement)) { return $null }
         }
         finally { $doc.Dispose() }
         $parsed = $text | ConvertFrom-Json -ErrorAction Stop
