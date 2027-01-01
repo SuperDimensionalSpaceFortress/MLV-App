@@ -48,7 +48,10 @@ bool waitUntil( std::condition_variable &, std::unique_lock<std::mutex> &lock, C
 } // namespace
 } // namespace batch_console_guard
 
-#include "../../src/batch/BatchConsoleGuard.cpp"
+/* By a macro, because qmake reads the include lines: a source that another one includes by its name is no object of its own any
+ * more, and then the test program does not link. So make does not see either that this file needs a new build after that one. */
+#define GUARD_SOURCE "../../src/batch/BatchConsoleGuard.cpp"
+#include GUARD_SOURCE
 
 #ifndef _WIN32
 #include <sys/ioctl.h>

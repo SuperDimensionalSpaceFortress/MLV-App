@@ -408,7 +408,8 @@ class Rows:
             problems = [] if run.code == 17 and not run.timed_out else ["did not end with 17"]
             if kind == "read" and run.err.count("HUB_VM_LOCAL_PLAYBACK_REFUSED") != 1:
                 problems.append("the reader did not get the refusal")
-            if run.out.count(TRACE + f"stream=stderr reason={reason} ") != (kind != "read"):  # there is no log yet
+            record = TRACE + f"stream=stderr reason={reason} "  # there is no log yet
+            if run.out.count(record) != (kind != "read"):
                 problems.append("the failed stream's record is wrong")
             self.row(f"refused start, stderr {kind}", run, problems)
 
