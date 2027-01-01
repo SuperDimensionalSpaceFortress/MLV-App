@@ -6257,7 +6257,7 @@ def run_pwsh_json(script: str, **env: str):
         return proc, None
 
 
-def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> list[dict]:
+def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> list[concurrent.futures.Future[dict]]:
     """Overlap independent, read-only calls. Keep a fresh pwsh, environment and timeout per case."""
     script = ("$s = $env:DVE_SPEC | ConvertFrom-Json\n"
               f"({function} -Spec $s -LogText $env:DVE_LOG) | ConvertTo-Json -Compress")
@@ -6273,12 +6273,45 @@ def isolated_evidence_verdicts(function: str, cases: list[tuple[dict, str]]) -> 
             exc.add_note(f"{function} case {index}/{len(cases)}")
             raise
 
-    # Same cap as run_pwsh_many. map preserves input order and propagates worker failures.
+    # Join all workers here, but retrieve each result inside its named subTest so one
+    # failed process cannot obscure the remaining verdicts. Keep submission order.
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as pool:
-        return list(pool.map(read, enumerate(cases, 1)))
+        return [pool.submit(read, row) for row in enumerate(cases, 1)]
 
 
 class IsolatedEvidenceVerdictTests(unittest.TestCase):
+    def test_bad_process_and_wrong_answer_are_both_reported_by_name(self) -> None:
+        # Exercise the actual assertion loop with two synthetic results, even on hosts without pwsh.
+        prep = PrepConflatedMoveEvidenceTests
+
+        class Probe(unittest.TestCase):
+            ON = prep.ON
+            NUMERIC_SPELLINGS = prep.NUMERIC_SPELLINGS[:1]
+            log = staticmethod(prep.log)
+            route = staticmethod(prep.route)
+            runTest = prep.test_a_numeric_spelling_of_the_measured_session_is_the_same_session
+
+        def read(script, *, DVE_SPEC, DVE_LOG):
+            wrong = {"verdict": "HONOURED", "blocks": False, "observed": 1}
+            return subprocess.CompletedProcess([], 0, "", ""), None if json.loads(DVE_SPEC) else wrong
+
+        with unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", side_effect=read):
+            result = unittest.TestResult()
+            Probe().run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.failures), 2)
+        for (case, _), spec in zip(result.failures, (prep.ON, {}), strict=True):
+            self.assertIn(f"spec={spec!r}", str(case))
+
+    def test_executor_uses_available_cores_up_to_four(self) -> None:
+        for cores, workers in ((None, 1), (2, 2), (16, 4)):
+            with self.subTest(cores=cores), unittest.mock.patch.object(os, "cpu_count", return_value=cores), \
+                    unittest.mock.patch.object(concurrent.futures, "ThreadPoolExecutor", wraps=concurrent.futures.ThreadPoolExecutor) as executor, \
+                    unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", return_value=(subprocess.CompletedProcess([], 0), {})):
+                pending = isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", [({}, "log")] * 9)
+                self.assertEqual([job.result() for job in pending], [{}] * 9)
+                executor.assert_called_once_with(max_workers=workers)
+
     def test_each_call_gets_its_own_inputs_and_returns_in_case_order(self) -> None:
         cases = [({"leg": i}, f"line {i}\n") for i in range(9)]
 
@@ -6287,7 +6320,7 @@ class IsolatedEvidenceVerdictTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0), {"spec": json.loads(DVE_SPEC), "log": DVE_LOG}
 
         with unittest.mock.patch.object(sys.modules[__name__], "run_pwsh_json", side_effect=read) as run:
-            rows = isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases)
+            rows = [job.result() for job in isolated_evidence_verdicts("Get-DvDueWakeDeliveryEvidence", cases)]
         self.assertEqual(run.call_count, len(cases))
         self.assertEqual(rows, [{"spec": spec, "log": log} for spec, log in cases])
 
@@ -6299,7 +6332,8 @@ class IsolatedEvidenceVerdictTests(unittest.TestCase):
             with self.subTest(failure=failure), unittest.mock.patch.object(
                     sys.modules[__name__], "run_pwsh_json", side_effect=[(ok, {}), failure, (ok, {})]):
                 with self.assertRaises(type(failure) if isinstance(failure, Exception) else AssertionError) as raised:
-                    isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [({}, "line")] * 3)
+                    for job in isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [({}, "line")] * 3):
+                        job.result()
                 self.assertRegex(raised.exception.__notes__[-1], r"Get-DvPrepConflatedMoveEvidence case [123]/3")
 
 
@@ -21114,8 +21148,9 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         return zip((leg for leg, _, _ in self.LEG_WAKES), verdicts, strict=True)
 
     def assert_every_leg_blocks(self, log_for_wake, token: str, **sub) -> None:
-        for leg, v in self.leg_verdicts(log_for_wake):
+        for leg, job in self.leg_verdicts(log_for_wake):
             with self.subTest(leg=leg, **sub):
+                v = job.result()
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
                 self.assertIn(token, v["reason"], v)
 
@@ -21228,8 +21263,9 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         for key in self.READ_KEYS:
             for shape in (key, key.upper() + "=1", key + " 1"):
                 build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, v in self.leg_verdicts(build):
+                for leg, job in self.leg_verdicts(build):
                     with self.subTest(key=key, shape=shape, leg=leg):
+                        v = job.result()
                         self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
         # controls: the app's own lines still read (a sibling key such as x_fired= or rearmed= is not the key)
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
@@ -21265,8 +21301,9 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
             # (a ` (`-led tail is the Qt location suffix Get-DvLogRecordBodies strips by design, so it is not a shape of the record body)
             for shape in (f'"{key}=1"', f"[{key}=1]", f"'{key}=1'", f",{key}=1"):
                 build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, v in self.leg_verdicts(build):
+                for leg, job in self.leg_verdicts(build):
                     with self.subTest(key=key, shape=shape, leg=leg):
+                        v = job.result()
                         self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
 
     # r12 (r12 adversary on 7e66a3af): B2, a record body that lost its tail to the LOCATION_UNREADABLE sentinel (the tail may have named a session or
@@ -21316,8 +21353,9 @@ class DueWakeMeasuredSessionAnchorTests(unittest.TestCase):
         for key in self.READ_KEYS:
             for shape in (f"({key}=1)", f"{k}{key}=1", f"{i}{key}=1", f"x{k}{key}=1"):
                 build = (lambda s: lambda wake: "\n".join(self.A2_BASE + [wake + " " + s]) + "\n")(shape)
-                for leg, v in self.leg_verdicts(build):
+                for leg, job in self.leg_verdicts(build):
                     with self.subTest(key=key, shape=shape, leg=leg):
+                        v = job.result()
                         self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
         # controls: a readable Qt location on a same-session record or on the wake line is cut, so it names nothing; the legs still read
         post = {"generatorArgs": {"dueWakeDeliveryPost": True}}
@@ -21596,8 +21634,9 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
                  for name, mangle in self.NUMERIC_SPELLINGS
                  for spec, canonical, conflicting in ((self.ON, self.route("1"), self.route("0")), ({}, self.route("0"), self.route("1")))]
         verdicts = isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [(spec, log) for _, spec, log in cases])
-        for (name, spec, _), v in zip(cases, verdicts, strict=True):
+        for (name, spec, _), job in zip(cases, verdicts, strict=True):
             with self.subTest(case=name, spec=spec):
+                v = job.result()
                 self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
                 self.assertIn("unreadable", v["reason"])
 
@@ -21605,8 +21644,9 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
         cases = [(name, spec, value, self.log(mangle(self.route(value))))
                  for name, mangle in self.NUMERIC_SPELLINGS for spec in (self.ON, {}) for value in ("0", "1")]
         verdicts = isolated_evidence_verdicts("Get-DvPrepConflatedMoveEvidence", [(spec, log) for _, spec, _, log in cases])
-        for (name, spec, value, _), v in zip(cases, verdicts, strict=True):
+        for (name, spec, value, _), job in zip(cases, verdicts, strict=True):
             with self.subTest(case=name, spec=spec, value=value):
+                v = job.result()
                 self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
                 self.assertIn("unreadable", v["reason"])
 
