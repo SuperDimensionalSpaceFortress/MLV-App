@@ -3032,7 +3032,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
 
     def run_capped_chain(self, run_dir: Path, specs: list[Path], marker: Path, env: dict, leg_script: Path | None = None) -> subprocess.CompletedProcess:
         """A chain whose supplementary cap passes when the ultra-magnus child has written `marker` (cap_starts_at_marker), never because its start was slow. Each later offer's cap waits for
-        its own new bytes, so a child that ends normally is never cut. The chain's deadline and this call's limit are past the fixture's hang guard."""
+        its own new bytes, so a child that ends without writing any is never cut. The chain's deadline and this call's limit are past the fixture's hang guard."""
         runner = self.mutated_runner(CHAIN_MODULE_READY, CHAIN_MODULE_READY + cap_starts_at_marker(marker), 1)
         args = self.chain_args(run_dir, specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "5", runner=runner, deadline_sec=900)
         if leg_script is not None:
@@ -3044,7 +3044,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def test_the_marker_clock_starts_the_cap_at_the_childs_event_and_still_ends_a_silent_child(self) -> None:
         """CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1, the fixture itself, on the product's Invoke-VenueBoundedProcess. Plain clock: a child slower than its 1 s cap is cut before it speaks (the
         flake). Marker clock: a slow child is cut after it spoke, with the call's clock at exactly the 5 s bound (adversary A2: no real second is in the cap); one that ends by itself
-        is never cut; one that does neither is killed by the guard, which THROWS, so a hang is never the TIMEOUT a row asks for, even if the marker is written later (A3)."""
+        is never cut; one that does neither is ended by the product's own cleanup when the guard expires and the call THROWS, so a hang is never the TIMEOUT a row asks for, even if the
+        marker is written later (A3)."""
         speaks, silent, ends = self.case / "speaks.txt", self.case / "silent.txt", self.case / "ends.txt"
         load = f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n"
         call = ("$r = Invoke-VenueBoundedProcess -FilePath '" + str(PWSH) + "' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{body}') -TimeoutSec {cap}\n"
@@ -3059,15 +3060,41 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                   + cap_starts_at_marker(ends) + call.format(name="ends", cap=5, body="Start-Sleep 3; ''done''; exit 3"))
         with unittest.mock.patch.object(venue_fixture_modules, "CAP_GUARD_SEC", 2):
             script += cap_starts_at_marker(silent) + "try {\n" + call.format(name="silent", cap=5, body="$PID; Start-Sleep 600") + "} catch { \"silent threw $($_.Exception.Message)\" }\n"
+            script += "\"silent gone=$((& (Get-Module VenueChain) { $script:TestCapClock.process }).WaitForExit(60000))\"\n"
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["plain timedOut=True exit= out=", "speaks timedOut=True exit= out=said", "clock=5000", "ends timedOut=False exit=3 out=done",
-                                                 f"silent threw TEST_CAP_GUARD the child neither wrote its marker nor ended in 2 s: {silent}"], r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[:4], ["plain timedOut=True exit= out=", "speaks timedOut=True exit= out=said", "clock=5000", "ends timedOut=False exit=3 out=done"], r.stdout + r.stderr)
+        # killConfirmed is the product's own answer, so the line proves that its kill and cleanup ran (True or not is a matter of the 15 s cleanup budget on a busy host; the child is gone)
+        self.assertRegex(lines[4], r"^silent threw TEST_CAP_GUARD the child neither wrote its marker nor ended in 2 s \(killConfirmed=(True|False)\): " + re.escape(str(silent)) + "$")
+        self.assertEqual(lines[5:], ["silent gone=True"], r.stdout + r.stderr)
+
+    def test_the_marker_clock_keeps_what_it_saw_and_never_takes_an_event_after_its_guard(self) -> None:
+        """Adversary pass 3 on e45e2e8f, the seam alone. A1: the marker seen once in the lead wait also ends the last wait, without a second look at the file. A2: a marker or an exit that is
+        first seen when the guard has expired is the guard's, never the event's. Nothing here waits for a duration."""
+        marker = self.case / "seen.txt"
+        step = ("function Step($p, $ms) { & (Get-Module VenueChain) { param($p, $ms) $e = Wait-VenueBoundedExit -Process $p -Clock { 0.0 } -BoundMs $ms; \"$e $($script:TestCapClock.nowMs) $($script:TestCapClock.guardHit)\" } $p $ms }\n"
+                "function Child($body) { $i = [Diagnostics.ProcessStartInfo]::new('" + str(PWSH) + "'); foreach ($a in '-NoProfile', '-NonInteractive', '-Command', $body) { $i.ArgumentList.Add($a) }; $i.CreateNoWindow = $true; [Diagnostics.Process]::Start($i) }\n"
+                "$alive = Child 'Start-Sleep 600'; $over = Child 'exit 3'; $over.WaitForExit()\ntry {\n")
+        clock = "[void](& (Get-Module VenueChain) { New-VenueBoundedClock })\n"
+        grow = f"Add-Content -LiteralPath '{marker}' -Value x\n"
+        script = (f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + step + cap_starts_at_marker(marker)
+                  + clock + "\"ended $(Step $over 3000)\"\n"
+                  + clock + grow + f"\"lead $(Step $alive 3000)\"; Remove-Item -LiteralPath '{marker}'; \"last $(Step $alive 5000)\"\n")
+        with unittest.mock.patch.object(venue_fixture_modules, "CAP_GUARD_SEC", 0):
+            script += cap_starts_at_marker(marker) + clock + grow + "\"late marker $(Step $alive 5000)\"\n" + clock + "\"late exit $(Step $over 5000)\"\n"
+        script += "} finally { if (-not $alive.HasExited) { $alive.Kill($true) } }\n"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.stdout.splitlines(), ["ended True 0 False", "lead False 3000 False", "last False 5000 False", "late marker False 5000 True", "late exit False 5000 True"], r.stdout + r.stderr)
 
     def test_the_marker_clock_watches_the_path_it_was_given(self) -> None:
-        """Adversary A5: a path that holds the template's own guard token was rewritten, so the clock watched another file than the child writes."""
-        odd = self.case / "@@GUARD@@" / "it's.marker"
-        self.assertIn("} '" + str(odd).replace("'", "''") + f"' {venue_fixture_modules.CAP_GUARD_SEC}\n", cap_starts_at_marker(odd))
+        """Adversary A5: a path that holds the template's own guard token was rewritten, so the clock watched another file than the child writes. Pass 3 A5: PowerShell also ends a
+        single-quoted string at a typographic quote."""
+        odd = self.case / "@@GUARD@@" / "it's O\u2019Brien \u2018x\u201a\u201b.marker"
+        script = (f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + cap_starts_at_marker(odd)
+                  + "& (Get-Module VenueChain) { \"same=$($script:TestCapMarker -ceq $env:ODD_MARKER) guard=$($script:TestCapGuardSec)\" }\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env={**os.environ, "ODD_MARKER": str(odd)})
+        self.assertEqual(r.stdout.splitlines(), [f"same=True guard={venue_fixture_modules.CAP_GUARD_SEC}"], r.stdout + r.stderr)
 
     def hang_env(self, **extra: str) -> dict:
         return self.env(FAKE_UM_HANG_LEAF="sp-a.json", FAKE_UM_SHARE=str(self.um_share), FAKE_UM_HANG_MARKER=str(self.case / "um-hang.marker"), **extra)
