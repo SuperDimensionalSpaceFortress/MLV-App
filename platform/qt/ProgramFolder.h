@@ -130,4 +130,13 @@ inline ProgramFolderEntry enterProgramFolder(const QString &programFolder, const
     return entry;
 }
 
+// The same with the marks in these settings. The window starts with this one.
+inline ProgramFolderEntry enterProgramFolder(const QString &programFolder, QSettings &settings,
+                                             const ProgramFolderCopy &copy = copyPixelMap)
+{
+    const ProgramFolderEntry entry = enterProgramFolder(programFolder, copy, carriedPixelMaps(settings));
+    rememberCarriedPixelMaps(settings, entry.carried);
+    return entry;
+}
+
 #endif // PROGRAM_FOLDER_H

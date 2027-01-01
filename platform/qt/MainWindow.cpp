@@ -2845,8 +2845,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
 {
     //Change working directory for C part
     auto mapSettings = automation_settings::openAppSettings();
-    const ProgramFolderEntry programFolder = enterProgramFolder( QCoreApplication::applicationDirPath(), copyPixelMap, carriedPixelMaps( *mapSettings ) );
-    rememberCarriedPixelMaps( *mapSettings, programFolder.carried );
+    const ProgramFolderEntry programFolder = enterProgramFolder( QCoreApplication::applicationDirPath(), *mapSettings );
     mapSettings.reset();
     if( !programFolder.entered )
         qWarning().noquote() << "The program folder could not be made the working folder:" << QCoreApplication::applicationDirPath();
