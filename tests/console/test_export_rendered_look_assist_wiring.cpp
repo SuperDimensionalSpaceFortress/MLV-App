@@ -995,9 +995,27 @@ TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
 // marker too, but their folders hold no frame that a bundled script may work on or delete.
 TEST(ExportScriptWiring, OnlyATiffSequenceNamesItsFolder)
 {
-    ASSERT_EQ(1, countOccurrences(exportPipeBody(), QStringLiteral(
+    const QString pipe = exportPipeBody();
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral(
         "m_pScripting->setNextScriptInputTiff(getMlvFramerate(m_pMlvObject),folderName);"
-        "m_pScripting->addNextScriptTiffFolder(folderName);}else{output.append(QString(\".tif\"));")));
+        "tiffSequenceFolder=folderName;}else{output.append(QString(\".tif\"));")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("tiffSequenceFolder=")));
+}
+
+// The folder can hold frames of an older export. So it is named only after the encoder has ended well and has got a frame: not
+// when it cannot start, fails later or is stopped.
+TEST(ExportScriptWiring, ATiffFolderIsNamedOnlyAfterItsFramesAreWritten)
+{
+    const QString pipe = exportPipeBody();
+    const int start = pipe.indexOf(QStringLiteral("processStarted=exportPipeline.start(exportStages);"));
+    const int sent = pipe.indexOf(QStringLiteral("if(streamWriteFailed)break;frameWritten=true;"));
+    const int finish = pipe.indexOf(QStringLiteral("processFinished=exportPipeline.finish();"));
+    const int named = pipe.indexOf(QStringLiteral(
+        "if(processFinished&&frameWritten&&!tiffSequenceFolder.isEmpty())"
+        "m_pScripting->addNextScriptTiffFolder(tiffSequenceFolder);"));
+    ASSERT_TRUE(start >= 0 && sent > start && finish > sent && named > finish);
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("frameWritten=true;")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("boolframeWritten=false;")));
     const QString source = stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral("addNextScriptTiffFolder(")));
 }
@@ -1013,15 +1031,15 @@ TEST(ExportScriptWiring, TheCodecOfTheBatchSaysWhetherItIsASequence)
         "||(m_codecProfile==CODEC_JPG2K&&m_codecOption==CODEC_JPG2K_SEQ));")));
 }
 
-// The console rows cannot see the variables of a started script: on Windows there is no /bin/bash.
-TEST(ExportScriptWiring, TheScriptStartsWithTheVariablesOfItsOwnExport)
+// The rows of test_scripting_tiff_marker.cpp see every start, but with their own startScript() and in their own folder. This
+// holds what the app has in those two places: the process really starts, and the files lie where the bundled scripts read them.
+TEST(ExportScriptWiring, TheAppStartsTheProcessAndUsesTheFolderOfTheScripts)
 {
-    const QString body = collapseSpaces(stripComments(functionBody(
-        readRepoFile(QStringLiteral("platform/qt/Scripting.cpp")),
-        QStringLiteral("void Scripting::executePostExportScript()"), QStringLiteral("bool Scripting::installScript("))));
-    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
-        "process.setProcessEnvironment(nextScriptEnvironment());process.startDetached();m_isTiff=false;")));
-    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("startDetached(")));
+    const QString header = collapseSpaces(stripComments(readRepoFile(QStringLiteral("platform/qt/Scripting.h"))));
+    ASSERT_EQ(1, countOccurrences(header, QStringLiteral("virtualvoidstartScript(QProcess&process){process.startDetached();}")));
+    ASSERT_EQ(1, countOccurrences(header, QStringLiteral("QStringhandoffFolder=\"/tmp/mlvapp_path\"")));
+    const QString window = collapseSpaces(stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"))));
+    ASSERT_EQ(1, countOccurrences(window, QStringLiteral("m_pScripting=newScripting(this);")));
 }
 
 // r9, the join with PR 1167: the engine keeps two statuses, and each of the three failures under the 16-bit render sets both.

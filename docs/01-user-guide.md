@@ -984,14 +984,21 @@ writes these files into `/tmp/mlvapp_path/` before launching it:
 |---|---|
 | `app_path.txt` | Absolute path of the export directory |
 | `file_names.txt` | One source `.MLV` path per line, one line per exported clip |
-| `tif_creation` | Empty file, present only after a TIFF, PNG or JPEG 2000 sequence export |
+| `tif_creation` | Empty file. Its presence says that the export was a TIFF, PNG or JPEG 2000 sequence |
 
-It also sets two environment variables for the script: `MLVAPP_EXPORT_KIND`
-is `sequence` for the three sequence exports above and `plain` for every
-other export, and `MLVAPP_TIFF_FOLDERS` holds the absolute folders of a
-TIFF sequence export, one per line, and is empty otherwise. The
-`tif_creation` file belongs to the newest export only, so a script that
-starts late can find the state of a later export there.
+MLV App updates these files only when it starts a script, so they describe
+the newest export that started one. An export that is aborted, or that runs
+with no script chosen, leaves them as they were, `tif_creation` included. A
+script that starts late can already find the files of a later export.
+
+Two environment variables belong to the export that started the script:
+
+- `MLVAPP_EXPORT_KIND` is `sequence` for the three sequence exports above
+  and `plain` for every other export.
+- `MLVAPP_TIFF_FOLDERS` holds the absolute folders of a TIFF sequence
+  export, one per line, and is empty otherwise. A clip that was not
+  exported completely is not listed. A line that does not start with `/` is
+  a message about a folder whose name contains a line break.
 
 Minimal hook:
 

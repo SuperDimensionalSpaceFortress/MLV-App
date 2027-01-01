@@ -20,6 +20,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[2] / "platform" / "qt" / "bash_scripts"
 BASH = "/bin/bash"
 TIMEOUT_SECONDS = 120
+HUGIN = "Applications/Hugin/Hugin.app/Contents/MacOS/align_image_stack"
 
 # macOS find has -s (sorted output), GNU find has not.
 FIND = """#!/bin/bash
@@ -173,7 +174,7 @@ class ScriptCase(unittest.TestCase):
             marker.unlink()
         return {"MLVAPP_EXPORT_KIND": kind, "MLVAPP_TIFF_FOLDERS": "\n".join(map(shell_path, tiff_folders))}
 
-    def bash(self, arguments, variables, folder):
+    def bash(self, arguments, variables, folder, keys=None):
         environment = {
             **base_environment(),
             "PATH": f"{shell_path(self.root / 'stubs')}:/usr/bin:/bin",
@@ -181,10 +182,10 @@ class ScriptCase(unittest.TestCase):
             **variables,
         }
         process = subprocess.Popen(
-            [BASH, *arguments], cwd=folder, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, start_new_session=True)
+            [BASH, *arguments], cwd=folder, env=environment, stdin=subprocess.PIPE if keys else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
+            output, _ = process.communicate(keys, timeout=TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             if hasattr(os, "killpg"):
                 os.killpg(process.pid, signal.SIGKILL)
@@ -195,11 +196,15 @@ class ScriptCase(unittest.TestCase):
     def run_script(self, variables):
         return self.bash([self.script], variables, self.app)
 
-    def run_workers(self, variables=None):
-        """Runs the generated scripts as Terminal does: later, and without the variables that the app set."""
+    def run_workers(self, variables=None, expected=True):
+        """Runs the generated scripts as Terminal does: later, and without the variables that the app set.
+
+        A row that looks for unchanged files would pass without any generated script too, so their presence is part of it."""
         (self.tmp / "HDRMOV_LOGS").mkdir(exist_ok=True)
         output = ""
-        for worker in sorted(self.tmp.glob(self.workers)):
+        workers = sorted(self.tmp.glob(self.workers))
+        self.assertEqual(expected, bool(workers), "was a script generated?")
+        for worker in workers:
             code, message = self.bash(["-n", shell_path(worker)], {}, self.root / "home")
             self.assertEqual((0, ""), (code, message), worker.name)
             output += self.bash([shell_path(worker)], variables or {}, self.root / "home")[1]
@@ -232,6 +237,20 @@ class BranchRows:
 
     log = ""
     prefix = ""
+    worker_without_a_folder = True
+
+    def read_log(self):
+        return (self.out / self.log).read_text(encoding="utf-8", errors="replace")
+
+    def run_without_a_folder(self, variables):
+        """For a sequence export without a folder to work on. HDR_MOV then generates no script, so the log has to say why."""
+        self.launch(variables)
+        self.assertIn("this export wrote no tif folder that can be processed, nothing was done", self.read_log())
+        self.run_workers(expected=self.worker_without_a_folder)
+
+    def make_link(self, target, name):
+        code, output = self.bash(["-c", 'ln -s "$1" "$2"', "-", shell_path(target), shell_path(name)], {}, self.root)
+        self.assertEqual(0, code, output)
 
     def assert_worked_on(self, folder):
         self.assertEqual([], sorted(path.name for path in folder.glob("*.tif")))
@@ -252,7 +271,7 @@ class BranchRows:
     def test_a_png_export_leaves_every_tiff_frame_alone(self):
         kept = [self.frames("OLD1"), self.frames("OLD2"), self.frames("NEW", "png")]
         before = tree(*kept)
-        self.run_all(self.export_ends("sequence", ["NEW"]))
+        self.run_without_a_folder(self.export_ends("sequence", ["NEW"]))
         self.assert_unchanged(before, *kept)
 
     def test_a_movie_whose_folder_holds_older_tiff_frames_stays_where_it_is(self):
@@ -265,9 +284,28 @@ class BranchRows:
     def test_a_folder_name_with_a_dot_is_refused_and_logged(self):
         new = self.frames("A.B")
         before = tree(new)
-        self.run_all(self.export_ends("sequence", ["A.B"], [new]))
+        self.run_without_a_folder(self.export_ends("sequence", ["A.B"], [new]))
         self.assert_unchanged(before, new)
-        self.assertIn("A.B", (self.out / self.log).read_text(encoding="utf-8", errors="replace"))
+        self.assertIn("A.B", self.read_log())
+
+    # As on master, whose search for tif folders did not follow links.
+    def test_a_tiff_folder_that_is_a_link_is_refused_and_logged(self):
+        elsewhere = self.frames("NEW", folder=self.root / "elsewhere")
+        self.make_link(elsewhere, self.out / "NEW")
+        before = tree(elsewhere)
+        self.run_without_a_folder(self.export_ends("sequence", ["NEW"], [self.out / "NEW"]))
+        self.assert_unchanged(before, elsewhere)
+        self.assertIn(f"because it is a link, its files are kept: {shell_path(self.out / 'NEW')}", self.read_log())
+
+    # The app cannot hand over such a name, so one line of the list is this message.
+    def test_a_folder_name_with_a_line_break_is_named_in_the_log(self):
+        new = self.frames("NEW")
+        variables = self.export_ends("sequence", ["NEW"], [new])
+        message = "not processed because of a line break in its name, its files are kept: /out/line break"
+        variables["MLVAPP_TIFF_FOLDERS"] += "\n" + message
+        self.run_all(variables)
+        self.assertIn(message, self.read_log().splitlines())
+        self.assert_worked_on(new)
 
     def test_a_worker_does_not_follow_the_output_folder_of_a_later_export(self):
         new = self.frames("NEW")
@@ -292,7 +330,10 @@ class BranchRows:
         if ending != "tif":
             kept.append(new)
         before = tree(*kept)
-        self.run_all(first)
+        if ending == "tif":
+            self.run_all(first)
+        else:
+            self.run_without_a_folder(first)
         self.assert_unchanged(before, *kept)
         return new
 
@@ -356,13 +397,14 @@ class BranchRows:
         self.assert_unchanged(before, older)
 
     # The output folder is a link here, because a folder in use cannot be renamed everywhere. Another folder takes its place
-    # just before the movie moves.
+    # just before the movie moves. The refusal of the second movie comes later and still goes into the log of the first folder.
     def test_a_movie_comes_from_the_output_folder_that_the_worker_opened(self):
         link, second = self.root / "link", self.root / "second"
         write(self.out / "CLIP1.MOV", "first export")
+        write(self.out / "MY CLIP.MOV", "first export")
         write(second / "CLIP1.MOV", "second export")
         write(second / "CLIP1" / "CLIP1_000001.tiff", "finished")
-        self.bash(["-c", 'ln -s "$1" "$2"', "-", shell_path(self.out), shell_path(link)], {}, self.root)
+        self.make_link(self.out, link)
         variables = self.export_ends("plain", ["CLIP1"])
         write(self.handoff / "output_folder.txt", shell_path(link))
         self.launch(variables)
@@ -375,6 +417,7 @@ exec /usr/bin/mv "$@"
         self.assertTrue((self.root / "replaced").exists())
         self.assert_unchanged(before, second)
         self.assert_holds(self.out / "CLIP1" / "CLIP1.MOV", "first export")
+        self.assertIn("kept: MY CLIP.MOV", self.read_log())
 
     def test_a_worker_of_a_movie_export_ignores_the_variables_it_is_started_with(self):
         older = self.frames("OLD1")
@@ -424,11 +467,11 @@ exec /usr/bin/mv "$@"
         new = self.frames("MY CLIP")
         before = tree(new)
         variables = self.export_ends("sequence", ["MY CLIP"], [new])
-        others = ["/none/A.B", "/none/A*B", "/none/A?B", "/none/A[B", "/none/A\\B", "/none/A\tB"]
+        others = [f"{shell_path(self.out)}/{name}" for name in ("A.B", "A*B", "A?B", "A[B", "A\\B", "A\tB")]
         variables["MLVAPP_TIFF_FOLDERS"] = "\n".join([variables["MLVAPP_TIFF_FOLDERS"], *others])
-        self.run_all(variables)
+        self.run_without_a_folder(variables)
         self.assert_unchanged(before, new)
-        logged = (self.out / self.log).read_text(encoding="utf-8", errors="replace").splitlines()
+        logged = self.read_log().splitlines()
         for name in [shell_path(new), *others]:
             self.assertEqual(1, sum(line.endswith("its files are kept: " + name) for line in logged), name)
 
@@ -443,6 +486,56 @@ class RefusalRow:
     """Without a known kind of export, or with a work file of another user, a script cannot know which files are its own."""
 
     leftover = ""
+    asks = ""  # the generated script that asks for missing programs
+    programs = ()
+
+    # The app hands over folders only after a TIFF sequence, and each of them lies directly in the output folder.
+    def test_a_handoff_that_contradicts_itself_changes_nothing(self):
+        new = self.frames("NEW")
+        write(self.out / "CLIP1.MOV", "movie")
+        write(self.out / self.log, "older log")
+        self.frames("OLD", folder=self.root / "elsewhere")
+        out = shell_path(self.out)
+        elsewhere = shell_path(self.root / "elsewhere" / "OLD")
+        variables = self.export_ends("sequence", ["NEW"])
+        before = tree(self.root)
+        for kind, folders in (
+                ("plain", shell_path(new)), ("plain", "a message of the app"), ("sequence", elsewhere),
+                ("sequence", f"{shell_path(new)}\n{elsewhere}"), ("sequence", f"{out}/NEW/DEEPER"), ("sequence", out),
+                ("sequence", f"{out}/"), ("sequence", f"{out}/."), ("sequence", f"{out}/.."), ("sequence", "/NEW")):
+            with self.subTest(kind=kind, folders=folders):
+                code, output = self.run_script({**variables, "MLVAPP_EXPORT_KIND": kind, "MLVAPP_TIFF_FOLDERS": folders})
+                self.assert_unchanged(before, self.root)
+                self.assertEqual((1, 1), (code, output.count("\n")), output)
+                self.assertIn("nothing was done", output)
+
+    # Without an output folder in the handoff a folder in / must not count as one that lies directly in it.
+    def test_a_folder_without_an_output_folder_changes_nothing(self):
+        variables = self.export_ends("sequence", ["NEW"])
+        write(self.handoff / "output_folder.txt", "")
+        before = tree(self.root)
+        code, output = self.run_script({**variables, "MLVAPP_TIFF_FOLDERS": "/NEW"})
+        self.assert_unchanged(before, self.root)
+        self.assertEqual((1, 1), (code, output.count("\n")), output)
+
+    # The input of these rows has ended from the start. A script that starts itself again then never ends, so sleep stops it.
+    def test_a_question_at_the_end_of_the_input_stops_the_script(self):
+        new = self.frames("NEW")
+        for missing in self.programs:
+            with self.subTest(missing=missing):
+                for program in self.programs:
+                    self.program(self.root / program, "#!/bin/bash\nexit 0\n")
+                (self.root / missing).unlink()
+                self.launch(self.export_ends("sequence", ["NEW"], [new]))
+                self.program(self.root / "stubs" / "sleep", """#!/bin/bash
+echo >> "@T@/slept"
+if [ $(wc -l < "@T@/slept") -gt 20 ]; then kill -9 $PPID; fi
+""")
+                before = tree(self.out)
+                code, output = self.bash([shell_path(self.tmp / self.asks)], {}, self.root / "home")
+                self.assertEqual((1, 1), (code, output.count("no answer, the input has ended")), output[-2000:])
+                self.assert_unchanged(before, self.out)
+                (self.root / "slept").unlink(missing_ok=True)
 
     # A folder stands for a file of another user: rm cannot remove either.
     def test_a_work_file_that_cannot_be_removed_stops_the_script(self):
@@ -480,6 +573,54 @@ class HdrMovRows(BranchRows, RefusalRow, ScriptCase):
     log = "HDRMOV_LOG.txt"
     leftover = "HDRMOVaa"
     prefix = "HDR_"
+    worker_without_a_folder = False
+    asks = "fps.command"
+    programs = ("usr-local-bin/brew", HUGIN, "usr-local-bin/exiftool")
+
+    # As on master.
+    def test_the_folder_of_the_originals_is_left_alone(self):
+        kept = [self.frames("HDR_ORIGINALS"), self.frames("HDR_ORIGINALS_2")]
+        before = tree(*kept)
+        self.run_without_a_folder(self.export_ends("sequence", ["HDR_ORIGINALS", "HDR_ORIGINALS_2"], kept))
+        self.assert_unchanged(before, *kept)
+        self.assertIn(f"because of its name, its files are kept: {shell_path(kept[0])}", self.read_log().splitlines()[-3])
+
+    def cancel(self):
+        """Presses C in the window of progress_bar.command. Its loop ends when the lists of the scripts are gone."""
+        self.program(self.root / "stubs" / "sleep", "#!/bin/bash\nexec /bin/sleep 0.1\n")
+        output = self.bash([shell_path(self.tmp / "progress_bar.command")], {}, self.root / "home", keys=b"C")[1]
+        self.assertIn("ALL PROCESSES ARE CANCELLED!", self.read_log(), output)
+
+    def test_cancel_moves_no_movie_after_a_tiff_export(self):
+        new = self.frames("NEW")
+        unrelated = self.out / shell_path(new)[1:] / "keep.MOV"
+        write(unrelated, "unrelated")
+        self.launch(self.export_ends("sequence", ["NEW"], [new]))
+        self.assertEqual([shell_path(new)], (self.tmp / "HDRMOVaa").read_text(encoding="utf-8").split())
+        self.cancel()
+        self.assert_holds(unrelated, "unrelated")
+        self.assertFalse((self.out / "keep.MOV").exists())
+
+    # CLIP1 is in its folder when the key is pressed, CLIP2 is not yet. Another export has ended in the meantime.
+    def test_cancel_moves_only_the_movie_that_this_run_has_put_into_a_folder(self):
+        for name in ("CLIP1", "CLIP2"):
+            write(self.out / f"{name}.MOV", f"movie of {name}")
+        write(self.out / "CLIP1" / "OTHER.MOV", "older movie")
+        write(self.out / "CLIP2" / "CLIP2.MOV", "older movie")
+        self.launch(self.export_ends("plain", ["CLIP1", "CLIP2"]))
+        (self.out / "CLIP1.MOV").rename(self.out / "CLIP1" / "CLIP1.MOV")
+        first, second = self.out, self.root / "second"
+        write(second / "CLIP1" / "CLIP1.MOV", "movie of another export")
+        before = tree(second)
+        self.set_output(second)
+        self.export_ends("plain", ["CLIP1"])
+        self.out = first
+        self.cancel()
+        self.assert_unchanged(before, second)
+        self.assert_holds(self.out / "CLIP1.MOV", "movie of CLIP1")
+        self.assert_holds(self.out / "CLIP1" / "OTHER.MOV", "older movie")
+        self.assert_holds(self.out / "CLIP2.MOV", "movie of CLIP2")
+        self.assert_holds(self.out / "CLIP2" / "CLIP2.MOV", "older movie")
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "runs the macOS scripts with GNU tools and stubs, on Linux only")
@@ -488,6 +629,8 @@ class TifCleanRows(BranchRows, RefusalRow, ScriptCase):
     workers = "TIF_CLEAN.command"
     log = "TIFCLEAN_LOG.txt"
     leftover = "TIFCLEAN"
+    asks = "TIF_CLEAN.command"
+    programs = ("stubs/brew", HUGIN, "stubs/exiftool")
 
     # The list of clips is the one of the later export. The movie was not put into the folder by this script.
     def test_an_older_movie_in_a_tiff_folder_stays_there(self):
@@ -507,6 +650,15 @@ class EnfuseAverageRows(RefusalRow, ScriptCase):
     workers = "enfuse_average.command"
     log = "none.txt"
     leftover = "enfuse_average.command"
+    asks = "enfuse_average.command"
+    programs = ("usr-local-bin/brew", HUGIN)
+
+    def test_a_folder_name_with_a_line_break_is_named(self):
+        variables = self.export_ends("sequence", ["NEW"], [self.frames("NEW")])
+        message = "not processed because of a line break in its name, its files are kept: /out/line break"
+        variables["MLVAPP_TIFF_FOLDERS"] += "\n" + message
+        self.assertIn(message, self.run_all(variables).splitlines())
+        self.assert_holds(self.out / "NEW.tiff", "enfused\n")
 
     def test_a_worker_ignores_the_variables_it_is_started_with(self):
         older = self.frames("OLD1")

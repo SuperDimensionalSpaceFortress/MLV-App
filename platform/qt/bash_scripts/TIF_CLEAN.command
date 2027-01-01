@@ -29,6 +29,21 @@ exit 1
 ;;
 esac
 
+#the app hands over folders only after a tif sequence, and each of them lies directly in the output folder. Another list does
+#not belong to this export
+output="$(cat /tmp/mlvapp_path/output_folder.txt)"
+while IFS= read -r folder
+do
+case "$folder" in
+'') continue ;;
+*/|*/.|*/..) ;;
+/*) [ "$MLVAPP_EXPORT_KIND" = sequence ] && [ -n "$output" ] && [ "${folder%/*}" = "${output%/}" ] && continue ;;
+*) [ "$MLVAPP_EXPORT_KIND" = sequence ] && continue ;;
+esac
+echo "TIF_CLEAN.command: this folder is not one of the $MLVAPP_EXPORT_KIND export to $output, nothing was done: $folder"
+exit 1
+done <<< "$MLVAPP_TIFF_FOLDERS"
+
 #start clean
 [ -f /tmp/TIFCLEAN ] && rm /tmp/TIFCLEAN
 [ -f /tmp/TIF_CLEAN.command ] && rm /tmp/TIF_CLEAN.command
@@ -86,7 +101,12 @@ printf '%s\n' "$MLVAPP_TIFF_FOLDERS" | while IFS= read -r folder
 do
 case "$folder" in
 /*) ;;
-*) continue ;;
+'') continue ;;
+*)
+#not a folder but a message of the app about one
+echo "$folder" >> TIFCLEAN_LOG.txt
+continue
+;;
 esac
 case "${folder##*/}" in
 *[[:space:].\*\?\[\\]*)
@@ -94,6 +114,11 @@ echo "not processed because of its name, its files are kept: $folder" >> TIFCLEA
 continue
 ;;
 esac
+if [ -L "$folder" ]
+then
+echo "not processed because it is a link, its files are kept: $folder" >> TIFCLEAN_LOG.txt
+continue
+fi
 if [ -n "$(find "$folder/" -maxdepth 1 -name '*.tif')" ]
 then
 printf '%s\n' "$folder"
@@ -111,7 +136,7 @@ fi
 {
 echo '#!/bin/bash'
 echo "kind=$MLVAPP_EXPORT_KIND"
-printf 'out=%q\n' "$PWD"
+printf 'out=%q\n' "$(pwd -P)"
 } > /tmp/TIF_CLEAN.command
 cat <<'EOF' >> /tmp/TIF_CLEAN.command
 #the folders with a result, one per line
@@ -152,7 +177,7 @@ printf '\e[3;410;100t'
 clear
 read -p $(tput bold)"homebrew is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash
@@ -190,7 +215,7 @@ Checking for hugin, please wait..."
 sleep 2
 read -p $(tput bold)"hugin is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash
@@ -229,7 +254,7 @@ Checking for exiftool, please wait..."
 sleep 2
 read -p $(tput bold)"exiftool is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash

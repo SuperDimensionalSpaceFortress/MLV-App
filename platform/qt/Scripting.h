@@ -10,13 +10,15 @@
 
 #include <QStringList>
 #include <QObject>
+#include <QProcess>
 #include <QProcessEnvironment>
 
 class Scripting : public QObject
 {
     Q_OBJECT
 public:
-    Scripting( QObject *parent = Q_NULLPTR );
+    //the bundled scripts read the default folder; only tests give another one
+    Scripting( QObject *parent = Q_NULLPTR, QString handoffFolder = "/tmp/mlvapp_path" );
     void scanScripts();
     QStringList getScriptNames();
     void setPostExportScript( QString name );
@@ -34,7 +36,11 @@ public:
     void executePostExportScript( void );
     bool installScript( QString fileName );
 
+protected:
+    virtual void startScript( QProcess &process ) { process.startDetached(); } //tests see here what is started
+
 private:
+    QString m_handoffFolder;
     QStringList m_scriptNames;
     QStringList m_mlvFileNames;
     QStringList m_tiffFolders;

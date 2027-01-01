@@ -29,6 +29,21 @@ exit 1
 ;;
 esac
 
+#the app hands over folders only after a tif sequence, and each of them lies directly in the output folder. Another list does
+#not belong to this export
+output="$(cat /tmp/mlvapp_path/output_folder.txt)"
+while IFS= read -r folder
+do
+case "$folder" in
+'') continue ;;
+*/|*/.|*/..) ;;
+/*) [ "$MLVAPP_EXPORT_KIND" = sequence ] && [ -n "$output" ] && [ "${folder%/*}" = "${output%/}" ] && continue ;;
+*) [ "$MLVAPP_EXPORT_KIND" = sequence ] && continue ;;
+esac
+echo "enfuse_average.command: this folder is not one of the $MLVAPP_EXPORT_KIND export to $output, nothing was done: $folder"
+exit 1
+done <<< "$MLVAPP_TIFF_FOLDERS"
+
 #the script of another user cannot be removed. Its folders do not belong to this export
 rm -f /tmp/enfuse_average.command
 if [ -e /tmp/enfuse_average.command ] || [ -L /tmp/enfuse_average.command ]
@@ -56,7 +71,7 @@ printf '\e[3;410;100t'
 clear
 read -p $(tput bold)"homebrew is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash
@@ -94,7 +109,7 @@ Checking for hugin, please wait..."
 sleep 2
 read -p $(tput bold)"hugin is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash
@@ -145,7 +160,9 @@ sleep 2
 while IFS= read -r folder <&3; do
   case "$folder" in
   /*) ;;
-  *) continue ;;
+  '') continue ;;
+#not a folder but a message of the app about one
+  *) echo "$folder" ; continue ;;
   esac
   cd "$folder" || continue
 #align images and rename

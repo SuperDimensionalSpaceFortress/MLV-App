@@ -17761,6 +17761,7 @@ void MainWindow::startExportPipe(QString fileName)
         }
     }
 
+    QString tiffSequenceFolder; //of a TIFF sequence; the post-export script gets it once the frames are written
     if( m_codecProfile == CODEC_TIFF )
     {
         if( m_codecOption == CODEC_TIFF_SEQ )
@@ -17796,7 +17797,7 @@ void MainWindow::startExportPipe(QString fileName)
             }
             //Setup for scripting
             m_pScripting->setNextScriptInputTiff( getMlvFramerate( m_pMlvObject ), folderName );
-            m_pScripting->addNextScriptTiffFolder( folderName );
+            tiffSequenceFolder = folderName;
         }
         else
         {
@@ -18254,6 +18255,7 @@ void MainWindow::startExportPipe(QString fileName)
         exportStages << finalInvocation;
         bool processStarted = false;
         bool streamWriteFailed = false;
+        bool frameWritten = false;
         qint64 streamRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
         processStarted = exportPipeline.start( exportStages );
         if( !processStarted )
@@ -18357,6 +18359,7 @@ void MainWindow::startExportPipe(QString fileName)
                 }
 
                 if( streamWriteFailed ) break;
+                frameWritten = true;
 
                 //Set Status
                 if( !( m_exportQueue.first()->vidStabEnabled() && m_codecProfile == CODEC_H264 ) )
@@ -18416,6 +18419,9 @@ void MainWindow::startExportPipe(QString fileName)
                                         ? QString()
                                         : tr( "\n\nFFmpeg diagnostics:\n%1" ).arg( diagnostics ) ) );
             }
+            //A folder of an export that wrote nothing, or not everything, can hold older frames. No script may work on those
+            if( processFinished && frameWritten && !tiffSequenceFolder.isEmpty() )
+                m_pScripting->addNextScriptTiffFolder( tiffSequenceFolder );
             free( imgBufferScaled );
             free( imgBuffer );
         }

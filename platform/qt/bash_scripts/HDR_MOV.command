@@ -31,6 +31,21 @@ exit 1
 ;;
 esac
 
+#the app hands over folders only after a tif sequence, and each of them lies directly in the output folder. Another list does
+#not belong to this export
+output="$(cat /tmp/mlvapp_path/output_folder.txt)"
+while IFS= read -r folder
+do
+case "$folder" in
+'') continue ;;
+*/|*/.|*/..) ;;
+/*) [ "$MLVAPP_EXPORT_KIND" = sequence ] && [ -n "$output" ] && [ "${folder%/*}" = "${output%/}" ] && continue ;;
+*) [ "$MLVAPP_EXPORT_KIND" = sequence ] && continue ;;
+esac
+echo "HDR_MOV.command: this folder is not one of the $MLVAPP_EXPORT_KIND export to $output, nothing was done: $folder"
+exit 1
+done <<< "$MLVAPP_TIFF_FOLDERS"
+
 cd "$(cat /tmp/mlvapp_path/output_folder.txt)" || exit 1
 #log
 rm "$(cat /tmp/mlvapp_path/output_folder.txt)"/HDRMOV_LOG.txt
@@ -89,14 +104,24 @@ printf '%s\n' "$MLVAPP_TIFF_FOLDERS" | while IFS= read -r folder
 do
 case "$folder" in
 /*) ;;
-*) continue ;;
+'') continue ;;
+*)
+#not a folder but a message of the app about one
+echo "$folder" >> HDRMOV_LOG.txt
+continue
+;;
 esac
 case "${folder##*/}" in
-*[[:space:].\*\?\[\\]*)
+*[[:space:].\*\?\[\\]*|*HDR_ORIGINALS*)
 echo "not processed because of its name, its files are kept: $folder" >> HDRMOV_LOG.txt
 continue
 ;;
 esac
+if [ -L "$folder" ]
+then
+echo "not processed because it is a link, its files are kept: $folder" >> HDRMOV_LOG.txt
+continue
+fi
 if [ -n "$(find "$folder/" -maxdepth 1 -name '*.tif')" ]
 then
 printf '%s\n' "$folder"
@@ -118,7 +143,7 @@ fi
 script_start() {
 echo '#!/bin/bash'
 echo "kind=$MLVAPP_EXPORT_KIND"
-printf 'out=%q\n' "$PWD"
+printf 'out=%q\n' "$(pwd -P)"
 cat <<'EOF'
 
 #goes into the folder of the first item in the list $1. When that fails, the item must be left alone
@@ -1005,7 +1030,7 @@ printf '\e[3;410;100t'
 clear
 read -p $(tput bold)"homebrew is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash
@@ -1042,7 +1067,7 @@ Checking for hugin, please wait..."
 sleep 2
 read -p $(tput bold)"hugin is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash
@@ -1080,7 +1105,7 @@ Checking for exiftool, please wait..."
 sleep 2
 read -p $(tput bold)"exiftool is not installed would you like to install it?$(tput setaf 1)
 (Y/N)?$(tput sgr0)
-" choice
+" choice || [ -n "$choice" ] || { echo "no answer, the input has ended. The script stops here"; exit 1; }
 case "$choice" in 
   y|Y ) 
 #!/bin/bash
@@ -1125,10 +1150,9 @@ sleep 1 && rm /tmp/fps.command & echo -n -e "\033]0;fps\007" && osascript -e 'te
 
 EOF
 
-cat <<'EOF' > /tmp/progress_bar.command
-
-#!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+#the cancel key moves files, so it must not follow the output folder of a later export
+printf '#!/bin/bash\ncd %q || exit 1\n' "$(pwd -P)" > /tmp/progress_bar.command
+cat <<'EOF' >> /tmp/progress_bar.command
 
 patio="$PWD"
 
@@ -1233,10 +1257,15 @@ echo "" >> HDRMOV_LOG.txt
 echo > /tmp/KILLMOV
 killall sleep
 killall align_image_stack
-mv "$patio"/"$(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1)"/*.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} "$patio"
-mv "$patio"/"$(cat /tmp/HDRMOVab | head -1 | cut -d "." -f1)"/*.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} "$patio"
-mv "$patio"/"$(cat /tmp/HDRMOVac | head -1 | cut -d "." -f1)"/*.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} "$patio"
-mv "$patio"/"$(cat /tmp/HDRMOVad | head -1 | cut -d "." -f1)"/*.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} "$patio"
+#only the movie that each script has just put into a folder goes back. A tif folder has a slash in the list and holds none
+for list in /tmp/HDRMOVaa /tmp/HDRMOVab /tmp/HDRMOVac /tmp/HDRMOVad
+do
+item="$(head -1 "$list")"
+case "$item" in
+''|*/*) ;;
+*) mv -n "$patio/${item%%.*}/$item" "$patio/" ;;
+esac
+done
 
 sleep 2 && rm /tmp/progress_bar.command &
 sleep 2 && rm /tmp/HDR_script*.command &
