@@ -689,6 +689,12 @@ double llrpGetLastBadPixelsMilliseconds(void);
 double llrpGetLastPatternNoiseMilliseconds(void);
 double llrpGetLastPreDualIsoFixMilliseconds(void);
 int llrpGetLastPreDualIsoFixCompleted(void);
+/* 1 when this thread's last completed pre-dual-ISO fix pass had to leave out an
+ * enabled focus or bad pixel correction that had a map to apply (out of memory
+ * for the worker's copy). Such a frame is not corrected. */
+int llrpGetLastPreDualIsoFixSkipped(void);
+/* Tests only: 1 makes growing a worker's pixel map copy fail. */
+void llrpFailPixelMapCopyForTesting(int fail);
 void llrpResetLastPreDualIsoFixTelemetry(void);
 void llrpResetLastRunTimingForCurrentThread(void);
 /* Save / restore every record llrpResetLastRunTimingForCurrentThread clears

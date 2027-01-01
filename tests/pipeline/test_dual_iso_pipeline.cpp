@@ -14977,9 +14977,8 @@ TEST(DualIsoPipeline, HeadlessDualIsoAmazeScaleOneIgnoresOverlappingScaleFourPre
     mlvSetPlaybackProxyLevel(-1);
 
     const ScaleFourToOneRun reference = runScaleFourToOneHistory(false);
-    if ((reference.full_w % 4) != 0 || (reference.full_h % 4) != 0) {
-        return;
-    }
+    /* A fixture the scale-4 route does not accept would check nothing. */
+    ASSERT_TRUE((reference.full_w % 4) == 0 && (reference.full_h % 4) == 0);
     const ScaleFourToOneRun overlapped = runScaleFourToOneHistory(true);
     std::printf("ScaleFourToOne: scale-1 bytes equal=%d\n", overlapped.scale1 == reference.scale1 ? 1 : 0);
     std::fflush(stdout);

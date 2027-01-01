@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <set>
 #include <string>
@@ -81,7 +82,6 @@ const CorrectedRoute kCorrectedRoutes[] = {
 
 struct RouteRun
 {
-    bool aligned = true;
     bool parked = false;
     int release = 0;
     SharedSettings during;
@@ -142,31 +142,29 @@ void selectRoute(const CorrectedRoute & route)
     mlvSetPlaybackAggressivePreviewMode(0);
 }
 
-/* One render of frame 0 over `route` on its own thread, parked before its
+/* One render of `frame` over `route` on its own thread, parked before its
  * reduced recon while this thread reads the shared settings. */
-RouteRun renderParked(MlvPipelineFixture & fixture, const CorrectedRoute & route, bool fail_recon)
+RouteRun renderParked(MlvPipelineFixture & fixture, const CorrectedRoute & route, uint64_t frame, bool fail_recon)
 {
     RouteRun run;
     mlvObject_t * const video = fixture.video();
     const int full_w = fixture.width();
     const int full_h = fixture.height();
-    if ((full_w % 4) != 0 || (full_h % 4) != 0 || full_h < 16)
-    {
-        run.aligned = false;
-        return run;
-    }
+    /* A fixture none of the routes accepts would check nothing. */
+    ASSERT_TRUE((full_w % 4) == 0 && (full_h % 4) == 0 && full_h >= 16);
+    ASSERT_TRUE(frame < getMlvFrames(video));
 
     std::vector<uint16_t> raw;
     if (route.from_decoded_raw)
     {
         raw.resize(static_cast<std::size_t>(full_w) * static_cast<std::size_t>(full_h));
-        ASSERT_EQ(0, getMlvRawFrameUint16(video, 0, raw.data()));
+        ASSERT_EQ(0, getMlvRawFrameUint16(video, frame, raw.data()));
     }
     const std::size_t out_bytes = static_cast<std::size_t>(full_w / route.scale)
         * static_cast<std::size_t>(full_h / route.scale) * 3u;
 
     std::exception_ptr render_error;
-    mlvSetReducedReconPauseForTesting(video, 1, 0);
+    mlvSetReducedReconPauseForTesting(video, 1, frame);
     {
         ScopedRenderThread render(video, std::thread([&]() {
             try
@@ -175,11 +173,11 @@ RouteRun renderParked(MlvPipelineFixture & fixture, const CorrectedRoute & route
                 {
                     run.image.assign(out_bytes, 0);
                     run.render_failed =
-                        getMlvProcessedFrame8ScaledFromRaw16(video, 0, raw.data(), run.image.data(), 1, route.scale) ? 0 : 1;
+                        getMlvProcessedFrame8ScaledFromRaw16(video, frame, raw.data(), run.image.data(), 1, route.scale) ? 0 : 1;
                 }
                 else
                 {
-                    run.image = fixture.renderFrame8Scaled(0, 1, route.scale);
+                    run.image = fixture.renderFrame8Scaled(frame, 1, route.scale);
                     run.render_failed = mlvLastFrameRenderFailed();
                 }
                 run.path = mlv_phase4bv2_last_path_taken();
@@ -232,8 +230,7 @@ TEST(ReducedReconReceiptSettings, StayVisibleToOtherThreadsOnEveryCorrectedRoute
         selectRoute(route);
         MlvPipelineFixture fixture;
         openFixtureWithAllSettingsOn(fixture);
-        runs.push_back(renderParked(fixture, route, false));
-        if (!runs.back().aligned) { return; }
+        runs.push_back(renderParked(fixture, route, 0, false));
     }
 
     for (std::size_t i = 0; i < runs.size(); ++i)
@@ -269,18 +266,70 @@ TEST(ReducedReconReceiptSettings, StayVisibleWhenTheReducedReconFails)
         selectRoute(route);
         MlvPipelineFixture fixture;
         openFixtureWithAllSettingsOn(fixture);
-        const RouteRun failed = renderParked(fixture, route, true);
-        if (!failed.aligned) { return; }
+        const RouteRun failed = renderParked(fixture, route, 0, true);
         ASSERT_TRUE(failed.parked);
         ASSERT_NE(route.expected_path, failed.path);
         assertAllSettingsOn(failed.during);
         assertAllSettingsOn(failed.after);
 
-        const RouteRun recovered = renderParked(fixture, route, false);
+        /* The other frame: the processed8 cache holds the fallback of frame 0. */
+        const RouteRun recovered = renderParked(fixture, route, 1, false);
         ASSERT_TRUE(recovered.parked);
         ASSERT_EQ(0, recovered.render_failed);
         ASSERT_EQ(route.expected_path, recovered.path);
         assertAllSettingsOn(recovered.during);
         assertAllSettingsOn(recovered.after);
+    }
+}
+
+/* A route may call its source corrected only when the corrections really ran.
+ * Here the receipt has a focus pixel map and the thread cannot get its copy of
+ * it, so the full-resolution pass ends without that correction: the reduced
+ * recon must refuse the frame. With the copy back, the next frame is corrected. */
+TEST(ReducedReconReceiptSettings, AFrameWhoseCorrectionWasLeftOutIsNotReconstructedReduced)
+{
+    ScopedPlaybackPathTestState playback_path_state(
+        ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
+    struct ScopedPixelMapCopyFailureReset
+    {
+        ~ScopedPixelMapCopyFailureReset() { llrpFailPixelMapCopyForTesting(0); }
+    } copy_failure_reset;
+
+    std::vector<RouteRun> uncorrected;
+    std::vector<RouteRun> corrected;
+    for (const CorrectedRoute & route : kCorrectedRoutes)
+    {
+        selectRoute(route);
+        MlvPipelineFixture fixture;
+        openFixtureWithAllSettingsOn(fixture);
+        llrawprocObject_t * const shared = fixture.video()->llrawproc;
+        pixel_xy * const pixels = static_cast<pixel_xy *>(std::calloc(1, sizeof(pixel_xy)));
+        ASSERT_TRUE(pixels != nullptr);
+        pixels->x = 64;
+        pixels->y = 64;
+        pthread_mutex_lock(&fixture.video()->llrawproc_mutex);
+        std::free(shared->focus_pixel_map.pixels);
+        shared->focus_pixel_map.pixels = pixels;
+        shared->focus_pixel_map.count = 1;
+        shared->focus_pixel_map.capacity = 1;
+        shared->focus_pixel_map_version++;
+        shared->fpm_status = 2;
+        pthread_mutex_unlock(&fixture.video()->llrawproc_mutex);
+
+        llrpFailPixelMapCopyForTesting(1);
+        uncorrected.push_back(renderParked(fixture, route, 0, false));
+        llrpFailPixelMapCopyForTesting(0);
+        corrected.push_back(renderParked(fixture, route, 1, false));
+    }
+
+    for (std::size_t i = 0; i < uncorrected.size(); ++i)
+    {
+        ASSERT_TRUE(uncorrected[i].parked);
+        ASSERT_EQ(0, uncorrected[i].render_failed);
+        ASSERT_EQ(0, uncorrected[i].path);
+        assertAllSettingsOn(uncorrected[i].during);
+        ASSERT_TRUE(corrected[i].parked);
+        ASSERT_EQ(0, corrected[i].render_failed);
+        ASSERT_EQ(kCorrectedRoutes[i].expected_path, corrected[i].path);
     }
 }

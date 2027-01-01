@@ -6322,8 +6322,9 @@ static int mlv_phase4bv2_quality_allows_pre_recon(mlvObject_t * video,
 /* Run the coordinate-sensitive fixes (focus pixels, bad pixels, vertical
  * stripes, pattern noise) on a full-resolution Bayer frame that is about to be
  * reduced. Returns the LLRP_WITH_DIMS_* flags for the recon of the reduced
- * frame: FULLRES_FIXES_APPLIED when the pass ran to completion on this thread,
- * else 0, and the reduced recon then decides by the receipt as usual.
+ * frame: FULLRES_FIXES_APPLIED when the pass ran to completion on this thread
+ * and left no correction out, else 0, and the reduced recon then decides by the
+ * receipt as usual.
  *
  * The flag travels with the call. The shared receipt settings are not touched:
  * other threads (the processed8 prefetch worker, the foreground render) choose
@@ -6333,7 +6334,9 @@ static int mlv_apply_fullres_fixes_before_reduction(mlvObject_t * video,
                                                     size_t full_bytes)
 {
     applyLLRawProcObjectPreDualIsoFixes(video, full_bayer, full_bytes);
-    return llrpGetLastPreDualIsoFixCompleted() ? LLRP_WITH_DIMS_FULLRES_FIXES_APPLIED : 0;
+    return (llrpGetLastPreDualIsoFixCompleted() && !llrpGetLastPreDualIsoFixSkipped())
+        ? LLRP_WITH_DIMS_FULLRES_FIXES_APPLIED
+        : 0;
 }
 
 /* Phase 4B-v3/v4: telemetry — counts which path the most recent v2 entry took.
@@ -11437,7 +11440,9 @@ static void mlv_reduced_recon_test_park(mlvObject_t * video, uint64_t frameIndex
     }
 
     pthread_mutex_lock(&video->processed8_prefetch_mutex);
+    /* One render at a time: a second one for the same frame goes straight on. */
     if (video->reduced_recon_test_pause
+        && !video->reduced_recon_test_paused
         && video->reduced_recon_test_pause_frame == frameIndex)
     {
         const uint32_t generation = video->processed8_prefetch_generation;

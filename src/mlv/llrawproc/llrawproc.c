@@ -78,6 +78,9 @@ static MLV_THREAD_LOCAL double g_llrawproc_last_pre_dualiso_fix_ms = 0.0;
  * worker thread, which renders through this same code on the same shared
  * mlvObject concurrently with the foreground thread. */
 static MLV_THREAD_LOCAL int g_llrawproc_last_pre_dualiso_fix_completed = 0;
+/* 1 when that completed pass left out an enabled focus or bad pixel correction
+ * although its map exists (the worker's map copy or EV tables are missing). */
+static MLV_THREAD_LOCAL int g_llrawproc_last_pre_dualiso_fix_skipped = 0;
 static MLV_THREAD_LOCAL double g_llrawproc_last_dual_iso_ms = 0.0;
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: llrpDualIsoOutcome_t of this thread's last run (llrawproc.h). */
 static MLV_THREAD_LOCAL int g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_UNKNOWN;
@@ -5997,6 +6000,13 @@ llrpGpuStageTelemetrySink_t llrpGetGpuStageTelemetrySinkForTesting(void)
 }
 #endif
 
+static int g_llrawproc_pixel_map_copy_fail_for_testing = 0;
+
+void llrpFailPixelMapCopyForTesting(int fail)
+{
+    g_llrawproc_pixel_map_copy_fail_for_testing = fail ? 1 : 0;
+}
+
 static int llrawproc_worker_copy_pixel_map(pixel_map * destination,
                                            const pixel_map * source)
 {
@@ -6015,7 +6025,9 @@ static int llrawproc_worker_copy_pixel_map(pixel_map * destination,
 
     if (destination->capacity < source->count)
     {
-        pixel_xy * resized = realloc(destination->pixels, source->count * sizeof(pixel_xy));
+        pixel_xy * resized = g_llrawproc_pixel_map_copy_fail_for_testing
+            ? NULL
+            : realloc(destination->pixels, source->count * sizeof(pixel_xy));
         if (!resized)
         {
             destination->count = 0;
@@ -6888,6 +6900,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     g_llrawproc_last_pattern_noise_ms = 0.0;
     g_llrawproc_last_pre_dualiso_fix_ms = 0.0;
     g_llrawproc_last_pre_dualiso_fix_completed = 0;
+    g_llrawproc_last_pre_dualiso_fix_skipped = 0;
     g_llrawproc_last_dual_iso_ms = 0.0;
     g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED;
     g_llrawproc_last_chroma_smooth_ms = 0.0;
@@ -7317,6 +7330,12 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         g_llrawproc_last_pre_dualiso_fix_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         g_llrawproc_last_total_ms = g_llrawproc_last_pre_dualiso_fix_ms;
         g_llrawproc_last_pre_dualiso_fix_completed = 1;
+        /* Status 2 = there is a map, so the correction above had work to do. */
+        g_llrawproc_last_pre_dualiso_fix_skipped =
+            (focus_pixels && focus_status_snapshot == 2
+             && (!focus_map_for_interpolation || !worker->raw2ev))
+            || (bad_pixels && bad_status_snapshot == 2
+                && (!bad_map_for_interpolation || !worker->raw2ev));
         if (shared)
         {
             shared->playback_pre_dualiso_fix_ms = g_llrawproc_last_pre_dualiso_fix_ms;
@@ -9112,6 +9131,11 @@ int llrpGetLastPreDualIsoFixCompleted(void)
     return g_llrawproc_last_pre_dualiso_fix_completed;
 }
 
+int llrpGetLastPreDualIsoFixSkipped(void)
+{
+    return g_llrawproc_last_pre_dualiso_fix_skipped;
+}
+
 /* PROD-TELEMETRY-DURATION-AS-PROOF-3: mlv_render_scaled_rgb16_v2 and
  * mlv_render_scaled_rgb16_from_raw (video_mlv.c) can render a frame via the
  * phase4b scaled-buffer path (applyLLRawProcObject_with_dims), which never
@@ -9124,6 +9148,7 @@ void llrpResetLastPreDualIsoFixTelemetry(void)
 {
     g_llrawproc_last_pre_dualiso_fix_ms = 0.0;
     g_llrawproc_last_pre_dualiso_fix_completed = 0;
+    g_llrawproc_last_pre_dualiso_fix_skipped = 0;
 }
 
 /* CPU-DEBAYERED16-REUSE-PHASE3-RECON-1: a render that consumes another thread's
@@ -9171,7 +9196,8 @@ void llrpResetLastRunTimingForCurrentThread(void)
     X(llrpDualIsoGpuSplitTiming_t, g_llrawproc_last_dual_iso_gpu_split) \
     X(dualiso_full20bit_timing_t, g_llrawproc_last_dual_iso_full20bit_timing) \
     X(double, g_llrawproc_last_pre_dualiso_fix_ms) \
-    X(int, g_llrawproc_last_pre_dualiso_fix_completed)
+    X(int, g_llrawproc_last_pre_dualiso_fix_completed) \
+    X(int, g_llrawproc_last_pre_dualiso_fix_skipped)
 
 typedef struct
 {
