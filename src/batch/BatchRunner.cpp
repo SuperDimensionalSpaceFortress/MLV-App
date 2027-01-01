@@ -2664,9 +2664,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             }
 
             /* --skip-errors goes on after a failure, never after a cancel. A cancel that comes when the last clip was
-             * already published, or while it fails on its own, cuts nothing. */
+             * already published, or beside a clip's own failure that ends the run anyway, cuts nothing. */
+            const bool nextWouldStart = clipIndex + 1 < clipCount && ( clipExit == 0 || BatchContext::skipErrors() );
             const bool cancelStopsRun = BatchRenderCancelScope::cancelled()
-                                     && ( BatchRenderCancelScope::clipCancelled() || clipIndex + 1 < clipCount );
+                                     && ( BatchRenderCancelScope::clipCancelled() || nextWouldStart );
             if( cancelStopsRun )
             {
                 cancelledRun = true;
