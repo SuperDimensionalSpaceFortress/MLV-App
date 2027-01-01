@@ -62,8 +62,11 @@ public:
         m_rawi = v->RAWI;
         m_frames = v->frames;
         m_videoClass = v->MLVI.videoClass;
+        m_cachedFrames = v->cached_frames;
         hideDualIsoHeader( v );
         v->frames = frames;
+        m_cacheStates.assign( frames, 0 );   /* a cache reset writes one state per frame, and the fixture has room for its own two */
+        v->cached_frames = m_cacheStates.data();
         v->MLVI.videoClass &= static_cast<uint16_t>( ~MLV_VIDEO_CLASS_FLAG_LJ92 );
         v->RAWI.xRes = kSide;
         v->RAWI.yRes = kSide;
@@ -81,6 +84,7 @@ public:
         if( !video() ) return;
         video()->RAWI = m_rawi;
         video()->frames = m_frames;
+        video()->cached_frames = m_cachedFrames;
         video()->MLVI.videoClass = m_videoClass;
     }
     mlvObject_t *video() const { return m_fixture.video(); }
@@ -139,6 +143,8 @@ private:
     decltype( mlvObject_t::RAWI ) m_rawi{};
     decltype( mlvObject_t::frames ) m_frames{};
     uint16_t m_videoClass = 0;
+    uint8_t *m_cachedFrames = nullptr;
+    std::vector<uint8_t> m_cacheStates;
 };
 
 double noise( int x, int y )
