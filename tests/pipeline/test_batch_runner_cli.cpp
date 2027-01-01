@@ -3487,18 +3487,24 @@ std::string sha1Of(const void *data, size_t size)
                                     QCryptographicHash::Sha1).toHex().toStdString();
 }
 
-/* BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1: the failed exits that no failed render leads to. */
-enum class FailedExit { None, Encode, Verification, Publish };
+/* BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1: the failed exits that no failed render leads to, and the three older ones (r3, sol r2 1):
+ * the reconstruction abort, the cancel before the encode, and the failure before the encode, here an encoder that cannot start. */
+enum class FailedExit { None, Encode, Verification, Publish, Reconstruction, CancelBeforeEncode, EncoderStart };
+bool isBeforeTheEncode(FailedExit exit) { return exit == FailedExit::CancelBeforeEncode || exit == FailedExit::EncoderStart; }
 struct FirstFrameHold { QString folder; FakeRemoval *removal; FailedExit exit; };
 FirstFrameHold *s_firstFrameHold = nullptr;
 
 /* The logger's line sink. It runs on the export's own thread, so at this line one frame is written and no exit has begun: another
  * program opens the partial now. For the failed verification the mark is set again with half the height: the encoder that runs
- * keeps its own environment, the probes start later and count six frames in the file instead of three. */
+ * keeps its own environment, the probes start later and count six frames in the file instead of three. An exit before the encode
+ * follows the start line, which comes after the partial is reserved; the cancel lands there too. */
 void holdAtTheFirstFrame(const QString &line)
 {
-    if( !s_firstFrameHold || !line.startsWith(QStringLiteral("[BATCH] RENDER_PROGRESS plain frames=1/3")) ) return;
+    if( !s_firstFrameHold ) return;
+    const bool early = isBeforeTheEncode(s_firstFrameHold->exit);
+    if( !line.startsWith(early ? QStringLiteral("[BATCH] RENDER_START plain ") : QStringLiteral("[BATCH] RENDER_PROGRESS plain frames=1/3")) ) return;
     holdThePartialIn(s_firstFrameHold->folder, *s_firstFrameHold->removal);
+    if( s_firstFrameHold->exit == FailedExit::CancelBeforeEncode ) std::raise(SIGINT);
     if( s_firstFrameHold->exit == FailedExit::Verification )
         qputenv(kEncoderStandInVar, standInMark(kPlainHeight / 2).toLatin1());
 }
@@ -3529,8 +3535,8 @@ void recordOfAFailedExit(const QString &record)
 
 /* failedCall: 1-based AMaZE call that fails, 0 for none. forcedHqRawFailure: forced dual ISO HQ and every raw read fails.
  * removal: another program opens the partial while the frame fails (the hook runs on the rendering thread), as it says.
- * failedExit: no render fails; the other program opens the partial after the first frame instead (holdAtTheFirstFrame). The output
- * folder's name then holds the kept-file line's own note, which is part of the path and not its end. */
+ * failedExit: the other program opens the partial at a line of the log instead (holdAtTheFirstFrame). The output folder's name then
+ * holds the kept-file line's own note, which is part of the path and not its end. An encoder that cannot start is the clip itself. */
 PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRawFailure = false, FakeRemoval *removal = nullptr,
                             FailedExit failedExit = FailedExit::None)
 {
@@ -3549,7 +3555,7 @@ PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRa
         BatchCliScope scope(log);
         EncoderStandInScope standIn;
         RenderFailureScope failure;
-        useRenderedH264(QCoreApplication::applicationFilePath());
+        useRenderedH264(failedExit == FailedExit::EncoderStart ? clip : QCoreApplication::applicationFilePath());
         BatchContext::setReceiptPath(receipt);
         if( failedCall > 0 ) amazeDemosaicSetAllocationFailureForTesting(failedCall + 1);
         if( forcedHqRawFailure ) mlvCacheSetRawAcquisitionFailureForTesting(1);
@@ -3807,18 +3813,65 @@ struct FailedExitRun
     int linesLost = 0;
 };
 
-/* loseTheKeptLine: there is no memory for the kept-file line. */
-FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt, bool loseTheKeptLine = false)
+const QString kErrorStart = QStringLiteral("[BATCH] ERROR: ");
+
+/* An exit's name in the output of a row, and how the line it writes itself starts. */
+struct ExitLine { const char *name; QString start; };
+ExitLine lineOf(FailedExit exit)
+{
+    switch( exit )
+    {
+        case FailedExit::Encode: return { "encode", kErrorStart + QStringLiteral("BatchRunner rendered-video encode failed. clip=plain frames=1/3 ") };
+        case FailedExit::Verification: return { "verification", kErrorStart + QStringLiteral("BatchRunner rendered-video output verification failed. clip=plain ") };
+        case FailedExit::Publish: return { "publish", kErrorStart + QStringLiteral("BatchRunner could not publish the rendered-video output. clip=plain ") };
+        case FailedExit::Reconstruction: return { "reconstruction", QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain frames=1/3 partial_removed=none") };
+        case FailedExit::CancelBeforeEncode: return { "cancel before the encode", QStringLiteral("[BATCH] RENDER_CANCELLED plain frames=0/3 partial_removed=none") };
+        case FailedExit::EncoderStart: return { "encoder start", kErrorStart + QStringLiteral("BatchRunner could not start ffmpeg. clip=plain ") };
+        case FailedExit::None: break;
+    }
+    return { "none", QString() };
+}
+
+/* event is the error event of the exit whose message is given. */
+bool isErrorEventOf(const QJsonObject &event, const QString &message)
+{
+    return event.value(QStringLiteral("event")).toString() == QStringLiteral("error")
+        && message.startsWith(event.value(QStringLiteral("message")).toString().section(QStringLiteral(". "), 0, 0));
+}
+
+struct KeptEvents
+{
+    int count = 0;
+    bool errorFirst = false; /* the exit's own error stands before the last of them */
+    QString path;            /* the whole path in the last of them */
+};
+
+KeptEvents keptEventsIn(const QList<QJsonObject> &events, const QString &exitMessage)
+{
+    KeptEvents kept;
+    bool errorEvent = false;
+    for( const QJsonObject &event : events )
+    {
+        if( isErrorEventOf(event, exitMessage) ) errorEvent = true;
+        const QString message = event.value(QStringLiteral("message")).toString();
+        if( event.value(QStringLiteral("event")).toString() != QStringLiteral("warning") || !message.startsWith(QStringLiteral("RENDER_PARTIAL_KEPT ")) ) continue;
+        ++kept.count;
+        kept.errorFirst = errorEvent;
+        kept.path = keptPathIn(message, QStringLiteral("RENDER_PARTIAL_KEPT path="));
+    }
+    return kept;
+}
+
+/* loseTheKeptLine: there is no memory for the kept-file line. deletedAt: the other program removes the partial itself then. */
+FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt, bool loseTheKeptLine = false, qint64 deletedAt = -1)
 {
     const bool encode = exit == FailedExit::Encode;
-    const bool verification = exit == FailedExit::Verification;
-    const QString errorLine = encode ? QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=plain frames=1/3 ")
-        : verification ? QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=plain ")
-                       : QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=plain ");
+    const QString errorLine = lineOf(exit).start;
     FakeRemoval removal;
     removal.releaseAt = releaseAt;
+    removal.deletedAt = deletedAt;
     FailedExitRun run;
-    run.name = encode ? "encode" : verification ? "verification" : "publish";
+    run.name = lineOf(exit).name;
     s_keptLinesLost = 0;
     {
         struct LineLost
@@ -3827,32 +3880,29 @@ FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt, bool loseTheK
             ~LineLost() { s_loseTheKeptLine = false; }
         } lineLost(loseTheKeptLine);
         EvidenceModeScope evidence(encode); /* an evidence run refuses the frame without a payload, here the second one */
-        try { run.r = exportPlainClip(0, encode ? 1 : -1, false, &removal, exit); }
+        const int failedCall = exit == FailedExit::Reconstruction ? 2 : 0; /* the second frame */
+        try { run.r = exportPlainClip(failedCall, encode ? 1 : -1, false, &removal, exit); }
         catch( const std::bad_alloc & ) { run.threw = true; }
     }
     run.heldPath = removal.heldPath;
     run.waits = removal.waits;
     run.fakeMs = removal.now;
     run.linesLost = s_keptLinesLost;
-    run.errors = static_cast<int>(linesStartingWith(run.r.log, errorLine).size());
+    const QStringList errorLines = linesStartingWith(run.r.log, errorLine);
+    run.errors = static_cast<int>(errorLines.size());
     run.kept = linesStartingWith(run.r.log, kKeptLine);
     run.errorFirst = run.errors > 0 && !run.kept.isEmpty() && run.r.log.indexOf(errorLine) < run.r.log.indexOf(kKeptLine);
     if( !run.kept.isEmpty() ) run.keptPath = keptPathIn(run.kept.first(), kKeptLine);
-    bool errorEvent = false;
-    for( const QJsonObject &event : s_events )
-    {
-        const QString name = event.value(QStringLiteral("event")).toString();
-        const QString message = event.value(QStringLiteral("message")).toString();
-        if( name == QStringLiteral("error") && errorLine.startsWith(QStringLiteral("[BATCH] ERROR: ") + message.section(QStringLiteral(". "), 0, 0)) )
-            errorEvent = true;
-        if( name != QStringLiteral("warning") || !message.startsWith(QStringLiteral("RENDER_PARTIAL_KEPT ")) ) continue;
-        ++run.keptEvents;
-        run.errorEventFirst = errorEvent;
-        run.keptEventPath = keptPathIn(message, QStringLiteral("RENDER_PARTIAL_KEPT path="));
-    }
-    std::printf("[FAILED-EXIT] %s let go at %lld ms: held=%d threw=%d exit=%d finals=%d partials=%d error_lines=%d kept_lines=%d error_first=%d "
+    /* the whole message of this run's own line, so the event has to be that one */
+    QString exitMessage = errorLines.isEmpty() || !errorLine.startsWith(kErrorStart) ? QString() : errorLines.first().mid(kErrorStart.size());
+    if( exitMessage.endsWith(QLatin1Char('\r')) ) exitMessage.chop(1); /* the log is a text file */
+    const KeptEvents keptEvents = keptEventsIn(s_events, exitMessage);
+    run.keptEvents = keptEvents.count;
+    run.errorEventFirst = keptEvents.errorFirst;
+    run.keptEventPath = keptEvents.path;
+    std::printf("[FAILED-EXIT] %s let go at %lld ms, deleted at %lld: held=%d threw=%d exit=%d finals=%d partials=%d error_lines=%d kept_lines=%d error_first=%d "
                 "kept_events=%d error_event_first=%d line_path=%d event_path=%d lines_lost=%d waits=%d fake_ms=%lld\n", run.name,
-                static_cast<long long>(releaseAt), run.heldPath.isEmpty() ? 0 : 1, run.threw ? 1 : 0, run.r.exitCode, run.r.finals,
+                static_cast<long long>(releaseAt), static_cast<long long>(deletedAt), run.heldPath.isEmpty() ? 0 : 1, run.threw ? 1 : 0, run.r.exitCode, run.r.finals,
                 run.r.partials, run.errors, static_cast<int>(run.kept.size()), run.errorFirst ? 1 : 0, run.keptEvents,
                 run.errorEventFirst ? 1 : 0, run.keptPath == run.heldPath ? 1 : 0, run.keptEventPath == run.heldPath ? 1 : 0, run.linesLost,
                 run.waits, static_cast<long long>(run.fakeMs));
@@ -3922,6 +3972,69 @@ TEST(BatchRunnerCli, AFailedExitWhoseKeptLineCannotBeMadeIsStillAFailedClip)
         ASSERT_EQ(1, run.r.partials);
         ASSERT_TRUE(run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
     }
+}
+
+/* r3 (sol r2 1): the same for the three older exits. A holder that removes the partial itself as the bound is reached gets the warning
+ * too, which it did not on master, and there the clip kept its exit code and its place in the count. Without the loss the exit's own
+ * line stands first. All twelve runs are printed first. */
+TEST(BatchRunnerCli, AnOlderExitWhoseKeptLineCannotBeMadeIsStillAFailedClip)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    struct Point { FailedExitRun run; qint64 deletedAt; bool lost; };
+    std::vector<Point> points;
+    for( const FailedExit exit : { FailedExit::Reconstruction, FailedExit::CancelBeforeEncode, FailedExit::EncoderStart } )
+    for( const qint64 deletedAt : { -1, 2000 } )
+    for( const bool lost : { false, true } )
+        points.push_back({ exportThatFailsAt(exit, -1, lost, deletedAt), deletedAt, lost });
+    for( const Point &p : points )
+    {
+        ASSERT_FALSE(p.run.heldPath.isEmpty());
+        ASSERT_EQ(p.lost ? 1 : 0, p.run.linesLost);
+        ASSERT_FALSE(p.run.threw);
+        ASSERT_EQ(4, p.run.r.exitCode);
+        ASSERT_EQ(1, p.run.errors);
+        ASSERT_EQ(0, p.run.r.finals);
+        ASSERT_EQ(p.deletedAt < 0 ? 1 : 0, p.run.r.partials);
+        ASSERT_EQ(p.lost ? 0 : 1, static_cast<int>(p.run.kept.size()));
+        ASSERT_EQ(!p.lost, p.run.errorFirst);
+        ASSERT_TRUE(p.run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+    }
+}
+
+/* r3 (sol r2 5): the check of the event order takes the exit's own error and no other, whichever exit it is. The first unrelated one is
+ * sol's input; the others say as much as they can of the exit's own message. */
+TEST(BatchRunnerCli, AnUnrelatedErrorEventIsNotTheExitsOwn)
+{
+    const QString kept = kKeptLine + QStringLiteral("out/plain.mlvapp-partial-1-1.mp4") + kKeptNote + QLatin1Char('\n');
+    const auto errorFirst = [](const QStringList &records, const QString &message) {
+        s_events.clear();
+        for( const QString &record : records ) captureRecord(record);
+        const KeptEvents events = keptEventsIn(s_events, message);
+        s_events.clear();
+        ASSERT_EQ(1, events.count);
+        return events.errorFirst;
+    };
+    int credited = 0, missed = 0;
+    for( const FailedExit exit : { FailedExit::Encode, FailedExit::Verification, FailedExit::Publish } )
+    {
+        const QString own = lineOf(exit).start.mid(kErrorStart.size()) + QStringLiteral("rest=1. of the line");
+        const QString actual = kErrorStart + own + QLatin1Char('\n');
+        if( !errorFirst({ actual, kept }, own) ) ++missed;
+        if( errorFirst({ kept, actual }, own) ) ++credited;
+        for( const QString &other : { QStringLiteral(". unrelated"), QString(), own.section(QStringLiteral(". "), 0, 0), own.chopped(1),
+                                      own + QLatin1Char('x'), QStringLiteral("BatchRunner") } )
+        {
+            const bool wrong = errorFirst({ kErrorStart + other + QLatin1Char('\n'), kept, actual }, own);
+            std::printf("[FAILED-EXIT] %s, unrelated error \"%s\" first: error_event_first=%d\n", lineOf(exit).name, other.toUtf8().constData(),
+                        wrong ? 1 : 0);
+            if( wrong ) ++credited;
+        }
+        /* a run without its own line has no message: no error is its own then, an empty one neither */
+        if( errorFirst({ actual, kErrorStart + QLatin1Char('\n'), kept }, QString()) ) ++credited;
+    }
+    std::printf("[FAILED-EXIT] event order: unrelated_credited=%d own_missed=%d\n", credited, missed);
+    ASSERT_EQ(0, missed);
+    ASSERT_EQ(0, credited);
 }
 
 /* The ordinary way. The publish fails here only because of the hold, so it has no point. */

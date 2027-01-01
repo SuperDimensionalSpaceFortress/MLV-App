@@ -498,6 +498,18 @@ bool exitIsAlwaysCompiled(const QString & source, const QString & exit)
     return open == 0 && atTopLevelStatement(body, from - function) && noUnconditionalExitBefore(body, from - function);
 }
 
+// The removal asks for the time before each look and each try but the first, and looks nowhere else (sol r1 3, adversary A4 on
+// 4f75bca8: a look whose answer nobody uses changes nothing that a row can see).
+bool removalIsAsPinned(const QString & source)
+{
+    const QString signature = QStringLiteral("QString removeRenderedPartial(");
+    return countOccurrences(collapseSpaces(functionBody(source, signature, QStringLiteral("\n}")) + QStringLiteral("\n}")), QStringLiteral(
+        "for(;;){if(QFile::remove(partialPath))returnpartialPath;if(timeLeft()<=0)break;"
+        "if(!QFileInfo::exists(partialPath))returnstalePartialRemoved?partialPath:QString();constqint64left=timeLeft();if(left<=0)break;"
+        "s_partialRemovalClock->sleepMs(static_cast<int>(qBound(qint64(1),left-1,kPartialRemovalStepMs)));if(timeLeft()<=0)break;}"
+        "if(kept)*kept=true;elsewarnPartialKept(partialPath);returnQString();}")) == 1;
+}
+
 } // namespace
 
 TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
@@ -762,14 +774,7 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
     ASSERT_TRUE(cancelled.endsWith(QStringLiteral(
         "partialRemoved.isEmpty()?QStringLiteral(\"none\"):partialRemoved));if(kept)warnPartialKept(partialPath);return4;}")));
-    // The removal asks for the time before each look and each try but the first, and looks nowhere else (sol r1 3, adversary A4 on
-    // 4f75bca8: a look whose answer nobody uses changes nothing that a row can see).
-    const QString loop = collapseSpaces(batchRunnerFunction(QStringLiteral("QString removeRenderedPartial(")));
-    ASSERT_EQ(1, countOccurrences(loop, QStringLiteral(
-        "for(;;){if(QFile::remove(partialPath))returnpartialPath;if(timeLeft()<=0)break;"
-        "if(!QFileInfo::exists(partialPath))returnstalePartialRemoved?partialPath:QString();constqint64left=timeLeft();if(left<=0)break;"
-        "s_partialRemovalClock->sleepMs(static_cast<int>(qBound(qint64(1),left-1,kPartialRemovalStepMs)));if(timeLeft()<=0)break;}"
-        "if(kept)*kept=true;elsewarnPartialKept(partialPath);returnQString();}")));
+    ASSERT_TRUE(removalIsAsPinned(source));
     // The failure exit hands the path and flag to both cancelled samples, and removes after its own line on a failure,
     // only when its encoder ran (r15, adversary A1 on 828afe38).
     const QString preEncode = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit(")));
@@ -783,6 +788,83 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
         "if(encoderRan)removeRenderedPartial(partialPath,stalePartialRemoved);returnfailureCode;"));
     ASSERT_TRUE(line >= 0 && cleanup > line);
     ASSERT_EQ(1, countOccurrences(preEncode, QStringLiteral("removeRenderedPartial(")));
+}
+
+// BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1 r3 (sol r2 3): the preprocessor takes a directive with any of the standard's white space before
+// and after its `#`. A form feed there hid an `#if 0` around the exit of too few frames, which has no row that runs it. One spelling per
+// white space, per side of the hash and per form of the hash, with sol's semicolons after both directives; and one per white space that
+// stands between a backslash and its line end inside the directive, which the compiler takes as a continued line. All are printed first.
+TEST(ExportRenderedLookAssistWiring, NoSpellingOfADirectiveHidesASwitchedOffExit)
+{
+    const QString source = batchRunnerSource();
+    ASSERT_TRUE(stripComments(source) == source); // so a changed source can be stripped again
+    struct Space { const char * name; QChar c; };
+    struct Spelling { QString name; QString before; }; // before: all of the directive that stands before its word
+    QList<Spelling> spellings;
+    for (const Space & space : { Space{ "space", QLatin1Char(' ') }, Space{ "tab", QLatin1Char('\t') }, Space{ "vertical tab", QLatin1Char('\v') },
+                                 Space{ "form feed", QLatin1Char('\f') } }) {
+        const QString name = QString::fromLatin1(space.name);
+        for (const QString & hash : { QStringLiteral("#"), QStringLiteral("%:") }) {
+            spellings << Spelling{ name + QStringLiteral(" before ") + hash, space.c + hash }
+                      << Spelling{ name + QStringLiteral(" after ") + hash, hash + space.c };
+        }
+        spellings << Spelling{ name + QStringLiteral(" in a continued line"), QStringLiteral("#\\") + space.c + QLatin1Char('\n') };
+    }
+    int compiled = 0, hidden = 0, balanced = 0;
+    for (const QString & exit : kFailedExits) {
+        if (exitIsAlwaysCompiled(source, exit)) ++compiled;
+        int from = 0, to = 0;
+        findExit(source, exit, &from, &to);
+        ASSERT_TRUE(from >= 0);
+        for (const Spelling & spelling : spellings) {
+            const QString open = spelling.before + QStringLiteral("if 0\n;\n");
+            const QString close = QStringLiteral("\n") + spelling.before + QStringLiteral("endif\n;\n");
+            QString changed = source;
+            changed.insert(to, close).insert(from, open);
+            const bool refused = !exitIsAlwaysCompiled(stripComments(changed), exit);
+            if (!refused) ++hidden;
+            if (!refused || exit == kFailedExits.at(1))
+                std::printf("[FAILED-EXIT-PINS] #if 0 around %s, %s: refused=%d\n", exit.toUtf8().constData(), spelling.name.toUtf8().constData(),
+                            refused ? 1 : 0);
+            // a region that ends before the exit leaves it compiled, in every spelling
+            QString ahead = source;
+            ahead.insert(from, open + close);
+            if (exitIsAlwaysCompiled(stripComments(ahead), exit)) ++balanced;
+        }
+    }
+    std::printf("[FAILED-EXIT-PINS] spellings=%d exits_compiled=%d hidden=%d closed_ahead_accepted=%d\n", static_cast<int>(spellings.size()),
+                compiled, hidden, balanced);
+    ASSERT_EQ(20, static_cast<int>(spellings.size()));
+    ASSERT_EQ(4, compiled);
+    ASSERT_EQ(4 * 20, balanced);
+    ASSERT_EQ(0, hidden);
+}
+
+// r3 (sol r2 4): a look whose answer nobody uses, outside the loop of the removal. The first is sol's input, in the lambda that reads the
+// clock; no row sees it, because the faked clock and the result stay the same.
+TEST(ExportRenderedLookAssistWiring, AnUnusedLookAnywhereInTheRemovalIsSeen)
+{
+    const QString source = batchRunnerSource();
+    const QString lambda = QStringLiteral("[start]() { return kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start ); };");
+    const QString look = QStringLiteral("(void)QFileInfo::exists( partialPath );");
+    ASSERT_EQ(1, countOccurrences(source, lambda));
+    struct Change { const char * name; QString from; QString to; };
+    int seen = 0;
+    for (const Change & change : {
+             Change{ "in the clock lambda", lambda, QStringLiteral("[start, &partialPath]() { const qint64 left = kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start ); if( left <= 0 ) ")
+                                                        + look + QStringLiteral(" return left; };") },
+             Change{ "after the clock lambda", lambda, lambda + QLatin1Char(' ') + look },
+             Change{ "before the first reading", QStringLiteral("const qint64 start = s_partialRemovalClock->nowMs();"),
+                     look + QStringLiteral(" const qint64 start = s_partialRemovalClock->nowMs();") } }) {
+        ASSERT_EQ(1, countOccurrences(source, change.from));
+        QString changed = source;
+        changed.replace(change.from, change.to);
+        const bool refused = !removalIsAsPinned(changed);
+        std::printf("[FAILED-EXIT-PINS] an unused look %s: refused=%d\n", change.name, refused ? 1 : 0);
+        if (refused) ++seen;
+    }
+    ASSERT_TRUE(removalIsAsPinned(source));
+    ASSERT_EQ(3, seen);
 }
 
 // r3 (r2 adversary A9 on 40efaff7): a RENDER_CANCELLED receipt names the partial as removed only when QFile::remove
