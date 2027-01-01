@@ -37,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
@@ -94,8 +95,16 @@ class _LateTimeoutExpired(subprocess.TimeoutExpired):
     def __str__(self) -> str:
         return _row_report(self.done, "the row's process had ended, and that was seen only after its limit")
 
-    def __repr__(self) -> str:   # what a batch prints
-        return f"{type(self).__name__}({str(self)!r})"
+
+def _code_of_its_own(error: subprocess.TimeoutExpired) -> int | None:
+    """The exit code of a child that had ended by itself when subprocess.run came to end it at the limit, or None. run
+    drops that code, and only the Popen in its frame still has it. Two codes say nothing, because run's own kill gives them
+    too: 1 on Windows, minus SIGKILL elsewhere."""
+    for frame, _line in traceback.walk_tb(error.__traceback__):
+        child = frame.f_locals.get("process")
+        if frame.f_globals is vars(subprocess) and isinstance(child, subprocess.Popen):
+            return None if child.returncode == (1 if os.name == "nt" else -signal.SIGKILL) else child.returncode
+    return None
 
 
 def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedProcess:
@@ -103,8 +112,14 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
     subprocess, an output that does not decode was lost in a reader thread on Windows (the row could still pass) and on
     POSIX raised with the whole output in it and no exit code. Keeps how long the child took, for _row_report.
     At the limit subprocess.run ends the child it started and nothing more: a process that child started can live on."""
-    begun = time.monotonic()
-    done = subprocess.run(argv, capture_output=True, timeout=timeout, **options)
+    begun, late = time.monotonic(), False
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=timeout, **options)
+    except subprocess.TimeoutExpired as error:
+        code, late = _code_of_its_own(error), True
+        if code is None:
+            raise
+        done = subprocess.CompletedProcess(argv, code, error.stdout or b"", error.stderr or b"")
     done.took_s, done.limit_s = time.monotonic() - begun, timeout
     encoding = locale.getpreferredencoding(False)   # what text=True decodes with
     refused = []
@@ -116,7 +131,7 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
             refused.append(f"{name} at byte {error.start}")
             text = raw.decode(encoding, "replace")
         setattr(done, name, text.replace("\r\n", "\n").replace("\r", "\n"))
-    if done.took_s > timeout:   # the wait can hand over a result that it saw only after the limit: a time-out like any
+    if late or done.took_s > timeout:   # the wait can hand over a result that it saw only after the limit: a time-out like any
         raise _LateTimeoutExpired(argv, timeout, done=done)
     if refused:
         raise AssertionError(_row_report(done, f"the child's {' and '.join(refused)} does not decode as {encoding}"))
@@ -1047,7 +1062,8 @@ def _row_values(rows: list[tuple], names: list[str] | None = None) -> list:
             raise ValueError(f"{len(names)} names for {len(rows)} rows")
     failed = [(index, error) for index, (_value, error) in enumerate(rows) if error is not None]
     if len(failed) > 1 or (failed and names):
-        raise AssertionError("\n".join(f"{names[index] if names else f'row {index}'}: {error!r}" for index, error in failed))
+        raise AssertionError("\n".join(f"{names[index] if names else f'row {index}'}: {type(error).__name__}: {error}"
+                                       for index, error in failed))
     return [_row_value(row) for row in rows]
 
 
@@ -1529,11 +1545,13 @@ function Get-RowState([string]$Stat, [string]$Start) {
     if ($read.Groups[2].Value -cne $Start -or $read.Groups[1].Value -in 'Z', 'X') { return 'ended' }
     'running'
 }
-function Wait-RowEnd([string]$Start, [int]$LimitMs, [scriptblock]$Read, [scriptblock]$Now, [scriptblock]$Nap) {
+function Wait-RowEnd([int]$LimitMs, [scriptblock]$Look, [scriptblock]$Now, [scriptblock]$Nap) {
     $begun = & $Now
     while ($true) {
-        $state = Get-RowState (& $Read) $Start
-        if ($state -eq 'ended' -or (& $Now) - $begun -ge $LimitMs) { return $state }
+        $state = & $Look
+        $spent = (& $Now) - $begun
+        if ($state -eq 'ended' -and $spent -gt $LimitMs) { return 'ended-late' }
+        if ($state -eq 'ended' -or $spent -ge $LimitMs) { return $state }
         & $Nap
     }
 }
@@ -1542,15 +1560,14 @@ function Wait-RowEnd([string]$Start, [int]$LimitMs, [scriptblock]$Read, [scriptb
 
 def _row_watcher(watching: Path) -> str:
     """The PowerShell of the child that watches a row: GATE_ROW_PID on Windows, GATE_ROW_STAT and GATE_ROW_START elsewhere.
-    It writes `watching` when it has begun, and prints `7` when the row has ended."""
-    limit = int(_WATCH_END_S * 1000)
+    It writes `watching` when it has begun, and prints `7` when it has seen, within its bound, that the row has ended."""
     return (f"{_ROW_WATCH}\n$stat = $env:GATE_ROW_STAT\n"
             "if (-not $stat) { $row = [Diagnostics.Process]::GetProcessById([int]$env:GATE_ROW_PID); $null = $row.Handle }\n"
             f"[IO.File]::WriteAllText({_q(watching)}, 'x')\n"
             "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            f"$state = if (-not $stat) {{ if ($row.WaitForExit({limit})) {{ 'ended' }} else {{ 'running' }} }}\n"
-            f"else {{ Wait-RowEnd $env:GATE_ROW_START {limit} {{ Read-RowStat $stat }} {{ $clock.ElapsedMilliseconds }} "
-            "{ Start-Sleep -Milliseconds 50 } }\n"
+            "$look = if ($stat) { { Get-RowState (Read-RowStat $stat) $env:GATE_ROW_START } } "
+            "else { { if ($row.HasExited) { 'ended' } else { 'running' } } }\n"
+            f"$state = Wait-RowEnd {int(_WATCH_END_S * 1000)} $look {{ $clock.ElapsedMilliseconds }} {{ Start-Sleep -Milliseconds 50 }}\n"
             "if ($state -eq 'ended') { '7' } else { \"row-$state\" }")
 
 
@@ -1878,6 +1895,44 @@ class RuntimeBackstopBehaviourTests(_RowCase):
                 self.assertEqual((result.wasSuccessful(), asked), (False, list(limits[:ends_at + 1])))
                 self.assertIn(f"exit code {code}", "".join(text for _test, text in result.failures + result.errors))
 
+    def test_a_child_that_ended_by_itself_before_it_was_cut_is_a_late_result(self) -> None:
+        # adversary A2 on 6cb8b810: a child left with 7 within its limit while something else held its output open. run
+        # waits for the output, comes to the limit and raises without the code. The real subprocess.run, over a stand-in
+        # child. The code that run's own kill gives tells nothing, so there the time-out stays one without a result.
+        killed = 1 if os.name == "nt" else -signal.SIGKILL
+
+        class Child(subprocess.Popen):
+            def __init__(self, argv, **_options) -> None:
+                self.args, self.returncode, self.waits = argv, None, 0
+
+            def __exit__(self, *_error) -> None:
+                pass
+
+            def __del__(self) -> None:
+                pass
+
+            def communicate(self, input=None, timeout=None):
+                self.waits += 1
+                if self.waits == 1:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return b"", b""   # on Windows, after the kill
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self) -> None:
+                self.returncode = code
+
+        for code in (7, 0, 3, 143, -11, killed):
+            with self.subTest(code=code), mock.patch.object(subprocess, "Popen", Child):
+                _proc, error = _settled(lambda: _run(["x"], timeout=5))
+                self.assertIs(type(error), subprocess.TimeoutExpired if code == killed else _LateTimeoutExpired)
+                if code != killed:
+                    self.assertIn(f"exit code {code}", str(error))
+
     def test_a_late_result_shows_a_fixed_length_of_each_output(self) -> None:
         # sol r18 2: the two outputs were arguments of the exception, and a batch prints its repr: 100414 characters.
         for size in (0, 499, 500, 501, 50000, 200000):
@@ -2052,7 +2107,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             f"foreach ($limit in {','.join(map(str, limits))}) {{ foreach ($took in {','.join(map(str, reads))}) {{ "
             f"foreach ($ends in {','.join(map(str, ends))}) {{ foreach ($then in {','.join(map(_q, after.values()))}) {{\n"
             "$script:t = 0\n"
-            "$state = Wait-RowEnd '777' $limit { $seen = if ($script:t -ge $ends) { $then } else { $runs }; $script:t += $took; $seen } "
+            "$state = Wait-RowEnd $limit { $seen = if ($script:t -ge $ends) { $then } else { $runs }; $script:t += $took; Get-RowState $seen '777' } "
             f"{{ $script:t }} {{ $script:t += {nap}; if ($script:t -gt 10000) {{ throw 'no end' }} }}\n"
             "\"$state $script:t\" }}}}")
         points = list(itertools.product(limits, reads, ends, after))
@@ -2061,7 +2116,8 @@ class RuntimeBackstopBehaviourTests(_RowCase):
         for (limit, took, end, how), line in zip(points, proc.stdout.splitlines(), strict=True):
             state, at = line.split()
             seen_ended = how not in ("never", "unreadable") and end <= int(at) - took   # what the last read could see
-            want = "ended" if seen_ended else "unknown" if how == "unreadable" and end <= int(at) - took else "running"
+            # an end seen after the bound is not one seen in time (adversary A1 on 6cb8b810)
+            want = ("ended" if int(at) <= limit else "ended-late") if seen_ended else "unknown" if how == "unreadable" and end <= int(at) - took else "running"
             if state != want or int(at) > limit + nap + took or (state != "ended" and int(at) < limit):
                 wrong.append((limit, took, end, how, line))
         self.assertEqual(wrong[:5], [])
@@ -2077,6 +2133,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             "no process has the id": (None, "7"),
             "the row stays": (self._STAT.format(name="pwsh", state="S", start=777), "row-running"),
             "the start time cannot be read": ("4242 (pwsh) S 1", "row-unknown"),
+            "the row stays, known by its handle": ("", "row-running"),   # the Windows way; the row is this process
         }
         with mock.patch(f"{__name__}._WATCH_END_S", 0.5):
             script = _row_watcher(watching)
@@ -2084,7 +2141,7 @@ class RuntimeBackstopBehaviourTests(_RowCase):
             stat.unlink(missing_ok=True)
             if text is not None:
                 stat.write_bytes(text.encode("ascii"))
-            row = {"GATE_ROW_PID": "4242", "GATE_ROW_STAT": str(stat), "GATE_ROW_START": "777"}
+            row = {"GATE_ROW_PID": str(os.getpid()), "GATE_ROW_STAT": "" if text == "" else str(stat), "GATE_ROW_START": "777"}
             with self.subTest(name), mock.patch.dict(os.environ, row):
                 proc = _pwsh(script)
                 self.assertEqual((proc.returncode, proc.stdout.split()), (0, [want]), _row_report(proc, "the watcher"))
