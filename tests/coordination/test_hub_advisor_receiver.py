@@ -70,15 +70,16 @@ class FakeGitHub:
         first = ar.iso(since if self.since_included else since + ar.SECOND)
         rows = sorted((r for r in self.comments(self.now - self.lag()).values() if r["updated_at"] >= first),
                       key=lambda r: (r["updated_at"], sign * r["id"]))
-        raw = answer(rows[:size], at(self.now), more=len(rows) > size)
+        raw = answer(rows[:size], at(self.now), more=len(rows) > size, pages=-(-len(rows) // size))
         return self.spoil.pop(self.calls, lambda r: r)(raw)
 
     def clock(self):
         return at(self.now + self.skew_sec)
 
 
-def answer(rows, served, more=False, status="200 OK"):
-    link = 'Link: <https://api.github.com/x?page=1>; rel="prev", <https://api.github.com/x?page=3>; rel="next"\r\n' if more else ""
+def answer(rows, served, more=False, status="200 OK", pages=None):
+    last = f', <https://api.github.com/x?per_page=100&page={pages}>; rel="last"' if pages else ""
+    link = f'Link: <https://api.github.com/x?page=1>; rel="prev", <https://api.github.com/x?page=3>; rel="next"{last}\r\n' if more else ""
     head = f"HTTP/2.0 {status}\r\nDate: {email.utils.format_datetime(served, usegmt=True)}\r\n{link}\r\n"
     return head.encode("ascii") + json.dumps(rows).encode("utf-8")
 
@@ -1039,9 +1040,18 @@ class CoverageTests(ReceiverCase):
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0], 0)
                 conn.close()
 
-    def test_nothing_past_a_full_second_is_missed_whatever_the_age_of_a_copy(self):
+    def test_nothing_past_a_full_second_is_missed_whatever_the_age_of_a_copy_with_calls_of_0_s(self):
+        self.sweep_past_a_full_second(0)
+
+    def test_nothing_past_a_full_second_is_missed_whatever_the_age_of_a_copy_with_calls_of_1_s(self):
+        self.sweep_past_a_full_second(1)
+
+    def test_nothing_past_a_full_second_is_missed_whatever_the_age_of_a_copy_with_calls_of_44_s(self):
+        self.sweep_past_a_full_second(44)
+
+    def sweep_past_a_full_second(self, call_sec):
         """The second cursor: every age up to the settling time, quick and slow calls, asks that arrive between passes."""
-        for max_lag, call_sec in itertools.product(range(0, ar.SETTLE_SEC + 1, 10), (0, 1, 44)):
+        for max_lag in range(0, ar.SETTLE_SEC + 1, 10):
             with self.subTest(lag=max_lag, call=call_sec):
                 rng = random.Random(1000 * max_lag + call_sec)
                 hub, conn = FakeGitHub(lag=lambda: rng.randint(0, max_lag), call_sec=call_sec), ar.open_state(Path(":memory:"), REPO, T0)
@@ -1544,6 +1554,248 @@ class ForeignLayoutTests(BoundaryTests):
         conn = ar.sqlite3.connect(self.db)
         self.addCleanup(conn.close)
         self.assertEqual((code, conn.execute("SELECT last_status FROM places").fetchone()), (20, ("unknown",)))
+
+    def test_database_with_the_mark_of_another_application_is_not_taken_over(self):
+        import sqlite3
+        for label, build in (("empty", lambda: sqlite3.connect(self.db)), ("with this layout", lambda: ar.open_state(self.db, REPO, T0))):
+            with self.subTest(label):
+                conn = build()
+                conn.execute("PRAGMA application_id = 1234")
+                conn.close()
+                before = self.db.read_bytes()
+                self.assertEqual(self.run_main(), (3, "ADVISOR_RECEIVER_REFUSED reason=foreign-state\n"))
+                self.assertEqual(self.db.read_bytes(), before)
+                self.db.unlink()
+
+
+class FourthPassTests(ReceiverCase):
+    """The findings of the adversary pass on 7ebc83dd: no ask is closed or passed over on something that was not read."""
+
+    A, B, C = 100000001, 100000002, 100000003
+
+    def fresh(self, hub, now):
+        """The open asks that a new state finds in the same feed."""
+        conn = ar.open_state(Path(":memory:"), REPO, T0)
+        self.addCleanup(conn.close)
+        hub.now = now
+        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+        return {n for (n,) in conn.execute("SELECT comment_id FROM asks WHERE withdrawn_at IS NULL AND answer_comment_id IS NULL")}
+
+    def test_short_next_page_that_keeps_the_last_row_is_unknown(self):
+        for k in range(150):
+            self.hub.write(10 + k, 200000000 + k, ASK % k)
+        self.hub.spoil[2] = lambda raw: answer([self.hub.comments(1000)[200000099]], at(1000))
+        self.assertIn("status=unknown reason=page-missing new=100 open=UNKNOWN", self.report(now=1000)[1])
+        self.assertEqual(self.place(), ar.iso(at(109)))
+        self.assertIn("status=complete reason=- new=50 open=150 ", self.report(now=1020)[1])
+
+    def test_a_next_page_cut_below_what_was_announced_never_moves_the_place_past_an_unread_comment(self):
+        """Every cut of every page after the first one, over random feeds. The feed itself says what is still unread, and
+        the number of pages how many comments were announced at least; a cut that leaves so many is the named limit."""
+        rng, cuts = random.Random(1263), 0
+        for case in range(150):
+            hub, second = FakeGitHub(since_included=case % 3 != 0), 10
+            for k in range(rng.randint(6, 19)):
+                second += rng.choice((0, 1, 1, 2)) if sum(e[0] == second for e in hub.events) < 3 else 1
+                hub.write(second, 100000000 + k, ASK % k)
+            for call, keep in itertools.product((2, 3, 4), range(5)):
+                conn = ar.open_state(Path(":memory:"), REPO, T0)
+                hub.now, hub.calls = 1000, 0
+
+                pages = {}
+
+                def look(raw):
+                    pages["before"] = raw
+                    return raw
+
+                def cut(raw):
+                    rows = json.loads(raw.partition(b"\r\n\r\n")[2])
+                    head, _, body = pages["before"].partition(b"\r\n\r\n")
+                    last = re.search(rb'&page=([0-9]+)>; rel="last"', head)
+                    announced = (int(last.group(1)) - 2) * 5 + 1 if last else 0
+                    shown = [row["id"] for row in json.loads(body)]
+                    if len(rows) <= keep or sum(row["id"] not in shown for row in rows[:keep]) >= announced:
+                        return raw
+                    nonlocal cuts
+                    cuts += 1
+                    return answer(rows[:keep], at(1000))
+
+                hub.spoil = {call - 1: look, call: cut}
+                with contextlib.suppress(ar.Unknown):
+                    ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock, per_page=5)
+                place = conn.execute("SELECT read_through FROM places").fetchone()[0]
+                stored = {n for (n,) in conn.execute("SELECT comment_id FROM asks")}
+                passed = {n for n, row in hub.comments(1000).items() if row["updated_at"] < place}
+                self.assertEqual(passed - stored, set(), f"case={case} call={call} keep={keep}")
+                hub.spoil = {}
+                ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock, per_page=5)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks").fetchone()[0], len(hub.events))
+                conn.close()
+        self.assertGreater(cuts, 500)
+
+    def test_ask_hidden_by_a_full_second_was_not_read_before(self):
+        self.hub.write(5, self.A, ASK % "A")
+        for k in range(100):
+            self.hub.write(10, 200000000 + k, NOTE % k)
+        self.hub.write(10, 300000000, ASK % "behind the page")
+        self.hub.write(20, self.C, "ACK: Plan by noon.", author=HUB)
+        self.assertIn("reason=crowded-second", self.report(now=1000)[1])
+        self.hub.write(1010, 300000000, "No request now.")
+        self.hub.write(1010, 200000000, None)
+        self.assertIn("status=complete reason=- new=0 open=1 ", self.report(now=1200)[1])
+        self.assertEqual(self.open_asks(), [self.A])
+
+    def test_ask_hidden_by_a_second_full_second_was_not_read_before(self):
+        self.hub.write(5, self.A, ASK % "A")
+        for k in range(100):
+            self.hub.write(10, 200000000 + k, NOTE % k)
+            self.hub.write(50, 210000000 + k, NOTE % k)
+        self.hub.write(50, 300000000, ASK % "behind the second page")
+        self.hub.write(60, self.C, "ACK: Plan by noon.", author=HUB)
+        for k in range(50):
+            self.hub.write(61 + k, 220000000 + k, NOTE % k)
+        self.report(now=1000)
+        for k in range(100):   # both seconds are empty now, and the pass stops before its end
+            self.hub.write(1100, 200000000 + k, None)
+            self.hub.write(1100, 210000000 + k, None)
+        for k in range(100):
+            self.hub.write(1101 + k, 230000000 + k, NOTE % k)
+        self.hub.write(1300, 300000000, "No request now.")
+        self.hub.spoil[self.hub.calls + 2] = lambda raw: b""
+        self.report(now=1500)
+        self.report(now=1520)
+        self.assertIn("status=complete", self.report(now=1540)[1])
+        self.assertEqual(self.open_asks(), [self.A])
+
+    def test_answer_and_withdrawal_from_before_a_rewind_are_gone(self):
+        for label, event in (("answer", (self.B, ANSWER % self.A, HUB)), ("withdrawal", (self.A, "withdrawn", ADVISER))):
+            for skew in (0, -400):   # a host clock that runs behind holds the place back
+                with self.subTest(label, skew=skew):
+                    self.hub = FakeGitHub(skew_sec=skew)
+                    for table in ("asks", "texts", "versions", "places"):
+                        self.conn.execute(f"DELETE FROM {table}")
+                    self.reopen()
+                    self.hub.write(100, self.A, ASK % "A")
+                    self.report(now=200)
+                    self.hub.write(1100, event[0], event[1], author=event[2])
+                    self.assertIn("open=0 ", self.report(now=1200)[1])
+                    self.hub.events = self.hub.events[:1]
+                    self.assertIn("status=unknown reason=place-in-future", self.report(now=1000)[1])
+                    self.assertIn("status=complete reason=- new=1 open=1 ", self.report(now=1000)[1])
+
+    def test_a_rewind_of_any_length_ends_with_what_is_in_the_feed(self):
+        """Steps back from 0 to 600 s in steps of 10, on both sides of SETTLE_SEC. Left out is the named limit: a row that
+        went with a step of SETTLE_SEC or less."""
+        for back, skew in itertools.product(range(0, 601, 10), (0, -400)):
+            with self.subTest(back=back, skew=skew):
+                hub, conn = FakeGitHub(skew_sec=skew), ar.open_state(Path(":memory:"), REPO, T0)
+                hub.write(100, self.A, ASK % "A")
+                hub.write(300, self.B, ASK % "B")
+                hub.write(650, 100000004, ANSWER % self.B, author=HUB)
+                hub.write(1100, self.C, ANSWER % self.A, author=HUB)
+                hub.now = 1200
+                ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+                now = 1200 - back
+                hub.events = [e for e in hub.events if e[0] <= now]
+                if back <= ar.SETTLE_SEC and len(hub.events) == 3:
+                    conn.close()
+                    continue
+                for _ in range(2):
+                    hub.now = now
+                    with contextlib.suppress(ar.Unknown):
+                        ar.read_pass(conn, REPO, hub.fetch, {HUB}, hub.clock)
+                got = {n for (n,) in conn.execute("SELECT comment_id FROM asks WHERE answer_comment_id IS NULL")}
+                self.assertEqual(got, self.fresh(hub, now))
+                conn.close()
+
+    def test_which_asks_an_answer_with_links_closes(self):
+        here = f"https://github.com/{REPO}/pull/1#issuecomment-"
+        for reply, still_open in (
+            (f"ACK: Plan by noon for [issuecomment-{self.A}]({here}{self.B}).", [self.A]),
+            (f"ACK: Plan by noon for [issuecomment-{self.A}]({here}{self.B} \"{self.A}\").", [self.A]),
+            (f"ACK: Plan by noon for [the ask [{self.A}]]({here}{self.B}).", [self.A]),
+            (f"ACK: Plan by noon for [issuecomment-{self.A}](https://example.invalid/).", [self.A, self.B]),
+            (f"ACK: Plan by noon for #issuecomment-{self.A}. <!-- #issuecomment-{self.B} -->", [self.B]),
+            (f"ACK: Plan by noon for [issuecomment-{self.A}][x]\n\n[x]: {here}{self.B}", [self.A, self.B]),
+            (f"ACK: Plan by noon for <a href=\"{here}{self.B}\">issuecomment-{self.A}</a>.", [self.A, self.B]),
+            (f"ACK: Plan by noon for [this]({here}{self.A}) and [that]({here}{self.B}).", []),
+            (f"ACK: Plan by noon for issuecomment&#45;{self.A}.", [self.B]),
+        ):
+            with self.subTest(reply):
+                hub = FakeGitHub()
+                hub.write(10, self.A, ASK % "A")
+                hub.write(11, self.B, ASK % "B")
+                hub.write(20, self.C, reply, author=HUB)
+                self.assertEqual(sorted(self.fresh(hub, 1000)), still_open)
+
+    def test_receipt_stays_one_whatever_is_around_its_words(self):
+        for body in ("ACK: Seen.", "ACK: [Seen](https://example.invalid/).", "ACK: Seen. <!-- forwarded -->", "ACK: _Seen_.", "ACK: **Seen**, `ok`.",
+                     "ACK: <b>Seen</b>.", "ACK: Seen.&nbsp;", "ACK: Seen https://example.invalid/forwarded", "ACK: this is a **delivery receipt** for the owner.",
+                     "ACK: ![forwarded](https://example.invalid/x.png) Seen.", "ACK: Seen.\r> The repair lands by noon."):
+            with self.subTest(body):
+                self.assertIsNone(ar.answer_kind(body))
+        self.assertEqual(ar.answer_kind("ACK: [the repair](https://example.invalid/) lands by noon."), "ACK")
+
+    def test_ask_is_found_as_it_is_shown(self):
+        for body, want in (
+            ("Notes\r## Grok CoS ask\r", "grok"), ("## Gro&#107; CoS ask", "grok"), ("> > ## Handled\nDot: ACK required.", "dot"),
+            ("## Grok CoS ask&#x2011;response\n", None), ("**ACK** required. Dot", "dot"), ("_Dot_: please<br>ack", "dot"),
+            ("**ACK**/**DISTINGUISH** by noon. Dot", "dot"), ("Dot `ACK`&nbsp;required", "dot"), ("Dot: <b>ACK</b> <b>required</b>", "dot"),
+            ("> done\n---\nDot: ACK required", "dot"), ("> ```\n> log\nDot: ACK required", "dot"), ("> - # Done\nDot: ACK required", "dot"),
+            ("<!--\n```\n-->\nDot: ACK required\n```\nlog\n```", "dot"), ("An open <!-- mark\n\nDot: ACK required\n\nand --> its end", "dot"),
+            ("[note](Dot: ACK required by noon)", "dot"), ("<!--> Dot: ACK required", "dot"),
+            ("Dot: no ACK required.", "dot"),   # the named limit: it only shows too much
+        ):
+            with self.subTest(body):
+                self.assertEqual(ar.advisor_asking(body), want)
+
+    def test_generated_comments_against_the_blocks_they_were_built_from(self):
+        """An ask counts exactly when one of the shown blocks asks, however it is marked up; hidden blocks change nothing."""
+        rng, asks = random.Random(1263), 0
+        words = ("Dot:", "ACK", "required", "by", "noon.")
+        wraps = ("%s", "%s", "**%s**", "_%s_", "`%s`", "<b>%s</b>", "[%s](https://example.invalid/a_(b))", '<span title="x">%s</span>')
+        hidden = ("> %s", "> > # Old\n> %s", "- > %s", "```text\n%s\n```", "~~~\n> %s\n~~~", "<!-- %s -->", "<!--\n```\n> %s\n-->", "A word <!-- %s --> in between.")
+        ask = " ".join(words)
+        for case in range(3000):
+            blocks, shown = [], False
+            for _ in range(rng.randint(1, 5)):
+                kind = rng.random()
+                if kind < 0.25:
+                    marked = [rng.choice(wraps) % word for word in words]
+                    marked[1] = marked[1].replace("ACK", rng.choice(("ACK", "A&#67;K", "&#x41;CK")))
+                    blocks.append(rng.choice((" ", "&nbsp;", "\n")).join(marked))
+                    shown = True
+                elif kind < 0.8:
+                    blocks.append(rng.choice(hidden) % ask)
+                else:
+                    blocks.append(rng.choice(("Dot wrote a note.", "---", "## Results", "```\nnever asked\n```", "* a\n* b")))
+            body = "\n\n".join(blocks).replace("\n", rng.choice(("\n", "\r\n", "\r")))
+            self.assertEqual(ar.advisor_asking(body), "dot" if shown else None, f"case={case} {body!r}")
+            asks += shown
+            extra = (rng.choice(hidden[:-1]) % "The repair lands by noon.").replace("\n", rng.choice(("\n", "\r\n", "\r")))
+            self.assertIsNone(ar.answer_kind("ACK: Seen.\n\n" + extra), extra)
+            self.assertEqual(ar.answer_kind("ACK: The repair lands.\n\n" + extra), "ACK", extra)
+        self.assertGreater(asks, 1000)
+
+    def test_changed_text_of_the_same_second_has_its_own_times(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(11, self.B, ASK % "B")
+        self.hub.write(20, self.C, ANSWER % self.A, author=HUB)
+        self.read(now=100)
+        self.hub.write(20, self.C, ANSWER % self.B, author=HUB)
+        self.read(now=101)
+        self.assertEqual((self.open_asks(), self.ask(self.B)["answer_seen_at"]), ([self.A], ar.iso(at(101))))
+
+    def test_changed_text_of_the_same_second_is_kept_for_its_own_90_days(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, self.B, ANSWER % self.A, author=HUB)
+        self.read(now=25)
+        self.hub.write(20, self.B, ANSWER % self.A + " Changed.", author=HUB)
+        self.read(now=100)
+        self.read(now=ar.KEEP_DAYS * 86400 + 50)
+        self.assertEqual(self.asks(), [self.A])
+        self.read(now=ar.KEEP_DAYS * 86400 + 400)
+        self.assertEqual(self.asks(), [])
 
 
 if __name__ == "__main__":
