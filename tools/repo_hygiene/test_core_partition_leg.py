@@ -2972,6 +2972,8 @@ $tk = $null; $er = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:CP_GEN, [ref]$tk, [ref]$er)
 $fn = @{}; foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $fn[$f.Name] = $f.Extent.Text }
 $hb = ($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$corePartitionHelperBody' }, $true) | Select-Object -First 1).Right.Expression.Value
+# the sha256 of the three spliced functions and the helper body, CRLF read as LF: the drivers that run that text on a counted clock allow only it
+$cpHelperPin = 'C76B82AD388FBE82877A3F1EADF09DF6EE8FE5CAC5EE2604E78B5F0B6CBAF279'
 """
 
 # CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3: the lifted text (the three functions, then the body, as the generator splices them) against the helper a generated
@@ -3064,7 +3066,7 @@ $cpCounted = $true
 $cpFns = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
 if ($cpCounted) {
     $hbSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($cpFns + "`n" + $hb).Replace("`r`n", "`n"))))
-    if ($hbSha -cne 'C76B82AD388FBE82877A3F1EADF09DF6EE8FE5CAC5EE2604E78B5F0B6CBAF279') { throw "the helper body is not the pinned one (sha256 $hbSha)" }
+    if ($hbSha -cne $cpHelperPin) { throw "the helper body is not the pinned one (sha256 $hbSha)" }
     $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
     if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
 }
@@ -3102,6 +3104,8 @@ $global:cpF = @{ sw = New-CpWatch; firstAt = $null; exitAt = [long]::MaxValue; s
 # (the first enumeration), birth (the StartTime read), alive-read (the last read that saw the double alive), gone-read (the first one that sees it gone).
 # It is host time, so it does not move the counted clock; the CP_*_DELAY_MS knobs and the delayed case's stall are the helper's own time and do.
 function global:Wait-CpHost([string]$At) { foreach ($hp in @([string]$env:CP_HOST_PAUSE -split ',')) { $n, $v = $hp -split '='; if ($n -eq $At -and -not $global:cpF["paused-$At"]) { $global:cpF["paused-$At"] = $true; [Threading.Thread]::Sleep([int]$v) } } }
+# sol r1 on 913dd0fe (B2, the same class): a pause this fixture would not perform is refused, never run as no pause: one of its four points, 1 to 99999 ms
+foreach ($hp in @([string]$env:CP_HOST_PAUSE -split ',' | Where-Object { $_ })) { if ($hp -cnotmatch '^(enum|birth|alive-read|gone-read)=[1-9][0-9]{0,4}\z') { throw "CP_HOST_PAUSE names no pause this fixture performs: $hp" } }
 # CORE-PARTITION-B1-RECUR-1: a slow host (hosted Windows: the helper's Add-Type compile and topology read before its first poll) spends real time between this
 # prelude and the helper's first sighting; the knob injects that time (CP_SETUP_DELAY_MS, default none) so the fixture is proven independent of it.
 if ($env:CP_SETUP_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_SETUP_DELAY_MS) }
@@ -3329,7 +3333,7 @@ CLOCK_STEPS_MS = (100, 500, 1000)
 # With the start unread at first sight the process refuses whatever the clock did (r3); these steps check that a backward step does not change that.
 CLOCK_START_UNREAD_STEPS_MS = (400, 700, 1000)
 # CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1. hostStall: the host holds the helper once, for ms, at that point of its first pass (enum: after the
-# enumeration's stamp; path, start: in that read). helperStallMs: the helper's own time after enumeration 1. The driver puts the runner's launch 200 ms before the
+# enumeration's stamp; path, start: in that read), or, at join, after its load worker's join returns, on whatever pass. helperStallMs: the helper's own time after enumeration 1. The driver puts the runner's launch 200 ms before the
 # app's start and the job allows 2000 ms from the launch to the first sight, so the birth may be 1800 ms old there; _APP is born 1000 ms before enumeration 1.
 HOST_STALL_POINTS = ("enum", "path", "start")
 HOST_STALLS_MS = (900, 2500)
@@ -3464,20 +3468,43 @@ LATE_READ_SCENARIOS = {
     **{f"load-join-{ms}": {"threads": 1, "joinHoldMs": ms, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]} for ms in (979, 980, 981)},
     **{f"host-stall-join-{ms}": {"threads": 1, "hostStall": {"at": "join", "ms": ms}, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]} for ms in HOST_STALLS_MS},
     "host-stall-join-at-bound": {"threads": 1, "joinHoldMs": 980, "hostStall": {"at": "join", "ms": 1500}, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]},
+    # the negative control of stall_faults: with no load worker there is no join, so this declared stall is never performed and must be reported
+    "join-stall-never-reached": {"hostStall": {"at": "join", "ms": 900}, "procs": [_APP]},
 }
+
+
+def stall_faults(spec: dict, performed: list[str]) -> list[str]:
+    """The stalls a late-read scenario declares that its helper did not perform. Each line of `performed` is '<kind> <ms>': a host stall's point and the real
+    time it slept, 'helper' and the ms counted, 'join-held' and the real time Halt() took."""
+    got = dict(line.split() for line in performed)
+    want = {}
+    if "hostStall" in spec:
+        want[spec["hostStall"]["at"]] = spec["hostStall"]["ms"]
+    if "helperStallMs" in spec:
+        want["helper"] = spec["helperStallMs"]
+    if "joinHoldMs" in spec:
+        want["join-held"] = spec["joinHoldMs"]
+    return [f"{kind}: {ms} ms declared, {got.get(kind, 'none')} performed" for kind, ms in want.items() if kind not in got or int(got[kind]) < ms * 9 // 10]
 _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
+# sol r1 on 913dd0fe (B3): the helper's generator text is allowed only as it is, as in B1_DRIVER (a list of refused clock reads and waits always has one more
+# spelling: a stopwatch made with ::new() and .Start(), a Thread sleep). Checked before any fixture-only change to it.
+$cpFns = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
+$hbSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($cpFns + "`n" + $hb).Replace("`r`n", "`n"))))
+if ($hbSha -cne $cpHelperPin) { throw "the helper body is not the pinned one (sha256 $hbSha)" }
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
 $hb = $hb.Replace($cat, '$cpFakeCat')
 # Every clock read of the helper's goes through the double. A helper whose reads this no longer finds is refused here, so the step cannot go missing unnoticed.
 # CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1: the helper runs on a counted clock, as in B1_DRIVER: it stands at launch +30 s and only the helper's
-# own waits move it (its poll sleep, its load join, helperStallMs). Every made-up start is placed on that clock, so the time the host takes between the enumeration that lists a
-# process and the helper's reads of it (0.95 s and 2.03 s on hosted Windows, over the 0.8 s the app's 1 s age leaves) is in no stamp and no verdict. A wait the
-# counted clock does not count is refused by B1_DRIVER's pin of the helper text.
+# own waits move it, each by the amount the scenario plans (its poll sleep, the hold of its load join, helperStallMs). Every made-up start is placed on that
+# clock, so the time the host takes between the enumeration that lists a process and the helper's reads of it (0.95 s and 2.03 s on hosted Windows, over the
+# 0.8 s the app's 1 s age leaves) is in no stamp and no verdict. A clock read or wait the counted clock does not count is refused by the helper pin above.
+# (The record's monoBaseMs is still the host's; no assertion of this driver reads it.)
 $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
 if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
-# The helper's other wait, the join of its load worker, comes before it stamps the app gone (adversary A1 on 815060ee). The worker is a real thread, so the
-# join is counted for as long as it really took, at both places that make it: a long one is in the endpoint gap, as in the job.
+# The helper's other wait, the join of its load worker, comes before it stamps the app gone (adversary A1 on 815060ee). At both places that make it, the join
+# is counted as exactly the hold the scenario plans (joinHoldMs): a long one is in the endpoint gap, as in the job. The real time it took is not counted (sol
+# r1 on 913dd0fe B1: a host stall there was charged to the gap); it is recorded, to show the hold happened.
 if ([regex]::Matches($hb, '\$ld\.Halt\(\)').Count -ne 2) { throw 'the helper no longer joins its load worker at two places (the join anchor)' }
 $hb = $hb.Replace('$ld.Halt()', '(Stop-CpLoad $ld)')
 # joinHoldMs: the load worker ends that long after it leaves its loop at the stop flag
@@ -3496,9 +3523,13 @@ function New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
     $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
     $w }
 function Get-CpNow { $n = Get-CpUnstepped; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
-function Stop-CpLoad($Load) { $w = [Diagnostics.Stopwatch]::StartNew(); $joined = $Load.Halt(); Wait-CpHost 'join'; $global:cpMs += $w.ElapsedMilliseconds; $joined }
+function Add-CpStall([string]$Kind, [long]$Ms) { [IO.File]::AppendAllText("$($env:CP_POLLS)stalls", "$Kind $Ms`n") }
+function Stop-CpLoad($Load) { $w = [Diagnostics.Stopwatch]::StartNew(); $joined = $Load.Halt()
+    if ($global:cpSpec.joinHoldMs) { Add-CpStall 'join-held' $w.ElapsedMilliseconds }
+    Wait-CpHost 'join'; $global:cpMs += [long]$global:cpSpec.joinHoldMs; $joined }
 # enum, path and start hold the first pass; join holds the helper between its load worker's join returning and its next clock read, at whatever pass that is
-function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and ($At -eq 'join' -or $global:cpPoll -eq 1) -and -not $global:cpHeld) { $global:cpHeld = $true; [Threading.Thread]::Sleep([int]$global:cpSpec.hostStall.ms) } }
+function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and ($At -eq 'join' -or $global:cpPoll -eq 1) -and -not $global:cpHeld) {
+    $global:cpHeld = $true; $w = [Diagnostics.Stopwatch]::StartNew(); [Threading.Thread]::Sleep([int]$global:cpSpec.hostStall.ms); Add-CpStall $At $w.ElapsedMilliseconds } }
 function Test-CpFails($Up, $From) { ($Up -eq -1) -or ($null -ne $Up -and $global:cpPoll -le $Up) -or ($null -ne $From -and $global:cpPoll -ge $From) }
 $global:cpDoubles = @(foreach ($s in @($global:cpSpec.procs)) {
     $d = [pscustomobject]@{ Id = [int]$s.id; cpS = $s; PriorityClass = 'Normal'; ProcessorAffinity = [int64]4095 }
@@ -3541,17 +3572,24 @@ function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id)
     [IO.File]::AppendAllText("$($env:CP_POLLS)ms", "$($cw.ElapsedMilliseconds)`n")
     if ($global:cpPoll -eq $(if ($global:cpSpec.stopAt) { [int]$global:cpSpec.stopAt } else { 8 })) { [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
     Wait-CpHost 'enum'
-    if ($global:cpPoll -eq 1 -and $global:cpSpec.helperStallMs) { $global:cpMs += [int]$global:cpSpec.helperStallMs }
+    if ($global:cpPoll -eq 1 -and $global:cpSpec.helperStallMs) { $global:cpMs += [int]$global:cpSpec.helperStallMs; Add-CpStall 'helper' $global:cpSpec.helperStallMs }
     $global:cpDoubles | Where-Object { $global:cpPoll -ge $_.cpS.from -and $global:cpPoll -le $_.cpS.to } }
 function Start-Sleep { param([int]$Milliseconds) $z = [math]::Max(20, [int]$global:cpSpec.sleepMs); [Threading.Thread]::Sleep($z); $global:cpMs += $z }
 '@
-$src = $prelude + "`n" + ((@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n") + "`n" + $hb
+$src = $prelude + "`n" + $cpFns + "`n" + $hb
 $out = [ordered]@{}
 $names = @($scenarios.PSObject.Properties.Name)
-# a stall this driver would skip, round or read backwards is refused, never run as no stall (adversary A2 and A4 on 815060ee)
+# a stall this driver would skip, round or read backwards is refused, never run as no stall (adversary A2 and A4 on 815060ee; sol r1 on 913dd0fe B2): a key
+# it does not read, a stall point it does not have, or a duration that is no whole number of ms from 1 to its cap (a held join must end inside Halt()'s 5000 ms)
+$cpCaps = @{ hostStall = 10000; helperStallMs = 10000; joinHoldMs = 4000 }
+$cpKeys = 'procs', 'threads', 'sleepMs', 'stopAt', 'stepMs', 'stepFrom', 'catThrow', 'appExe', 'hostStall', 'helperStallMs', 'joinHoldMs'
 foreach ($n in $names) { $s = $scenarios.$n
-    if ($null -ne $s.hostStall -and $s.hostStall.at -cnotin 'enum', 'path', 'start', 'join') { throw "$n names no stall point: $($s.hostStall.at)" }
-    foreach ($ms in @($s.hostStall.ms, $s.helperStallMs, $s.joinHoldMs)) { if ($null -ne $ms -and ($ms -isnot [long] -or $ms -lt 1)) { throw "$n has a stall that is no positive whole number of ms: $ms" } } }
+    foreach ($p in $s.PSObject.Properties) {
+        if ($p.Name -cnotin $cpKeys) { throw "$n has a key this driver does not read: $($p.Name)" }
+        if (-not $cpCaps.ContainsKey($p.Name)) { continue }
+        $ms = $p.Value
+        if ($p.Name -ceq 'hostStall') { if ($p.Value.at -cnotin 'enum', 'path', 'start', 'join') { throw "$n names no stall point: $($p.Value.at)" }; $ms = $p.Value.ms }
+        if ($ms -isnot [long] -or $ms -lt 1 -or $ms -gt $cpCaps[$p.Name]) { throw "$n has a $($p.Name) that is no whole number of ms from 1 to $($cpCaps[$p.Name]): $ms" } } }
 for ($b = 0; $b -lt $names.Count; $b += 4) {
     $runs = @(foreach ($mode in @($names[$b..([math]::Min($b + 3, $names.Count - 1))])) {
         $spec = $scenarios.$mode
@@ -3596,6 +3634,7 @@ for ($b = 0; $b -lt $names.Count; $b += 4) {
             others = @(@($rec.others) | Where-Object { $null -ne $_ -and $null -eq $_.unidentified } | ForEach-Object { $_.pid })
             unidentified = @(@($rec.others) | Where-Object { $null -ne $_ -and $null -ne $_.unidentified } | ForEach-Object { $_.pid })
             by = $by; sessions = $rec.load.sessions; loadSec = $rec.load.seconds; vwhy = [string]$v.why; bench = $s.benchAffinityApplied; why = [string]$s.corePartitionNullReasons; skew = $rec.clockSkewMaxMs
+            stalls = @(if (Test-Path -LiteralPath (Join-Path $run.dir 'pollsstalls')) { [IO.File]::ReadAllLines((Join-Path $run.dir 'pollsstalls')) })
             polls = @([IO.File]::ReadAllLines((Join-Path $run.dir 'polls')) | ForEach-Object { [int64]$_ })
             pollsMs = @([IO.File]::ReadAllLines((Join-Path $run.dir 'pollsms')) | ForEach-Object { [int64]$_ })
             appSampleMs = @(@($rec.samples) | Where-Object { $null -ne $_ -and $_.app } | ForEach-Object { [int64]$_.m })
@@ -3950,6 +3989,7 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
             cls._late_read_result = self.drive("late-read", LATE_READ_DRIVER, True)
         case = cls._late_read_result[mode]
         self.assertEqual([case["endedBy"], case["exit"]], ["stop-file", 0], case)
+        self.assertEqual(stall_faults(LATE_READ_SCENARIOS[mode], case["stalls"]), [], f"{mode} did not perform the stall it declares: {case}")
         return case
 
     def test_handover_a_failed_read_at_first_sight_does_not_settle_the_process(self) -> None:
@@ -4012,6 +4052,15 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
                 rec = case["by"]["5000"]
                 why = "coverage-endpoint-gap" if 20 + hold > 1000 else ""
                 self.assertEqual([rec["goneMs"] - rec["aliveMs"], case["vwhy"]], [20 + hold, why], case)
+
+    def test_a_declared_stall_the_helper_never_performed_is_reported(self) -> None:
+        """sol r1 on 913dd0fe (B2): a named stall control can pass only if the stall happened. late_read asserts stall_faults for every scenario; here a declared
+        stall the helper cannot reach is reported, and a performed one, short by more than a tenth, is too."""
+        self.late_read("control")
+        spec, case = LATE_READ_SCENARIOS["join-stall-never-reached"], type(self)._late_read_result["join-stall-never-reached"]
+        self.assertEqual(stall_faults(spec, case["stalls"]), ["join: 900 ms declared, none performed"], case)
+        self.assertEqual(stall_faults({"joinHoldMs": 1000, "helperStallMs": 800}, ["join-held 899", "helper 800"]), ["join-held: 1000 ms declared, 899 performed"])
+        self.assertEqual(stall_faults({"hostStall": {"at": "enum", "ms": 1}}, []), ["enum: 1 ms declared, none performed"])
 
     def test_the_late_read_driver_refuses_a_stall_it_would_not_perform(self) -> None:
         """sol r1 on 913dd0fe (B2): a declared stall with no duration slept 0 ms and passed as the ordinary outcome, and 2147483648 failed only at its cast. The
