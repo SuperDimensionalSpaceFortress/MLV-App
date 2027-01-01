@@ -150,9 +150,19 @@ public:
     static void noteClipCancelled() { s_clipCancelled = true; }
     static bool clipCancelled() { return s_clipCancelled; }
 
+    /* The last question before the rename that publishes a clip (sol r2 1). A cancel that comes after it is too late. Only asked
+     * while an export is open: the flag of a run that ended stays set until the next run. */
+    static bool refusesPublish()
+    {
+        if( !s_open || !cancelled() ) return false;
+        noteClipCancelled();
+        return true;
+    }
+
     BatchRenderCancelScope()
     {
-        m_previousInt  = std::signal( SIGINT, batchRenderCancelSignalHandler );
+        s_open = true;
+        m_previousInt  = std::signal( SIGINT,  batchRenderCancelSignalHandler );
         m_previousTerm = std::signal( SIGTERM, batchRenderCancelSignalHandler );
     }
 
@@ -160,6 +170,7 @@ public:
     {
         if( m_previousInt  != SIG_ERR ) std::signal( SIGINT,  m_previousInt );
         if( m_previousTerm != SIG_ERR ) std::signal( SIGTERM, m_previousTerm );
+        s_open = false;
     }
 
     BatchRenderCancelScope(const BatchRenderCancelScope &) = delete;
@@ -171,9 +182,11 @@ private:
     void (*m_previousInt)(int)  = SIG_ERR;
     void (*m_previousTerm)(int) = SIG_ERR;
     static bool s_clipCancelled;
+    static bool s_open;
 };
 
 bool BatchRenderCancelScope::s_clipCancelled = false;
+bool BatchRenderCancelScope::s_open = false;
 
 qint64 partialRemovalNowMs()
 {
@@ -1101,6 +1114,7 @@ bool BatchRunner::publishRenderedOutput( const QString &partialPath, const QStri
     const QByteArray to = QFile::encodeName( finalPath );
 #endif
     if( s_beforePublishForTests ) s_beforePublishForTests( finalPath );
+    if( BatchRenderCancelScope::refusesPublish() ) return false;
 #ifdef Q_OS_WIN
     return MoveFileExW( from.c_str(), to.c_str(), 0x1ul /* MOVEFILE_REPLACE_EXISTING */ | 0x8ul /* WRITE_THROUGH */ ) != 0;
 #else
@@ -1930,6 +1944,7 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
+        if( BatchRenderCancelScope::clipCancelled() ) return cancelAfterEncode(); /* refused for the cancel, not a failed rename */
         QFile::remove( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
             .arg(baseName, partialPath, finalPath));

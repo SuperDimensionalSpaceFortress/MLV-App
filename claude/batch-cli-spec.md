@@ -213,7 +213,7 @@ This split prevents the classic trap of "receipt parsed but never applied."
 | 1    | Some failures occurred (with --skip-errors)     | Log warnings, review output |
 | 2    | Bad arguments / usage error                     | Fix command and retry       |
 | 3    | Cannot open input file or folder                | Check paths, retry          |
-| 4    | Export failure (without --skip-errors, fatal), or a rendered batch that was cancelled (also with --skip-errors; see RENDER_CANCELLED for a cancelled clip and BATCH_CANCELLED for a cancelled run of several clips in the log) | Investigate, manual retry   |
+| 4    | Export failure (without --skip-errors, fatal; with it, only in a rendered run of one clip), or a rendered run that was cancelled (also with --skip-errors; see RENDER_CANCELLED for a cancelled clip and BATCH_CANCELLED for a cancelled run of several clips in the log). A cancel that comes after the last check before the last clip's file is published is too late: the run keeps its ordinary exit code | Investigate, manual retry   |
 | 5    | Receipt file not found or invalid (Phase 6+)    | Check receipt path/format   |
 
 ---

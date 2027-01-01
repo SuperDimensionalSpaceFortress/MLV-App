@@ -84,7 +84,8 @@ public:
      * registered (the absolute clip path inside an open error), so the text is registered (F5) before it is printed. */
     static void logClipFailure( const QString &clip, const ProcessResult &res );
     /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
-     * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
+     * existing final is never removed first, so a stop or a failed rename leaves the old final whole. During a rendered
+     * export it also answers false, without the rename, when the export was cancelled. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
     /* BATCH-CANCEL-SKIP-ERRORS-STARTS-NEXT-CLIP-1 r3: called with the final path when only the rename is left, so a test can
      * raise a signal there. */
