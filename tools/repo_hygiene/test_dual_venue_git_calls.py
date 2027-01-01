@@ -23,6 +23,7 @@ The tests run wherever pwsh does (Windows and the ubuntu shards; CoS N2).
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import re
@@ -797,6 +798,29 @@ def _wait_for_sleeper(token: str, proc: subprocess.Popen, timeout: float = SLEEP
     return found
 
 
+def _find_sleep() -> str | None:
+    """`sleep` from PATH, or the one Git for Windows carries: our own runners have only Git's cmd folder on PATH
+    (CI-MQ-SELF-HOSTED-PYTHON-SETUP-1)."""
+    found, git = shutil.which("sleep"), shutil.which("git")
+    if found is None and git is not None and sys.platform == "win32":
+        beside = [folder / "usr" / "bin" / "sleep.exe" for folder in Path(git).resolve().parents]
+        found = next((str(path) for path in beside if path.is_file()), None)
+    return found
+
+
+SLEEP = _find_sleep()
+
+
+def _sleep_program(test: unittest.TestCase) -> str:
+    """The `sleep` that `test` starts. Without one the test is skipped, but in a GitHub Actions job on Windows it fails: a skip there would
+    leave the check green without the test. The shard runner has the same rule (hosted_windows_skips.py); this file also runs without it."""
+    if SLEEP is None and sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true":
+        test.fail("needs a sleep binary on PATH and this CI runner has none: Git for Windows carries one in usr\\bin. A skip would hide the test.")
+    if SLEEP is None:
+        test.skipTest("needs a sleep binary on PATH")
+    return SLEEP
+
+
 def _kill_sleepers(token: str) -> None:
     """Cleanup only (the assertion above is the check): a RED run must not leave its sleeper behind. It terminates what _sleepers(token) names,
     that is this test's own child and nothing else."""
@@ -823,12 +847,11 @@ class SleeperDiscoveryTests(unittest.TestCase):
             message = f"{message}\n{_sleeper_diagnostic(token, proc, found)}"
         self.assertEqual(found, {proc.pid}, message)
 
-    @unittest.skipIf(shutil.which("sleep") is None, "needs a sleep binary on PATH")
     def test_two_overlapping_sleeper_tests_each_count_and_terminate_only_their_own_child(self) -> None:
         # r2 (sol BLOCKER on #504): one process, no second pytest. Three same-duration sleepers are alive at once: this test's own, a plain
         # `sleep 60` (another lane on the host) and another overlapping test's token sleeper. Discovery names only the own pid, cleanup ends
         # only the own pid, and the other two are untouched until the test ends them itself by their Popen handles.
-        sleep = shutil.which("sleep")
+        sleep = _sleep_program(self)
         own_token, other_token = _own_sleep_token("60"), _own_sleep_token("60")
         self.assertNotEqual(own_token, other_token)
         quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -844,11 +867,11 @@ class SleeperDiscoveryTests(unittest.TestCase):
         self.assertIsNone(other_lane.poll(), "the cleanup killed a same-duration sleeper that no test of this file started")
         self.assertEqual(_sleepers(other_token), {other_test.pid})
 
-    @unittest.skipIf(shutil.which("sleep") is None, "needs a sleep binary on PATH")
     def test_a_child_whose_argv_is_not_yet_visible_to_discovery_is_waited_for(self) -> None:
         # DV-SLEEPER-OVERLAP-EXTRA-PID-DIAG-1: merge_group run 39943319734 saw the first scan miss the test's OWN child. Reproduced
         # deterministically: the first scan for every token reads as if the child's argv were not published yet (the real test, run inside
         # this one, must wait for its own pid rather than fail).
+        _sleep_program(self)
         module = sys.modules[__name__]
         real, blind_once = module._sleepers, set()
 
@@ -864,6 +887,27 @@ class SleeperDiscoveryTests(unittest.TestCase):
             inner.run(result)
         self.assertTrue(result.wasSuccessful(), f"failures={result.failures} errors={result.errors}")
         self.assertEqual(len(blind_once), 2, "the first scan of both the own and the other test's token was blinded")
+
+    def test_a_missing_sleep_fails_a_windows_ci_run_and_is_a_skip_elsewhere(self) -> None:
+        # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r4: this file loaded again as on a runner that has a working git and no sleep at all.
+        name = "test_dual_venue_git_calls_without_sleep"
+        spec = importlib.util.spec_from_file_location(name, __file__)
+        module = sys.modules[name] = importlib.util.module_from_spec(spec)
+        self.addCleanup(sys.modules.pop, name, None)
+        with tempfile.TemporaryDirectory() as bare:
+            with mock.patch("shutil.which", lambda program: str(Path(bare) / "cmd" / "git.exe") if program == "git" else None):
+                spec.loader.exec_module(module)
+        self.assertIsNone(module.SLEEP)
+        for platform, actions, kind in (("win32", "true", "failures"), ("win32", "", "skipped"), ("linux", "true", "skipped")):
+            for test in ("test_two_overlapping_sleeper_tests_each_count_and_terminate_only_their_own_child",
+                         "test_a_child_whose_argv_is_not_yet_visible_to_discovery_is_waited_for"):
+                with self.subTest(platform=platform, github_actions=actions, test=test):
+                    result = unittest.TestResult()
+                    with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), mock.patch.object(sys, "platform", platform):
+                        module.SleeperDiscoveryTests(test).run(result)
+                    ends = {end: [text for _, text in getattr(result, end)] for end in ("failures", "errors", "skipped")}
+                    self.assertEqual({end: len(texts) for end, texts in ends.items()}, {"failures": 0, "errors": 0, "skipped": 0, kind: 1}, ends)
+                    self.assertIn("needs a sleep binary on PATH", ends[kind][0])
 
     def _fixture_proc(self, entries: dict[str, dict[str, bytes]]) -> Path:
         root = Path(tempfile.mkdtemp(prefix="dv-fake-proc-"))
