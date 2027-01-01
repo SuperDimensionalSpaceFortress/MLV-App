@@ -6523,6 +6523,16 @@ TEST( ShortOpenSavedCut, CutInThatTheUserMovesKeepsTheSavedCutOut )
     ASSERT_EQ( ( CutPair{ 100, 1000 } ), savedCut( r ) );
 }
 
+// Row 3d. Once the clip has opened in full, a cut at the length of the earlier short open is the user's own.
+TEST( ShortOpenSavedCut, CutAtTheOldShortLengthAfterAFullOpenIsSaved )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    openAndCapture( r, 700 );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), openAndCapture( r, 1000 ) );
+    captureBoxes( r, { 1, 700 } );
+    ASSERT_EQ( ( CutPair{ 1, 700 } ), savedCut( r ) );
+}
+
 // Row 4.
 TEST( ShortOpenSavedCut, SecondShorterOpenKeepsTheFirstCut )
 {

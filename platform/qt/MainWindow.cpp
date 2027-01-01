@@ -19455,7 +19455,10 @@ void MainWindow::on_actionExportReceipt_triggered()
     xmlWriter.writeAttribute( "version", "4" );
     xmlWriter.writeAttribute( "mlvapp", VERSION );
 
-    writeXmlElementsToFile( &xmlWriter, GET_RECEIPT( clipToExport ) );
+    //A cut that is only shown shortened, because the clip opened short, goes out as it was saved
+    ReceiptSettings saved = *GET_RECEIPT( clipToExport );
+    saved.restoreSavedCut();
+    writeXmlElementsToFile( &xmlWriter, &saved );
 
     xmlWriter.writeEndElement();
     xmlWriter.writeEndDocument();
@@ -20853,6 +20856,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     {
         const int totalFrames = m_pMlvObject ? getMlvFrames( m_pMlvObject ) : 0;
         const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment();
+        // The saved cut is clamped to this open of the clip, not the cut that an earlier, shorter open left
+        if( totalFrames > 0 ) receipt->restoreSavedCut();
         const playback_frame_range::CutRange normalized =
             playback_frame_range::normalizeCutRange(
                 static_cast<int>( receipt->cutIn() ),
@@ -20883,8 +20888,9 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                         .arg( normalized.cutOut )
                         .arg( totalFrames )
                         .arg( ui->horizontalSliderPosition->value() ) );
-                receipt->setCutIn( static_cast<uint32_t>( normalized.cutIn ) );
-                receipt->setCutOut( static_cast<uint32_t>( normalized.cutOut ) );
+                receipt->takeCutForClip( static_cast<uint32_t>( normalized.cutIn ),
+                                         static_cast<uint32_t>( normalized.cutOut ),
+                                         static_cast<uint32_t>( totalFrames ) );
             }
         }
         if( totalFrames > 0 && normalized.valid && ( !repairDisabled || !normalized.changed ) )
@@ -47532,8 +47538,8 @@ bool MainWindow::initCutInOut(int frames, const QString &loadedFileName)
                 frames,
                 hasActiveReceipt,
                 hasActiveReceipt ? ACTIVE_RECEIPT->wasNeverLoaded() : true,
-                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->cutIn() ) : 1,
-                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->cutOut() ) : frames,
+                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->savedCutIn() ) : 1,
+                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->savedCutOut() ) : frames,
                 repairDisabled );
         if( plan.logRepairDisabled )
         {
