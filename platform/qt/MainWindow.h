@@ -1353,6 +1353,8 @@ private:
     const void *m_activeDynamicLookReceipt = nullptr;
     QByteArray m_sampledDarkFrame;   // the external dark frame the landed curve was measured with; empty when it used none
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
+    // LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: whether Play is on. The sampler thread reads it, and lowers its child's priority by it.
+    const std::shared_ptr<std::atomic<bool>> m_playingForLookAssistSampler = std::make_shared<std::atomic<bool>>( false );
     uint64_t m_failedAutomatedLookGeneration = 0;
     look_assist_lifecycle::CompletedLookSample m_completedLookSample;
     bool m_privateLookMeasuredAsOnScreen = false;   // from the private solve to applyLookAssistEntry(), which puts its grade on screen
