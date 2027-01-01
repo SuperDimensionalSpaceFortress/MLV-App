@@ -3,6 +3,7 @@
 
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "curve_engine_faults.h"
 #include "look_assist_sampler_test_child.h"
 
 #include "../../platform/qt/DynamicLookAssistDelivery.h"
@@ -38,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1860,9 +1862,20 @@ TEST(LookAssistSamplerProcess, AnExportTakesAWriteAfterTheIdentityCheckAsAnother
         ASSERT_TRUE(sampler.finishPendingCurve(unchanged, opened.clip, path, asked));
         ASSERT_FALSE(unchanged.lookAssistKeyframes().isEmpty());
     }
+    // The same sample, kept apart from its landing. While nobody has written, it lands.
     Sampler::Result sampled;
-    sampled.success = LookAssistKeyframeCurve::parse(unchanged.lookAssistKeyframes(), &sampled.curve);
-    ASSERT_TRUE(sampled.success);
+    {
+        Sampler sampler;
+        Sampler::Job again = deferred.job(path, last, 1);
+        again.requireSourceIdentity = true;
+        again.expectedSourceStamp = asked;
+        sampler.start(again, nullptr, [&sampled](const Sampler::Result &result) { sampled = result; });
+        ASSERT_TRUE(sampler.waitForIdle(120000));
+        ASSERT_TRUE(sampled.success && sampled.sourceIdentityMatched);
+        ReceiptSettings inTime = job;
+        ASSERT_TRUE(Sampler::landPendingCurve(inTime, opened.clip, asked, sampled));
+        ASSERT_EQ(unchanged.lookAssistKeyframes().toStdString(), inTime.lookAssistKeyframes().toStdString());
+    }
     ReceiptSettings late = job;
 
     writeIntoFrame(path, opened.clip, last);
@@ -1879,9 +1892,14 @@ TEST(LookAssistSamplerProcess, AnExportTakesAWriteAfterTheIdentityCheckAsAnother
     // Adversary A3 on b718561c: the write comes after the sampler's own last question, and the curve is already there. It is refused when it
     // would go into the receipt.
     ASSERT_FALSE(Sampler::landPendingCurve(late, opened.clip, asked, sampled));
+    // Blocker 2 of the sol key on 774e3929: nor does the stamp of the files as they are now make it a sample of them. The sample says
+    // which files it was taken of, and one that does not say it is of none.
+    ASSERT_FALSE(Sampler::landPendingCurve(late, opened.clip, stampNow(), sampled));
+    Sampler::Result unnamed;
+    unnamed.success = true;
+    unnamed.curve = sampled.curve;
+    for (const QByteArray &stamp : {stampNow(), QByteArray()}) ASSERT_FALSE(Sampler::landPendingCurve(late, opened.clip, stamp, unnamed));
     ASSERT_TRUE(late.lookAssistKeyframes().isEmpty() && late.pendingLookCurve().inputs != nullptr);
-    ASSERT_TRUE(Sampler::landPendingCurve(late, opened.clip, stampNow(), sampled));   // only the write was in its way
-    ASSERT_EQ(unchanged.lookAssistKeyframes().toStdString(), late.lookAssistKeyframes().toStdString());
 }
 
 // Blocker 3 of the review of 8d2f749a: another program writes into the clip when the worker has asked its last question, and the answer
@@ -2146,9 +2164,12 @@ TEST(LookAssistSamplerProcess, AWorkerThatDoesNotStartLeavesNothingToWaitFor)
     for (QObject *receiver : {static_cast<QObject *>(nullptr), &window})
     {
         given = false;
-        Sampler sampler(start);
         int deliveries = 0;
         Sampler::Result answer;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool working = false, released = false;
+        Sampler sampler(start);   // joins its worker before what that worker uses goes away
         const auto keep = [&](const Sampler::Result &result) { ++deliveries; answer = result; };
         const uint64_t refused = sampler.start(clipJob(tinyClip(), 1, 1), receiver, keep);
         for (int limit = 0; limit <= 1200; limit += 25) ASSERT_TRUE(sampler.waitForIdle(limit));
@@ -2165,9 +2186,6 @@ TEST(LookAssistSamplerProcess, AWorkerThatDoesNotStartLeavesNothingToWaitFor)
 
         // The next request asks for a thread again. While that worker is at it, no limit makes it idle.
         given = true;
-        std::mutex mutex;
-        std::condition_variable changed;
-        bool working = false, released = false;
         sampler.start(clipJob(tinyClip() + QStringLiteral(".gone"), 1, 1), receiver, keep, nullptr,
                       [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
                           std::unique_lock<std::mutex> lock(mutex);
@@ -2176,17 +2194,21 @@ TEST(LookAssistSamplerProcess, AWorkerThatDoesNotStartLeavesNothingToWaitFor)
                           changed.wait(lock, [&] { return released; });
                           return Sampler::IsolatedOutcome{LookAssistKeyframeCurve{}, QStringLiteral("test")};
                       });
+        // The system can refuse this thread too, for real. Then nobody ever works on the request, so the wait for it has an end
+        // (blocker 4 of the sol key on 774e3929).
+        bool began = false, idle = false;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            changed.wait(lock, [&] { return working; });
+            began = changed.wait_for(lock, std::chrono::seconds(60), [&] { return working; });
         }
-        bool idle = false;
-        for (int limit = 0; limit <= 50; limit += 5) idle = idle || sampler.waitForIdle(limit);
+        for (int limit = 0; began && limit <= 50; limit += 5) idle = idle || sampler.waitForIdle(limit);
         {
             const std::lock_guard<std::mutex> lock(mutex);
             released = true;
         }
         changed.notify_all();
+        if (!began) std::printf("the second worker did not begin within 60 s: the system gave it no thread, or no time\n");
+        ASSERT_TRUE(began);
         ASSERT_FALSE(idle);
         ASSERT_TRUE(sampler.waitForIdle(60000));
         if (receiver) QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
@@ -2225,15 +2247,15 @@ TEST(LookAssistSamplerProcess, AWorkerThatDoesNotStartLeavesNothingToWaitFor)
     ASSERT_EQ(keys[true], keys[false]);
 }
 
-// Blocker 4 of the review of 8d2f749a: the limit of a file passes while its clip is opened, or while the files are asked which ones they
-// are. Nothing new is begun then. The clock belongs to the step itself, so no result depends on the speed of the machine.
-TEST(LookAssistSamplerProcess, AFileStartsNoWorkOnceItsLimitHasPassed)
+namespace {
+
+// A receipt that is owed the curve of a clip, without the time that a solve takes.
+ReceiptSettings owedOn(const QString &path)
 {
-    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
-    const PlayerClip opened(tinyClip());
+    const PlayerClip opened(path);
     ASSERT_TRUE(opened.clip != nullptr);
     LookAssistCurveInputs inputs;
-    inputs.receipt = clipJob(tinyClip(), 1, 1).receipt;
+    inputs.receipt = clipJob(path, 1, 1).receipt;
     inputs.receipt.setLookAssistEnabled(true);
     inputs.receipt.setLookAssistDynamic(true);
     ReceiptSettings grade = inputs.receipt;
@@ -2245,6 +2267,17 @@ TEST(LookAssistSamplerProcess, AFileStartsNoWorkOnceItsLimitHasPassed)
     inputs.source = Sampler::sourceId(opened.clip);
     ReceiptSettings row = inputs.receipt;
     row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(inputs), {}});
+    return row;
+}
+
+} // namespace
+
+// Blocker 4 of the review of 8d2f749a: the limit of a file passes while its clip is opened, or while the files are asked which ones they
+// are. Nothing new is begun then. The clock belongs to the step itself, so no result depends on the speed of the machine.
+TEST(LookAssistSamplerProcess, AFileStartsNoWorkOnceItsLimitHasPassed)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const ReceiptSettings row = owedOn(tinyClip());
 
     enum Step { InTheOpen, InTheStamp, Never };
     for (const Step step : {InTheOpen, InTheStamp, Never})
@@ -2269,12 +2302,153 @@ TEST(LookAssistSamplerProcess, AFileStartsNoWorkOnceItsLimitHasPassed)
         const bool finished = Sampler::finishForFile(file, tinyClip(), [&late] { return late; }, steps);
         std::printf("step %d: opens=%d stamps=%d starts=%d finished=%d\n", int(step), opens, stamps, starts, int(finished));
         ASSERT_EQ(1, opens);
-        ASSERT_EQ(step == InTheOpen ? 0 : 1, stamps);
+        ASSERT_TRUE(step == Never ? stamps >= 1 : stamps == (step == InTheStamp ? 1 : 0));
         ASSERT_EQ(step == Never ? 1 : 0, starts);
         ASSERT_EQ(step == Never, finished);
         ASSERT_EQ(step == Never, !file.lookAssistKeyframes().isEmpty());
     }
 }
+
+// Blocker 1 of the sol key on 774e3929: no question to the files begins once the limit has passed, whoever asks it. The limit passes here
+// after the last question for the time of the worker, and then in each question to the files, from the first to the one of the landing.
+// One that runs by then may end, so the landing that it belongs to counts. The clock is the steps themselves.
+TEST(LookAssistSamplerProcess, AFileAsksForItsSourceOnlyWhileThereIsTimeLeft)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const ReceiptSettings row = owedOn(tinyClip());
+    const std::thread::id here = std::this_thread::get_id();
+    constexpr int never = 0, afterTheWorker = -1;
+    struct Run { bool finished, keys; int asked, late; };
+    const auto run = [&](bool thread, int passes) {
+        std::atomic<bool> over{false}, workerAsked{false};
+        std::atomic<int> asked{0}, late{0};
+        Sampler::FileSteps steps;
+        if (!thread) steps.startThread = [](QThread &) {};   // then all is on this thread
+        steps.stamp = [&](const mlvObject_t *clip) {
+            if (over) ++late;
+            const QByteArray stamp = Sampler::openStamp(clip);
+            if (++asked == passes) over = true;
+            return stamp;
+        };
+        ReceiptSettings file = row;
+        const bool finished = Sampler::finishForFile(file, tinyClip(), [&] {
+            if (std::this_thread::get_id() != here) workerAsked = true;
+            else if (passes == afterTheWorker && workerAsked) over = true;   // the worker asks no more once this thread does again
+            return over.load();
+        }, steps);
+        return Run{finished, !file.lookAssistKeyframes().isEmpty(), asked, late};
+    };
+
+    const Run tooLate = run(true, afterTheWorker);
+    std::printf("after the worker: finished=%d keys=%d asked=%d late=%d\n", tooLate.finished, tooLate.keys, tooLate.asked, tooLate.late);
+    ASSERT_FALSE(tooLate.finished || tooLate.keys || tooLate.late);
+    for (const bool thread : {true, false})
+    {
+        const Run whole = run(thread, never);
+        std::printf("thread=%d: %d questions to the files\n", int(thread), whole.asked);
+        ASSERT_TRUE(whole.finished && whole.keys);
+        ASSERT_TRUE(whole.asked >= 5);   // the open, twice before the first frame, once after the last one, and the landing
+        for (int passes = 1; passes <= whole.asked; ++passes)
+        {
+            const Run one = run(thread, passes);
+            ASSERT_EQ(0, one.late);
+            ASSERT_EQ(passes, one.asked);
+            ASSERT_EQ(passes == whole.asked, one.finished);
+            ASSERT_EQ(passes == whole.asked, one.keys);
+        }
+    }
+}
+
+#ifdef Q_OS_WIN   // curve_engine_faults.h refuses memory there only, and a file that is open cannot be renamed there
+// Blocker 3 of the sol key on 774e3929: without a thread the sampler works on the thread of the window, and there an allocation that fails
+// ends its work with an exception. Every allocation of a file is refused once, one after the other. The file is then written without keys.
+// No private clip stays open, and the thread does not stay in the state in which the decoder may not write what clips share.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfAFileGivesEverythingBack)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = dir.filePath(clipName(QStringLiteral("own"))), aside = path + QStringLiteral(".aside");
+    ASSERT_TRUE(QFile::copy(tinyClip(), path));
+    const auto isFree = [&] { return QFile::rename(path, aside) && QFile::rename(aside, path); };
+    ASSERT_TRUE(isFree());
+    {
+        const PlayerClip open(path);
+        ASSERT_FALSE(isFree());
+    }
+    const ReceiptSettings row = owedOn(path);
+    const std::function<bool()> noLimit = [] { return false; };
+    Sampler::FileSteps steps;
+    steps.startThread = [](QThread &) {};
+    int nth = 1, unfinished = 0;
+    for (bool refused = true; refused; ++nth)
+    {
+        ReceiptSettings file = row;
+        bool finished = false, escaped = false;
+        {
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            try { finished = Sampler::finishForFile(file, path, noLimit, steps); }
+            catch (const std::exception &) { escaped = true; }
+            refused = refusal.refused();
+        }
+        const int readOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(0);
+        const bool closed = isFree();
+        if (escaped || readOnly || !closed)
+            std::printf("allocation %d: escaped=%d readOnly=%d closed=%d\n", nth, int(escaped), readOnly, int(closed));
+        ASSERT_FALSE(escaped);
+        ASSERT_EQ(0, readOnly);
+        ASSERT_TRUE(closed);
+        ASSERT_EQ(finished, !file.lookAssistKeyframes().isEmpty());
+        if (!refused) ASSERT_TRUE(finished);
+        if (!finished) ++unfinished;
+    }
+    std::printf("%d allocations, %d of them end the work\n", nth - 2, unfinished);
+    ASSERT_TRUE(unfinished > 10);
+}
+
+// The same for the share of a worker that the calling thread does because the system has no thread for it.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfAWorkersShareGivesTheFlagBack)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const Sampler::Job job = clipJob(largeClip(), 4, 1);
+    ReceiptSettings grade = job.receipt;
+    const PlayerClip first(largeClip()), second(largeClip());
+    for (const PlayerClip *open : {&first, &second})
+    {
+        ASSERT_TRUE(open->clip != nullptr);
+        ReceiptApplier::applyToMlv(&grade, open->clip, open->proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    }
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    ReceiptApplier::setWorkerThreadMakerForTests([](std::function<void()>) -> std::thread {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    });
+    int nth = 1, ended = 0;
+    for (bool refused = true; refused; ++nth)
+    {
+        LookAssistKeyframeCurve curve;
+        bool sampled = false, threw = false;
+        int workers = 0;
+        {
+            const std::vector<mlvObject_t *> others{second.clip};
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            try
+            {
+                sampled = ReceiptApplier::sampleDynamicLookAssistCurve(
+                    first.clip, first.proc, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &curve, nullptr,
+                    nullptr, others, &workers, nullptr, nullptr, &grade);
+            }
+            catch (const std::exception &) { threw = true; }
+            refused = refusal.refused();
+        }
+        const int readOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(0);
+        if (readOnly) std::printf("allocation %d leaves the flag\n", nth);
+        ASSERT_EQ(0, readOnly);
+        if (!refused) ASSERT_TRUE(sampled && workers == 2);
+        if (threw) ++ended;
+    }
+    std::printf("%d allocations, %d of them end the sampling\n", nth - 2, ended);
+    ASSERT_TRUE(ended > 10);
+}
+#endif
 
 // Adversary A3 on 5426ff99: a frame too dark to meter leaves the export with a curve of one key. The background keeps that key too,
 // and still calls it unmeasured. A child gives no such curve, so the player samples it.
