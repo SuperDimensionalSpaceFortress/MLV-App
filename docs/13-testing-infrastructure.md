@@ -79,7 +79,7 @@ suite. The `perf_tests` workflow specifically is documented separately in
 - `--gtest_filter=<filter>` means the same in both programs: names or prefixes
   with one trailing `*`, joined with `:`, then optionally `-` and a list to
   leave out. A comma does not separate names. A filter that starts with one `-`
-  (not `--`) and leaves something out selects every other test.
+  (not `--`) and names something to leave out selects every other test.
 - A filter that selects no test of the program ends the run with exit 7 and the
   line `[ERROR] filter selected no test: <filter>`. So does a filter that names
   nothing: no value, an empty value, a value that starts with `--` (the next
@@ -102,13 +102,17 @@ suite. The `perf_tests` workflow specifically is documented separately in
   narrow GREEN run.
 - Both options are read after the Qt application took its own options out of the
   command line.
+- A child mode that the tests start, chosen by the first argument (the helpers of
+  `console_tests`, the Look Assist sampler children of `pipeline_tests`), runs no
+  registered test and reads neither option.
 - Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
 - In the `[SUMMARY]` line, `tests=` is the size of the registry after filtering.
-  A filter that leaves something out, or holds two names or more, keeps in the
-  registry the tests it selects. These can be all of them, so `tests=` can stay
-  the same. A filter of one name or prefix that leaves nothing out, also with a
-  stray colon or dash, leaves the registry as it is. `selected=` is the number of
-  tests the filter selected, and `executed=` leaves the skipped ones out.
+  A filter that names something to leave out, or holds two names or more before
+  the dash, keeps in the registry the tests it selects. These can be all of them,
+  so `tests=` can stay the same. A filter of one name or prefix with nothing named
+  behind a dash, also with a stray colon or dash, leaves the registry as it is.
+  `selected=` is the number of tests the filter selected, and `executed=` leaves
+  the skipped ones out.
 
 ### `pipeline_tests`
 

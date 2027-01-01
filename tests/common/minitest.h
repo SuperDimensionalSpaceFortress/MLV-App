@@ -124,8 +124,9 @@ inline std::vector<std::string> split_filter_patterns(const std::string & value)
 }
 
 // The one reading of a filter: names or prefixes (A.*) joined with colons, then from the first dash on the ones to leave out. Only a
-// filter that starts with the dash and leaves something out means every other test. A filter that names nothing selects nothing: an
-// empty one, ":", "-", ":-A.B". So does one that starts with --: that is the next option, taken for a filter that is missing.
+// filter that starts with the dash and names something to leave out means every other test. A filter that names nothing selects
+// nothing: an empty one, ":", "-", ":-A.B". So does one that starts with --: that is the next option, taken for a filter that is
+// missing.
 inline ParsedTestFilter parse_test_filter(const std::string & value)
 {
     ParsedTestFilter filter;
@@ -202,9 +203,9 @@ inline void keep_in_registry(const ParsedTestFilter & filter)
     registry() = tests_selected_by(filter);
 }
 
-// A filter that leaves something out, or holds two names or more, keeps in the registry the tests it selects, which can be all of
-// them; one name or prefix that leaves nothing out, also with a stray colon or dash, leaves the registry as it is. tests= in the
-// summary is the size of the registry after this.
+// A filter that names something to leave out, or holds two names or more before the dash, keeps in the registry the tests it selects,
+// which can be all of them; one name or prefix with nothing named behind a dash, also with a stray colon or dash, leaves the registry
+// as it is. tests= in the summary is the size of the registry after this.
 // A filter that names nothing changes nothing here: an empty value stands for a run without a filter, and check_selection refuses
 // every such filter that the caller gave.
 inline void apply_filter(const std::string & value)
