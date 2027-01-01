@@ -174,12 +174,17 @@ const BatchRunner::PartialRemovalClock *s_partialRemovalClock = &kPartialRemoval
 const qint64 kPartialRemovalBoundMs = 2000;
 const qint64 kPartialRemovalStepMs = 50;
 
-/* The line of a partial that removeRenderedPartial did not get rid of. It says "may" because no look at the file follows the bound
- * there: its holder can have removed it since. */
+/* The line of a partial that removeRenderedPartial did not get rid of. It says "may" because no look at the file follows a reading
+ * that shows the bound: its holder can have removed it since. Every exit that gets here has its result already, so a line that cannot
+ * be made is lost and the exit goes on to its code (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r2 1). */
 void warnPartialKept( const QString &partialPath )
 {
-    BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed; may still be there)\n")
-        .arg(partialPath));
+    try
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed; may still be there)\n")
+            .arg(partialPath));
+    }
+    catch( ... ) {}
 }
 
 /* Removes the partial output and answers the path when it is gone, an empty string when it was not removed, so a
@@ -192,10 +197,11 @@ void warnPartialKept( const QString &partialPath )
  * the moment it ran, so it is called right where the receipt line is written, never earlier (r15).
  * RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (sol r4): on Windows a program that has the file open without delete sharing (a virus
  * scanner) makes the removal fail for as long as it does, usually a moment. So a failed removal is tried again every 50 ms.
- * The first try does not wait and has no condition. The clock is read after every failed try, after every look at the file and after
- * every wait, and once a reading says that 2 s have passed since the first try, neither a removal nor a look is started (sol r5: a
- * wait can end late; BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r1 3: a look can take as long as a removal). One that follows an
- * earlier reading may begin later than that, by the time the machine needs between the two statements (sol r7).
+ * The first try does not wait and has no condition. The clock is read after every failed try, after every look that still finds the
+ * file and after every wait, and once a reading says that 2 s have passed since the first try, neither a removal nor a look is started
+ * (sol r5: a wait can end late; BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r1 3: a look can take as long as a removal). One that
+ * follows an earlier reading may begin later than that: the operating system can hold the thread between the two statements for any
+ * time (sol r7). A look that answers "gone" ends the removal without a line, also when that answer comes after the 2 s (sol r2 2).
  * The clock is read in whole milliseconds, rounded down, so the difference of two readings is less than 1 ms off, and the loop
  * stops at the bound itself (sol r6). The last try is aimed at 1 ms before it. Accepted limit: a file that is let go in the last
  * step before the bound can stay behind, and is then named in the RENDER_PARTIAL_KEPT line; so is one that its holder removes

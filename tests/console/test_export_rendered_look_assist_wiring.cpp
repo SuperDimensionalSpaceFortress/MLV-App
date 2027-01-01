@@ -48,10 +48,14 @@ int countOccurrences(const QString & haystack, const QString & needle)
     return count;
 }
 
+// The white space the C++ standard allows inside a directive and the compiler drops between a backslash and its line end: space, tab,
+// vertical tab, form feed. Not `\v`, which PCRE reads as any line break as well.
+const QString kLineSpaces = QStringLiteral("[ \\t\\x0B\\x0C]*");
+
 // Backslash-continued lines are spliced first, as the preprocessor does, so a "// ... \" comment swallows its next line.
 QString stripComments(QString text)
 {
-    text.remove(QRegularExpression(QStringLiteral("\\\\[ \\t]*\\n")));
+    text.remove(QRegularExpression(QStringLiteral("\\\\") + kLineSpaces + QStringLiteral("\\n")));
     text.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/"), QRegularExpression::DotMatchesEverythingOption));
     text.remove(QRegularExpression(QStringLiteral("//[^\\n]*")));
     return text;
@@ -486,7 +490,8 @@ bool exitIsAlwaysCompiled(const QString & source, const QString & exit)
     findExit(source, exit, &from, &to);
     const int function = source.indexOf(QStringLiteral("int BatchRunner::exportRenderedVideoFile("));
     if (from < 0 || function < 0 || from < function) return false;
-    static const QRegularExpression conditional(QStringLiteral("^[ \\t]*(?:#|%:)[ \\t]*(if|ifdef|ifndef|endif)\\b"), QRegularExpression::MultilineOption);
+    static const QRegularExpression conditional(QStringLiteral("^") + kLineSpaces + QStringLiteral("(?:#|%:)") + kLineSpaces
+                                                + QStringLiteral("(if|ifdef|ifndef|endif)\\b"), QRegularExpression::MultilineOption);
     int open = 0;
     QRegularExpressionMatchIterator it = conditional.globalMatch(source.left(to));
     while (it.hasNext()) {
@@ -499,15 +504,19 @@ bool exitIsAlwaysCompiled(const QString & source, const QString & exit)
 }
 
 // The removal asks for the time before each look and each try but the first, and looks nowhere else (sol r1 3, adversary A4 on
-// 4f75bca8: a look whose answer nobody uses changes nothing that a row can see).
+// 4f75bca8: a look whose answer nobody uses changes nothing that a row can see). The text is the whole function, the lambda that reads the
+// clock with it (r3, sol r2 4).
 bool removalIsAsPinned(const QString & source)
 {
     const QString signature = QStringLiteral("QString removeRenderedPartial(");
-    return countOccurrences(collapseSpaces(functionBody(source, signature, QStringLiteral("\n}")) + QStringLiteral("\n}")), QStringLiteral(
+    return collapseSpaces(functionBody(source, signature, QStringLiteral("\n}")) + QStringLiteral("\n}")) == QStringLiteral(
+        "QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved=false,bool*kept=nullptr){"
+        "if(partialPath.isEmpty())returnQString();constqint64start=s_partialRemovalClock->nowMs();"
+        "constautotimeLeft=[start](){returnkPartialRemovalBoundMs-(s_partialRemovalClock->nowMs()-start);};"
         "for(;;){if(QFile::remove(partialPath))returnpartialPath;if(timeLeft()<=0)break;"
         "if(!QFileInfo::exists(partialPath))returnstalePartialRemoved?partialPath:QString();constqint64left=timeLeft();if(left<=0)break;"
         "s_partialRemovalClock->sleepMs(static_cast<int>(qBound(qint64(1),left-1,kPartialRemovalStepMs)));if(timeLeft()<=0)break;}"
-        "if(kept)*kept=true;elsewarnPartialKept(partialPath);returnQString();}")) == 1;
+        "if(kept)*kept=true;elsewarnPartialKept(partialPath);returnQString();}");
 }
 
 } // namespace

@@ -3832,11 +3832,11 @@ ExitLine lineOf(FailedExit exit)
     return { "none", QString() };
 }
 
-/* event is the error event of the exit whose message is given. */
+/* event is the error event of the exit whose message is given: exactly that message, and an empty one matches nothing (sol r2 5). */
 bool isErrorEventOf(const QJsonObject &event, const QString &message)
 {
-    return event.value(QStringLiteral("event")).toString() == QStringLiteral("error")
-        && message.startsWith(event.value(QStringLiteral("message")).toString().section(QStringLiteral(". "), 0, 0));
+    return !message.isEmpty() && event.value(QStringLiteral("event")).toString() == QStringLiteral("error")
+        && event.value(QStringLiteral("message")).toString() == message;
 }
 
 struct KeptEvents
@@ -4303,8 +4303,8 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBoundBetweenTwoMilliseconds)
 
 /* sol r6 blocker 2: the log named a file as kept that its holder had removed. A file seen gone is never named. TIMING_SWEEP,
  * BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1 r2 (sol r1 3): the look that made this true after the last wait started after the bound, and a
- * look at a share can take half a minute. None may start then: the last look before the bound decides, and the line says that the
- * file may still be there. So every run that ends after the bound has its one line, also for a file that went in the meantime; a run
+ * look at a share can take half a minute. None may start after a reading that shows the bound (here no time passes between a reading
+ * and the look after it): the last look before that decides, and the line says that the file may still be there. So every run that ends after the bound has its one line, also for a file that went in the meantime; a run
  * without one asked again. The same when the first try alone ends at the bound or later, here with a file that was gone before. */
 TEST(BatchRunnerCli, APartialThatIsGoneIsNotNamedAsKept)
 {
