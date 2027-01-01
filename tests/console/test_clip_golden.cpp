@@ -168,9 +168,17 @@ static QString app_executable_path()
 
 static void configure_qt_subprocess_environment(QProcessEnvironment & environment);
 
-static QProcessEnvironment playback_profile_environment()
+// The environment of each app that this file starts. An inherited settings directory would be one store for all of them.
+static QProcessEnvironment app_environment()
 {
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.remove(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"));
+    return environment;
+}
+
+static QProcessEnvironment playback_profile_environment()
+{
+    QProcessEnvironment environment = app_environment();
     environment.insert(QStringLiteral("MLVAPP_FORCE_THREADS"), QStringLiteral("1"));
     environment.insert(QStringLiteral("OMP_NUM_THREADS"), QStringLiteral("1"));
     environment.insert(QStringLiteral("OMP_DYNAMIC"), QStringLiteral("FALSE"));
@@ -303,7 +311,7 @@ static std::map<std::string, std::string> collect_dng_hashes(const QString & dir
 // export here opens the saved settings of the user.
 static QProcessEnvironment batch_export_environment()
 {
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment environment = app_environment();
     environment.insert(QStringLiteral("MLVAPP_AUTO_SESSION_SMOKE_DIR"), QDir::tempPath());
     environment.insert(QStringLiteral("MLVAPP_FORCE_THREADS"), QStringLiteral("1"));
     environment.insert(QStringLiteral("OMP_NUM_THREADS"), QStringLiteral("1"));
@@ -389,20 +397,33 @@ TEST(ClipGolden, GpuAmazeBackendTimingTelemetryRequiresNumericShape)
     require_gpu_amaze_backend_timing_fields(sample);
 }
 
-// Source text only, so the row also runs without a built app: each --batch start of this file has the variable, and the app
-// still takes a store of its own for it before it opens any settings.
+// The environments, and source text, so the row also runs without a built app: this file has one --batch start, and the app
+// still takes a store of its own for the variable before it opens any settings.
 TEST(ClipGolden, EachBatchExportGetsASettingsStoreOfItsOwn)
 {
+    const QString trigger_name = QStringLiteral("MLVAPP_AUTO_SESSION_SMOKE_DIR");
+    const QString directory_name = QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR");
+    const bool had_directory = qEnvironmentVariableIsSet("MLVAPP_AUTOMATION_SETTINGS_DIR");
+    const QByteArray directory = qgetenv("MLVAPP_AUTOMATION_SETTINGS_DIR");
+    qputenv("MLVAPP_AUTOMATION_SETTINGS_DIR", "C:/shared/prefs");
+    const QProcessEnvironment batch = batch_export_environment();
+    const QProcessEnvironment profile = playback_profile_environment();
+    if (had_directory) qputenv("MLVAPP_AUTOMATION_SETTINGS_DIR", directory);
+    else qunsetenv("MLVAPP_AUTOMATION_SETTINGS_DIR");
+    ASSERT_FALSE(batch.value(trigger_name).trimmed().isEmpty());
+    ASSERT_FALSE(batch.contains(directory_name));
+    ASSERT_FALSE(profile.contains(directory_name));
+
     const auto text = [](const QString & relative_path) {
         QFile file(repo_file_path(relative_path));
         return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).simplified() : QString();
     };
     const QString here = text(QStringLiteral("tests/console/test_clip_golden.cpp"));
     const QString batch_start = QStringLiteral("<< QStringLiteral(\"--") + QStringLiteral("batch\")");
-    const QString environment = QStringLiteral("batch_export_") + QStringLiteral("environment()");
-    ASSERT_EQ(2, static_cast<int>(here.count(batch_start)));
-    ASSERT_EQ(4, static_cast<int>(here.count(environment)));  // the function, its two users and this row
-    ASSERT_TRUE(batch_export_environment().contains(QStringLiteral("MLVAPP_AUTO_SESSION_SMOKE_DIR")));
+    ASSERT_EQ(1, static_cast<int>(here.count(batch_start)));
+    ASSERT_TRUE(here.contains(QStringLiteral(
+        "QProcessEnvironment environment = batch_export_environment(); for (const auto & entry : extra_environment) { "
+        "environment.insert(entry.first, entry.second); } process.setProcessEnvironment(environment);")));
 
     const QString app = text(QStringLiteral("platform/qt/main.cpp"));
     const auto trigger = app.indexOf(QStringLiteral(
@@ -448,21 +469,8 @@ TEST(ClipGolden, TinyDualIsoBatchExportMatchesGolden)
     const QString output_dir = temp_dir.filePath(QStringLiteral("out"));
     ASSERT_TRUE(QDir().mkpath(output_dir));
 
-    QProcess process;
-    process.setProcessEnvironment(batch_export_environment());
-    process.setWorkingDirectory(repo_root);
-    process.setProgram(batch_exe);
-    process.setArguments(QStringList()
-                         << QStringLiteral("--batch")
-                         << QStringLiteral("--input") << fixture_path
-                         << QStringLiteral("--output") << output_dir
-                         << QStringLiteral("--receipt") << receipt_path);
-    process.start();
-    ASSERT_TRUE(process.waitForStarted());
-    ASSERT_TRUE(process.waitForFinished(-1));
-    ASSERT_EQ(0, process.exitCode());
-
-    const std::map<std::string, std::string> actual_hashes = collect_dng_hashes(output_dir);
+    std::map<std::string, std::string> actual_hashes;
+    ASSERT_EQ(0, run_batch_export(batch_exe, repo_root, fixture_path, receipt_path, output_dir, {}, &actual_hashes));
     ASSERT_EQ(expected_hashes.size(), actual_hashes.size());
     if (expected_hashes != actual_hashes) {
         std::cerr << "[ClipGolden] Expected hashes:\n";

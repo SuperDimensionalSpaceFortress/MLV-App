@@ -58,11 +58,14 @@ TEST(SettingsStore, MainTakesTheStoreOfTheRunBeforeAnythingElse)
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStringList>
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -149,6 +152,7 @@ struct StandIn
         return text;
     }
 
+    // The keys of the runs on this stand-in.
     std::vector<std::wstring> runs() const
     {
         HKEY container = nullptr;
@@ -158,18 +162,31 @@ struct StandIn
         return names;
     }
 
+    std::wstring path() const { return settings_store::current_user_path() + L"\\" + name; }
+
     std::wstring name;
     HKEY key = nullptr;
 };
 
-// This executable in the --settings-store-child mode, on a stand-in.
+// The number in the complete text "<name>=<number>" of a log, -1 without one.
+int reported(const QByteArray & log, const char * name)
+{
+    const QRegularExpression pattern(QString::fromLatin1(name) + QStringLiteral("=(\\d+)[ \\r\\n]"));
+    const QRegularExpressionMatch match = pattern.match(QString::fromLocal8Bit(log));
+    return match.hasMatch() ? match.captured(1).toInt() : -1;
+}
+
+// This executable in the --settings-store-child mode, on the stand-in with this path ("": on none).
 struct Child
 {
-    Child(const StandIn & standIn, const char * mode)
+    Child(const StandIn & standIn, const char * mode) : Child(standIn.path(), mode) {}
+
+    Child(const std::wstring & standInPath, const char * mode)
     {
+        const QString variable = QString::fromWCharArray(settings_store::kStandInVariable);
         QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-        environment.insert(QString::fromWCharArray(settings_store::kStandInVariable),
-                           QString::fromStdWString(settings_store::current_user_path() + L"\\" + standIn.name));
+        if (standInPath.empty()) environment.remove(variable);
+        else environment.insert(variable, QString::fromStdWString(standInPath));
         process.setProcessEnvironment(environment);
         process.setProcessChannelMode(QProcess::MergedChannels);
         process.start(QCoreApplication::applicationFilePath(),
@@ -188,11 +205,13 @@ struct Child
     {
         QElapsedTimer timer;
         timer.start();
-        while (!log.contains("SETTINGS_STORE_CHILD ready") && timer.elapsed() < 120000 && process.state() != QProcess::NotRunning) {
+        int failed = -1;
+        while (failed < 0 && timer.elapsed() < 120000 && process.state() != QProcess::NotRunning) {
             process.waitForReadyRead(500);
             log += process.readAll();
+            failed = reported(log, "SETTINGS_STORE_CHILD ready failed");
         }
-        if (log.contains("SETTINGS_STORE_CHILD ready failed=0")) return true;
+        if (failed == 0) return true;
         std::cout << log.toStdString() << "\n";
         return false;
     }
@@ -209,12 +228,37 @@ struct Child
     QByteArray log;
 };
 
+// Lets nobody, or everybody, open a key. Its owner can change that at any time.
+bool setAccess(HKEY key, bool everybody)
+{
+    alignas(DWORD) ACL nobody;
+    SECURITY_DESCRIPTOR descriptor;
+    return InitializeAcl(&nobody, sizeof(nobody), ACL_REVISION)
+        && InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION)
+        && SetSecurityDescriptorDacl(&descriptor, TRUE, everybody ? nullptr : &nobody, FALSE)
+        && RegSetKeySecurity(key, DACL_SECURITY_INFORMATION, &descriptor) == ERROR_SUCCESS;
+}
+
+// Opens a key below the user's own HKEY_CURRENT_USER for reading, past the redirection. Here that is the stand-in.
+void openPastTheStore(const wchar_t * subkey)
+{
+    HKEY key = nullptr;
+    const std::wstring path = settings_store::real_user_path() + L"\\" + subkey;
+    if (RegOpenKeyExW(HKEY_USERS, path.c_str(), 0, KEY_READ, &key) == ERROR_SUCCESS) RegCloseKey(key);
+}
+
 } // namespace
 
-// Called by main() in test_main.cpp for --settings-store-child <mode>. "reach" also reads the user's own settings (here the
-// stand-in), past the redirection, which the guard must see.
+// Called by main() in test_main.cpp for --settings-store-child <mode>. What the modes do besides "finish":
+//   reach       opens the app's settings of the user, which the guard must see
+//   reach-fail  the same, in a run that fails for another reason too
+//   near        opens another program's key whose name starts like the app's
+//   exit        ends in std::exit(), not in a return to main()
+//   locked      leaves a key in its store that it cannot remove (volatile, so a restart of Windows removes it)
+// Without a stand-in it does nothing: "reach" would open the real settings.
 int run_settings_store_child(const std::string & mode)
 {
+    if (GetEnvironmentVariableW(settings_store::kStandInVariable, nullptr, 0) == 0) return 5;
     int failed = 0;
     for (const char * suite : { "PlaybackQualitySettings.*", "Phase3_*", "ShippingDefaults.*", "PlaybackScopesDuringPlayback.*",
                                 "PlaybackSwapInterval.*" }) {
@@ -227,10 +271,15 @@ int run_settings_store_child(const std::string & mode)
         settings->setValue(markerKey(), own);
         settings->sync();
     }
-    if (mode == "reach") {
+    if (mode == "reach" || mode == "reach-fail") openPastTheStore(kAppKey);
+    if (mode == "near") openPastTheStore(L"Software\\magiclantern-tools\\Settings");
+    if (mode == "locked") {
         HKEY key = nullptr;
-        const std::wstring path = settings_store::real_user_path() + L"\\" + kAppKey;
-        if (RegOpenKeyExW(HKEY_USERS, path.c_str(), 0, KEY_READ, &key) == ERROR_SUCCESS) RegCloseKey(key);
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"locked", 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &key, nullptr)
+                != ERROR_SUCCESS || !setAccess(key, false)) {
+            ++failed;
+        }
+        RegCloseKey(key);
     }
     std::cout << "SETTINGS_STORE_CHILD ready failed=" << failed << std::endl;
     std::string line;
@@ -238,7 +287,23 @@ int run_settings_store_child(const std::string & mode)
     const bool kept = automation_settings::openAppSettings()->value(markerKey()).toString() == own;
     std::cout << "SETTINGS_STORE_CHILD done own_value_kept=" << (kept ? 1 : 0)
               << " real_store_opens=" << settings_store::real_store_opens() << std::endl;
-    return failed == 0 ? 0 : 1;
+    if (mode == "exit") std::exit(0);
+    return failed == 0 && mode != "reach-fail" ? 0 : 1;
+}
+
+TEST(SettingsStore, AChildRunsOnlyOnAStandInOfATestRun)
+{
+    Child none(std::wstring(), "finish");
+    ASSERT_EQ(5, none.end());
+    ASSERT_FALSE(none.log.contains("SETTINGS_STORE_CHILD"));
+
+    // No such key exists. The name alone decides, before the program opens or makes anything there.
+    const std::wstring own = settings_store::own_store_path();
+    const std::wstring elsewhere = own.substr(0, own.find(L'\\')) + L"\\Software\\MLVApp-console-tests-absent-"
+                                 + std::to_wstring(GetCurrentProcessId());
+    Child outside(elsewhere, "finish");
+    ASSERT_EQ(settings_store::kRefusedExitCode, outside.end());
+    ASSERT_TRUE(outside.log.contains("[ERROR] SETTINGS_STORE REFUSED: stand-in name failed"));
 }
 
 TEST(SettingsStore, ARunEndedByForceLeavesTheUsersSettingsAlone)
@@ -277,14 +342,53 @@ TEST(SettingsStore, ARunThatReachesTheUsersSettingsFails)
     Child clean(user, "finish");
     ASSERT_TRUE(clean.ready());
     ASSERT_EQ(0, clean.end());
-    ASSERT_TRUE(clean.log.contains("real_store_opens=0"));
+    ASSERT_EQ(0, reported(clean.log, "real_store_opens"));
 
-    // One open for reading, which changes nothing in the store.
-    Child reaching(user, "reach");
-    ASSERT_TRUE(reaching.ready());
-    ASSERT_EQ(settings_store::kReachedExitCode, reaching.end());
-    ASSERT_TRUE(reaching.log.contains("real_store_opens=1"));
-    ASSERT_TRUE(reaching.log.contains("[ERROR] SETTINGS_STORE code of this run opened the user's own MLVApp settings, times 1"));
+    // One open for reading, which changes nothing in the store. A run that fails anyway still says it with this exit code.
+    for (const char * mode : { "reach", "reach-fail" }) {
+        Child reaching(user, mode);
+        ASSERT_TRUE(reaching.ready());
+        ASSERT_EQ(settings_store::kReachedExitCode, reaching.end());
+        ASSERT_EQ(1, reported(reaching.log, "real_store_opens"));
+        ASSERT_TRUE(reaching.log.contains("[ERROR] SETTINGS_STORE code of this run opened the user's own MLVApp settings"));
+    }
+
+    // The key of another program.
+    Child neighbour(user, "near");
+    ASSERT_TRUE(neighbour.ready());
+    ASSERT_EQ(0, neighbour.end());
+    ASSERT_EQ(0, reported(neighbour.log, "real_store_opens"));
+}
+
+TEST(SettingsStore, EachEndOfARunRemovesItsStoreOrFails)
+{
+    StandIn user(L"stand-in-end");
+    Child leaving(user, "exit");
+    ASSERT_TRUE(leaving.ready());
+    ASSERT_EQ(size_t(1), user.runs().size());
+    ASSERT_EQ(0, leaving.end());
+    ASSERT_EQ(size_t(0), user.runs().size());
+
+    Child locked(user, "locked");
+    const bool ready = locked.ready();
+    const int code = locked.end();
+    const std::vector<std::wstring> left = user.runs();
+    for (const std::wstring & name : left) {
+        HKEY key = nullptr;
+        const std::wstring path = std::wstring(settings_store::kContainer) + L"\\" + name + L"\\locked";
+        if (RegOpenKeyExW(user.key, path.c_str(), 0, WRITE_DAC, &key) != ERROR_SUCCESS) continue;
+        setAccess(key, true);
+        RegCloseKey(key);
+    }
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(settings_store::kStoreLeftExitCode, code);
+    ASSERT_EQ(size_t(1), left.size());
+
+    // The next run can remove it.
+    Child next(user, "finish");
+    ASSERT_TRUE(next.ready());
+    ASSERT_EQ(0, next.end());
+    ASSERT_EQ(size_t(0), user.runs().size());
 }
 
 TEST(SettingsStore, EachWayToTheSettingsEndsInTheStoreOfThisRun)
@@ -326,24 +430,38 @@ TEST(SettingsStore, TheNextRunRemovesWhatAKilledRunLeftAndNothingElse)
     ASSERT_TRUE(killed.process.waitForFinished(30000));
     ASSERT_TRUE(user.runs() == left);
 
-    // Kept: the key of a process that runs (this one), and names that no run of this program has.
     const std::wstring container = std::wstring(settings_store::kContainer) + L"\\";
     const std::wstring live = settings_store::own_run_name();
-    for (const std::wstring & name : { live, std::wstring(L"run-1"), std::wstring(L"run-4-12ab-copy"), std::wstring(L"notes") }) {
-        user.set((container + name).c_str(), L"value", L"kept");
-    }
-    // Removed: this process id with another creation time, which is a process that is gone.
-    user.set((container + live.substr(0, live.rfind(L'-')) + L"-0000000000000001").c_str(), L"value", L"gone");
-    ASSERT_EQ(size_t(6), user.runs().size());
+    // This process id with another creation time: a process that is gone.
+    const std::wstring gone = live.substr(0, live.rfind(L'-')) + L"-000000000000000";
+    const auto mark = [&](const std::wstring & name) { user.set((container + name).c_str(), settings_store::kMark, name.c_str()); };
+
+    // Kept: the key of a process that runs (this one), names that no run has, a key without the mark of a run, and the key of
+    // a killed run that holds the store of a run that goes on.
+    std::vector<std::wstring> expected = { live, L"notes", L"run-0-0000000000000001", L"run-1", L"run-4-12ab-copy",
+                                           gone + L"1", gone + L"2" };
+    for (const std::wstring & name : expected) user.set((container + name).c_str(), L"value", L"kept");
+    mark(L"run-0-0000000000000001");
+    mark(gone + L"2");
+    user.set((container + gone + L"2\\stand-in\\" + container + live).c_str(), L"value", L"kept");
+
+    // Removed: a key with the mark, the same with the store of a run that is gone too, and a run killed before it wrote its mark.
+    mark(gone + L"3");
+    mark(gone + L"4");
+    user.set((container + gone + L"4\\stand-in\\" + container + gone + L"3").c_str(), L"value", L"gone");
+    HKEY empty = nullptr;
+    ASSERT_EQ(LSTATUS(ERROR_SUCCESS), RegCreateKeyExW(user.key, (container + gone + L"5").c_str(), 0, nullptr, 0, KEY_READ,
+                                                      nullptr, &empty, nullptr));
+    RegCloseKey(empty);
+    ASSERT_EQ(expected.size() + 4, user.runs().size());
 
     Child next(user, "finish");
     ASSERT_TRUE(next.ready());
     ASSERT_EQ(0, next.end());
     std::vector<std::wstring> kept = user.runs();
-    ASSERT_EQ(size_t(4), kept.size());
-    for (const std::wstring & name : kept) {
-        ASSERT_TRUE(name == live || name == L"run-1" || name == L"run-4-12ab-copy" || name == L"notes");
-    }
+    std::sort(kept.begin(), kept.end());
+    std::sort(expected.begin(), expected.end());
+    ASSERT_TRUE(kept == expected);
 }
 
 #else
