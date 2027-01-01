@@ -66,10 +66,10 @@ KILL_TRIAL_ROWS_PS = (
 
 
 # The harness enters a job object of its own before the root starts, so the root and everything that descends from it is in that job from birth: a
-# child is in its parent's job, and this job allows no breakaway. Begin notes what the job counts and holds before the root; Note adds the ids it
+# child is in its parent's job, and this job allows no breakaway. Begin requires that the job holds the harness alone; Note adds the other ids it
 # holds now (call it with every listing); Read gives the ids it was ever seen to hold since Begin, and how many processes it took in since then
 # (TotalProcesses never goes down, so a child that came and went between two notes is counted and not seen). The count is read AFTER the ids.
-# A job that could not be made, entered or read gives started = null, and then nothing is proven.
+# A job that could not be made or entered, or ONE read of it that failed (adversary 38a3f043-A1), gives started = null, and then nothing is proven.
 KILL_TRIAL_JOB_PS = (
     "try { Add-Type -ErrorAction Stop -TypeDefinition @'\n"
     "using System; using System.Collections.Generic; using System.Runtime.InteropServices;\n"
@@ -77,15 +77,16 @@ KILL_TRIAL_JOB_PS = (
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);\n"
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);\n"
     "  [DllImport(\"kernel32.dll\")] static extern IntPtr GetCurrentProcess();\n"
+    "  [DllImport(\"kernel32.dll\")] static extern uint GetCurrentProcessId();\n"
     "  [DllImport(\"kernel32.dll\", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int kind, byte[] data, int size, IntPtr returned);\n"
-    "  static IntPtr job; static int before = -1; static readonly HashSet<long> own = new HashSet<long>(), seen = new HashSet<long>();\n"
-    # JobObjectBasicAccountingInformation (1): TotalProcesses at 36. JobObjectBasicProcessIdList (3): two counts, then the ids
+    "  static IntPtr job; static int before = -1; static readonly long me = GetCurrentProcessId(); static readonly HashSet<long> seen = new HashSet<long>();\n"
+    # JobObjectBasicAccountingInformation (1): TotalProcesses at 36. JobObjectBasicProcessIdList (3): two counts, then the ids, each as wide as a pointer
     "  static int Total() { var d = new byte[48]; return QueryInformationJobObject(job, 1, d, d.Length, IntPtr.Zero) ? BitConverter.ToInt32(d, 36) : -1; }\n"
-    "  public static long[] Ids() { var d = new byte[8 + 8 * 1024]; if (!QueryInformationJobObject(job, 3, d, d.Length, IntPtr.Zero)) return new long[0];\n"
-    "    var ids = new long[BitConverter.ToInt32(d, 4)]; for (int i = 0; i < ids.Length; i++) ids[i] = BitConverter.ToInt64(d, 8 + 8 * i); return ids; }\n"
+    "  public static long[] Ids() { int w = IntPtr.Size; var d = new byte[8 + w * 1024]; if (!QueryInformationJobObject(job, 3, d, d.Length, IntPtr.Zero)) return null;\n"
+    "    var ids = new long[BitConverter.ToInt32(d, 4)]; for (int i = 0; i < ids.Length; i++) ids[i] = w == 8 ? BitConverter.ToInt64(d, 8 + w * i) : BitConverter.ToUInt32(d, 8 + w * i); return ids; }\n"
     "  public static void Begin() { job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); if (job == IntPtr.Zero || !AssignProcessToJobObject(job, GetCurrentProcess())) return;\n"
-    "    own.UnionWith(Ids()); before = Total(); }\n"
-    "  public static void Note() { if (before >= 0) foreach (long id in Ids()) if (!own.Contains(id)) seen.Add(id); }\n"
+    "    var held = Ids(); if (held != null && held.Length == 1 && held[0] == me) before = Total(); }\n"
+    "  public static void Note() { if (before < 0) return; var held = Ids(); if (held == null) { before = -1; return; } foreach (long id in held) if (id != me) seen.Add(id); }\n"
     "  public static long[] Seen() { Note(); var ids = new long[seen.Count]; seen.CopyTo(ids); return ids; }\n"
     "  public static int Started() { int now = before < 0 ? -1 : Total(); return now < 0 ? -1 : now - before; }\n"
     "}\n"
@@ -93,7 +94,7 @@ KILL_TRIAL_JOB_PS = (
     "function global:Save-KillTrialJob { if ($global:killTrialJob) { [KillTrialJob]::Note() } }\n"
     "function global:Read-KillTrialJob($RootId) {\n"
     "    $pids = @(if ($global:killTrialJob) { [KillTrialJob]::Seen() }); $started = if ($global:killTrialJob) { [KillTrialJob]::Started() } else { -1 }\n"
-    "    [ordered]@{ root = [int64]$RootId; started = $(if ($started -ge 0) { $started } else { $null }); pids = $pids }\n"
+    "    [ordered]@{ harness = $PID; root = [int64]$RootId; started = $(if ($started -ge 0) { $started } else { $null }); pids = $pids }\n"
     "}\n")
 
 
@@ -156,11 +157,12 @@ def survivors_from(rows: list[dict]) -> tuple[Survivor, ...]:
 def ran_outside_the_roots_job(row: Survivor, job: dict | None) -> bool:
     """job is Read-KillTrialJob of the trial. True only when every process the job took in since before the root is known by its id, the root is one
     of them, and this row's id is not: no process on that id was ever in the job, so it cannot descend from the root. One process that the job counted
-    and nobody saw (a dead parent in between) leaves every row unproven, and so does a row on an id the job held at any time."""
-    if not job or job["started"] is None:
+    and nobody saw (a dead parent in between) leaves every row unproven, and so does a row on an id the job held at any time. The harness was in the
+    job before the count began: among the ids it would stand in for one that nobody saw."""
+    if not isinstance(job, dict) or type(job.get("started")) is not int or not isinstance(job.get("pids"), list) or job.get("harness") is None:
         return False
     held = set(job["pids"])
-    return job["root"] in held and len(held) == job["started"] and row.pid not in held
+    return job.get("root") in held and job["harness"] not in held and len(held) == job["started"] and row.pid not in held
 
 
 def names_the_older_children(trial: KillTrial) -> bool:
@@ -248,6 +250,23 @@ class KillTrialRuleTests(unittest.TestCase):
         self.assertFalse(names_the_older_children(KillTrial(injected[:3])))
         self.assertFalse(names_the_older_children(KillTrial((*injected[:3], Survivor(OLDER_CHILD_PIDS[3], None, 5120, OLD.created, None, None)))))
 
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the job is read by pwsh on Windows")
+    def test_a_job_with_one_failed_read_gives_no_count_and_a_child_that_nobody_saw_is_counted(self) -> None:
+        # adversary 38a3f043-A1. fail: which reads of the ids fail (1 = the one in Begin, 2 = the one with the listing, 3 = the last one)
+        script = ""
+        for fail in range(4):
+            source = KILL_TRIAL_JOB_PS.replace("KillTrialJob", f"KillTrialJob{fail}")
+            self.assertEqual(source.count("public static long[] Ids() {"), 1)
+            script += source.replace("public static long[] Ids() {", f"static int reads; public static long[] Ids() {{ if (++reads == {fail}) return null;")
+            script += (f"Save-KillTrialJob{fail}; $i = [System.Diagnostics.ProcessStartInfo]::new(\"$env:SystemRoot\\System32\\cmd.exe\", '/d /c exit'); $i.UseShellExecute = $false; $i.CreateNoWindow = $true\n"
+                       f"$c = [System.Diagnostics.Process]::Start($i); $c.WaitForExit(); [System.Threading.Thread]::Sleep(300); Read-KillTrialJob{fail} $c.Id | ConvertTo-Json -Compress\n")
+        proc = subprocess.run([shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        good, *failed = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertGreater(good["started"], len(good["pids"]), f"the child came and went between two reads: {good}")
+        self.assertFalse(ran_outside_the_roots_job(FOREIGN, good))
+        self.assertEqual([job["started"] for job in failed], [None] * 3, failed)
+
     @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the listing rows are read by pwsh on Windows")
     def test_the_names_for_the_message_cost_one_bounded_listing_however_many_survivors_lack_one(self) -> None:
         # adversary fe29eacb-A2: one lookup per survivor, each unbounded, could outlast the caller's own timeout so that no trial was ever judged
@@ -307,11 +326,15 @@ class KillTrialRuleTests(unittest.TestCase):
                 self.assertEqual((got, ran), (None, 1), why)
 
     def test_only_a_job_whose_every_process_is_known_shows_that_a_row_never_descended_from_the_root(self) -> None:
-        job = {"root": 9000, "started": 2, "pids": [9000, 9004]}
+        job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9004]}
         self.assertTrue(ran_outside_the_roots_job(FOREIGN, job))
         for why, other in (("no job", None), ("the job was not read", {**job, "started": None}), ("one process was counted and never seen", {**job, "started": 3}),
                            ("the root was never in it", {**job, "root": 9008}), ("an empty job", {**job, "started": 0, "pids": []}),
-                           ("the row's id was in it", {**job, "started": 3, "pids": [9000, 9004, FOREIGN.pid]})):
+                           ("the row's id was in it", {**job, "started": 3, "pids": [9000, 9004, FOREIGN.pid]}),
+                           # adversary 38a3f043-A1: root, a dead parent and a lost child were counted; the harness filled the place of the lost child
+                           ("the harness is among the ids", {**job, "started": 3, "pids": [4096, 9000, 1408]}),
+                           ("the harness is not known", {"root": 9000, "started": 3, "pids": [4096, 9000, 1408]}),
+                           ("a count that is no number", {**job, "started": True, "pids": [9000]}), ("no ids", {**job, "pids": None}), ("nothing read", {})):
             with self.subTest(why=why):
                 self.assertFalse(ran_outside_the_roots_job(FOREIGN, other))
         for name in (None, "ping.exe", "conhost.exe"):

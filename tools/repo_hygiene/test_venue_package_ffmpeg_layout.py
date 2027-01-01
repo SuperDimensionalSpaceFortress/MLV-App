@@ -1136,7 +1136,8 @@ class HelperBehaviourTests(unittest.TestCase):
         self.assertIn("5151 still running", counted["killError"])
 
     # A real root started from PowerShell with every standard stream redirected; FFX_ARGS holds its arguments, one per line. Every
-    # process here is a system binary that expires by itself (ping -n 12 is about 11 s); nothing is ever stopped by a pid from a listing.
+    # process here expires by itself (ping -n 12 is about 11 s); nothing is ever stopped by a pid from a listing. Where the harness waits for a state
+    # before the stop, the root and the process it waits for live longer than the longest wait and the stop together (adversary 38a3f043-A3).
     _REAL_ROOT = (
         "$psi = [System.Diagnostics.ProcessStartInfo]::new($env:FFX_EXE)\n"
         "foreach ($a in ($env:FFX_ARGS -split \"`n\")) { [void]$psi.ArgumentList.Add($a) }\n"
@@ -1229,7 +1230,7 @@ class HelperBehaviourTests(unittest.TestCase):
         "    if time.monotonic() > end: sys.exit(3)\n"
         "    time.sleep(0.05)\n"
         "null = subprocess.DEVNULL\n"
-        "child = subprocess.Popen([ping, '-n', '12', '127.0.0.1'], stdin=null, stdout=null, stderr=null, creationflags=subprocess.CREATE_NO_WINDOW)\n"
+        "child = subprocess.Popen([ping, '-n', '40', '127.0.0.1'], stdin=null, stdout=null, stderr=null, creationflags=subprocess.CREATE_NO_WINDOW)\n"
         "with open(go + '.part', 'w') as out: out.write(str(child.pid))\n"
         "os.replace(go + '.part', go + '.pid')\n"
     )
@@ -1237,12 +1238,12 @@ class HelperBehaviourTests(unittest.TestCase):
     # A root with a lost grandchild: the process in between has exited before the stop's first listing. PING.EXE has a console of its own, or it would
     # keep the root's conhost.exe alive and the stop would name that one, a plain survivor. _WAIT_FOR_THE_LOST_CHILD waits for that state.
     _LOST_CHILD_ARGS = ["-c", "import subprocess, sys, time; subprocess.run([sys.executable, '-c', sys.argv[1], sys.argv[2]]); time.sleep(60)",
-                        "import subprocess, sys; null = subprocess.DEVNULL; subprocess.Popen([sys.argv[1], '-n', '12', '127.0.0.1'], stdin=null, stdout=null, "
+                        "import subprocess, sys; null = subprocess.DEVNULL; subprocess.Popen([sys.argv[1], '-n', '40', '127.0.0.1'], stdin=null, stdout=null, "
                         "stderr=null, creationflags=subprocess.CREATE_NO_WINDOW)"]
     _WAIT_FOR_THE_LOST_CHILD = (
         "$deadline = [System.Diagnostics.Stopwatch]::StartNew()\n"
         "do { [System.Threading.Thread]::Sleep(100); $held = [KillTrialJob]::Ids()\n"
-        "     $lost = @(Get-CimInstance -ClassName Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object { $held -contains [long]$_.ProcessId -and $held -notcontains [long]$_.ParentProcessId })[0] }\n"
+        "     $lost = @(Get-CimInstance -ClassName Win32_Process -Filter \"Name = 'PING.EXE'\" -OperationTimeoutSec 5 -ErrorAction SilentlyContinue | Where-Object { $held -contains [long]$_.ProcessId -and $held -notcontains [long]$_.ParentProcessId })[0] }\n"
         "while (-not $lost -and $deadline.ElapsedMilliseconds -lt 10000)\n"
         + _KEEP_SETTLED
     )
@@ -1266,7 +1267,7 @@ class HelperBehaviourTests(unittest.TestCase):
             + "$kid = $null\n"
             "if ($env:FFX_CHILD) {\n"
             "  $deadline = [System.Diagnostics.Stopwatch]::StartNew()\n"
-            "  do { [System.Threading.Thread]::Sleep(100); $kid = Select-FixtureChild @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId = $($p.Id) AND Name = '$($env:FFX_CHILD)'\") $b } "
+            "  do { [System.Threading.Thread]::Sleep(100); $kid = Select-FixtureChild @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId = $($p.Id) AND Name = '$($env:FFX_CHILD)'\" -OperationTimeoutSec 2 -ErrorAction SilentlyContinue) $b } "
             "while (-not $kid -and $deadline.ElapsedMilliseconds -lt 10000)\n"
             "}\n"
             # The child's own handle, opened while it is known to be the root's child, proves it alive afterwards by identity (not by pid).
@@ -1302,13 +1303,14 @@ class HelperBehaviourTests(unittest.TestCase):
     _CONFIRM_MS = 4000
     _STILL_RUNNING = re.compile(r"pid\(s\) [0-9, ]+ still running after the root-only kill \(a member, [^;]*\)")
 
-    _ORPHANS_ALONE = re.compile(r"orphan-possible: pid\(s\) [0-9, ]+ not in the pre-start baseline and with [^;]*; the tree is not confirmed")
+    _ORPHANS_ALONE = re.compile(r"orphan-possible: pid\(s\) ([0-9, ]+) not in the pre-start baseline and with [^;]*; the tree is not confirmed")
 
     def _stop_trial(self, result: dict) -> KillTrial:
         """The stop's survivors, for first_valid_trial. Possible orphans are not survivors. Where the caller would fail on them (CI), each one is either
         shown to be foreign to the root (ran_outside_the_roots_job) or a fault, alone or beside survivors."""
         error = result["killError"]
-        alone = bool(self._ORPHANS_ALONE.fullmatch(error))
+        lone = self._ORPHANS_ALONE.fullmatch(error)
+        alone = lone is not None and sorted(map(int, lone[1].split(","))) == sorted(row["pid"] for row in result["named"])
         faults = [] if alone or self._STILL_RUNNING.fullmatch(error) else [f"killError is more than its survivors: {error}"]
         faults += [name for name, bad in (("the root did not exit", not (result["rootExited"] and result["exited"])),
                                           ("the root's own child is alive", bool(result["kidAlive"])),
@@ -1325,7 +1327,7 @@ class HelperBehaviourTests(unittest.TestCase):
         # root-only, so the child is STILL alive after the stop and the stop is unconfirmed, naming the child's pid. On 8d24187c the
         # recursive kill ended the child and the stop confirmed.
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "12", "127.0.0.1"], "PING.EXE")
+        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "20", "127.0.0.1"], "PING.EXE")
         self.assertIsNotNone(result["kid"], result)
         self.assertTrue(result["rootExited"], result)
         self.assertTrue(result["kidAlive"], f"the root-only kill must never end a descendant: {result}")
@@ -1345,7 +1347,7 @@ class HelperBehaviourTests(unittest.TestCase):
     def test_older_rows_on_the_roots_id_never_hide_the_roots_real_child(self) -> None:
         # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: four older processes name the root's id AND its real child outlives it.
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "12", "127.0.0.1"], "PING.EXE", older_children=True)
+        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "20", "127.0.0.1"], "PING.EXE", older_children=True)
         self.assertTrue(result["kidAlive"], result)
         self._assert_fails_on_the_first_trial(result)
         self.assertTrue(names_the_older_children(self._stop_trial(result)), result)
@@ -1495,6 +1497,11 @@ class HelperBehaviourTests(unittest.TestCase):
             os.environ.pop("CI", None)
             self.assertTrue(self._stop_trial(result).is_void, result)
 
+    @staticmethod
+    def _unplaced(result: dict) -> list[int]:
+        """The possible orphans of the stop: the ones it named, or, beside survivors (a root on a reused number has real older ones), those of the same listing."""
+        return [row["pid"] for row in result["named" if result["killError"].startswith("orphan-possible: ") else "orphans"]]
+
     def _judge_first(self, result: dict) -> tuple[list[int], str]:
         """This stop as the first trial of the no-descendant row on hosted CI: (the trials that ran, the failure text or ""). A second trial is a real one and
         is judged as on this host (a busy host has foreign new processes in every trial)."""
@@ -1519,7 +1526,7 @@ class HelperBehaviourTests(unittest.TestCase):
             with self.subTest(older=older):
                 result = self._real_stop(ping, ["-n", "12", "127.0.0.1"], None, older_children=older, foreign_new=True)
                 self.assertFalse(result["confirmed"], result)
-                self.assertIn(900022, [row["pid"] for row in result["orphans" if older else "named"]], result)
+                self.assertIn(900022, self._unplaced(result), result)
                 ran, failure = self._judge_first(result)
                 self.assertEqual(failure, "")
                 self.assertGreaterEqual(len(ran), 2, "the first trial is void")
@@ -1531,9 +1538,9 @@ class HelperBehaviourTests(unittest.TestCase):
             go = str(Path(folder) / "go")
             helper = subprocess.Popen([sys.executable, "-c", self._HOST_HELPER, go, ping])
             self.addCleanup(lambda: (helper.kill(), helper.wait()))
-            result = self._real_stop(ping, ["-n", "12", "127.0.0.1"], None, host_go=go, host_helper=helper.pid)
+            result = self._real_stop(ping, ["-n", "60", "127.0.0.1"], None, host_go=go, host_helper=helper.pid)
             started = int(Path(go + ".pid").read_text())
-        self.assertIn(started, [row["pid"] for row in result["named"]], result)
+        self.assertIn(started, self._unplaced(result), result)
         with mock.patch.dict(os.environ, CI="1"):
             trial = self._stop_trial(result)
         self.assertIn(started, [row.pid for row in trial.foreign], trial)
@@ -1547,17 +1554,17 @@ class HelperBehaviourTests(unittest.TestCase):
             with self.subTest(foreign=foreign):
                 result = self._real_stop(root, [*self._LOST_CHILD_ARGS, ping], None, lost_child=True, foreign_new=foreign)
                 self.assertIsNotNone(result["lost"], result)
-                self.assertTrue(result["killError"].startswith("orphan-possible: "), result)
-                self.assertEqual(900022 in [row["pid"] for row in result["named"]], foreign, result)
+                self.assertIn(result["lost"], self._unplaced(result), result)
+                self.assertEqual(900022 in self._unplaced(result), foreign, result)
                 ran, failure = self._judge_first(result)
                 self.assertEqual(ran, [1], "no second trial")
                 self.assertRegex(failure, rf"pid={result['lost']} name=[^\n]*? parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
 
     def test_a_foreign_process_never_hides_the_roots_real_child(self) -> None:
         cmd = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe")
-        result = self._real_stop(cmd, ["/d", "/c", "ping", "-n", "12", "127.0.0.1"], "PING.EXE", foreign_new=True)
+        result = self._real_stop(cmd, ["/d", "/c", "ping", "-n", "20", "127.0.0.1"], "PING.EXE", foreign_new=True)
         self.assertTrue(result["kidAlive"], result)
-        self.assertIn(900022, [row["pid"] for row in result["orphans"]], result)
+        self.assertIn(900022, self._unplaced(result), result)
         with mock.patch.dict(os.environ, CI="1"):
             self._assert_fails_on_the_first_trial(result)
 
@@ -1565,18 +1572,25 @@ class HelperBehaviourTests(unittest.TestCase):
         row = {"pid": 5580, "name": "AM_Delta_Patch.exe", "parent": 1408, "created": 639000000900000000, "earlier": None, "earlier_parent": None}
         lone = ("orphan-possible: pid(s) 5580 not in the pre-start baseline and with no live parent shown outside the tree that was listed before them, so each "
                 "may be a descendant whose parent exited; the tree is not confirmed")
-        job = {"root": 9000, "started": 2, "pids": [9000, 9004]}
+        job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9004]}
         result = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "confirmed": False, "named": [row], "orphans": [], "stopMs": 3200,
                   "killError": lone, "job": job}
         with mock.patch.dict(os.environ, CI="1"):
             self.assertTrue(self._stop_trial(result).is_void)
             for change in ({"job": None}, {"job": {**job, "started": 3}}, {"job": {**job, "started": None}}, {"job": {**job, "started": 3, "pids": [9000, 9004, 5580]}},
-                           {"stopMs": 4100}, {"exited": False}, {"killError": f"Access is denied; {lone}"},
+                           {"job": {"root": 9000, "started": 3, "pids": [4096, 9000, 1408]}}, {"job": {**job, "started": 3, "pids": [4096, 9000, 1408]}},
+                           {"stopMs": 4100}, {"exited": False}, {"killError": f"Access is denied; {lone}"}, {"killError": lone.replace("5580", "55800")},
                            {"killError": lone.replace("baseline and", "baseline (none was taken) and")}):
                 with self.subTest(**change):
                     ran, failure = self._judge_first({**result, **change})
                     self.assertEqual(ran, [1], "no second trial")
                     self.assertIn("5580", failure)
+            # adversary 38a3f043-A2: the same row beside a real older survivor of a root on a reused number
+            older = {"pid": 7860, "name": None, "parent": 9000, "created": 639000000000000010, "earlier": 639000000000000010, "earlier_parent": 9000}
+            beside = {**result, "named": [older], "orphans": [row], "killError": "pid(s) 7860 still running after the root-only kill (a member, or a row)"}
+            self.assertEqual((self._unplaced(result), self._unplaced(beside)), ([5580], [5580]))
+            self.assertTrue(self._stop_trial(beside).is_void)
+            self.assertEqual(self._judge_first({**beside, "job": {**job, "started": 3}})[0], [1], "no second trial")
 
     def _no_descendant_trial(self, *, older_children: bool = False) -> KillTrial:
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
