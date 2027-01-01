@@ -11,6 +11,8 @@
 
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -566,6 +568,56 @@ TEST(ReducedReconReceiptSettings, AnUnreadableBadPixelMapFileKeepsTheFrameFullRe
 {
     checkFailedMapBuild({ "unreadable .bpm", { 0, 3, 0, 0 }, 0, kCameraWithoutFocusPattern, ".bpm" },
                         MapFailure::UnreadableFile);
+}
+
+/* The next pass frees a map that could not be built and builds it again. The
+ * built-in pattern has filled this one, so a cache key computed on another
+ * thread in that moment has pixels to read: it has to wait. */
+TEST(ReducedReconReceiptSettings, ACacheKeyWaitsWhileAFailedMapIsBuiltAgain)
+{
+    ScopedPlaybackPathTestState playback_path_state(
+        ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
+    const ScopedMapFolder folder;
+    ASSERT_TRUE(folder.entered());
+    const MapSource source = { "unreadable .fpm and pattern", { 1, 0, 0, 0 }, 0, kCameraWithFocusPattern, ".fpm",
+                               kRawWidthWithFocusPattern };
+    const CorrectedRoute & route = kCorrectedRoutes[1];
+    selectRoute(route);
+    MlvPipelineFixture fixture;
+    openFixtureWithMapSource(fixture, source);
+    mlvObject_t * const video = fixture.video();
+    const QString map_file = mapFileName(video, source.map_file);
+    ASSERT_TRUE(QDir().mkdir(map_file));
+    renderParked(fixture, route, 0, false);
+    const MapState failed = readMapState(video, source);
+    ASSERT_EQ(1, failed.build_failed);
+    ASSERT_EQ(2, failed.status);
+    ASSERT_TRUE(failed.count > 1);
+    ASSERT_TRUE(QDir().rmdir(map_file));
+    ASSERT_TRUE(writeMapFile(map_file));
+
+    std::atomic<bool> computed{ false };
+    llrawprocObject_t * const shared = video->llrawproc;
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    reset_fpm_status(&shared->focus_pixel_map, &shared->fpm_status);
+    std::thread reader([&]() {
+        mlvProcessedFrameSignatureWithScale(video, 1, route.scale);
+        computed = true;
+    });
+    for (int i = 0; i < 100 && !computed; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool computed_during_build = computed;
+    prepare_focus_pixel_map(&shared->focus_pixel_map, &shared->fpm_status, video->IDNT.cameraModel,
+                            video->RAWI.raw_info.width, video->RAWI.raw_info.height, 0, 0);
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+    reader.join();
+
+    ASSERT_FALSE(computed_during_build);
+    const MapState built = readMapState(video, source);
+    ASSERT_EQ(0, built.build_failed);
+    ASSERT_EQ(static_cast<std::size_t>(1), built.count);
 }
 
 /* A correction that is on but has nothing to do is no reason to refuse. */

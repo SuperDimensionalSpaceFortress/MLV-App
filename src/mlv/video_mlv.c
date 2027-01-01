@@ -990,8 +990,9 @@ static uint64_t mlv_hash_llrawproc_settings_scalars(uint64_t hash, const llrawpr
     return hash;
 }
 
-static uint64_t mlv_hash_llrawproc_state(uint64_t hash, const llrawprocObject_t * llrawproc)
+static uint64_t mlv_hash_llrawproc_state(uint64_t hash, mlvObject_t * video)
 {
+    const llrawprocObject_t * llrawproc = video->llrawproc;
     if (!llrawproc)
     {
         return mlv_hash_bytes(hash, "", 1);
@@ -1027,8 +1028,12 @@ static uint64_t mlv_hash_llrawproc_state(uint64_t hash, const llrawprocObject_t 
     {
         hash = mlv_hash_bytes(hash, llrawproc->dark_frame_data, llrawproc->dark_frame_size);
     }
+    /* A render on another thread builds these maps, and frees one it builds again,
+     * under this lock. */
+    pthread_mutex_lock(&video->llrawproc_mutex);
     hash = mlv_hash_pixel_map(hash, &llrawproc->focus_pixel_map);
     hash = mlv_hash_pixel_map(hash, &llrawproc->bad_pixel_map);
+    pthread_mutex_unlock(&video->llrawproc_mutex);
     return hash;
 }
 
@@ -1180,7 +1185,7 @@ static uint64_t mlv_processed_frame_state_signature_with_scale(mlvObject_t * vid
     hash = mlv_hash_bytes(hash, &video->ca_blue, sizeof(video->ca_blue));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.black_level, sizeof(video->RAWI.raw_info.black_level));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.white_level, sizeof(video->RAWI.raw_info.white_level));
-    hash = mlv_hash_llrawproc_state(hash, video->llrawproc);
+    hash = mlv_hash_llrawproc_state(hash, video);
 
     if (!processing)
     {
@@ -1361,7 +1366,7 @@ static uint64_t mlv_render_mutable_state_fingerprint(mlvObject_t * video)
     }
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.black_level, sizeof(video->RAWI.raw_info.black_level));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.white_level, sizeof(video->RAWI.raw_info.white_level));
-    hash = mlv_hash_llrawproc_state(hash, video->llrawproc);
+    hash = mlv_hash_llrawproc_state(hash, video);
     processingObject_t * processing = mlv_effective_processing(video);
     if (processing)
     {
