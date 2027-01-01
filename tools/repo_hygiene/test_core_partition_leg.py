@@ -3087,14 +3087,14 @@ if ($env:CP_LOAD_STARVE_MS) {
     $lp = 'while (!stop) {'
     if (-not $hb.Contains($lp)) { throw 'the helper no longer has the load worker loop (the starve anchor)' }
     $hb = $hb.Replace($lp, "var cpS = System.Diagnostics.Stopwatch.StartNew(); for (int sl = 0; sl < $([int]$env:CP_LOAD_STARVE_MS) && !stop; sl += 5) { System.Threading.Thread.Sleep(5); } " +
-        'System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("MLV_CP_OUT") + ".injected.CP_LOAD_STARVE_MS", cpS.ElapsedMilliseconds.ToString()); ' + $lp)
+        'try { System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("MLV_CP_OUT") + ".injected.CP_LOAD_STARVE_MS", cpS.ElapsedMilliseconds.ToString()); } catch { } ' + $lp)
 }
 # CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the knob (CP_LOAD_JOIN_HOLD_MS, default none) keeps the worker from ending for that long after the stop flag.
 if ($env:CP_LOAD_JOIN_HOLD_MS) {
     $lt = 'Interlocked.Add(ref total, (long)b.Length * 8); }'
     if (-not $hb.Contains($lt)) { throw 'the helper no longer has the load worker loop (the join-hold anchor)' }
     $hb = $hb.Replace($lt, "$lt var cpH = System.Diagnostics.Stopwatch.StartNew(); System.Threading.Thread.Sleep($([int]$env:CP_LOAD_JOIN_HOLD_MS)); " +
-        'System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("MLV_CP_OUT") + ".injected.CP_LOAD_JOIN_HOLD_MS", cpH.ElapsedMilliseconds.ToString());')
+        'try { System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("MLV_CP_OUT") + ".injected.CP_LOAD_JOIN_HOLD_MS", cpH.ElapsedMilliseconds.ToString()); } catch { }')
 }
 $prelude = @'
 $cpFakeCat = [pscustomobject]@{}; $cpFakeCat | Add-Member -MemberType ScriptMethod -Name ReadCategory -Value { @{} }
@@ -3112,7 +3112,7 @@ $global:cpF = @{ sw = New-CpWatch; firstAt = $null; exitAt = [long]::MaxValue; s
 # It is host time, so it does not move the counted clock; the CP_*_DELAY_MS knobs and the delayed case's stall are the helper's own time and do.
 # sol r2 on 18762e90 (B2): a declared injection is proven by the real time its sleep took, one file for each (injection_faults reads them). Nothing is written
 # for a knob that is not declared.
-function global:Add-CpDone([string]$Name, [long]$Ms) { [IO.File]::WriteAllText("$($env:MLV_CP_OUT).injected.$Name", [string]$Ms) }
+function global:Add-CpDone([string]$Name, [long]$Ms) { try { [IO.File]::WriteAllText("$($env:MLV_CP_OUT).injected.$Name", [string]$Ms) } catch { } }
 function global:Wait-CpHost([string]$At) { foreach ($hp in @([string]$env:CP_HOST_PAUSE -split ',')) { $n, $v = $hp -split '='; if ($n -eq $At -and -not $global:cpF["paused-$At"]) { $global:cpF["paused-$At"] = $true; $w = [Diagnostics.Stopwatch]::StartNew(); [Threading.Thread]::Sleep([int]$v); Add-CpDone "pause-$At" $w.ElapsedMilliseconds } } }
 # sol r1 on 913dd0fe (B2, the same class): a pause this fixture would not perform is refused, never run as no pause: its four points, each named once (it
 # pauses once per point), the durations adding to at most 30000 ms (the driver kills the helper at 90 s)
@@ -3175,8 +3175,9 @@ foreach ($mode in @('delayed', 'tight')) {
     if (-not $h.WaitForExit(90000)) { $h.Kill(); throw "the $mode helper did not end" }
     # CORE-PARTITION-R14B-A1A-TIMING-1: the host time between the helper's stop and this read (its record write, its process teardown, a descheduled
     # driver); the knob injects it (CP_TEARDOWN_DELAY_MS, default none) so the fixture is proven independent of it.
-    if ($env:CP_TEARDOWN_DELAY_MS) { $w = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS); [IO.File]::WriteAllText((Join-Path $dir 'helper.json.injected.CP_TEARDOWN_DELAY_MS'), [string]$w.ElapsedMilliseconds) }
-    $injected = @(Get-ChildItem -LiteralPath $dir -Filter 'helper.json.injected.*' | ForEach-Object { "$($_.Name.Substring('helper.json.injected.'.Length)) $([IO.File]::ReadAllText($_.FullName))" })
+    if ($env:CP_TEARDOWN_DELAY_MS) { $w = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS); try { [IO.File]::WriteAllText((Join-Path $dir 'helper.json.injected.CP_TEARDOWN_DELAY_MS'), [string]$w.ElapsedMilliseconds) } catch { } }
+    # a witness that cannot be read is a fault of its mode (injection_faults), never a throw that drops the next mode
+    $injected = @(Get-ChildItem -LiteralPath $dir -Filter 'helper.json.injected.*' | ForEach-Object { $cpName = $_.Name.Substring('helper.json.injected.'.Length); try { "$cpName $([IO.File]::ReadAllText($_.FullName))" } catch { "$cpName unreadable" } })
     $end = [DateTime]::UtcNow.Ticks
     # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's exit is the moment the double's exit was first read, which is when the job writes the stop: the
     # counted time the double writes into the stop file (the helper only looks for the file; no extra write in the double's exit path, which runs before
@@ -3492,18 +3493,24 @@ LATE_READ_SCENARIOS = {
 }
 
 
-def evidence_faults(want: dict[str, int], performed: list, counts: dict[str, int] | None = None) -> list[str]:
+def evidence_faults(want: dict[str, int], performed: list, counts: dict[str, int] | None = None, sessions: int | None = None) -> list[str]:
     """Why `performed` is no proof of the injections in `want` (kind to declared ms). A line is proof only as '<kind> <1 to 9 ASCII digits>' with a kind that
     is declared (or 'join-timed-out', itself a fault): an unknown label, a longer number or anything else is a fault, never skipped and never raised. Every line
-    of a kind must show nine tenths of its ms, and a kind named in `counts` must have exactly that many lines."""
+    of a kind must show nine tenths of its ms, and a kind named in `counts` must have exactly that many lines. A join line names its load session
+    ('join-held#2'); with `sessions`, the proven ones must be 1 to `sessions`, each once."""
     got: dict[str, list[int]] = {}
+    joined: list[int] = []
     faults = []
     for line in performed:
-        m = re.fullmatch(r"(\S+) ([0-9]{1,9})", line) if isinstance(line, str) else None
-        if m and (m[1] in want or m[1] == "join-timed-out"):
-            got.setdefault(m[1], []).append(int(m[2]))
+        m = re.fullmatch(r"([^\s#]+)(?:#([0-9]{1,9}))? ([0-9]{1,9})", line) if isinstance(line, str) else None
+        if m and (m[1] in want or m[1] == "join-timed-out") and (m[2] is None or m[1].startswith("join-")):
+            got.setdefault(m[1], []).append(int(m[3]))
+            if m[1] == "join-held":
+                joined.append(int(m[2] or 0))
         else:
             faults.append(f"unreadable evidence line: {line!r:.80}")
+    if sessions is not None and "join-held" in want and joined and sorted(joined) != list(range(1, sessions + 1)):
+        faults.append(f"join-held: load sessions 1 to {sessions} expected, {sorted(joined)[:8]} proven")
     if "join-timed-out" in got:
         faults.append(f"join-timed-out: Halt() returned false after {min(got['join-timed-out'])} ms, so no hold is proven")
     for kind, ms in want.items():
@@ -3517,42 +3524,55 @@ def evidence_faults(want: dict[str, int], performed: list, counts: dict[str, int
 
 def stall_faults(spec: dict, performed: list, sessions: int | None = None) -> list[str]:
     """The stalls a late-read scenario declares that its helper did not perform. Each line of `performed` is '<kind> <ms>': a host stall's point and the real
-    time it slept, 'helper' and the ms counted, 'join-held' and the real time Halt() took (the planned hold plus the lag), or 'join-timed-out' when Halt()
-    returned false. A line carries no load session, so the joins are counted: one 'join-held' for each session the record started (`sessions`), and a
-    session whose line was lost is not covered by another's."""
+    time it slept, 'helper' and the ms counted, 'join-held#<session>' and the real time Halt() took (the planned hold plus the lag), 'join-timed-out' when
+    Halt() returned false, 'step' and the backward ms the clock was first read with, or 'sleep' and the counted ms of the first poll sleep. The record says how
+    many load sessions started (`sessions`), and each needs its own join line: a session whose line was lost is not covered by another's."""
     want, counts = {}, {}
     if "hostStall" in spec:
         want[spec["hostStall"]["at"]] = spec["hostStall"]["ms"]
         counts[spec["hostStall"]["at"]] = 1
-    if "helperStallMs" in spec:
-        want["helper"], counts["helper"] = spec["helperStallMs"], 1
+    for key, kind in (("helperStallMs", "helper"), ("stepMs", "step"), ("sleepMs", "sleep")):
+        if key in spec:
+            want[kind], counts[kind] = spec[key], 1
     if "joinHoldMs" in spec or "joinLagMs" in spec:
         want["join-held"] = spec.get("joinHoldMs", 0) + spec.get("joinLagMs", 0)
-        if sessions is not None:
-            counts["join-held"] = sessions
-    return evidence_faults(want, performed, counts)
+    return evidence_faults(want, performed, counts, sessions)
 
 
 def injection_faults(knobs: dict, performed: list) -> list[str]:
     """stall_faults for the B1 drivers' knobs (CP_*_MS and CP_HOST_PAUSE): each declared injection is one line, named for its knob or its pause point, with the
-    real time its sleep took; an undeclared line is a fault too."""
-    want = {}
+    real time its sleep took; an undeclared line is a fault too, and so is a declaration that is no whole number of ms (PowerShell would round it)."""
+    want, faults = {}, []
     for knob, value in knobs.items():
-        if knob == "CP_HOST_PAUSE" and value:
-            want.update({f"pause-{point}": int(ms) for point, ms in (pause.split("=") for pause in value.split(","))})
-        elif value:
-            want[knob] = int(value)
-    return evidence_faults(want, performed, dict.fromkeys(want, 1))
+        if not value:
+            continue
+        for one in value.split(",") if knob == "CP_HOST_PAUSE" else [f"={value}"]:
+            point, _, ms = one.partition("=")
+            if re.fullmatch(r"[0-9]{1,9}", ms):
+                want[f"pause-{point}" if knob == "CP_HOST_PAUSE" else knob] = int(ms)
+            else:
+                faults.append(f"{knob}: unreadable declaration {one!r:.40}")
+    return faults + evidence_faults(want, performed, dict.fromkeys(want, 1))
 
 
 def wall_stall_faults(work: Path, cases: dict, ms: int) -> list[str]:
     """injection_faults for CP_WALL_STALL_MS in a feed driver's run: one proof in each case's directory."""
     faults = []
     for case in cases:
-        mark = work / case / "injected.CP_WALL_STALL_MS"
-        performed = [f"CP_WALL_STALL_MS {mark.read_text(encoding='utf-8')}"] if mark.exists() else []
+        said = read_witness(work / case / "injected.CP_WALL_STALL_MS")
+        performed = [] if said is None else [f"CP_WALL_STALL_MS {said}"]
         faults += [f"{case}: {fault}" for fault in injection_faults({"CP_WALL_STALL_MS": str(ms)}, performed)]
     return faults
+
+
+def read_witness(mark: Path) -> str | None:
+    """A witness file's text, None when there is none; one that cannot be read or decoded reads as 'unreadable', a fault of its own case."""
+    try:
+        return mark.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return "unreadable"
 _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
@@ -3595,12 +3615,14 @@ function New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
     $w | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]($global:cpMs - $this.from) }
     $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
     $w }
-function Get-CpNow { $n = Get-CpUnstepped; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
+function Get-CpNow { $n = Get-CpUnstepped; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $s = $n.AddMilliseconds(-$global:cpSpec.stepMs)
+    # adversary A5 on 64c54bcd: the backward step is proven by the first stepped read
+    if (-not $global:cpStepped) { $global:cpStepped = $true; Add-CpStall 'step' ([long]($n - $s).TotalMilliseconds) }; $s } else { $n } }
 # evidence that cannot be written is a stall reported as not performed, never a throw into the helper (it would join its load worker a second time)
 function Add-CpStall([string]$Kind, [long]$Ms) { try { [IO.File]::AppendAllText("$($env:CP_POLLS)stalls", "$Kind $Ms`n") } catch { } }
 # a worker that did not join (Halt() false after 5000 ms) may never have run its hold: that is recorded as a timed-out join, which no other join's hold covers
 function Stop-CpLoad($Load) { $w = [Diagnostics.Stopwatch]::StartNew(); $joined = $Load.Halt()
-    if ($global:cpSpec.joinHoldMs -or $global:cpSpec.joinLagMs) { Add-CpStall $(if ($joined) { 'join-held' } else { 'join-timed-out' }) $w.ElapsedMilliseconds }
+    if ($global:cpSpec.joinHoldMs -or $global:cpSpec.joinLagMs) { Add-CpStall $(if ($joined) { "join-held#$([int]$rec.load.sessions)" } else { 'join-timed-out' }) $w.ElapsedMilliseconds }
     Wait-CpHost 'join'; if ($joined) { $global:cpMs += [long]$global:cpSpec.joinHoldMs }; $joined }
 # enum, path and start hold the first pass; join holds the helper between its load worker's join returning and its next clock read, at whatever pass that is
 function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and ($At -eq 'join' -or $global:cpPoll -eq 1) -and -not $global:cpHeld) {
@@ -3649,7 +3671,8 @@ function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id)
     Wait-CpHost 'enum'
     if ($global:cpPoll -eq 1 -and $global:cpSpec.helperStallMs) { $global:cpMs += [int]$global:cpSpec.helperStallMs; Add-CpStall 'helper' $global:cpSpec.helperStallMs }
     $global:cpDoubles | Where-Object { $global:cpPoll -ge $_.cpS.from -and $global:cpPoll -le $_.cpS.to } }
-function Start-Sleep { param([int]$Milliseconds) $z = [math]::Max(20, [int]$global:cpSpec.sleepMs); [Threading.Thread]::Sleep($z); $global:cpMs += $z }
+function Start-Sleep { param([int]$Milliseconds) $z = [math]::Max(20, [int]$global:cpSpec.sleepMs); [Threading.Thread]::Sleep($z); $at = $global:cpMs; $global:cpMs += $z
+    if ($global:cpSpec.sleepMs -and -not $global:cpSlept) { $global:cpSlept = $true; Add-CpStall 'sleep' ($global:cpMs - $at) } }
 '@
 $src = $prelude + "`n" + $cpFns + "`n" + $hb
 $out = [ordered]@{}
@@ -3671,7 +3694,11 @@ foreach ($n in $names) { $s = $scenarios.$n
             # .at and .ms read a name in any case, and an extra name would be dropped: the object is exactly those two
             foreach ($inner in $p.Value.PSObject.Properties.Name) { if ([array]::IndexOf(@('at', 'ms'), $inner) -lt 0) { throw "$n has a hostStall name this driver does not read: $inner" } }
             $ms = $p.Value.ms }
-        if ($ms -isnot [long] -or $ms -lt 1 -or $ms -gt $cpCaps[$p.Name]) { throw "$n has a $($p.Name) that is no whole number of ms from 1 to $($cpCaps[$p.Name]): $ms" } } }
+        if ($ms -isnot [long] -or $ms -lt 1 -or $ms -gt $cpCaps[$p.Name]) { throw "$n has a $($p.Name) that is no whole number of ms from 1 to $($cpCaps[$p.Name]): $ms" } }
+    # adversary A1 on 64c54bcd: every double can own a load session, and each join of one takes the hold and the lag in real time; with the host stall they
+    # must leave half of the 120 s kill to the helper
+    $real = ([long]$s.joinHoldMs + [long]$s.joinLagMs) * [math]::Max(1, @($s.procs).Count) + [long]$s.hostStall.ms
+    if ($real -gt 60000) { throw "$n declares $real ms of real stalls, over the 60000 ms that fit the helper's kill" } }
 for ($b = 0; $b -lt $names.Count; $b += 4) {
     $runs = @(foreach ($mode in @($names[$b..([math]::Min($b + 3, $names.Count - 1))])) {
         $spec = $scenarios.$mode
@@ -4175,6 +4202,7 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
         prelude.write_text(m.group(1), encoding="utf-8")
         script.write_text("""$env:CP_SPEC = '{"joinHoldMs":980,"procs":[]}'; $env:CP_LAUNCH_TICKS = '0'
 . ([scriptblock]::Create([IO.File]::ReadAllText($env:CP_PRELUDE)))
+$rec = @{ load = @{ sessions = 3 } }
 $out = [ordered]@{}
 foreach ($answer in 'joined', 'timedOut', 'unwritable') {
     $env:CP_POLLS = Join-Path $env:CP_DIR $(if ($answer -eq 'unwritable') { 'no-such-directory\\polls' } else { $answer })
@@ -4193,7 +4221,7 @@ $out | ConvertTo-Json -Compress -Depth 4
         self.assertEqual(proc.returncode, 0, proc.stdout[-1500:] + proc.stderr[-1500:])
         holds = [1, 979, 980, 981, 1500, 4000]
         self.assertEqual(json.loads(proc.stdout.strip().splitlines()[-1]),
-                         {"joined": {"threw": False, "joined": True, "recorded": ["join-held"], "charged": holds},
+                         {"joined": {"threw": False, "joined": True, "recorded": ["join-held#3"], "charged": holds},
                           "timedOut": {"threw": False, "joined": False, "recorded": ["join-timed-out"], "charged": [0] * len(holds)},
                           "unwritable": {"threw": False, "joined": True, "recorded": [], "charged": holds}})
 
@@ -4228,27 +4256,60 @@ $out | ConvertTo-Json -Compress -Depth 4
                                     (["join-held 980", "join-held 980"], 1)):
             with self.subTest(performed=repr(performed)[:80], sessions=sessions):
                 self.assertTrue(stall_faults(spec, performed, sessions=sessions), "accepted as proof")
-        self.assertEqual(stall_faults(spec, ["join-held 980", "join-held 981"], sessions=2), [])
+        self.assertEqual(stall_faults(spec, ["join-held#1 980", "join-held#2 981"], sessions=2), [])
+
+    def test_a_proof_names_its_own_injection_and_no_witness_trouble_raises(self) -> None:
+        """adversary pass on 64c54bcd. A2: two lines of one join passed for two sessions. A4: an unreadable witness raised out of the scan. A5: a declared
+        clock step or poll sleep had no witness. A7: a delay of '1.5' ms was run by PowerShell and raised here."""
+        for performed in (["join-held 980", "join-held 980"], ["join-held#1 980", "join-held#1 980"], ["join-held#2 980", "join-held#2 980"],
+                          ["join-held#1 980", "join-held#3 980"]):
+            with self.subTest(performed=performed):
+                self.assertTrue(stall_faults({"joinHoldMs": 980}, performed, sessions=2), "one join's proof covered another's")
+        for key, kind in (("stepMs", "step"), ("sleepMs", "sleep")):
+            with self.subTest(injection=key):
+                self.assertEqual(stall_faults({key: 400}, [f"{kind} 400"]), [])
+                self.assertTrue(stall_faults({key: 400}, []))
+                self.assertTrue(stall_faults({key: 400}, [f"{kind} 0"]))
+        for knobs in ({"CP_SETUP_DELAY_MS": "1.5"}, {"CP_HOST_PAUSE": "enum"}, {"CP_ENUM_DELAY_MS": "9" * 4301}):
+            with self.subTest(knobs=repr(knobs)[:60]):
+                self.assertIn("unreadable declaration", " ".join(injection_faults(knobs, [])))
+        for case, content in (("bytes", b"\xff"), ("directory", None)):
+            mark = self.tmp / "witness" / case / "injected.CP_WALL_STALL_MS"
+            mark.parent.mkdir(parents=True)
+            mark.mkdir() if content is None else mark.write_bytes(content)
+        self.assertEqual(len(wall_stall_faults(self.tmp / "witness", ["bytes", "directory"], 600)), 4)  # per case: unreadable, and unproven
+        m = re.search(r"\$prelude = @'\n(.*?)\n'@", B1_DRIVER, re.S)
+        prelude, script = self.tmp / "witness-prelude.ps1", self.tmp / "witness-write.ps1"
+        prelude.write_text(m.group(1), encoding="utf-8")
+        script.write_text("$ErrorActionPreference = 'Stop'\n. ([scriptblock]::Create([IO.File]::ReadAllText($env:CP_PRELUDE)))\n"
+                          "$env:MLV_CP_OUT = Join-Path $env:CP_DIR 'no-such-directory\\helper.json'\n"
+                          "try { Add-CpDone 'CP_SETUP_DELAY_MS' 1; 'wrote' } catch { 'threw' }\n", encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_PRELUDE": str(prelude), "CP_DIR": str(self.tmp)})
+        self.assertEqual([proc.returncode, proc.stdout.strip()], [0, "wrote"], proc.stderr[-1500:])
 
     def test_the_stall_check_agrees_with_an_exact_reading_of_generated_evidence(self) -> None:
         """The differential row for the evidence parser: a line is proof only as '<declared kind> <1 to 9 ASCII digits>'; anything else, a timed-out join, a
         line short of nine tenths or a wrong number of lines is a fault, and no line ever raises."""
         rng = random.Random(1262)
-        kinds = ("join-held", "join-held", "join-held", "join-timed-out", "j0in-timed-out", "enum", "join-held\u00ad", "", "join")
+        kinds = ("join-held", "join-held", "join-held#1", "join-held#2", "join-held#0", "join-held#x", "join-held#", "join-timed-out", "j0in-timed-out",
+                 "enum", "enum#1", "join-held\u00ad", "", "join")
         numbers = ("0", "881", "882", "883", "980", "5000", "999999999", "1000000000", "9" * 4301, "", "-1", "+980", "9_80", "980 ", "\u0669\u0668\u0660", "1.5")
         for _ in range(3000):
             performed = [f"{rng.choice(kinds)}{rng.choice((' ', ' ', ' ', '', '  '))}{rng.choice(numbers)}" for _ in range(rng.randint(0, 3))]
             sessions = rng.choice((None, 1, 2))
-            proof, readable = [], True
+            proof, ids, readable = [], [], True
             for line in performed:
-                kind, space, number = line.partition(" ")
-                if space and kind in ("join-held", "join-timed-out") and 1 <= len(number) <= 9 and set(number) <= set("0123456789"):
+                label, space, number = line.partition(" ")
+                kind, mark, session = label.partition("#")
+                digits = all(1 <= len(one) <= 9 and set(one) <= set("0123456789") for one in ([number, session] if mark else [number]))
+                if space and kind in ("join-held", "join-timed-out") and digits:
                     proof.append((kind, int(number)))
+                    ids += [int(session or 0)] if kind == "join-held" else []
                 else:
                     readable = False
             held = [ms for kind, ms in proof if kind == "join-held"]
             clean = (readable and len(held) == len(proof) and bool(held) and all(Fraction(ms, 980) >= Fraction(9, 10) for ms in held)
-                     and (sessions is None or len(held) == sessions))
+                     and (sessions is None or sorted(ids) == list(range(1, sessions + 1))))
             self.assertEqual(not stall_faults({"joinHoldMs": 980}, performed, sessions=sessions), clean, (repr(performed)[:200], sessions))
 
     def test_a_b1_injection_that_was_not_performed_turns_its_row_red(self) -> None:
@@ -4309,6 +4370,12 @@ $out | ConvertTo-Json -Compress -Depth 4
                                                   {"at": "path", "ms": 900, "extra": True}, {"at": "path", "ms": 900, "m\u00ads": 900})]
         rows += [{"row": {"procs": [], **shape}} for shape in bad_shapes]
         want += ["refused"] * len(bad_shapes)
+        # adversary A1 on 64c54bcd: real stalls across the 60000 ms that fit the helper's 120 s kill, by the number of doubles that can each join
+        for procs in (0, 1, 4, 5, 8, 10):
+            for hold, lag, host in ((4000, 10000, 0), (1000, 5000, 0), (2000, 5500, 0), (980, 5001, 10000), (1, 5999, 0), (1, 6000, 0)):
+                spec = {"procs": [_APP] * procs, "joinHoldMs": hold, "joinLagMs": lag, **({"hostStall": {"at": "join", "ms": host}} if host else {})}
+                rows.append({"row": spec})
+                want.append("accepted" if (hold + lag) * max(1, procs) + host <= 60000 else "refused")
         rows += [{name: spec} for name, spec in LATE_READ_SCENARIOS.items()]  # the control: every scenario the driver runs
         want += ["accepted"] * len(LATE_READ_SCENARIOS)
         script, listed = self.tmp / "late-read-stalls.ps1", self.tmp / "late-read-stalls.json"
@@ -4994,9 +5061,10 @@ foreach ($k in $cases.Keys) {
     # the Get-Date double below), so a test can drive the feed fixture through a repeated or skipped local hour without touching the host clock
     $now = $(if ($env:CP_FIXTURE_NOW_UTC) { [DateTime]::Parse($env:CP_FIXTURE_NOW_UTC, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal) } else { [DateTime]::UtcNow })
     $L = $now.AddMilliseconds(1000 - $c[0])
-    # sol r2 on 18762e90 (B2, the sibling): each declared injection is proven in its case's directory, out of the compared output
-    if ($env:CP_FIXTURE_NOW_UTC) { [IO.File]::WriteAllText((Join-Path $dir 'injected.CP_FIXTURE_NOW_UTC'), $now.ToString('o')) }
-    if ($env:CP_WALL_STALL_MS) { $cpSlept = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds ([int]$env:CP_WALL_STALL_MS); [IO.File]::WriteAllText((Join-Path $dir 'injected.CP_WALL_STALL_MS'), [string]$cpSlept.ElapsedMilliseconds) }
+    # sol r2 on 18762e90 (B2, the sibling): each declared injection is proven in its case's directory, out of the compared output. The forced "now" is read
+    # back from the anchor the case uses; a witness that cannot be written is a missing one, never a case that throws
+    if ($env:CP_FIXTURE_NOW_UTC) { try { [IO.File]::WriteAllText((Join-Path $dir 'injected.CP_FIXTURE_NOW_UTC'), $L.AddMilliseconds($c[0] - 1000).ToString('o')) } catch { } }
+    if ($env:CP_WALL_STALL_MS) { $cpSlept = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds ([int]$env:CP_WALL_STALL_MS); try { [IO.File]::WriteAllText((Join-Path $dir 'injected.CP_WALL_STALL_MS'), [string]$cpSlept.ElapsedMilliseconds) } catch { } }
     $W = { param([double]$m) $L.AddMilliseconds($m - 1000).Ticks }
     # r13c (CP-FEED-START-ANCHOR, rule (a)): a feed row's HWiNFO stamp (local d.M.yyyy,H:mm:ss.fff) for monotonic $m; the window row is stamped
     # at 2000, after the measured session's playback start (1500)
@@ -5563,7 +5631,7 @@ class CorePartitionR13StartTests(unittest.TestCase):
         got = json.loads(proc.stdout.strip().splitlines()[-1])
         for case, one in got.items():
             self.assertNotIn("threw", one, f"{case}: {one}")
-            self.assertEqual((forced / case / "injected.CP_FIXTURE_NOW_UTC").read_text(encoding="utf-8"), "2026-11-01T06:30:00.0000000Z", case)
+            self.assertEqual(read_witness(forced / case / "injected.CP_FIXTURE_NOW_UTC"), "2026-11-01T06:30:00.0000000Z", case)
 
         def key(d: dict) -> dict:
             return {k: [v.get("rows"), v.get("wattsMean"), v.get("tempMean"), v.get("why")] for k, v in d.items()}
