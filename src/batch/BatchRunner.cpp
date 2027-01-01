@@ -3010,6 +3010,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * keeps its --resume credit, as on fork/master. A record file over 4096 bytes is never read as a prefix. */
     const QString levelsRecordPath = cdngLevelsRecordPath( clipRoot, baseName );
     bool levelsRecordCurrent = false;
+    bool finishedFramesWrittenAgain = false;
     std::string levelsRecordText;
     /* r16 (adversary dcdaa39e A6): the properties digest the record names, compared again once the export ends */
     const std::string propertiesAtPublish = dngPropertiesDigest();
@@ -3070,13 +3071,12 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 return QStringLiteral("no reason=dual_iso_row_phase_of_finished_frames_unknown");
             return priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs");
         };
-        if( finished != batch_resume::FinishedFrames::OtherRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
+        /* AUTO-DISO-PIXEL-RESCUE-1: this attempt writes what the record already names, so the record and the finished frames stay, and the writer
+         * replaces each frame in its place, as an export without --resume does: a stop, or a frame that cannot be replaced, loses no other one */
+        finishedFramesWrittenAgain = finished == batch_resume::FinishedFrames::RowPhaseUnknown && ( resumeAllPresent || effectiveCutIn > cutIn );
+        if( finished == batch_resume::FinishedFrames::Continue && ( resumeAllPresent || effectiveCutIn > cutIn ) )
         {
-            if( finished == batch_resume::FinishedFrames::RowPhaseUnknown )
-            {
-                priorRecord = "row-phase-unknown";   /* no record of an attempt: nothing below credits a frame */
-            }
-            else if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
+            if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
                                        &frozenExpectedBlack, &frozenExpectedWhite ) )
             {
                 priorRecord = "levels-unreadable";
@@ -3101,7 +3101,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         }
         if( resumeAllPresent )
         {
-            if( !priorRecord.empty() && priorRecord == levelsRecord )
+            if( !finishedFramesWrittenAgain && !priorRecord.empty() && priorRecord == levelsRecord )
             {
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
                            .arg( baseName, QString::number( resumeComplete ),
@@ -3120,7 +3120,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         }
         else if( effectiveCutIn > cutIn )
         {
-            const uint32_t creditedCutIn = batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );
+            const uint32_t creditedCutIn = finishedFramesWrittenAgain
+                ? cutIn : batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );
             if( creditedCutIn == effectiveCutIn )
             {
                 /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
@@ -3246,7 +3247,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         cutOut,               /* from receipt or totalFrames */
         stretchX,             /* from receipt or STRETCH_H_100 */
         stretchY,             /* from receipt or STRETCH_V_100 */
-        ( effectiveCutIn == cutIn ), /* audit #2: export audio only on a full (non-resume) pass.
+        batch_resume::writesAudio( effectiveCutIn == cutIn, finishedFramesWrittenAgain ),
+                                     /* audit #2: export audio only on a full (non-resume) pass.
                                       * On --resume, effectiveCutIn is advanced past already-exported
                                       * frames; writeMlvAudioToWaveCut would fopen("wb")-truncate the
                                       * already-complete <clip>.wav and rewrite it with tail-only audio

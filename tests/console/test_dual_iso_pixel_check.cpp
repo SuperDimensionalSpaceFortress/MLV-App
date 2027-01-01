@@ -1822,12 +1822,22 @@ TEST(DualIsoPixelDecision, AResumeCreditsNoFrameOfAClipThatThisExportFoundWithAn
                                 "&& receipt->dualIsoPixelCheck() == dualisopixels::Found;" );
     const qsizetype asked = at( "const batch_resume::FinishedFrames finished = batch_resume::finishedFrames( foundByThisExport, forcedClipIsMerged, "
                                 "forcedMatch.pattern == 0, !priorRecord.empty() && priorRecord == levelsRecord );" );
-    const qsizetype used = at( "if( finished != batch_resume::FinishedFrames::OtherRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) ) { "
-                               "if( finished == batch_resume::FinishedFrames::RowPhaseUnknown ) { priorRecord = \"row-phase-unknown\";" );
-    const qsizetype complete = at( "if( resumeAllPresent ) { if( !priorRecord.empty() && priorRecord == levelsRecord ) {" );
-    const qsizetype cutIn = at( "batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );" );
+    const qsizetype used = at( "finishedFramesWrittenAgain = finished == batch_resume::FinishedFrames::RowPhaseUnknown && ( resumeAllPresent || "
+                               "effectiveCutIn > cutIn ); if( finished == batch_resume::FinishedFrames::Continue && ( resumeAllPresent || "
+                               "effectiveCutIn > cutIn ) )" );
+    const qsizetype complete = at( "if( resumeAllPresent ) { if( !finishedFramesWrittenAgain && !priorRecord.empty() && "
+                                   "priorRecord == levelsRecord ) {" );
+    const qsizetype cutIn = at( "creditedCutIn = finishedFramesWrittenAgain ? cutIn : "
+                                "batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );" );
     const qsizetype current = at( "levelsRecordCurrent = !priorRecord.empty() && priorRecord == levelsRecord;" );
-    ASSERT_TRUE( before >= 0 && before < found && found < asked && asked < used && used < complete && complete < cutIn && cutIn < current );
+    // The sound of a clip whose finished frames are written again stays. No tracked clip has sound, so this is all that shows it.
+    const qsizetype sound = at( "batch_resume::writesAudio( effectiveCutIn == cutIn, finishedFramesWrittenAgain )," );
+    ASSERT_TRUE( before >= 0 && before < found && found < asked && asked < used && used < complete && complete < cutIn && cutIn < current
+                 && current < sound );
+    ASSERT_TRUE( batch_resume::writesAudio( true, false ) );
+    ASSERT_FALSE( batch_resume::writesAudio( true, true ) );
+    ASSERT_FALSE( batch_resume::writesAudio( false, false ) );
+    ASSERT_FALSE( batch_resume::writesAudio( false, true ) );
     ASSERT_EQ( 1, static_cast<int>( batch.count( QStringLiteral( "finishedFrames(" ) ) ) );
     ASSERT_EQ( 2, static_cast<int>( batch.count( QStringLiteral( "foundByThisExport" ) ) ) );
     ASSERT_EQ( 3, static_cast<int>( batch.count( QStringLiteral( "priorRecord == levelsRecord" ) ) ) );

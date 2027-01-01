@@ -3029,6 +3029,76 @@ TEST(BatchRunnerCli, DisoMatchOfAClipThatThisExportFoundCreditsNoFrame)
     ASSERT_TRUE(resumeWithOtherMatch("Off", { 0, true, false, 0 }, { 0, true, false, 0 }).credited);
 }
 
+/* r23 (adversary ac889d8d A1, A2): the finished frames of such a clip are written again in their place. The first form of r23 removed the record
+ * and every frame of the range first: a resume of one frame left a finished export without its record, and a resume that could not replace one
+ * frame had already lost the others. */
+TEST(BatchRunnerCli, DisoMatchOfAFoundClipKeepsItsFinishedExportWhileItIsWrittenAgain)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = clipThatHidesItsDualIso(dir);
+    ASSERT_TRUE(!clip.isEmpty());
+    const auto in = [&dir](const char *leaf) { return QDir(dir.path()).filePath(QString::fromLatin1(leaf)); };
+    const auto bytesOf = [&in](const char *leaf) {
+        QFile f(in(leaf));
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        return f.readAll();
+    };
+    const char *frame0 = "out/levels/levels_000000.dng";
+    const char *frame1 = "out/levels/levels_000001.dng";
+    const char *record = "out/levels/levels.rawlevels";
+    DisoMatch found = { 1, true, false, 0 };
+    found.unasked = true;
+    ASSERT_TRUE(writeDisoReceipt(in("found.marxml"), found));
+    const DisoPhaseScope phase(nullptr);
+    const DisoBakeScope bake(nullptr);
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("first.log"), false, 3));
+    const QByteArray picture0 = bytesOf(frame0);
+    const QByteArray picture1 = bytesOf(frame1);
+    const QByteArray recorded = bytesOf(record);
+    ASSERT_TRUE(!recorded.isEmpty());
+    /* a few bytes after the end of each frame: gone exactly when the frame is written again */
+    const QByteArray mark("finished before the resume");
+    const auto markFrame = [&](const char *leaf) {
+        QFile f(in(leaf));
+        ASSERT_TRUE(f.open(QIODevice::Append));
+        ASSERT_EQ(mark.size(), f.write(mark));
+    };
+    const QString why = QStringLiteral(" no_advance firstMissing=none cutIn=1 partialsRemoved=0 "
+                                       "levels_changed=no reason=dual_iso_row_phase_of_finished_frames_unknown");
+
+    /* one frame of a finished export: that frame is written again, and the other one and the record stay */
+    markFrame(frame0);
+    markFrame(frame1);
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("one.log"), true, 1));
+    ASSERT_TRUE(readText(in("one.log")).contains(why));
+    ASSERT_TRUE(bytesOf(frame0) == picture0);
+    ASSERT_TRUE(bytesOf(frame1) == picture1 + mark);
+    ASSERT_TRUE(bytesOf(record) == recorded);
+
+#ifdef Q_OS_WIN
+    /* the second frame cannot be replaced: the export fails and says so, and both frames and the record are still there */
+    const HANDLE held = holdReadOnlyShare(in(frame1));
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    const int heldExit = runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("held.log"), true, 3);
+    CloseHandle(held);
+    std::printf("    the second frame held open: exit=%d first=%d second=%d record=%d\n", heldExit, QFileInfo::exists(in(frame0)) ? 1 : 0,
+                QFileInfo::exists(in(frame1)) ? 1 : 0, QFileInfo::exists(in(record)) ? 1 : 0);
+    ASSERT_TRUE(heldExit != 0);
+    ASSERT_TRUE(readText(in("held.log")).contains(why));
+    ASSERT_TRUE(QFileInfo::exists(in(frame0)) && QFileInfo::exists(in(frame1)) && QFileInfo::exists(in(record)));
+    ASSERT_TRUE(bytesOf(frame0) == picture0);
+    ASSERT_TRUE(bytesOf(frame1) == picture1 + mark);
+    ASSERT_TRUE(bytesOf(record) == recorded);
+#endif
+
+    /* and the next resume writes both */
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("again.log"), true, 3));
+    ASSERT_TRUE(bytesOf(frame0) == picture0);
+    ASSERT_TRUE(bytesOf(frame1) == picture1);
+    ASSERT_TRUE(bytesOf(record) == recorded);
+}
+
 /* r21 (adversary 73129fb6 A1): the same reconstruction smooths the colours when MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH is set, to any value. Without
  * the switch the writer turns the smoothing off, so what the receipt says about it changes no frame. */
 TEST(BatchRunnerCli, DisoMatchNamesTheChromaSmoothingThatTheWriterLeavesOn)

@@ -164,6 +164,14 @@ inline FinishedFrames finishedFrames( bool foundByThisExport, bool merged, bool 
     return FinishedFrames::Continue;
 }
 
+/* AUTO-DISO-PIXEL-RESCUE-1: whether an export writes <clip>.wav. The sound is written before the first frame, so finished frames have theirs, and
+ * it is cut to the range of the attempt: a resume that writes finished frames again (RowPhaseUnknown) leaves the sound alone, as a resume that
+ * continues them does. Without this a --resume --max-frames 1 cut the sound of a finished export to one frame. */
+inline bool writesAudio( bool fromTheFirstFrame, bool finishedFramesWrittenAgain )
+{
+    return fromTheFirstFrame && !finishedFramesWrittenAgain;
+}
+
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
  * digest dngPropertiesAtPublish ("" when absent). The writer re-reads that file for EVERY frame (dng_fill_header), so no
  * digest taken around the export proves which levels each frame got: a change restored before the endpoint digest, or a
