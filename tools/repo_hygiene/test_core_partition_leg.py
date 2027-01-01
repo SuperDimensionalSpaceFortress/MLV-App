@@ -2972,7 +2972,8 @@ $tk = $null; $er = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:CP_GEN, [ref]$tk, [ref]$er)
 $fn = @{}; foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $fn[$f.Name] = $f.Extent.Text }
 $hb = ($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$corePartitionHelperBody' }, $true) | Select-Object -First 1).Right.Expression.Value
-# the sha256 of the three spliced functions and the helper body, CRLF read as LF: the drivers that run that text on a counted clock allow only it
+# the sha256 of the three spliced functions and the helper body with its counter category stubbed, CRLF read as LF: the drivers that run that text on a counted
+# clock allow only it
 $cpHelperPin = 'C76B82AD388FBE82877A3F1EADF09DF6EE8FE5CAC5EE2604E78B5F0B6CBAF279'
 """
 
@@ -3486,14 +3487,14 @@ def stall_faults(spec: dict, performed: list[str]) -> list[str]:
         want["join-held"] = spec["joinHoldMs"]
     return [f"{kind}: {ms} ms declared, {got.get(kind, 'none')} performed" for kind, ms in want.items() if kind not in got or int(got[kind]) < ms * 9 // 10]
 _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
-# sol r1 on 913dd0fe (B3): the helper's generator text is allowed only as it is, as in B1_DRIVER (a list of refused clock reads and waits always has one more
-# spelling: a stopwatch made with ::new() and .Start(), a Thread sleep). Checked before any fixture-only change to it.
-$cpFns = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
-$hbSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($cpFns + "`n" + $hb).Replace("`r`n", "`n"))))
-if ($hbSha -cne $cpHelperPin) { throw "the helper body is not the pinned one (sha256 $hbSha)" }
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
 $hb = $hb.Replace($cat, '$cpFakeCat')
+# sol r1 on 913dd0fe (B3): the helper's generator text is allowed only as it is, as in B1_DRIVER (a list of refused clock reads and waits always has one more
+# spelling: a stopwatch made with ::new() and .Start(), a Thread sleep). Checked after the counter stub, as B1_DRIVER hashes it, and before any other change.
+$cpFns = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
+$hbSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($cpFns + "`n" + $hb).Replace("`r`n", "`n"))))
+if ($hbSha -cne $cpHelperPin) { throw "the helper body is not the pinned one (sha256 $hbSha)" }
 # Every clock read of the helper's goes through the double. A helper whose reads this no longer finds is refused here, so the step cannot go missing unnoticed.
 # CI-FLAKE-CORE-PARTITION-PID-REUSE-R2-FRESH-IDENTITY-1: the helper runs on a counted clock, as in B1_DRIVER: it stands at launch +30 s and only the helper's
 # own waits move it, each by the amount the scenario plans (its poll sleep, the hold of its load join, helperStallMs). Every made-up start is placed on that
