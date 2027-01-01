@@ -2752,7 +2752,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   int *workersStarted,
                                                   int *workersSampled,
                                                   bool *allSamplesMeasured,
-                                                  ReceiptSettings *requestedReceipt)
+                                                  ReceiptSettings *requestedReceipt,
+                                                  bool *threadThrew)
 {
     ++s_dynamicCurveSamplingRuns;
     const AnalysisIoScope io( isCancelled );
@@ -2852,7 +2853,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Asked directly before each decode: none starts once the caller has cancelled or its deadline has passed.
     std::atomic<bool> cancelled{ false };
     const auto stopped = [&]() {
-        if( isCancelled && isCancelled() ) cancelled.store( true, std::memory_order_release );
+        if( !cancelled.load( std::memory_order_acquire ) && isCancelled && isCancelled() ) cancelled.store( true, std::memory_order_release );
         return cancelled.load( std::memory_order_acquire );
     };
 
@@ -2894,7 +2895,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
-        if( isCancelled && isCancelled() ) return sample;
+        if( stopped() ) return sample;
         if( !get_area_average_downscale_thumnail_with_processing_cachefree(
                 workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
         {
@@ -3004,6 +3005,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     {
         const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
         std::atomic<int> completedCount{ 0 };
+        std::atomic<bool> threw{ false };
         std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
         std::vector<AnalysisClone> ownExtraClones;   // freed after the team below has been joined
         ownExtraClones.reserve( workerMlvs.size() );
@@ -3028,7 +3030,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         {
             mlvObject_t *wMlv = workerMlvs[w];
             processingObject_t *wProc = extraClones[w];
-            const AnalysisIoScope workerIo( isCancelled );
+            const AnalysisIoScope workerIo( stopped );
             const ReadOnlyAnalysis workerReadOnly;
             std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
             size_t cursor = first;
@@ -3063,9 +3065,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             if( !extraClones[w] ) continue;
             const size_t first = workers++;
             // An exception that leaves a thread ends the process. Here it stops the other workers too, and there is no curve.
-            const auto one = [&work, &cancelled, w, first]() {
+            const auto one = [&work, &cancelled, &threw, w, first]() {
                 try { work( w, first ); }
-                catch( ... ) { cancelled.store( true, std::memory_order_release ); }
+                catch( ... )
+                {
+                    threw.store( true, std::memory_order_release );
+                    cancelled.store( true, std::memory_order_release );
+                }
             };
             try
             {
@@ -3080,6 +3086,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         for( const auto &[w, first] : here ) work( w, first );
         team.join();
+        if( threadThrew ) *threadThrew = threw.load( std::memory_order_acquire );
         if( workersStarted ) *workersStarted = static_cast<int>( workers );
         if( workersSampled ) *workersSampled = static_cast<int>( std::count( metered.begin(), metered.end(), 1 ) );
     }

@@ -361,7 +361,8 @@ public:
                                              int *workersStarted = nullptr,
                                              int *workersSampled = nullptr,
                                              bool *allSamplesMeasured = nullptr,
-                                             ReceiptSettings *requestedReceipt = nullptr);
+                                             ReceiptSettings *requestedReceipt = nullptr,
+                                             bool *threadThrew = nullptr);   // whether an exception ended a thread of the team
 
     // Makes the threads of the sampling team in place of std::thread, which throws std::system_error when the system has none. The
     // calling thread then does the work of that worker itself. Only while no sampler is at work; nullptr is std::thread again.

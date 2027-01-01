@@ -2543,24 +2543,126 @@ TEST(LookAssistSamplerProcess, ARefusedAllocationOfASamplingThreadGivesNoCurve)
     std::printf("%d refused allocations\n", nth - 2);
     ASSERT_TRUE(nth - 2 >= 1);
 }
+
+// Adversary A3 on d4976d62: an export that finishes the curve of its grade starts the same work on the thread of the window. An allocation
+// refused there left the handler of the export. Now there is no curve, and the export goes on with the grade of the sliders.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfAnExportLeavesTheGradeOfItsSliders)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const ReceiptSettings row = owedOn(tinyClip());
+    const PlayerClip opened(tinyClip());
+    ASSERT_TRUE(opened.clip != nullptr);
+    int refusals = 0;
+    for (const int nth : {1, 2, 3, 5, 8, 13})
+    {
+        ReceiptSettings job = row;
+        bool finished = false, escaped = false, refused = false;
+        {
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            try { finished = Sampler::finishPendingCurve(job, opened.clip, tinyClip()); }
+            catch (const std::exception &) { escaped = true; }
+            refused = refusal.refused();
+        }
+        if (escaped) std::printf("allocation %d escaped\n", nth);
+        ASSERT_FALSE(escaped);
+        ASSERT_EQ(finished, !job.lookAssistKeyframes().isEmpty());
+        ASSERT_TRUE(finished || job.pendingLookCurve().inputs);   // the curve is still owed
+        refusals += refused && !finished;
+    }
+    ASSERT_TRUE(refusals >= 3);
+}
 #endif
 
-// What the window gets then: a failed sample through its event queue, as any other. The answer needs memory too. Without it there is none,
-// and the request is no longer in flight. The worker takes the next request either way.
+// Adversary A1 and A4 on d4976d62: one of two sampling threads fails. The other one begins no read after that, wherever it is, and the
+// sampler names the reason. Each thread is known by its number; the first one fails in its first question for the time.
+TEST(LookAssistSamplerProcess, AFailedSamplingThreadStopsTheOtherAndNamesItsReason)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    static thread_local int number = -1;
+    std::atomic<int> made{0};
+    std::atomic<bool> failed{false};
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    ReceiptApplier::setWorkerThreadMakerForTests([&](std::function<void()> work) {
+        return std::thread([&failed, mine = made++, work = std::move(work)] {
+            number = mine;
+            work();
+            if (mine == 0) failed = true;
+        });
+    });
+
+    Sampler::Job job = clipJob(largeClip(), 4, 1);
+    ReceiptSettings grade = job.receipt;
+    {
+        const PlayerClip first(largeClip()), second(largeClip());
+        for (const PlayerClip *open : {&first, &second})
+        {
+            ASSERT_TRUE(open->clip != nullptr);
+            ReceiptApplier::applyToMlv(&grade, open->clip, open->proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+        }
+        // The other thread has asked before its frame, before the render of it, or in the first read when the failure comes.
+        for (const int moment : {1, 2, 3})
+        {
+            std::atomic<int> asked{0}, after{0};
+            const auto wait = [](const auto &reached) {
+                for (int ms = 0; !reached() && ms < 60000; ++ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            };
+            const std::function<bool()> question = [&] {
+                if (number == 0)
+                {
+                    wait([&] { return asked >= moment; });
+                    throw std::bad_alloc();
+                }
+                if (number != 1) return false;
+                const int now = ++asked;
+                if (now > moment) ++after;
+                if (now == moment) wait([&] { return failed.load(); });
+                return false;
+            };
+            made = 0;
+            failed = false;
+            LookAssistKeyframeCurve curve;
+            const std::vector<mlvObject_t *> others{second.clip};
+            const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve(
+                first.clip, first.proc, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &curve, question,
+                nullptr, others, nullptr, nullptr, nullptr, &grade);
+            if (after) std::printf("moment %d: %d questions after the failure\n", moment, int(after));
+            ASSERT_TRUE(failed && asked >= moment);
+            ASSERT_TRUE(!sampled && curve.isEmpty());
+            ASSERT_EQ(0, int(after));
+        }
+    }
+
+    made = 0;
+    job.workerCount = 2;
+    job.expired = [] {
+        if (number == 0) throw std::bad_alloc();
+        return false;
+    };
+    Sampler::Result answer;
+    Sampler sampler;
+    sampler.start(job, nullptr, [&answer](const Sampler::Result &result) { answer = result; });
+    ASSERT_TRUE(sampler.waitForIdle(120000));
+    ASSERT_EQ(2, int(made));
+    ASSERT_TRUE(!answer.success && !answer.cancelled && answer.curve.isEmpty());
+    ASSERT_EQ(std::string("no_memory"), answer.fallback.toStdString());
+}
+
+// What the window gets then: a failed sample through its event queue, as any other. The answer needs memory too. It is tried again, and
+// without memory for two seconds there is none and the request is no longer in flight. The worker takes the next request either way.
 TEST(LookAssistSamplerProcess, AnExceptionInTheWorkerIsAnsweredAsAFailedSample)
 {
-    // A delivery copies the callback on the thread of the worker. There is no memory for that while refuse is set.
+    // A delivery copies the callback on the thread of the worker. There is no memory for the next refusals of them.
     struct Keep
     {
         const std::thread::id here = std::this_thread::get_id();
-        const std::atomic<bool> &refuse;
+        std::atomic<int> &refusals;
         int &deliveries;
         Sampler::Result &answer;
-        Keep(const std::atomic<bool> &refuse, int &deliveries, Sampler::Result &answer)
-            : refuse(refuse), deliveries(deliveries), answer(answer) {}
-        Keep(const Keep &other) : here(other.here), refuse(other.refuse), deliveries(other.deliveries), answer(other.answer)
+        Keep(std::atomic<int> &refusals, int &deliveries, Sampler::Result &answer)
+            : refusals(refusals), deliveries(deliveries), answer(answer) {}
+        Keep(const Keep &other) : here(other.here), refusals(other.refusals), deliveries(other.deliveries), answer(other.answer)
         {
-            if (refuse && std::this_thread::get_id() != here) throw std::bad_alloc();
+            if (std::this_thread::get_id() != here && refusals > 0 && refusals-- > 0) throw std::bad_alloc();
         }
         void operator()(const Sampler::Result &result) const { ++deliveries; answer = result; }
     };
@@ -2568,12 +2670,13 @@ TEST(LookAssistSamplerProcess, AnExceptionInTheWorkerIsAnsweredAsAFailedSample)
     QObject window;
     for (QObject *receiver : {static_cast<QObject *>(nullptr), &window})
     {
-        for (const bool answered : {true, false})
+        for (const int times : {0, 1, 4, 1000000})   // the last one: for as long as it is tried
         {
-            std::atomic<bool> refuse{!answered};
+            const bool answered = times < 1000000;
+            std::atomic<int> refusals{times};
             int deliveries = 0;
             Sampler::Result answer;
-            const Keep keep(refuse, deliveries, answer);
+            const Keep keep(refusals, deliveries, answer);
             Sampler sampler;   // joins its worker before what that worker uses goes away
             const uint64_t failed = sampler.start(
                 clipJob(gone, 1, 1), receiver, keep, nullptr,
@@ -2596,7 +2699,7 @@ TEST(LookAssistSamplerProcess, AnExceptionInTheWorkerIsAnsweredAsAFailedSample)
                 ASSERT_EQ(std::string("no_memory"), answer.fallback.toStdString());
             }
 
-            refuse = false;
+            refusals = 0;
             deliveries = 0;
             sampler.start(clipJob(gone, 1, 1), receiver, keep, nullptr,
                           [](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {

@@ -737,8 +737,12 @@ public:
     static bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath )
     {
         if( !open ) return false;
-        DynamicLookAssistSampler sampler;
-        return sampler.finishPendingCurve( receipt, open, clipPath, openStamp( open ) );
+        try
+        {
+            DynamicLookAssistSampler sampler;
+            return sampler.finishPendingCurve( receipt, open, clipPath, openStamp( open ) );
+        }
+        catch( const std::exception & ) { return false; }   // no memory: the export goes on with the grade of the sliders
     }
 
     // The work of it, for a sampler that has nothing else to do. stamp: openStamp( open ), asked for once. It has to name the files that
@@ -1200,6 +1204,7 @@ private:
             if( graded ) result.clipIndex = clipIndex( privateMlv );
             for( const mlvObject_t *extra : extraMlvObjects )
                 if( clipIndex( extra ) != result.clipIndex ) result.clipIndex.clear();
+            bool threadThrew = false;
             const bool ok = sourceMatched && !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateMlv->processing,
@@ -1216,7 +1221,8 @@ private:
                 extraMlvObjects,
                 &result.workersStarted,
                 &result.workersSampled,
-                &result.allSamplesMeasured, &requested );
+                &result.allSamplesMeasured, &requested, &threadThrew );
+            if( threadThrew ) result.fallback = QStringLiteral( "no_memory" );   // as in answerWithoutMemory()
             // Only a successful decode can prove which calibration was used.
             if( ok && task.job.requireDarkFrame )
                 sourceMatched = extraMlvObjects.empty()
@@ -1344,22 +1350,27 @@ private:
     }
 
     // For a task that an exception ended, which here means that memory ran out: it is answered as any other sample that failed. The
-    // delivery needs memory too. Without it there is no answer, and the request is not in flight any more.
+    // delivery needs memory too, so it is tried again for two seconds, or until there is another task or the sampler stops. Without it
+    // there is no answer, and the request is not in flight any more.
     void answerWithoutMemory( const PendingTask &task ) noexcept
     {
-        try
+        for( int left = 20; ; --left )
         {
-            Result failed;
-            failed.generation = task.job.generation;
-            failed.receiptIdentity = task.job.receiptIdentity;
-            failed.fallback = QStringLiteral( "no_memory" );
-            deliver( task, std::move( failed ) );
+            try
+            {
+                Result failed;
+                failed.generation = task.job.generation;
+                failed.receiptIdentity = task.job.receiptIdentity;
+                failed.fallback = QStringLiteral( "no_memory" );
+                deliver( task, std::move( failed ) );
+                return;
+            }
+            catch( ... ) {}
+            std::unique_lock<std::mutex> lock( m_mutex );
+            if( left <= 0 || m_cv.wait_for( lock, std::chrono::milliseconds( 100 ), [this]() { return m_stop || m_hasPending; } ) ) break;
         }
-        catch( ... )
-        {
-            uint64_t current = task.job.generation;
-            m_inFlightGeneration->compare_exchange_strong( current, 0, std::memory_order_acq_rel );
-        }
+        uint64_t current = task.job.generation;
+        m_inFlightGeneration->compare_exchange_strong( current, 0, std::memory_order_acq_rel );
     }
 
     void runLoop()
