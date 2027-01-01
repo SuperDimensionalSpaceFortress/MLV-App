@@ -6,7 +6,6 @@
 #include <QTextStream>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QStringEncoder>
 
 #include <cstdio>
 
@@ -88,11 +87,9 @@ void BatchLogger::out(const QString &line)
 
 void BatchLogger::err(const QString &line)
 {
-    /* The bytes first, the ones a text stream makes. A stream that finds no memory for them keeps the line and tries again, in its
-     * destructor or with the next line, where the caller cannot catch it (adversary b38d7bf4 A1, A2). Here the line is lost whole. */
-    const QByteArray bytes = QStringEncoder( QStringEncoder::Utf8 )( line );
-    std::fwrite( bytes.constData(), 1, static_cast<size_t>( bytes.size() ), stderr );
-    std::fflush( stderr );
+    QTextStream e(stderr);
+    e << line;
+    e.flush();
 
     /* --progress-json: typed problems are events too (the help text and other stderr prose are not). r8 (adversary
      * 1b65e7a6 A4): so is a rendered clip's cancellation record, which is written to stderr.
@@ -108,8 +105,43 @@ void BatchLogger::err(const QString &line)
 
     if( s_logOpen )
     {
-        s_logFile.write( bytes ); /* in order: out() flushes its stream after every line */
-        s_logFile.flush();
+        s_logStream << line;
+        s_logStream.flush();
+    }
+}
+
+/* The bytes are made first and no text stream gets the line. A stream that finds no memory for a line keeps it and tries again in its
+ * destructor or with the next line, where the caller cannot catch it (adversary b38d7bf4 A1, A2). Here a line for which there is no
+ * memory is lost. A write to stderr may take a part; the loop ends when one takes nothing. The record sink gets what err() gives it.
+ * The log stream writes first what it still holds; where it has failed, err() writes nothing more, and neither does this. */
+void BatchLogger::optionalWarning(const QString &line)
+{
+    const QByteArray bytes = line.toUtf8();
+    const size_t size = static_cast<size_t>( bytes.size() );
+    size_t written = 0;
+    while( written < size )
+    {
+        const size_t now = std::fwrite( bytes.constData() + written, 1, size - written, stderr );
+        if( now == 0 ) break;
+        written += now;
+    }
+    std::fflush( stderr );
+
+    if( s_recordSink
+     && ( line.startsWith( QStringLiteral("[BATCH] ERROR") ) || line.startsWith( QStringLiteral("[BATCH] WARNING") )
+       || line.startsWith( QStringLiteral("[BATCH] RENDER_CANCELLED ") ) ) )
+    {
+        s_recordSink(line);
+    }
+
+    if( s_logOpen )
+    {
+        s_logStream.flush();
+        if( s_logStream.status() == QTextStream::Ok )
+        {
+            s_logFile.write( bytes );
+            s_logFile.flush();
+        }
     }
 }
 

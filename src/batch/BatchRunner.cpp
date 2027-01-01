@@ -1113,7 +1113,7 @@ static void warnOnRawcAspectAnomaly( const mlvObject_t *mlvObject, const QString
             baseName, static_cast<int>(getMlvWidth( mlvObject )), static_cast<int>(getMlvHeight( mlvObject )),
             mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x,
             mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y );
-        if( !line.isEmpty() ) BatchLogger::err( line );
+        if( !line.isEmpty() ) BatchLogger::optionalWarning( line );
     }
     catch( ... ) {}
 }
