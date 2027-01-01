@@ -13,6 +13,7 @@
 // The Reader* rows check tests/common/dual_iso_row_readers.h, which the phase harness prints, against the product.
 #include "../common/dual_iso_row_readers.h"
 #include "../common/minitest.h"
+#include "curve_engine_faults.h"
 
 #include "../../src/mlv/pipeline_stage_capture.h"
 #include "../../src/processing/playback_downsample.h"
@@ -784,9 +785,40 @@ TEST(DualIsoRowPattern, ReaderStartsAGbrgFrameInTheSameRowsAsTheProbe)
     for (int g = 0; g < 4; ++g) ASSERT_NEAR(g < 2 ? 300.0 : 20.0, reading.readings.mean[g], 1e-9);
 }
 
+namespace {
+
+// Map mode reads its pixels from a file named after the camera and the raw size, in the working directory. The camera number is one
+// that no clip has, so no other file is read or overwritten.
+struct BadPixelMapFile
+{
+    BadPixelMapFile(mlvObject_t * object, const char * pixels) : video(object), old(object->IDNT.cameraModel)
+    {
+        const uint32_t camera = 0x7E57C0DE;
+        std::snprintf(name, sizeof(name), "%x_%ix%i.bpm", camera, kSize, kSize);
+        FILE * const file = std::fopen(name, "w");
+        ASSERT_TRUE(file != nullptr);
+        std::fputs(pixels, file);
+        std::fclose(file);
+        video->IDNT.cameraModel = camera;
+    }
+    ~BadPixelMapFile()
+    {
+        video->IDNT.cameraModel = old;
+        std::remove(name);
+    }
+    BadPixelMapFile(const BadPixelMapFile &) = delete;
+    BadPixelMapFile & operator=(const BadPixelMapFile &) = delete;
+    mlvObject_t * const video;
+    const uint32_t old;
+    char name[64];
+};
+
+}  // namespace
+
 // The reader runs the raw corrections and the resolver once more on the open clip. Two frames in a row are drawn with and without
-// that pass between them, for every way to correct bad pixels: off, one search per clip, one search per frame. The frames have their
-// cold pixel in different places, so a map that is left over from the first frame corrects the wrong pixel of the second one.
+// that pass between them, for the four ways to correct bad pixels: off, one search per clip, one search per frame, a map from a
+// file. The frames have their cold pixel in different places, so a map that is left over from the first frame corrects the wrong
+// pixel of the second one. Compared: the second frame's samples and what `answers` below names. The other corrections are off.
 TEST(DualIsoRowPattern, ReaderPassBetweenTwoFramesChangesNothingInTheSecond)
 {
     const auto withPixel = [](std::vector<uint16_t> frame, int x, int y, int level) {
@@ -816,7 +848,7 @@ TEST(DualIsoRowPattern, ReaderPassBetweenTwoFramesChangesNothingInTheSecond)
     };
 
     std::vector<uint16_t> uncorrected, uncorrectedSecond;
-    for (const int mode : {0, 1, 2})
+    for (const int mode : {0, 1, 2, 3})
     {
         std::vector<uint16_t> pixels[2];
         std::string told[2];
@@ -824,9 +856,11 @@ TEST(DualIsoRowPattern, ReaderPassBetweenTwoFramesChangesNothingInTheSecond)
         {
             Clip clip;
             clip.video->llrawproc->bad_pixels = mode;
+            const BadPixelMapFile map(clip.video, "40 40\n80 81\n");  // read in mode 3 only
             const std::vector<uint16_t> drawnFirst = draw(clip, 0, first);
             if (mode == 0) uncorrected = drawnFirst;
-            ASSERT_EQ(mode == 0, drawnFirst == uncorrected);  // modes 1 and 2 did correct a pixel
+            ASSERT_EQ(mode == 0, drawnFirst == uncorrected);  // modes 1, 2 and 3 did correct a pixel
+            if (mode == 3) ASSERT_EQ(2, static_cast<int>(clip.video->llrawproc->bad_pixel_map.count));  // the file was read
             if (withReader)
             {
                 readers::Scratch scratch;
@@ -847,10 +881,60 @@ TEST(DualIsoRowPattern, ReaderPassBetweenTwoFramesChangesNothingInTheSecond)
             }
         }
         if (mode == 0) uncorrectedSecond = pixels[0];
-        ASSERT_EQ(mode == 2, pixels[0] != uncorrectedSecond);  // mode 1 keeps the map of the first frame
+        ASSERT_EQ(mode >= 2, pixels[0] != uncorrectedSecond);  // mode 1 keeps the map of the first frame
         ASSERT_EQ(told[0], told[1]);
         ASSERT_TRUE(pixels[0] == pixels[1]);
     }
+}
+
+// The reader pass is not free of effects: it runs the product's corrections, which replace what the product keeps of its last run.
+// Two of those things are pinned here. The render leaves 16 bit levels on the worker and "applied"; the pass leaves the levels of
+// the raw samples and "not attempted".
+TEST(DualIsoRowPattern, ReaderPassReplacesWhatTheProductKeepsOfTheRender)
+{
+    Clip clip;
+    ASSERT_EQ(3, clip.run(0, 3, Light::Decided));
+    const dualiso_full20bit_timing_t drawn = lastTiming();
+    const llrawprocWorkerState_t * worker = nullptr;
+    for (uint32_t i = 0; i < clip.video->llrawproc_worker_capacity; ++i)
+    {
+        const llrawprocWorkerState_t & slot = clip.video->llrawproc_workers[i];
+        if (slot.in_use && pthread_equal(slot.thread_id, pthread_self())) worker = &slot;
+    }
+    ASSERT_TRUE(worker != nullptr);
+    ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_APPLIED, llrpGetLastDualIsoOutcome());
+    ASSERT_EQ(16, worker->dng_bit_depth);
+    ASSERT_EQ(kBlack * 4, worker->dng_black_level);
+    ASSERT_EQ(60000, worker->dng_white_level);
+
+    readers::Scratch scratch;
+    ASSERT_TRUE(readers::readFrame(clip.video, 0, makeFrame(3, Light::Decided).data(), drawn, scratch).taken);
+    ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED, llrpGetLastDualIsoOutcome());
+    ASSERT_EQ(14, worker->dng_bit_depth);
+    ASSERT_EQ(kBlack, worker->dng_black_level);
+    ASSERT_EQ(15000, worker->dng_white_level);
+}
+
+// A detector that got no memory for its histograms has read nothing. The product's timing shows it as it shows a frame without a
+// pattern; the reader must not.
+TEST(DualIsoRowPattern, ReaderDetectorWithoutItsBufferIsNotAFrameWithoutAPattern)
+{
+#ifdef _WIN32   // the seam of curve_engine_faults.cpp
+    const Clip clip;
+    const readers::ResolverInput input = inputOf(clip, flatTextured(3));
+    {
+        readers::Scratch fresh;  // no histograms yet
+        const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::ScratchBuffer, 1,
+                                                         4 * 16384 * sizeof(int));
+        ASSERT_EQ(-2, readers::detectorPattern(input, fresh));
+        ASSERT_TRUE(refusal.refused());
+    }
+    readers::Scratch scratch;
+    ASSERT_EQ(3, readers::detectorPattern(input, scratch));
+    ASSERT_EQ(-1, readers::detectorPattern(inputOf(clip, flat(3)), scratch));  // read, and no pattern
+#else
+    SKIP_TEST("the allocation seam is linked on Windows only");
+#endif
 }
 
 // With a stored pattern of 5 the resolver detects the rows anew on every frame and the stored value stays 5. Only the rows it took
