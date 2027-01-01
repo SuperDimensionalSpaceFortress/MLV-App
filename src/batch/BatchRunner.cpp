@@ -1102,15 +1102,20 @@ QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pi
 
 /* Both export routes ask the user once per clip to look at a header that describes a very narrow picture. A log line only:
  * no result, exit code, size or record depends on it. Called as soon as the clip is open, so a receipt that the export then
- * refuses does not hide it. A clip whose receipt cannot be read is never opened and gets no line. */
+ * refuses does not hide it. A clip whose receipt cannot be read is never opened and gets no line. The line is optional: an
+ * exception while it is made or written (no memory, sol r5 1) stays in here, so the export goes on, with or without it. */
 static void warnOnRawcAspectAnomaly( const mlvObject_t *mlvObject, const QString &baseName )
 {
-    if( !mlvObject->RAWC.blockType[0] ) return;
-    const QString line = CdngSequenceExport::rawcAspectAnomalyLine(
-        baseName, static_cast<int>(getMlvWidth( mlvObject )), static_cast<int>(getMlvHeight( mlvObject )),
-        mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x,
-        mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y );
-    if( !line.isEmpty() ) BatchLogger::err( line );
+    try
+    {
+        if( !mlvObject->RAWC.blockType[0] ) return;
+        const QString line = CdngSequenceExport::rawcAspectAnomalyLine(
+            baseName, static_cast<int>(getMlvWidth( mlvObject )), static_cast<int>(getMlvHeight( mlvObject )),
+            mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x,
+            mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y );
+        if( !line.isEmpty() ) BatchLogger::err( line );
+    }
+    catch( ... ) {}
 }
 
 int BatchRunner::exportRenderedVideoFile(
