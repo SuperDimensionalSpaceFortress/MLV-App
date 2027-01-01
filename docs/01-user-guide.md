@@ -982,7 +982,8 @@ writes these files into `/tmp/mlvapp_path/` before launching it:
 
 | File | Contents |
 |---|---|
-| `app_path.txt` | Absolute path of the export directory |
+| `app_path.txt` | Absolute path of the folder that holds the MLV App program |
+| `output_folder.txt` | Absolute path of the export directory |
 | `file_names.txt` | One source `.MLV` path per line, one line per exported clip |
 | `tif_creation` | Empty file. Its presence says that the export was a TIFF, PNG or JPEG 2000 sequence |
 
@@ -1005,7 +1006,7 @@ Minimal hook:
 
 ```bash
 #!/bin/bash
-EXPORT_DIR=$(cat /tmp/mlvapp_path/app_path.txt)
+EXPORT_DIR=$(cat /tmp/mlvapp_path/output_folder.txt)
 echo "Exported to: $EXPORT_DIR"
 cat /tmp/mlvapp_path/file_names.txt
 osascript -e 'display notification "Export finished" with title "MLV App"'
