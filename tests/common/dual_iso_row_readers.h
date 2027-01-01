@@ -175,12 +175,16 @@ inline dualiso_full20bit_timing_t askResolver(const ResolverInput & input, int c
     return timing;
 }
 
-// Index of the pattern in iso_patterns order, -1 = the detector names none, -2 = it was not asked (not a frame for it).
+// A question of its own, with no cached pattern: what the full detector names for this frame. It need not be the pattern the frame
+// was drawn with. Index in iso_patterns order, -1 = the detector names none, -2 = no reading (not a frame for it, or it got no
+// memory for its histograms).
 inline int detectorPattern(const ResolverInput & input, Scratch & scratch)
 {
     if (!holdsWholeFrame(input)) return -2;
     const dualiso_full20bit_timing_t timing = askResolver(input, 0, scratch);
     if (timing.pattern_source != DUALISO_FULL20_PATTERN_SOURCE_FRESH_AUTO) return -2;
+    // The timing of a detector that could not run is that of one that names no pattern. The buffer it asks for first tells them apart.
+    if (!scratch.own.identify_histograms) return -2;
     return timing.pattern_resolved < 0 ? -timing.pattern_resolved - 1 : -1;
 }
 
@@ -215,10 +219,15 @@ struct FrameReading
 // decodeStatus: what getMlvRawFrameUint16 returned; when it fails the buffer does not hold this frame, or not all of it.
 // drawn: the timing of the render of this frame, reset before it: without a resolver in it, no pattern was asked for.
 //
-// This runs the product's raw corrections and its resolver a second time, on a copy of the samples but on the same open clip. It
-// may move four things: the version counter of the bad-pixel map, the run counters, the shared timing (of the last run on this
-// thread, and of the corrections in the clip) and the mix-curve cache of the process. It must not change the picture or a column
-// of a later frame: the row ReaderPassBetweenTwoFramesChangesNothingInTheSecond draws with and without it.
+// This runs the product's raw corrections and its resolver a second time, on a copy of the samples but on the same open clip.
+// Like any run of these it replaces what the product keeps of its last run, among it: the Dual ISO outcome of the thread
+// ("applied" becomes "not attempted"), the levels the worker holds for its output (16 bit after the render, those of the raw
+// samples after this), the timings, the run counters, the records of the GPU paths, the state and version of the bad-pixel map
+// and the mix-curve cache of the process. That list is not complete: take what is wanted of the render BEFORE this call.
+// The picture and the columns of a later frame must not change. What is checked of that, by the row
+// ReaderPassBetweenTwoFramesChangesNothingInTheSecond: for bad pixels off, auto, force and map, with the other corrections off,
+// the second frame's samples, the resolver's and probe's answers, the outcome, the stored pattern and match values, and the
+// bad-pixel map's state and count. Nothing else is compared.
 inline FrameReading readFrame(mlvObject_t * video, int decodeStatus, const uint16_t * decoded,
                               const dualiso_full20bit_timing_t & drawn, Scratch & scratch)
 {
