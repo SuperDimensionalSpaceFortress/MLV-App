@@ -10,6 +10,32 @@
 class StartupUpdateCheck
 {
 public:
+    // What a launch does about the check of the day.
+    enum class Launch { Due, NotDue, AutomatedRun };
+
+    // The one place that decides it. Nobody is there to answer in an automated run (automationRun: automatedRun() below):
+    // it makes no request, opens no window of its own and records no day.
+    Launch atLaunch( bool automationRun, bool preferenceOn, const QString &recorded, const QDate &today )
+    {
+        if( automationRun ) return Launch::AutomatedRun;
+        if( !preferenceOn || recorded == today.toString() ) return Launch::NotDue;
+        schedule();
+        return Launch::Due;
+    }
+
+    // main() returns from every mode before it builds the ordinary window, --receipt-parity as Qt left argv. So a start
+    // that read the parity word before the application was built and still gets there had the word taken by Qt as the
+    // value of one of its options: a user's start, although it was given the run-scoped store. hookAsked:
+    // MLVAPP_AUTOPLAY_SECONDS or MLVAPP_AUTO_SESSION_SMOKE_DIR, which are automation whatever the words are.
+    // main() calls this just before the ordinary window; no other window is built after it.
+    static void beforeOrdinaryWindow( bool parityWordBeforeQt, bool hookAsked )
+    {
+        parityWordTakenByQt() = parityWordBeforeQt && !hookAsked;
+    }
+
+    // runScopedStore: automation_settings::isolated().
+    static bool automatedRun( bool runScopedStore ) { return runScopedStore && !parityWordTakenByQt(); }
+
     void schedule() { m_owed = true; }
     bool owed() const { return m_owed; }
     bool dialogOpen() const { return m_dialogOpen; }
@@ -48,6 +74,12 @@ public:
     }
 
 private:
+    static bool &parityWordTakenByQt()
+    {
+        static bool taken = false;
+        return taken;
+    }
+
     bool m_owed = false;
     bool m_dialogOpen = false;
     quint64 m_generation = 0;
