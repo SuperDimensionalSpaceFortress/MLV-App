@@ -1,0 +1,453 @@
+// The bad pixel map file (BADPIXEL-MAP-LINE-MATCH-1, BAD-PIXEL-FILE-WRITE-UNCHECKED-1): a pixel is found and removed by its
+// two numbers as a whole line, no damaged map is read past the end of a line, and a failed save leaves the old bytes and is
+// reported. All files stand in a QTemporaryDir. BadPixelFileHandler.cpp and MainWindow.cpp are not linked into console_tests,
+// so the last rows read them as text.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+#include "../../platform/qt/BadPixelMapFile.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <system_error>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+using bad_pixel_map_file::Pixel;
+
+namespace {
+
+const Pixel kPick = { 12, 34 };
+
+// Line ends and tabs as visible text, so that a failed comparison can be read
+std::string show(const QByteArray &bytes)
+{
+    QByteArray text = bytes;
+    text.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t");
+    return text.toStdString();
+}
+
+std::string show(const QVector<Pixel> &list)
+{
+    std::string text;
+    for (const Pixel &pixel : list)
+        text += std::to_string(pixel.x) + " " + std::to_string(pixel.y) + ";";
+    return text;
+}
+
+QByteArray readFile(const QString &path)
+{
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    return file.readAll();
+}
+
+void writeFile(const QString &path, const QByteArray &bytes)
+{
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_TRUE(file.write(bytes) == bytes.size());
+}
+
+QStringList entries(const QTemporaryDir &dir)
+{
+    return QDir(dir.path()).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+}
+
+bool append(const QString &path, const QByteArray &line)
+{
+    QFile file(path);
+    return bad_pixel_map_file::appendLine(file, line);
+}
+
+// 3 bytes reach the file, then the disk is full
+class ShortWriteFile : public QFile
+{
+public:
+    explicit ShortWriteFile(const QString &path) : QFile(path) {}
+protected:
+    qint64 writeData(const char *data, qint64 length) override
+    {
+        QFile::writeData(data, qMin(qint64(3), length));
+        return -1;
+    }
+};
+
+// Gives the permissions back also when an assertion throws
+class ReadOnlyGuard
+{
+public:
+    explicit ReadOnlyGuard(const QString &path) : m_path(path), m_old(QFile::permissions(path))
+    {
+        m_set = QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::ReadUser);
+    }
+    ~ReadOnlyGuard() { QFile::setPermissions(m_path, m_old); }
+    bool isSet() const { return m_set; }
+private:
+    QString m_path;
+    QFileDevice::Permissions m_old;
+    bool m_set;
+};
+
+// A line of another tool, behind one line of the app
+void checkForeignLine(const QByteArray &line)
+{
+    const QByteArray before("50 60\n");
+    const QByteArray map = before + line;
+    ASSERT_TRUE(bad_pixel_map_file::containsPixel(map, kPick));
+    ASSERT_EQ(show(before), show(bad_pixel_map_file::withoutPixel(map, kPick)));
+}
+
+// The loop of load_pixel_map in src/mlv/llrawproc/pixelproc.c, with a limit of turns
+QVector<Pixel> decoderPixels(const QByteArray &bytes)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    writeFile(path, bytes);
+    FILE *f = std::fopen(QFile::encodeName(path).constData(), "r");
+    ASSERT_TRUE(f != nullptr);
+    QVector<Pixel> result;
+    int x = 0, y = 0;
+    for (int turn = 0; turn < 100 && fscanf(f, "%d%*[ \t]%d%*[^\n]", &x, &y) != EOF; ++turn)
+        result.append(Pixel{ static_cast<quint32>(x), static_cast<quint32>(y) });
+    std::fclose(f);
+    return result;
+}
+
+void checkLikeDecoder(const QByteArray &bytes, const std::string &expected)
+{
+    ASSERT_EQ(expected, show(decoderPixels(bytes)));
+    ASSERT_EQ(expected, show(bad_pixel_map_file::pixels(bytes)));
+}
+
+QString readRepoFile(const QString &relativePath)
+{
+    const QString path = repo_file_path(relativePath);
+    ASSERT_FALSE(path.isEmpty());
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    return QString::fromUtf8(file.readAll());
+}
+
+QString functionBody(const QString &source, const QString &signature)
+{
+    const auto at = source.indexOf(signature);
+    ASSERT_TRUE(at >= 0);
+    const auto end = source.indexOf(QStringLiteral("\n}\n"), at);
+    ASSERT_TRUE(end > at);
+    return source.mid(at, end - at + 3);
+}
+
+} // namespace
+
+// ---- 1: whole lines only
+
+TEST(BadPixelMapFile, R01_PartOfAnotherLineIsNotThePixel)
+{
+    const QByteArray map("112 34\n");
+    ASSERT_EQ(show(map), show(bad_pixel_map_file::withoutPixel(map, kPick)));
+    ASSERT_FALSE(bad_pixel_map_file::containsPixel(map, kPick));
+}
+
+TEST(BadPixelMapFile, R01_RemovalDoesNotGlueTwoOtherLines)
+{
+    const QByteArray map("112 34\n50 60\n");
+    ASSERT_EQ(show(map), show(bad_pixel_map_file::withoutPixel(map, kPick)));
+    ASSERT_FALSE(bad_pixel_map_file::containsPixel(map, kPick));
+}
+
+// ---- 2: damaged lines
+
+TEST(BadPixelMapFile, R02_LoneNumberIsNoPixel)
+{
+    ASSERT_EQ(std::string(), show(bad_pixel_map_file::pixels("1")));
+}
+
+TEST(BadPixelMapFile, R02_LoneNumberBehindAPixelIsNoPixel)
+{
+    ASSERT_EQ(std::string("112 34;"), show(bad_pixel_map_file::pixels("112 34\n1")));
+}
+
+TEST(BadPixelMapFile, R02_LineOfSpacesIsNoPixel)
+{
+    ASSERT_EQ(std::string(), show(bad_pixel_map_file::pixels("  \n")));
+}
+
+TEST(BadPixelMapFile, R02_TabSeparatesTheTwoNumbers)
+{
+    ASSERT_EQ(std::string("12 34;"), show(bad_pixel_map_file::pixels("12\t34\n")));
+}
+
+// ---- 3: lines of another tool
+
+TEST(BadPixelMapFile, R03_ForeignLineCrLf) { checkForeignLine("12 34\r\n"); }
+TEST(BadPixelMapFile, R03_ForeignLineTwoSpaces) { checkForeignLine("12  34\n"); }
+TEST(BadPixelMapFile, R03_ForeignLineTab) { checkForeignLine("12\t34\n"); }
+TEST(BadPixelMapFile, R03_ForeignLineNoLineEnd) { checkForeignLine("12 34"); }
+TEST(BadPixelMapFile, R03_ForeignLineLeadingZero) { checkForeignLine("012 34\n"); }
+TEST(BadPixelMapFile, R03_ForeignLineTextBehind) { checkForeignLine("12 34 # hot\n"); }
+
+// ---- 4: adding behind a last line without a line end
+
+TEST(BadPixelMapFile, R04_AddingStartsANewLine)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    writeFile(path, "50 60");
+    append(path, "12 34\n");
+    ASSERT_EQ(show(QByteArray("50 60\n12 34\n")), show(readFile(path)));
+}
+
+// ---- 5: control, lines that are no pixel stay
+
+TEST(BadPixelMapFile, R05_RemovalKeepsLinesThatAreNoPixel)
+{
+    const QByteArray rest("#FPM 80000331\r\n1\n\nhot pixels of this camera\n");
+    ASSERT_EQ(show(rest), show(bad_pixel_map_file::withoutPixel(rest + "12 34\n", kPick)));
+}
+
+// ---- 6: control, the same pixels as the decoder
+
+TEST(BadPixelMapFile, R06_LikeDecoderPlain) { checkLikeDecoder("12 34\n50 60\n", "12 34;50 60;"); }
+TEST(BadPixelMapFile, R06_LikeDecoderCrLf) { checkLikeDecoder("12 34\r\n50 60\r\n", "12 34;50 60;"); }
+TEST(BadPixelMapFile, R06_LikeDecoderTab) { checkLikeDecoder("12\t34\n50 60\n", "12 34;50 60;"); }
+TEST(BadPixelMapFile, R06_LikeDecoderSpaces) { checkLikeDecoder("  12   34  \n50 60\n", "12 34;50 60;"); }
+TEST(BadPixelMapFile, R06_LikeDecoderTextBehind) { checkLikeDecoder("12 34 # hot\n50 60 7\n", "12 34;50 60;"); }
+
+TEST(BadPixelMapFile, R06_DecoderStillReadsWithThisLoop)
+{
+    const QString loader = functionBody(readRepoFile(QStringLiteral("src/mlv/llrawproc/pixelproc.c")),
+                                        QStringLiteral("static int load_pixel_map("));
+    ASSERT_TRUE(loader.contains(QStringLiteral("while (fscanf(f, \"%d%*[ \\t]%d%*[^\\n]\", &x, &y) != EOF)")));
+}
+
+// ---- 7: a short write while adding
+
+TEST(BadPixelMapFile, R07_ShortWriteLeavesTheOldBytes)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QByteArray map("50 60\n70 80\n");
+    writeFile(path, map);
+    bool saved = true;
+    {
+        ShortWriteFile file(path);
+        saved = bad_pixel_map_file::appendLine(file, "12 34\n");
+    }
+    ASSERT_EQ(show(map), show(readFile(path)));
+    ASSERT_FALSE(saved);
+}
+
+TEST(BadPixelMapFile, R07_ShortWriteLeavesNoNewFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    bool saved = true;
+    {
+        ShortWriteFile file(dir.filePath("map.bpm"));
+        saved = bad_pixel_map_file::appendLine(file, "12 34\n");
+    }
+    ASSERT_TRUE(entries(dir).isEmpty());
+    ASSERT_FALSE(saved);
+}
+
+// ---- 8: a removal never writes over the old bytes
+
+TEST(BadPixelMapFile, R08_RemovalReplacesTheFileAsAWhole)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QString link = dir.filePath("link.bpm");
+    const QByteArray map("50 60\n12 34\n70 80\n");
+    writeFile(path, map);
+    std::error_code error;
+    std::filesystem::create_hard_link(std::filesystem::path(path.toStdWString()),
+                                      std::filesystem::path(link.toStdWString()), error);
+    if (error) SKIP_TEST("no hard link on this file system: " + error.message());
+    ASSERT_TRUE(bad_pixel_map_file::removePixel(path, kPick));
+    ASSERT_EQ(show(QByteArray("50 60\n70 80\n")), show(readFile(path)));
+    ASSERT_EQ(show(map), show(readFile(link)));
+}
+
+// ---- 9: the file cannot be opened
+
+TEST(BadPixelMapFile, R09_PathIsAFolder)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const bool added = append(dir.path(), "12 34\n");
+    const bool removed = bad_pixel_map_file::removePixel(dir.path(), kPick);
+    ASSERT_TRUE(QFileInfo(dir.path()).isDir());
+    ASSERT_TRUE(entries(dir).isEmpty());
+    ASSERT_FALSE(added);
+    ASSERT_FALSE(removed);
+}
+
+TEST(BadPixelMapFile, R09_ParentFolderIsMissing)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("absent/map.bpm");
+    const bool added = append(path, "12 34\n");
+    const bool removed = bad_pixel_map_file::removePixel(path, kPick);
+    ASSERT_TRUE(entries(dir).isEmpty());
+    ASSERT_FALSE(added);
+    ASSERT_FALSE(removed);
+}
+
+// ---- 10: the file cannot be written
+
+TEST(BadPixelMapFile, R10_ReadOnlyMap)
+{
+#ifndef Q_OS_WIN
+    if (geteuid() == 0) SKIP_TEST("root writes read-only files");
+#endif
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QByteArray map("50 60\n12 34\n");
+    writeFile(path, map);
+    ReadOnlyGuard guard(path);
+    ASSERT_TRUE(guard.isSet());
+    const bool added = append(path, "70 80\n");
+    const bool removed = bad_pixel_map_file::removePixel(path, kPick);
+    ASSERT_EQ(show(map), show(readFile(path)));
+    ASSERT_TRUE(entries(dir) == QStringList{ "map.bpm" });
+    ASSERT_FALSE(added);
+    ASSERT_FALSE(removed);
+}
+
+#ifdef Q_OS_WIN
+TEST(BadPixelMapFile, R10_MapHeldByAnotherProgram)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QByteArray map("50 60\n12 34\n");
+    writeFile(path, map);
+    const HANDLE handle = CreateFileW(QDir::toNativeSeparators(path).toStdWString().c_str(), GENERIC_READ, 0, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_TRUE(handle != INVALID_HANDLE_VALUE);
+    const bool added = append(path, "70 80\n");
+    const bool removed = bad_pixel_map_file::removePixel(path, kPick);
+    CloseHandle(handle);
+    ASSERT_EQ(show(map), show(readFile(path)));
+    ASSERT_FALSE(added);
+    ASSERT_FALSE(removed);
+}
+#endif
+
+// ---- 11: controls, a map that only the app wrote keeps today's bytes
+
+TEST(BadPixelMapFile, R11_AppWrittenMapKeepsItsBytes)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    ASSERT_TRUE(append(path, "12 34\n"));
+    ASSERT_EQ(show(QByteArray("12 34\n")), show(readFile(path)));
+    ASSERT_TRUE(append(path, "50 60\n"));
+    ASSERT_EQ(show(QByteArray("12 34\n50 60\n")), show(readFile(path)));
+    ASSERT_TRUE(bad_pixel_map_file::removePixel(path, kPick));
+    ASSERT_EQ(show(QByteArray("50 60\n")), show(readFile(path)));
+    ASSERT_TRUE(bad_pixel_map_file::removePixel(path, kPick));
+    ASSERT_EQ(show(QByteArray("50 60\n")), show(readFile(path)));
+    ASSERT_TRUE(bad_pixel_map_file::removePixel(path, Pixel{ 50, 60 }));
+    ASSERT_EQ(std::string(), show(readFile(path)));
+    ASSERT_TRUE(entries(dir) == QStringList{ "map.bpm" });
+}
+
+// ---- 12: wiring, a check of the text and no proof of behaviour
+
+TEST(BadPixelMapFile, R12_HandlerUsesTheHelper)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/BadPixelFileHandler.cpp"));
+    const QString crosses = functionBody(source, QStringLiteral("void BadPixelFileHandler::crossesPrepareAll("));
+    ASSERT_TRUE(crosses.contains(QStringLiteral("bad_pixel_map_file::pixels( bytes )")));
+    ASSERT_FALSE(crosses.contains(QStringLiteral("at( 0 )")));
+    ASSERT_FALSE(crosses.contains(QStringLiteral("at( 1 )")));
+    ASSERT_FALSE(crosses.contains(QStringLiteral("split(")));
+    const QString included = functionBody(source, QStringLiteral("bool BadPixelFileHandler::isPixelIncluded("));
+    ASSERT_TRUE(included.contains(QStringLiteral("return bad_pixel_map_file::containsPixel( bytes, { xCor, yCor } );")));
+    const QString add = functionBody(source, QStringLiteral("bool BadPixelFileHandler::addPixel("));
+    ASSERT_TRUE(add.contains(QStringLiteral("return bad_pixel_map_file::appendLine( file, getPixelLine( xCor, yCor ).toLatin1() );")));
+    const QString remove = functionBody(source, QStringLiteral("bool BadPixelFileHandler::removePixel("));
+    ASSERT_TRUE(remove.contains(QStringLiteral("return bad_pixel_map_file::removePixel( fileName, { xCor, yCor } );")));
+}
+
+TEST(BadPixelMapFile, R12_PickerTellsAFailedSaveLast)
+{
+    const QString picked = functionBody(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")),
+                                        QStringLiteral("void MainWindow::badPixelPicked( int x, int y )"));
+    const auto included = picked.indexOf(QStringLiteral("const bool included = BadPixelFileHandler::isPixelIncluded( m_pMlvObject, x, y );"));
+    const auto saved = picked.indexOf(QStringLiteral("const bool saved = included"));
+    ASSERT_TRUE(included >= 0);
+    ASSERT_TRUE(saved > included);
+    ASSERT_TRUE(picked.indexOf(QStringLiteral("? BadPixelFileHandler::removePixel( m_pMlvObject, x, y )"), saved) > saved);
+    ASSERT_TRUE(picked.indexOf(QStringLiteral(": BadPixelFileHandler::addPixel( m_pMlvObject, x, y );"), saved) > saved);
+    const auto refreshed = picked.lastIndexOf(QStringLiteral("m_frameChanged = true;"));
+    const auto failed = picked.indexOf(QStringLiteral("if( !saved )"));
+    const auto message = picked.indexOf(QStringLiteral("QMessageBox::critical("));
+    ASSERT_TRUE(refreshed > saved);
+    ASSERT_TRUE(failed > refreshed);
+    ASSERT_TRUE(message > failed);
+    ASSERT_TRUE(picked.count(QStringLiteral("QMessageBox::")) == 1);
+    // Nothing follows the message: its statement ends the block, and the block ends the function
+    const auto end = picked.indexOf(QStringLiteral(");\n    }\n}\n"), message);
+    ASSERT_TRUE(end > message);
+    ASSERT_FALSE(picked.mid(message, end - message).contains(QStringLiteral(";\n")));
+}
+
+// ---- 13: every short line against an independent reading of the rule
+
+TEST(BadPixelMapFile, R13_EveryShortLineFollowsTheRule)
+{
+    // All lines of up to 5 characters out of these 7, and the numbers around the largest int
+    const QByteArray alphabet("10 \t-\rx");
+    QList<QByteArray> lines{ QByteArray() };
+    for (int from = 0, length = 1; length <= 5; ++length) {
+        const int to = static_cast<int>(lines.size());
+        for (; from < to; ++from)
+            for (const char c : alphabet) lines.append(lines.at(from) + c);
+    }
+    for (const char *number : { "2147483646", "2147483647", "2147483648", "4294967295", "4294967296", "4294967308",
+                                "18446744073709551616", "18446744073709551628", "00000000000000000000012" }) {
+        lines.append(QByteArray(number) + " 34");
+        lines.append(QByteArray("12 ") + number);
+    }
+    const QRegularExpression rule(QStringLiteral("\\A[ \\t]*0*([0-9]+)[ \\t]+0*([0-9]+)"));
+    const auto fits = [](const QString &digits) {
+        const QString largest = QStringLiteral("2147483647");
+        return digits.size() < largest.size() || (digits.size() == largest.size() && digits <= largest);
+    };
+    const QByteArray other("50 60\n");
+    int pixelLines = 0;
+    for (const QByteArray &line : lines) {
+        const QRegularExpressionMatch match = rule.match(QString::fromLatin1(line));
+        const bool isPixel = match.hasMatch() && fits(match.captured(1)) && fits(match.captured(2));
+        const std::string expected = isPixel
+            ? show(QVector<Pixel>{ Pixel{ match.captured(1).toUInt(), match.captured(2).toUInt() } }) : std::string();
+        const QVector<Pixel> read = bad_pixel_map_file::pixels(line);
+        if (show(read) != expected) ASSERT_EQ(show(line) + " -> " + expected, show(line) + " -> " + show(read));
+        if (!isPixel) continue;
+        ++pixelLines;
+        const QByteArray map = other + line + "\n" + other;
+        const QByteArray rest = bad_pixel_map_file::withoutPixel(map, read.at(0));
+        if (rest != other + other) ASSERT_EQ(show(line) + " -> " + show(other + other), show(line) + " -> " + show(rest));
+    }
+    ASSERT_TRUE(pixelLines > 100);
+}

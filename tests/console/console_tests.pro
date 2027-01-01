@@ -16,6 +16,7 @@ DEFINES += MLV_PLAYBACK_RGB16_TO_RGB8_TEAM_SEAM
 SOURCES += \
     $$REPO_ROOT/tests/console/test_fpm_name_validator.cpp \
     $$REPO_ROOT/tests/console/test_atomic_file_replace.cpp \
+    $$REPO_ROOT/tests/console/test_bad_pixel_map_file.cpp \
     $$REPO_ROOT/tests/common/test_artifacts.cpp \
     $$REPO_ROOT/tests/common/frame_compare.cpp \
     $$REPO_ROOT/tests/common/hash_helpers.cpp \
