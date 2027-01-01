@@ -20,6 +20,8 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <string>
@@ -486,7 +488,37 @@ static int runTestProgram(int argc, char ** argv)
     return parent_filter.empty() ? 0 : renderFailureNarrowedRunPassed;
 }
 
+#ifdef Q_OS_WIN
+// HDR-CLIP-PROBE-ROW-HANGS-AT-PROCESS-END-1: ends this process without the unload code of its libraries. ExitProcess ends all other
+// threads where they stand and then runs that code; libgomp's (pthread_key_delete) waits for ever for a lock of winpthreads when one
+// of them was just leaving and held it. Nothing of ours is skipped: this is the first function that is registered, before the static
+// objects of this program are built, so exit() calls it last, after their destructors and all other atexit functions.
+static bool mainHasReturned = false;
+static int mainExitCode = 0;
+
+static void finishProcess()
+{
+    if (!mainHasReturned) {
+        return;   // exit() was called elsewhere, and its code is not known here
+    }
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);   // the C library would do this in the unload code
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(mainExitCode));
+}
+
+__attribute__((constructor(101))) static void registerFinishProcess()
+{
+    std::atexit(finishProcess);
+}
+#endif
+
 int main(int argc, char ** argv)
 {
-    return runTestProgram(argc, argv);
+    const int exitCode = runTestProgram(argc, argv);
+#ifdef Q_OS_WIN
+    mainExitCode = exitCode;
+    mainHasReturned = true;
+#endif
+    return exitCode;
 }
