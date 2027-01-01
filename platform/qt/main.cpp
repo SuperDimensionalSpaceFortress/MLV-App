@@ -60,12 +60,12 @@ static bool hasBatchFlag(int argc, char *argv[])
 
 #ifdef Q_OS_LINUX
 /* BATCH-LOGGER-STDERR-READER-GONE-1: the loader runs the executable's .preinit_array before the initialisers of the shared
- * libraries, and one of those may write to stderr (BatchConsoleGuard.h, holdEarlyStderr). main() installs the guard. */
-static void holdEarlyBatchStderr(int argc, char **argv, char **)
+ * libraries, and one of those may write (BatchConsoleGuard.h, holdEarlyOutput). main() installs the guard before its first return. */
+static void holdEarlyBatchOutput(int argc, char **argv, char **)
 {
-    if (hasBatchFlag(argc, argv)) batch_console_guard::holdEarlyStderr();
+    if (hasBatchFlag(argc, argv)) batch_console_guard::holdEarlyOutput();
 }
-__attribute__((section(".preinit_array"), used)) static void (*s_holdEarlyBatchStderr)(int, char **, char **) = &holdEarlyBatchStderr;
+__attribute__((section(".preinit_array"), used)) static void (*s_holdEarlyBatchOutput)(int, char **, char **) = &holdEarlyBatchOutput;
 #endif
 
 static bool hasTrimMlvFlag(int argc, char *argv[])
@@ -2078,6 +2078,9 @@ int main(int argc, char *argv[])
         || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
     // The application removes its options and their values from argv. Kept from before it: see beforeOrdinaryWindow().
     const bool parityWordBeforeQt = hasReceiptParityFlag(argc, argv);
+    // BATCH-LOGGER-STDERR-READER-GONE-1: before a batch run's first output, which is the refusal right below or the run metadata
+    // Qt's message handler writes to stderr. Batch only: every other start keeps its console as it is.
+    if (hasBatchFlag(argc, argv)) BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
     // HUB-VM-NO-LOCAL-PLAYBACK-1: refused before the run-scoped settings store, CrashForensics or any window exists.
     // r3: every start that constructs a MainWindow is guarded, the ordinary GUI launch included; only the headless
     // --batch / --trim-mlv entries (with no automation request) skip the check.
@@ -2101,9 +2104,6 @@ int main(int argc, char *argv[])
                                                &MainWindow::lookAssistSamplerReceiptXml) ? 0 : 15;
     }
 #endif
-    // BATCH-LOGGER-STDERR-READER-GONE-1: before a batch run's first output, which is the run metadata Qt's message handler
-    // writes to stderr below. Batch only: every other start keeps its console as it is.
-    if (hasBatchFlag(argc, argv)) BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
 
     bool automationSettingsDirCreated = false;
     QString automationSettingsDir;

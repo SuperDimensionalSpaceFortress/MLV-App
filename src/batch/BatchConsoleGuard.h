@@ -18,10 +18,14 @@
  * thread's mask does not help. The reader's pipe gets F_SETNOSIGPIPE and keeps it: the flag belongs to everyone who
  * inherited the pipe, and another batch run may still be writing to it when this one ends.
  *
- * A stream that cannot be delivered is retired once: no further write to its reader is started (on Windows a write that was
- * already decided on is cancelled, or its thread is ended), the process goes on, and takeTraces() gives one line that says
- * so. When the local pipe or a thread cannot be made, the stream goes to the null device and is retired the same way, stdout
- * too: the run is worth more than its console. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
+ * A stream that cannot be delivered is retired once: no further write to its reader is started, the process goes on, and
+ * takeTraces() gives one line that says so. A write that was already decided on is given up too. On Windows that has a limit:
+ * nothing makes the decision and WriteFile one step, so when a reader that took nothing comes back just then, one last write
+ * (one line, or 4096 bytes of a longer one) can still reach it. It is never more than that one, and as long as nobody knows
+ * whether it went through it is counted in unconfirmed_bytes.
+ *
+ * When the local pipe or a thread cannot be made, the stream goes to the null device and is retired the same way, stdout too:
+ * the run is worth more than its console. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
 
 #include <cstddef>
 #include <string>
@@ -36,9 +40,11 @@ constexpr std::size_t kFifoBytes = 262144;
  * byte now and then cannot hold the export's threads. */
 constexpr int kRoomWaitMs = 250;
 constexpr std::size_t kRoomRefillBytes = 16384;
-/* All waiting for readers at the end of the run, both streams and every settle() together. One settle() may use four fifths
- * of what is left of it, so a healthy reader still gets what is written after a stuck one used its share; the last one all. */
+/* All waiting at the end of the run, both streams and every settle() together. kMarkerMs of it are kept for the drainers to say
+ * that they have seen everything; one settle() may use four fifths of the rest for the readers, so a healthy reader still gets
+ * what is written after a stuck one used its share, and the last one all of it. */
 constexpr int kFinalDrainMs = 500;
+constexpr int kMarkerMs = 50;
 /* Extra wait, per stream, for a writer thread that was told to give up a blocked write. */
 constexpr int kWriterAbortMs = 100;
 
@@ -49,10 +55,12 @@ enum class Stream { Stdout, Stderr };
 void install();
 bool installed();
 
-/* Linux, before any library is initialised (main.cpp): a shared library can write to stderr before main() runs, Qt Multimedia
- * does when a sound library is missing. Puts a file in memory under stderr, which takes any amount without a reader, and
- * install() passes on what is in it. System calls only: no C++ library, no threads. */
-void holdEarlyStderr();
+/* Linux, before any library is initialised (main.cpp): a shared library can write before main() runs, Qt Multimedia does when a
+ * sound library is missing. Puts a file in memory under stdout and stderr where they are pipes (one for both when they are the
+ * same pipe), which takes any amount without a reader, and install() passes on what is in it. Where no such file can be made
+ * the stream goes to the null device, and install() retires it as a failed setup. System calls only: no C++ library, no
+ * threads. */
+void holdEarlyOutput();
 
 /* Flushes stdio and waits, within kFinalDrainMs for the whole run, until the readers have what was written. A stream that
  * is not through by then is retired (backpressure). Always returns. `last`: what was written is the last that matters, so it
@@ -77,6 +85,9 @@ void finish();
 /* finish(), then descriptors 1 and 2 are the original ones again and both threads are gone. For a second run in one
  * process. Write nothing to a copy of the guarded descriptors afterwards. */
 void uninstall();
+
+/* True for a file on a disk, the only kind that keeps what is written to it: not a pipe, a terminal or the null device. */
+bool isRegularFile( int fd );
 
 /* Keeps a descriptor this process made for itself out of its child processes. */
 void makePrivate( int fd );

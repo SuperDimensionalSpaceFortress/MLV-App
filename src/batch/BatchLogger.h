@@ -28,9 +28,9 @@ public:
      * read it can then neither end nor stop the run (BatchConsoleGuard.h; every writer of descriptors 1 and 2 is covered,
      * the engine's printf too, and nothing at a call site is needed). A stream that failed leaves ONE record per run,
      * "[BATCH] WARNING STREAM_DISABLED stream=stderr reason=broken_pipe undelivered_bytes=122", never an event: in the
-     * --log file, or, when that is absent, closed or failed, through fileOnlyRecord, which must not write to the console
-     * and returns false when it kept nothing. With neither, the record goes to the other console stream if that one is
-     * healthy and is not the event stream; else nothing is left that could keep it.
+     * --log file, or, when that is absent, closed, failed or not a regular file, through fileOnlyRecord, which must not
+     * write to the console and returns false when it kept nothing. With neither, the record goes to the other console
+     * stream if that one is healthy and is not the event stream; else nothing is left that could keep it.
      * The end of the process is covered too (std::atexit); call finishConsole() before _exit(). */
     static void guardConsole(bool (*fileOnlyRecord)(const QString &record));
     static void finishConsole();

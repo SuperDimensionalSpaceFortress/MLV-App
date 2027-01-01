@@ -475,9 +475,12 @@ class Rows:
 
     @staticmethod
     def events(text: str) -> list[dict[str, object]]:
-        """Every event without its clock; [] when a line is no event or the sequence has a hole."""
+        """Every event without its clock; [] when a line is no event or not ended by LF (CRLF is LF by now), or the sequence has a hole."""
+        lines = text.split("\n")
+        if lines.pop():
+            return []
         try:
-            events = [json.loads(line) for line in text.splitlines()]
+            events = [json.loads(line) for line in lines]
         except ValueError:
             return []
         for number, event in enumerate(events, 1):

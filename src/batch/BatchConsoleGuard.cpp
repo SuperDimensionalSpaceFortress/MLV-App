@@ -121,6 +121,12 @@ bool isPipe( int fd )
     return h && GetFileType( h ) == FILE_TYPE_PIPE;
 }
 
+bool isDiskFile( int fd )
+{
+    const Native h = nativeOf( fd );
+    return h && GetFileType( h ) == FILE_TYPE_DISK;
+}
+
 bool samePipe( int a, int b )
 {
     typedef BOOL( WINAPI * CompareFn )( HANDLE, HANDLE );
@@ -168,7 +174,6 @@ Native openNull()
 }
 int descriptorOf( FILE *file ) { return _fileno( file ); }
 bool withoutPipeSignal( Native ) { return true; } /* there is no such signal */
-void forwardEarly( Native ) {}
 /* Out of handles is not a state a process gets to here, so there is no second way as on POSIX. */
 void putNullUnder( int fd )
 {
@@ -226,6 +231,12 @@ bool isPipe( int fd )
     struct stat st;
     if( fd < 0 || ::fstat( fd, &st ) != 0 || !( S_ISFIFO( st.st_mode ) || S_ISSOCK( st.st_mode ) ) ) return false;
     return ( ::fcntl( fd, F_GETFL ) & O_ACCMODE ) != O_RDONLY; /* a read end takes no output and raises nothing */
+}
+
+bool isDiskFile( int fd )
+{
+    struct stat st;
+    return fd >= 0 && ::fstat( fd, &st ) == 0 && S_ISREG( st.st_mode );
 }
 
 bool samePipe( int a, int b )
@@ -298,24 +309,44 @@ void blockSignalsInThisThread()
 DestinationWriteFn s_destinationWrite = nullptr;
 bool s_failSetup = false;
 
-/* holdEarlyStderr(): the reader's pipe, and the file in memory that is under stderr instead. Constants at load time, so no
- * initialiser can set them back. */
-Native s_earlyDestination = kNoNative;
-Native s_earlyText = kNoNative;
+/* holdEarlyOutput(): the reader's pipe, and the file in memory that is under the stream instead. */
+struct Early
+{
+    Native destination;
+    Native text;
+    long long passedOn;
+    bool failed; /* there is no such file: the null device is under the stream */
+};
+/* [0] stdout, [1] stderr; when both are one pipe, [1] is for both. Constants at load time, so no initialiser can set them back. */
+Early s_early[2] = { { kNoNative, kNoNative, 0, false }, { kNoNative, kNoNative, 0, false } };
+bool s_earlyShared = false;
 
-#ifndef _WIN32
 /* What came before main() goes into the local pipe, from where the last call stopped. */
-off_t s_earlyAt = 0;
-void forwardEarly( Native localWrite )
+#ifdef _WIN32
+void forwardEarly( Early &, Native ) {}
+#else
+void forwardEarly( Early &early, Native localWrite )
 {
     char data[512]; /* PIPE_BUF is at least this */
-    while( s_earlyText != kNoNative )
+    while( early.text != kNoNative )
     {
-        const ssize_t got = ::pread( s_earlyText, data, sizeof data, s_earlyAt );
+        const ssize_t got = ::pread( early.text, data, sizeof data, static_cast<off_t>( early.passedOn ) );
         if( got < 0 && errno == EINTR ) continue;
         if( got <= 0 || !writeLocal( localWrite, data, static_cast<std::size_t>( got ) ) ) return;
-        s_earlyAt += got;
+        early.passedOn += got;
     }
+}
+#endif
+
+#ifdef __linux__
+/* Never one of the three standard numbers: they may have been closed. */
+Native makeMemoryFile()
+{
+    const Native text = ::memfd_create( "batch-early-output", MFD_CLOEXEC );
+    if( text < 0 || text > STDERR_FILENO ) return text;
+    const Native moved = duplicatePrivate( text );
+    ::close( text );
+    return moved;
 }
 #endif
 
@@ -352,9 +383,12 @@ struct Mirror
     unsigned long long delivered = 0;
     Reason reason = Reason::None;
     Clock::duration roomWaitLeft = Ms( kRoomWaitMs );
+    Clock::time_point refilledAt = Clock::time_point(); /* when it was last set to kRoomWaitMs again */
     Clock::time_point settleDeadline = Clock::time_point::max(); /* while settleAll() waits: the drainer waits no longer */
     std::size_t takenSinceRefill = 0;
     int tokensPending = 0;
+    bool markerSent = true;
+    bool markerSeen = true; /* by the last settle(): all that was written before it was seen here */
     std::vector<char> held; /* the start of a token whose end was not read yet */
     bool finished = false; /* finish(): what still comes is dropped */
     bool reported = false;
@@ -429,7 +463,8 @@ struct Mirror
                 const Clock::time_point from = Clock::now();
                 const Clock::time_point until = std::min( from + roomWaitLeft, settleDeadline );
                 waitUntil( changed, lock, until, [this, until] { return writerStops() || size < kFifoBytes || settleDeadline < until; } );
-                roomWaitLeft -= std::min<Clock::duration>( roomWaitLeft, Clock::now() - from );
+                /* what was waited before the last refill is paid for */
+                roomWaitLeft -= std::min<Clock::duration>( roomWaitLeft, Clock::now() - std::max( from, refilledAt ) );
                 if( !writerStops() && size == kFifoBytes && ( roomWaitLeft == Clock::duration::zero() || Clock::now() >= settleDeadline ) )
                 {
                     retire( Reason::Backpressure );
@@ -474,26 +509,34 @@ struct Mirror
         push( lock, text.data() + ( from - text.begin() ), left - keep );
     }
 
-    /* Waits until all that was written to the local pipe before this call is in the FIFO. */
-    bool barrier( Clock::time_point deadline )
+    /* Marks the place in the local pipe up to which everything was written before this call. */
+    bool sendMarker()
     {
         {
             std::lock_guard<std::mutex> lock( mutex );
             if( !drainerStarted || drainerDone ) return false;
             ++tokensPending;
         }
-        if( !writeLocal( localWrite, token, kTokenBytes ) ) return false;
-        std::unique_lock<std::mutex> lock( mutex );
-        return waitUntil( changed, lock, deadline, [this] { return tokensPending == 0 || drainerDone; } );
+        if( writeLocal( localWrite, token, kTokenBytes ) ) return true;
+        std::lock_guard<std::mutex> lock( mutex );
+        --tokensPending;
+        return false;
     }
 
-    void settle( Clock::time_point deadline )
+    /* Locked. True: what was written before the marker is in the FIFO, or counted. */
+    bool awaitMarker( std::unique_lock<std::mutex> &lock, Clock::time_point deadline )
     {
-        /* The barrier waits for this process only, never for the reader, so a used up budget still leaves it a moment. */
-        barrier( std::max( deadline, Clock::now() + Ms( kWriterAbortMs ) ) );
+        return waitUntil( changed, lock, deadline, [this] { return tokensPending == 0 || drainerDone; } ) && tokensPending == 0;
+    }
+
+    /* After sendMarker(). A marker that does not come back says that text may still be in the local pipe: such a stream is not
+     * called delivered, it is retired. */
+    void settle( Clock::time_point deadline, Clock::time_point markerDeadline )
+    {
         std::unique_lock<std::mutex> lock( mutex );
+        markerSeen = markerSent && awaitMarker( lock, markerDeadline );
         if( writerStops() ) return;
-        if( !waitUntil( changed, lock, deadline, [this] { return writerStops() || ( size == 0 && inFlight == 0 ); } ) )
+        if( !markerSeen || !waitUntil( changed, lock, deadline, [this] { return writerStops() || ( size == 0 && inFlight == 0 ); } ) )
             retire( Reason::Backpressure );
     }
 
@@ -540,9 +583,9 @@ struct Mirror
             if( !drainerStarted ) return;
             stopDrainer = true;
         }
-        const bool ended = barrier( Clock::now() + Ms( 1000 ) );
+        const bool sent = sendMarker();
         std::unique_lock<std::mutex> lock( mutex );
-        if( ended ) changed.wait_for( lock, Ms( 1000 ), [this] { return drainerDone; } );
+        if( sent && awaitMarker( lock, Clock::now() + Ms( 1000 ) ) ) changed.wait_for( lock, Ms( 1000 ), [this] { return drainerDone; } );
         const bool done = drainerDone;
         drainerStarted = false;
         lock.unlock();
@@ -679,6 +722,7 @@ bool account( Mirror *m, long result )
         else if( ( m->takenSinceRefill += taken ) >= kRoomRefillBytes || ( m->inFlight == 0 && m->size == 0 ) )
         {
             m->roomWaitLeft = Ms( kRoomWaitMs );
+            m->refilledAt = Clock::now();
             m->takenSinceRefill = 0;
         }
         m->changed.notify_all();
@@ -748,22 +792,23 @@ void makeToken( char *token )
 
 bool setUp( const std::shared_ptr<Mirror> &m, int firstFd, int secondFd )
 {
-    const bool early = m->hasStderr && s_earlyDestination != kNoNative;
-    if( early ) std::swap( m->destination, s_earlyDestination );
+    Early &early = s_early[m->hasStderr ? 1 : 0];
+    if( early.failed ) return false;
+    if( early.destination != kNoNative ) std::swap( m->destination, early.destination );
     else m->destination = duplicatePrivate( firstFd );
     if( m->destination == kNoNative || s_failSetup || !makeLocalPipe( &m->localRead, &m->localWrite ) ) return false;
     makeToken( m->token );
     if( !withoutPipeSignal( m->destination ) ) return false;
     m->drainerStarted = startThread( m, Role::Drainer );
     m->writerStarted = m->drainerStarted && startThread( m, Role::Writer );
-    if( early && m->writerStarted ) forwardEarly( m->localWrite );
+    if( m->writerStarted ) forwardEarly( early, m->localWrite );
     bool ok = m->writerStarted && putUnder( firstFd, m->localWrite );
-    if( early && ok ) forwardEarly( m->localWrite ); /* what another thread wrote meanwhile */
     if( ok && secondFd >= 0 && !putUnder( secondFd, m->localWrite ) )
     {
         putUnder( firstFd, m->destination );
         ok = false;
     }
+    if( ok ) forwardEarly( early, m->localWrite ); /* what another thread wrote meanwhile */
     if( ok ) return true;
     {
         std::lock_guard<std::mutex> lock( m->mutex );
@@ -792,7 +837,11 @@ void settleAll( Guard &g, bool last )
 {
     if( g.mirrors.empty() ) return;
     const Clock::time_point from = Clock::now();
-    const Clock::time_point deadline = from + ( last ? g.budget : g.budget * 4 / 5 );
+    /* The end of what is left is for the markers: they wait for this process only, never for a reader, so a stream whose reader
+     * has everything is not given up because the other one used all its time. */
+    const Clock::duration forMarkers = std::min<Clock::duration>( g.budget, Ms( kMarkerMs ) );
+    const Clock::duration forReaders = g.budget - forMarkers;
+    const Clock::time_point deadline = from + ( last ? forReaders : forReaders * 4 / 5 );
     const auto setDeadline = [&g]( Clock::time_point when )
     {
         for( const std::shared_ptr<Mirror> &m : g.mirrors )
@@ -804,7 +853,8 @@ void settleAll( Guard &g, bool last )
     };
     setDeadline( deadline );
     flushStdio(); /* into the local pipes: the drainers empty them, by the deadline at the latest */
-    for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->settle( deadline );
+    for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->markerSent = m->sendMarker(); /* all of them before the first wait */
+    for( const std::shared_ptr<Mirror> &m : g.mirrors ) m->settle( deadline, deadline + forMarkers );
     setDeadline( Clock::time_point::max() );
     g.budget -= std::min<Clock::duration>( g.budget, Clock::now() - from );
     for( const std::shared_ptr<Mirror> &m : g.mirrors )
@@ -844,15 +894,13 @@ void install()
     g.budget = Ms( kFinalDrainMs );
     const int out = descriptorOf( stdout );
     const int err = descriptorOf( stderr );
-    const bool outPipe = isPipe( out );
-    const bool errPipe = s_earlyDestination != kNoNative || isPipe( err );
+    const auto isHeld = []( const Early &early ) { return early.destination != kNoNative || early.failed; };
+    const bool held = isHeld( s_early[0] ) || isHeld( s_early[1] );
+    const bool outPipe = isHeld( s_early[0] ) || s_earlyShared || isPipe( out );
+    const bool errPipe = isHeld( s_early[1] ) || isPipe( err );
     if( !outPipe && !errPipe ) return;
     flushStdio();
-#ifdef _WIN32
-    const bool shared = outPipe && errPipe && samePipe( out, err );
-#else
-    const bool shared = outPipe && errPipe && samePipe( out, s_earlyDestination != kNoNative ? s_earlyDestination : err );
-#endif
+    const bool shared = s_earlyShared || ( !held && outPipe && errPipe && samePipe( out, err ) );
     for( const bool isErr : { true, false } )
     {
         if( !( isErr ? errPipe : outPipe ) || ( shared && !isErr ) ) continue;
@@ -873,24 +921,35 @@ void install()
         putNullUnder( isErr ? err : out );
         if( shared ) putNullUnder( out );
     }
-    closeNative( s_earlyText );
-    s_earlyText = kNoNative;
+    for( Early &early : s_early )
+    {
+        closeNative( early.destination ); /* only when its mirror could not be made */
+        closeNative( early.text );
+        early = Early{ kNoNative, kNoNative, 0, false };
+    }
+    s_earlyShared = false;
 }
 
-void holdEarlyStderr()
+void holdEarlyOutput()
 {
 #ifdef __linux__
-    if( !isPipe( STDERR_FILENO ) ) return;
-    const Native destination = duplicatePrivate( STDERR_FILENO );
-    const Native text = ::memfd_create( "batch-early-stderr", MFD_CLOEXEC );
-    if( destination != kNoNative && text > STDERR_FILENO && putUnder( STDERR_FILENO, text ) )
+    const bool pipes[2] = { isPipe( STDOUT_FILENO ), isPipe( STDERR_FILENO ) };
+    s_earlyShared = pipes[0] && pipes[1] && samePipe( STDOUT_FILENO, STDERR_FILENO );
+    for( int i = 1; i >= 0; --i )
     {
-        s_earlyDestination = destination;
-        s_earlyText = text;
-        return;
+        if( !pipes[i] || ( i == 0 && s_earlyShared ) ) continue;
+        const int fd = i == 0 ? STDOUT_FILENO : STDERR_FILENO;
+        Early &early = s_early[i];
+        early.destination = duplicatePrivate( fd );
+        if( early.destination != kNoNative ) early.text = makeMemoryFile();
+        /* both descriptors share the file's position then, so the order of the two streams is kept */
+        if( early.text != kNoNative && putUnder( fd, early.text ) && ( !s_earlyShared || putUnder( STDOUT_FILENO, early.text ) ) ) continue;
+        closeNative( early.destination );
+        closeNative( early.text );
+        early = Early{ kNoNative, kNoNative, 0, true };
+        putNullUnder( fd );
+        if( s_earlyShared ) putNullUnder( STDOUT_FILENO );
     }
-    closeNative( destination );
-    closeNative( text );
 #endif
 }
 
@@ -931,7 +990,8 @@ std::vector<Trace> takeTraces()
         std::string line = "[BATCH] WARNING STREAM_DISABLED stream=";
         line += m->hasStdout && m->hasStderr ? "stdout+stderr" : m->hasStderr ? "stderr" : "stdout";
         line += std::string( " reason=" ) + reasonText( m->reason ) + " undelivered_bytes="
-              + ( m->reason == Reason::SetupFailed ? std::string( "unknown" ) : std::to_string( m->undelivered ) ); /* the null device counts nothing */
+              /* the null device counts nothing, and neither does text that nobody has seen yet */
+              + ( m->reason == Reason::SetupFailed || !m->markerSeen ? std::string( "unknown" ) : std::to_string( m->undelivered ) );
         if( m->unconfirmed > 0 ) line += " unconfirmed_bytes=" + std::to_string( m->unconfirmed );
         traces.push_back( Trace{ m->seamStream(), line + "\n" } );
     }
@@ -960,6 +1020,8 @@ void uninstall()
     g.mirrors.clear();
     g.installed = false;
 }
+
+bool isRegularFile( int fd ) { return isDiskFile( fd ); }
 
 void makePrivate( int fd )
 {

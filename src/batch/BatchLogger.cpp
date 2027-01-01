@@ -22,6 +22,7 @@ static QString     s_pendingSinkLine; /* r8 (adversary 1b65e7a6 A4): init's warn
 
 /* BATCH-LOGGER-STDERR-READER-GONE-1 */
 static bool      (*s_fileOnlyRecord)(const QString &record) = nullptr;
+static bool        s_logKeeps = false;       /* a regular file: not the null device, and not the failed stream under another name */
 static bool        s_logFailed = false;      /* a write to the open log failed: reported once, at shutdown */
 static qint64      s_logUndelivered = 0;     /* bytes of the records it did not take */
 
@@ -55,7 +56,7 @@ static void writeToEach(const QString &record, Sink sink, Console console)
 /* The record of a failed stream: file only. True when a console stream had to take it. */
 static bool recordFailedStream(const QString &record, batch_console_guard::Stream failed, bool lastResort)
 {
-    if( writeLog(record) ) return false;
+    if( s_logKeeps && writeLog(record) ) return false;
     if( s_fileOnlyRecord && s_fileOnlyRecord(record) ) return false;
     const bool toStdout = failed == batch_console_guard::Stream::Stderr;
     if( !lastResort || ( toStdout && s_progressSink ) /* stdout is the event stream */
@@ -101,6 +102,7 @@ void BatchLogger::init(const QString &logPath)
     }
     s_logStream.setDevice(&s_logFile);
     s_logOpen = true;
+    s_logKeeps = batch_console_guard::isRegularFile(s_logFile.handle());
 }
 
 void BatchLogger::setProgressSink(void (*sink)(const QString &line), void (*recordSink)(const QString &record))
@@ -190,6 +192,7 @@ void BatchLogger::shutdown()
         s_logStream.setDevice(nullptr);
         s_logFile.close();
         s_logOpen = false;
+        s_logKeeps = false;
         if( s_logFailed && s_fileOnlyRecord )
             s_fileOnlyRecord( QStringLiteral("[BATCH] WARNING STREAM_DISABLED stream=log reason=write_error undelivered_bytes=%1\n")
                                   .arg( s_logUndelivered ) );

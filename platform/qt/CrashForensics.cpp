@@ -54,6 +54,10 @@
 #  endif
 #  include <windows.h>
 #  include <dbghelp.h>
+#else
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
 #endif
 
 /* Build-time git SHA, passed in via `-DMLVAPP_GIT_SHA=...` in the .pro
@@ -402,6 +406,26 @@ void pruneOldLogs(const QString & logsDir, int keep)
     }
 }
 
+/* BATCH-LOGGER-STDERR-READER-GONE-1: the rotating log is a regular file. Whatever else stands under its name keeps no record, and
+ * the open of a FIFO waits for a reader, with g_logMutex held: that is an open that failed, here at once. */
+bool openRotatingLog(QFile & file)
+{
+    const QIODevice::OpenMode mode = QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text;
+#ifdef Q_OS_WIN
+    return file.open(mode); // no other kind of file has a name in a folder
+#else
+    const int fd = ::open(QFile::encodeName(file.fileName()).constData(),
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0666);
+    struct stat st;
+    if (fd >= 0 && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+        && file.open(fd, mode, QFileDevice::AutoCloseHandle)) {
+        return true;
+    }
+    if (fd >= 0) ::close(fd);
+    return false;
+#endif
+}
+
 bool writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString & message)
 {
     if (g_logFilePath.isEmpty()) return false;
@@ -423,7 +447,7 @@ bool writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString 
 
     QMutexLocker locker(&g_logMutex);
     QFile file(g_logFilePath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+    if (!openRotatingLog(file)) {
         return false;
     }
     const QByteArray bytes = line.toUtf8();

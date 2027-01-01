@@ -194,14 +194,14 @@ long partialWrite(batch_console_guard::Stream stream, const char *data, std::siz
     return static_cast<long>(part);
 }
 
-/* stderr's reader takes nothing; stdout's takes nothing in the first 88 ms, of the 100 that are left then */
+/* stderr's reader takes nothing; stdout's takes nothing in the first 78 ms, of the 90 that are left for it then */
 std::chrono::steady_clock::time_point s_stdoutOpens;
 long lateStdoutWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
 {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     if( stream == batch_console_guard::Stream::Stderr ) return 0;
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-    if( s_stdoutOpens == std::chrono::steady_clock::time_point() ) s_stdoutOpens = now + std::chrono::milliseconds(88);
+    if( s_stdoutOpens == std::chrono::steady_clock::time_point() ) s_stdoutOpens = now + std::chrono::milliseconds(78);
     if( now < s_stdoutOpens ) return 0;
     s_taken.append(data, size);
     return static_cast<long>(size);
@@ -656,13 +656,15 @@ void assertNoTrace(const ConsoleRun &r)
     ASSERT_FALSE(r.err.contains(kTrace) || r.out.contains(kTrace));
 }
 
-/* The events without their clock and without elapsed times. Every line is one event and the sequence has no hole. */
+/* The events without their clock and without elapsed times. Every line is one event, ended by LF (CRLF is LF by now), and the
+ * sequence has no hole. */
 QList<QJsonObject> eventsOf(const QByteArray &out)
 {
     QList<QJsonObject> events;
-    for( const QByteArray &line : out.split('\n') )
+    QList<QByteArray> lines = out.split('\n');
+    ASSERT_TRUE(lines.takeLast().isEmpty());
+    for( const QByteArray &line : lines )
     {
-        if( line.isEmpty() ) continue;
         QJsonObject event = QJsonDocument::fromJson(line).object();
         ASSERT_EQ(events.size() + 1, static_cast<qsizetype>(event.value(QStringLiteral("seq")).toInt()));
         for( const char *clock : { "seq", "ms", "elapsed", "total_elapsed" } ) event.remove(QLatin1String(clock));
@@ -697,21 +699,49 @@ Exported exportWith(const char *scenario, Reads err, bool json)
     return e;
 }
 
-/* Without what differs between two runs: the folder's random name, the partial file's, and elapsed times. */
-QString comparable(const Exported &of, const QByteArray &bytes)
+/* One text without the two names that are made up in every run: the folder's, and the process and count in a partial file's. */
+QString withoutRunNames(const Exported &of, QString text)
 {
-    QString text = QString::fromUtf8(bytes);
-    text.replace(of.folder, QStringLiteral("<folder>"));
-    text.replace(QRegularExpression(QStringLiteral("[^\\s\"/\\\\]*mlvapp-partial[^\\s\"/\\\\]*")), QStringLiteral("<partial>"));
-    text.replace(QRegularExpression(QStringLiteral("elapsed=\\d+(\\.\\d+)?")), QStringLiteral("elapsed=#"));
-    return text;
+    static const QRegularExpression partial(QStringLiteral("(\\.mlvapp-partial-)\\d+-\\d+(?=\\.)"));
+    return text.replace(of.folder, QStringLiteral("<folder>")).replace(partial, QStringLiteral("\\1#"));
+}
+
+/* One record without its own time, in the place where BatchRunner.cpp and RawLevelsValidator.cpp print it. */
+QString withoutTime(QString record)
+{
+    static const QRegularExpression times[] = {
+        QRegularExpression(QStringLiteral("^(\\[BATCH\\] (?:DONE|FAIL|RENDER_PROGRESS) .* elapsed=)\\d+(?:\\.\\d+)?$")),
+        QRegularExpression(QStringLiteral("^(\\[BATCH\\] COMPLETE .* total_elapsed=)\\d+(?:\\.\\d+)?$")),
+        QRegularExpression(QStringLiteral("^(\\[BATCH\\] RAW_LEVELS .* ms=)\\d+(?:\\.\\d+)?(?= version=\\d+ rawi_blocks=)"))
+    };
+    for( const QRegularExpression &time : times ) record.replace(time, QStringLiteral("\\1#"));
+    return record;
+}
+
+/* The export's events, each field by itself: eventsOf() took the clocks, and only a log event holds a whole record. */
+QList<QJsonObject> comparableEvents(const Exported &of)
+{
+    QList<QJsonObject> events = eventsOf(of.run.out);
+    for( QJsonObject &event : events )
+        for( const QString &key : event.keys() )
+        {
+            if( !event.value(key).isString() ) continue;
+            const QString text = withoutRunNames(of, event.value(key).toString());
+            event.insert(key, key == QStringLiteral("text") ? withoutTime(text) : text);
+        }
+    return events;
 }
 
 /* The same events with the same content (--progress-json), and the same records in the same order. */
 void assertSameRecords(const Exported &control, const Exported &e)
 {
-    if( control.json ) ASSERT_TRUE(eventsOf(comparable(control, control.run.out).toUtf8()) == eventsOf(comparable(e, e.run.out).toUtf8()));
-    const auto records = [](const Exported &of) { return comparable(of, of.run.log).split(QLatin1Char('\n')); };
+    if( control.json ) ASSERT_TRUE(comparableEvents(control) == comparableEvents(e));
+    const auto records = [](const Exported &of)
+    {
+        QStringList lines = withoutRunNames(of, QString::fromUtf8(of.run.log)).split(QLatin1Char('\n'));
+        for( QString &line : lines ) line = withoutTime(line);
+        return lines;
+    };
     const QStringList expected = records(control);
     const QStringList found = records(e);
     for( qsizetype i = 0; i < std::max(expected.size(), found.size()); ++i )
@@ -910,7 +940,7 @@ TEST(BatchConsoleGuard, TheRecordHasTimeToReachASlowerReader)
     ASSERT_TRUE(r.result.startsWith("kept " + QByteArray(kTrace) + "stream=stderr reason=backpressure ") && r.result.count('\n') == 1);
 }
 
-/* The record nobody else can keep may use all that is left of the 500 ms. 10 ms are little on a busy machine: one of five. */
+/* The record nobody else can keep may use all that is left of the readers' 450 ms. 12 ms are little on a busy machine: one of five. */
 TEST(BatchConsoleGuard, TheLastRecordMayUseAllTheTimeThatIsLeft)
 {
     bool kept = false;
