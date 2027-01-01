@@ -4746,6 +4746,7 @@ static const char kOptionalWarningBody[] = R"body({
             if( now <= 0 ) break;
             stored += now;
         }
+        if( !s_logFile.isSequential() ) s_logFile.seek( s_logFile.pos() + stored );
     }
 })body";
 
@@ -4913,6 +4914,29 @@ TEST(BatchRunnerCli, AnOptionalWarningIsWrittenAsAnErrorLineIs)
         }
 }
 
+/* The warning is the first line of a log and the process has had a log before. QFile does not reset the position that it last wrote at
+ * when it is opened again, so its next write seeks: it has to know how far the warning went, or the next line lands on top of it. */
+TEST(BatchRunnerCli, AnOptionalWarningKeepsItsPlaceInALogThatWasOpenedAgain)
+{
+    const QString warning = QString::fromLatin1(kAnomalyLine) + QLatin1Char('\n');
+    const QString error = QStringLiteral("[BATCH] ERROR: next\n");
+    const QString last = QStringLiteral("[BATCH] last\n");
+    QTemporaryDir dir;
+    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    for( int session = 0; session < 3; ++session )
+    {
+        {
+            BatchCliScope scope(log);
+            BatchLogger::optionalWarning(warning);
+            BatchLogger::err(error);
+            BatchLogger::optionalWarning(warning);
+            BatchLogger::optionalWarning(warning);
+            BatchLogger::out(last);
+        }
+        ASSERT_EQ(asTextFile(warning + error + warning + warning + last).toStdString(), bytesOf(log).toStdString());
+    }
+}
+
 #ifdef Q_OS_WIN
 /* Adversary ca946e85 A1: a warning that the log file did not take stayed in the file's buffer. The next ordinary line was flushed with
  * it, failed with it, and the log stream then dropped every later line. Another handle locks one byte where the warning goes and the
@@ -4963,7 +4987,7 @@ TEST(BatchRunnerCli, AnOptionalWarningThatStderrDoesNotTakeChangesNothingElse)
         BatchLogger::optionalWarning(text);
         BatchLogger::err(error);
     }
-    ASSERT_TRUE(bytesOf(log) == asTextFile(text + error));
+    ASSERT_EQ(asTextFile(text + error).toStdString(), bytesOf(log).toStdString());
     ASSERT_EQ(0, static_cast<int>(bytesOf(console).size()));
 
     const QString one = QStringLiteral("1");
