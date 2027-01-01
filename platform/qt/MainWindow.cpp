@@ -28617,14 +28617,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
-    job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
-    if( job.requireDarkFrame )
-    {
-        job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
-        if( !job.receipt.darkFrameDigest().isEmpty()
-            && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
-            job.expectedDarkFrame.clear();
-    }
+    DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
     const auto sampledDarkFrame = job.expectedDarkFrame;
     const bool requireDarkFrame = job.requireDarkFrame;
     const auto sampledSourceStamp = job.expectedSourceStamp;
