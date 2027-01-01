@@ -174,39 +174,51 @@ const BatchRunner::PartialRemovalClock *s_partialRemovalClock = &kPartialRemoval
 const qint64 kPartialRemovalBoundMs = 2000;
 const qint64 kPartialRemovalStepMs = 50;
 
+/* The line of a partial that removeRenderedPartial did not get rid of. It says "may" because no look at the file follows the bound
+ * there: its holder can have removed it since. */
+void warnPartialKept( const QString &partialPath )
+{
+    BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed; may still be there)\n")
+        .arg(partialPath));
+}
+
 /* Removes the partial output and answers the path when it is gone, an empty string when it was not removed, so a
- * RENDER_CANCELLED receipt never names a file it left behind (r3, r2 adversary A9 on 40efaff7). A partial that is
- * still there (held open elsewhere) is named in a WARNING line instead. When nothing is left to remove and this run
- * already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
+ * RENDER_CANCELLED receipt never names a file it left behind (r3, r2 adversary A9 on 40efaff7). A partial that was still there
+ * at the last look (held open elsewhere) is named in a WARNING line instead (warnPartialKept). A caller that gives kept gets true
+ * there and no line: the failed exits write their own error first and that line after it, so a stderr that nobody reads and that
+ * has room for the error still takes it (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r1 1). When nothing is left to remove
+ * and this run already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
  * encoder created no replacement, so the receipt must not say none (r8 adversary A2 on 9221e0ac). Its answer describes
  * the moment it ran, so it is called right where the receipt line is written, never earlier (r15).
  * RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (sol r4): on Windows a program that has the file open without delete sharing (a virus
  * scanner) makes the removal fail for as long as it does, usually a moment. So a failed removal is tried again every 50 ms.
- * The first try does not wait and has no condition. The clock is read after every failed try and again after every wait, and
- * once a reading says that 2 s have passed since the first try, no further removal is tried (sol r5: a wait can end late). A try
- * that follows an earlier reading may begin later than that, by the time the machine needs between the two statements (sol r7).
+ * The first try does not wait and has no condition. The clock is read after every failed try, after every look at the file and after
+ * every wait, and once a reading says that 2 s have passed since the first try, neither a removal nor a look is started (sol r5: a
+ * wait can end late; BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r1 3: a look can take as long as a removal). One that follows an
+ * earlier reading may begin later than that, by the time the machine needs between the two statements (sol r7).
  * The clock is read in whole milliseconds, rounded down, so the difference of two readings is less than 1 ms off, and the loop
  * stops at the bound itself (sol r6). The last try is aimed at 1 ms before it. Accepted limit: a file that is let go in the last
- * step before the bound can stay behind, and is then named in the RENDER_PARTIAL_KEPT line. A removal or an existence check that
- * is already running cannot be interrupted and finishes. The path is looked at once more before the warning, also after the
- * bound: the program that held the file may have removed it during the last wait. Accepted limit: a file that another program
- * puts at this path between two tries, after it moved this run's own partial away, is removed like the partial. */
-QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false)
+ * step before the bound can stay behind, and is then named in the RENDER_PARTIAL_KEPT line; so is one that its holder removes
+ * after the last look. The 2 s do not bound the whole time: a removal or a look that is already running cannot be interrupted, and
+ * the caller waits for it. Accepted limit: a file that another program puts at this path between two tries, after it moved this
+ * run's own partial away, is removed like the partial. */
+QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false, bool *kept = nullptr)
 {
     if( partialPath.isEmpty() ) return QString();
     const qint64 start = s_partialRemovalClock->nowMs();
+    const auto timeLeft = [start]() { return kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start ); };
     for( ;; )
     {
         if( QFile::remove( partialPath ) ) return partialPath;
+        if( timeLeft() <= 0 ) break;
         if( !QFileInfo::exists( partialPath ) ) return stalePartialRemoved ? partialPath : QString();
-        const qint64 left = kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start );
+        const qint64 left = timeLeft();
         if( left <= 0 ) break;
         s_partialRemovalClock->sleepMs( static_cast<int>( qBound( qint64( 1 ), left - 1, kPartialRemovalStepMs ) ) );
-        if( s_partialRemovalClock->nowMs() - start >= kPartialRemovalBoundMs ) break;
+        if( timeLeft() <= 0 ) break;
     }
-    if( !QFileInfo::exists( partialPath ) ) return stalePartialRemoved ? partialPath : QString();
-    BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
-        .arg(partialPath));
+    if( kept ) *kept = true;
+    else warnPartialKept( partialPath );
     return QString();
 }
 
@@ -1690,22 +1702,27 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( writeFailed || !encoded )
     {
-        /* Every failed encode, a pool that could not start too, removes the partial as the cancel and the reconstruction exit do. */
-        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
+        /* Every failed encode, a pool that could not start too, removes the partial as the cancel and the reconstruction exit do. This
+         * exit and the three below write their own error as the first line, as before, and name a partial that stays after it. */
+        bool kept = false;
+        failedExitStep( [&]() { removeRenderedPartial( partialPath, false, &kept ); } );
         failedExitStep( [&]() {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
                 .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                      writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
                      diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
         } );
+        if( kept ) failedExitStep( [&]() { warnPartialKept( partialPath ); } );
         return 4;
     }
 
     if( framesWritten != framesToExport )
     {
-        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
+        bool kept = false;
+        failedExitStep( [&]() { removeRenderedPartial( partialPath, false, &kept ); } );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video wrote %1 of %2 frames. clip=%3\n")
             .arg(QString::number(framesWritten), QString::number(framesToExport), baseName));
+        if( kept ) failedExitStep( [&]() { warnPartialKept( partialPath ); } );
         return 4;
     }
 
@@ -1888,9 +1905,11 @@ int BatchRunner::exportRenderedVideoFile(
          * finalPath on this path, so a pre-existing good output at that path also
          * SURVIVES a failed re-run -- which the previous publish-then-verify order
          * destroyed before it knew whether the replacement was sound. */
-        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
+        bool kept = false;
+        failedExitStep( [&]() { removeRenderedPartial( partialPath, false, &kept ); } );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=%1 out=%2 failures=[%3]\n")
             .arg(baseName, finalPath, failures.join( QStringLiteral("; ") )));
+        if( kept ) failedExitStep( [&]() { warnPartialKept( partialPath ); } );
         return 4;
     }
 
@@ -1899,9 +1918,11 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
-        failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
+        bool kept = false;
+        failedExitStep( [&]() { removeRenderedPartial( partialPath, false, &kept ); } );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
             .arg(baseName, partialPath, finalPath));
+        if( kept ) failedExitStep( [&]() { warnPartialKept( partialPath ); } );
         return 4;
     }
 
