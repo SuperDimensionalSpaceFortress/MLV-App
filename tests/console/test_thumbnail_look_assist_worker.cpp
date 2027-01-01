@@ -157,6 +157,46 @@ TEST(ThumbnailLookAssist, AThrowingJobIsOverAndBothThreadsTakeTheNextOne)
     ASSERT_TRUE((delivered == std::vector<int>{3, 4}));
 }
 
+// The catch of the thread ends where the result is queued. What the window then does with it takes memory as well, and an exception out
+// of that goes up through the event loop. The events are given out directly here, so that it would arrive in this row.
+TEST(ThumbnailLookAssist, AResultThatTheWindowCannotTakeDoesNotEndTheEventLoop)
+{
+    QObject receiver;
+    std::vector<int> taken;
+    int throws = 0;
+    bool escaped = false;
+    Pool pool;
+    pool.setCallback(&receiver, [&](const Pool::Result &result)
+    {
+        if (result.clipPtrKey == 1)
+        {
+            ++throws;
+            throw std::bad_alloc();
+        }
+        taken.push_back(int(result.clipPtrKey));
+    });
+    pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
+    {
+        Pool::Result result;
+        result.clipPtrKey = task.clipPtrKey;
+        result.success = true;
+        return result;
+    };
+    for (int i = 1; i <= 3; ++i) pool.enqueue(job(i));
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ((throws < 1 || taken.size() < 2) && !escaped && std::chrono::steady_clock::now() < limit)
+    {
+        try { QCoreApplication::sendPostedEvents(&receiver, QEvent::MetaCall); }
+        catch (...) { escaped = true; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    pool.shutdown();
+    std::sort(taken.begin(), taken.end());
+    ASSERT_FALSE(escaped);
+    ASSERT_EQ(1, throws);
+    ASSERT_TRUE((taken == std::vector<int>{2, 3}));
+}
+
 // The C caller of the raw decoder catches what the decoder throws, so the job ends as if nothing was wrong. It is over all the same.
 extern "C" void stubDecoderThrew(void);
 TEST(ThumbnailLookAssist, AJobInWhichTheDecoderThrewHasNoResult)

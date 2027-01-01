@@ -252,6 +252,135 @@ TEST(LookAssistAnalysisPump, AHeldResultThatComesBackDuringAnotherSessionIsHeldA
     ASSERT_EQ( 1, ran );
 }
 
+// The cleanup of an analysis on its own thread, as the window runs it: the thread has queued it and is held before it counts itself out.
+// The work here waits for that count like the drain of the window does, up to an outer limit of 5 s, so a window that waits shows it.
+TEST(LookAssistAnalysisPump, AQueuedCleanupWaitsForTheThreadAndTheWindowDoesNot)
+{
+    QObject window;
+    AnalysisPump pump;
+    std::atomic<int> counted{ 1 };
+    QSemaphore queued, mayEnd;
+    int ran = 0, countedAtTheWork = 0, lost = 0;
+    const auto busy = [&counted]() { return counted.load() > 0; };
+    const auto work = [&]()
+    {
+        ++ran;
+        countedAtTheWork = counted.load();
+        for( int i = 0; i < 5000 && counted.load() > 0; ++i ) sleepMs( 1 );
+    };
+    const auto noMemory = [&lost]() { ++lost; };
+    std::thread analysis( [&]()
+    {
+        QMetaObject::invokeMethod( &window, [&]() { pump.runWhenIdle( &window, busy, work, noMemory ); }, Qt::QueuedConnection );
+        queued.release();
+        mayEnd.tryAcquire( 1, 20000 );
+        counted.fetch_sub( 1 );
+    } );
+    const bool posted = queued.tryAcquire( 1, 5000 );
+    QElapsedTimer clock;
+    clock.start();
+    for( int i = 0; i < 20; ++i )
+    {
+        QCoreApplication::processEvents();
+        sleepMs( 2 );
+    }
+    const qint64 whileHeldMs = clock.elapsed();
+    const int ranWhileHeld = ran;
+    mayEnd.release();
+    clock.start();
+    while( !ran && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+    analysis.join();
+    ASSERT_TRUE( posted );
+    ASSERT_EQ( 0, ranWhileHeld );
+    ASSERT_TRUE( whileHeldMs < 4000 );
+    ASSERT_EQ( 1, ran );
+    ASSERT_EQ( 0, countedAtTheWork );
+    ASSERT_EQ( 0, lost );
+}
+
+// The thread ends after the k-th question, for k on both sides of one turn and up to 25 turns later. The work runs once, at the first
+// question that finds no thread, and nothing is asked after that.
+TEST(LookAssistAnalysisPump, AQueuedCleanupRunsOnceAtTheFirstQuestionThatFindsNoThread)
+{
+    for( int k = 0; k <= 25; ++k )
+    {
+        QObject window;
+        AnalysisPump pump;
+        int asked = 0, ran = 0, askedAtTheWork = 0, lost = 0;
+        pump.runWhenIdle( &window, [&]() { return ++asked <= k; }, [&]() { ++ran; askedAtTheWork = asked; }, [&]() { ++lost; } );
+        ASSERT_EQ( k == 0 ? 1 : 0, ran );   // never in the call itself as long as a thread is counted
+        QElapsedTimer clock;
+        clock.start();
+        while( !ran && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+        sleepMs( 2 * AnalysisPump::kTurnWaitMs );
+        QCoreApplication::processEvents();
+        ASSERT_EQ( 1, ran );
+        ASSERT_EQ( k + 1, askedAtTheWork );
+        ASSERT_EQ( k + 1, asked );
+        ASSERT_EQ( 0, lost );
+    }
+}
+
+// Another analysis can open while the cleanup waits. Its session holds the cleanup back, and it comes back at the landing.
+TEST(LookAssistAnalysisPump, AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits)
+{
+    QObject window;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    bool busy = true;
+    int ran = 0, ranInTheSession = 0;
+    pump.runWhenIdle( &window, [&busy]() { return busy; }, [&]() { ++ran; ranInTheSession += pump.sessionOpen(); }, []() {} );
+    pump.beginSession( &worker );
+    busy = false;
+    pump.call( []() { sleepMs( 100 ); } );
+    ASSERT_EQ( 0, ran );
+    const auto held = pump.endSession();
+    ASSERT_EQ( 1, static_cast<int>( held.size() ) );
+    for( const auto &work : held ) work();
+    ASSERT_EQ( 1, ran );
+    ASSERT_EQ( 0, ranInTheSession );
+}
+
+// What a queued delivery throws would go up through the event loop.
+TEST(LookAssistAnalysisPump, AQueuedCleanupThatThrowsLetsNothingOut)
+{
+    QObject window;
+    AnalysisPump pump;
+    int lost = 0;
+    bool escaped = false;
+    try { pump.runWhenIdle( &window, []() { return false; }, []() { throw std::bad_alloc(); }, [&lost]() { ++lost; throw std::bad_alloc(); } ); }
+    catch( ... ) { escaped = true; }
+    ASSERT_FALSE( escaped );
+    ASSERT_EQ( 1, lost );
+}
+
+// The progress stood behind the settings, so two throws on their way back left it on the screen for good.
+TEST(LookAssistAnalysisPump, TheProgressGoesAlsoWhenTheSettingsDoNotGoBack)
+{
+    for( int throws = 0; throws <= 3; ++throws )
+    {
+        bool progress = true, escaped = false, back = false;
+        int tries = 0;
+        try
+        {
+            look_assist_lifecycle::endAfterAnalysisException( [&]() { progress = false; }, [&]()
+            {
+                if( ++tries <= throws ) throw std::bad_alloc();
+                back = true;
+            } );
+        }
+        catch( ... ) { escaped = true; }
+        ASSERT_FALSE( escaped );
+        ASSERT_FALSE( progress );
+        ASSERT_EQ( throws < 2, back );
+        ASSERT_EQ( throws == 0 ? 1 : 2, tries );
+    }
+    // And the settings go back when the progress cannot be cleared.
+    bool back = false;
+    look_assist_lifecycle::endAfterAnalysisException( []() { throw std::bad_alloc(); }, [&back]() { back = true; } );
+    ASSERT_TRUE( back );
+}
+
 TEST(LookAssistAnalysisPump, ExpiredWorkDoesNotRunOnEitherRoute)
 {
     AnalysisWorker worker;
@@ -980,12 +1109,14 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     ASSERT_TRUE( expiry >= 0 );
     const int end = source.indexOf( QStringLiteral( "}, Qt::QueuedConnection );" ), expiry );
     ASSERT_TRUE( end > expiry );
-    const auto cleanup = source.mid( expiry, end - expiry );
-    const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) );
-    const int generation = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() != dispatchGeneration" ) );
-    const int target = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget != receipt ) return;" ) );
+    ASSERT_TRUE( source.mid( expiry, end - expiry ).contains( QStringLiteral( "endAsyncLookAssistWithoutResult( dispatchGeneration, receipt, threw );" ) ) );
+    // runWhenIdle holds it while a session is open, as runOrHold does (AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits).
+    const QString cleanup = functionBody( source, QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) );
+    const int current = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() == generation && m_lookAssistAsyncTarget == receipt;" ) );
+    const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runWhenIdle( this," ) );
+    const int asked = cleanup.indexOf( QStringLiteral( "if( !current() ) return;" ) );
     const int clear = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
-    ASSERT_TRUE( hold >= 0 && generation > hold && target > generation && clear > target );
+    ASSERT_TRUE( current > 0 && hold > current && asked > hold && clear > asked );
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
@@ -1627,9 +1758,11 @@ bool aSearchThatThrewHasOneRecord( const QString &source )
     const int undone = branch.indexOf( QStringLiteral( "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();" ) );
     // The record takes memory, so it comes last: without any, the settings and the diagnostics are back all the same, as in the undo.
     const int restored = branch.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ) );
-    // Putting them back takes memory too, and so does the record. The queued callers catch nothing, so neither lets an exception out.
-    const int guarded = branch.indexOf( QStringLiteral( "try { putBack(); } catch( ... ) { try { putBack(); } catch( ... ) {} }" ) );
-    if( restored < 0 || guarded < restored || undone < guarded || branch.count( record ) != 1 ) return false;
+    // Putting them back takes memory too, and so does the record. The queued callers catch nothing, so neither lets an exception out. And
+    // no caller clears the progress after this answer, so it has to go also when the settings do not go back.
+    const int guarded = branch.indexOf( QStringLiteral( "look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, "
+        "[this, receipt]() { restoreLookAssistBaseline( receipt );" ) );
+    if( guarded < 0 || restored < guarded || undone < restored || branch.count( record ) != 1 ) return false;
     if( branch.indexOf( QStringLiteral( "try { " ) + record + QStringLiteral( " } catch( ... ) {}" ) ) < undone ) return false;
     // The undo asks for a failed call that is not marked, before anything else. It holds the second record, and the third is for a
     // thread that threw, which queues no landing.
@@ -1646,7 +1779,7 @@ TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWritesOneRecordForEachOfItsTh
     ASSERT_TRUE( aSearchThatThrewHasOneRecord( source ) );
     const int search = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
     for( const char *step : { "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();",
-             "try { putBack(); } catch( ... ) { try { putBack(); } catch( ... ) {} }",
+             "look_assist_lifecycle::endAfterAnalysisException(",
              "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" } )
     {
         QString without = source;
@@ -1673,11 +1806,30 @@ TEST(LookAssistAnalysisPumpWiring, AnAnalysisOutsideThePumpAsksWhetherTheDecoder
     ASSERT_TRUE( thread > 0 && made > thread && ends > made && cancel > ends && landing > cancel );
     ASSERT_TRUE( apply.lastIndexOf( QStringLiteral( "if( isCancelled() ) { return; }" ), landing ) > landing - 400 );
     ASSERT_TRUE( apply.mid( made, ends - made ).contains( QStringLiteral( "try { finish(); } catch( ... ) {}" ) ) );
-    const QString finish = apply.mid( ends, cancel - ends );
+    ASSERT_TRUE( apply.mid( ends, cancel - ends ).contains( QStringLiteral( "endAsyncLookAssistWithoutResult( dispatchGeneration, receipt, threw );" ) ) );
+    const QString finish = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) ).simplified();
     const int marker = finish.indexOf( QStringLiteral( "if( !threw ) m_lookAssistApplied.clearIf( receipt ); else if( " ) );
     const int withdraw = finish.indexOf( QStringLiteral( "m_lastLookAssistDiagnosticsValid = false;" ), marker );
     const int restore = finish.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ), marker );
     ASSERT_TRUE( marker > 0 && withdraw > marker && restore > withdraw );
+}
+
+// The thread of that analysis counts itself out only after it has queued its end, and putting the settings back drains every counted
+// thread without a limit. So the window asks first, as the undo of an apply does, and comes back later. This reads the text of the
+// window; what runWhenIdle does with the question is run by the rows AQueuedCleanup*.
+TEST(LookAssistAnalysisPumpWiring, TheEndOfAnAnalysisThreadIsPutOffWhileOneIsCounted)
+{
+    const QString finish = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) ).simplified();
+    const int later = finish.indexOf( QStringLiteral( "m_lookAssistPump.runWhenIdle( this," ) );
+    const int asks = finish.indexOf( QStringLiteral(
+        "return threw && current() && m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;" ), later );
+    const int ends = finish.indexOf( QStringLiteral( "look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, "
+        "[this, receipt]() { restoreLookAssistBaseline( receipt );" ), asks );
+    ASSERT_TRUE( later > 0 && asks > later && ends > asks );
+    ASSERT_EQ( 1, static_cast<int>( finish.count( QStringLiteral( "restoreLookAssistBaseline(" ) ) ) );
+    // Without the memory to come back, the clip does not stay in progress.
+    const int lost = finish.lastIndexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
+    ASSERT_TRUE( lost > ends && finish.indexOf( QStringLiteral( "clearLookAssistProgress();" ), lost ) > lost );
 }
 
 // The export of a clip with a moving look measures a curve when its apply left none. An apply that threw is over, so nothing is measured.
@@ -1696,6 +1848,44 @@ TEST(LookAssistAnalysisPumpWiring, AnExportMeasuresNoCurveAfterAnApplyThatThrew)
         "const ReceiptApplier::DecoderThrow decoder; const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
     ASSERT_TRUE( first > 0 );
     ASSERT_TRUE( landed.mid( first, 700 ).contains( QStringLiteral( "if( decoder.threw() ) m_lookAssistPump.noteFailedCall();" ) ) );
+}
+
+// On master such a throw ended the app. The export went on instead, wrote a file with the look of the baseline, ran the script and said
+// that it was ready. The job fails now, for the throw of its apply and for that of its own curve, before it writes a file. There is no
+// harness that drives an export of the window, so this reads its text.
+TEST(LookAssistAnalysisPumpWiring, AnExportWhoseMeasurementThrewIsAFailedJob)
+{
+    const QString handler = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::exportHandler(" ) ).simplified();
+    const int measured = handler.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder; const bool sampledOk = " ) );
+    const int counted = handler.indexOf( QStringLiteral( "&& !exportCurve.isEmpty(); if( decoder.threw() ) m_lookAssistPump.noteFailedCall();" ), measured );
+    const int failed = handler.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() != failedCallsBefore ) { m_exportRenderFailed = true;" ), counted );
+    ASSERT_TRUE( measured > 0 && counted > measured && failed > counted );
+    const int over = handler.indexOf( QStringLiteral( "emit exportReady(); return; }" ), failed );
+    ASSERT_TRUE( over > failed );
+    const QString branch = handler.mid( failed, over - failed );
+    ASSERT_TRUE( branch.contains( QStringLiteral( "reason=analysis_exception" ) ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral( "was not exported: the Look Assist analysis of the clip failed." ) ) );
+    // The message takes memory and is guarded, so the next job has its turn either way.
+    ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]()" ) ) );
+    // No writer starts in front of it. What the flag then does to the script and to the last message: AFailedRenderEndsTheBatch*.
+    const int writer = handler.indexOf( QStringLiteral( "startExport" ) );
+    ASSERT_TRUE( writer > over );
+}
+
+// The evidence of a rendered export is two lines. The first one was written before the second one was made, so without memory for the
+// second a failed analysis had left a record. QString takes its memory inside Qt, where no seam of the test programs reaches it, so this
+// reads the text. A reader of the log that refuses the second line still leaves the first one.
+TEST(LookAssistAnalysisPumpWiring, TheEvidenceOfABatchAnalysisIsMadeBeforeItIsWritten)
+{
+    QFile file( repo_file_path( QStringLiteral( "src/batch/ReceiptApplier.cpp" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QString::fromUtf8( file.readAll() ).simplified();
+    const int controls = source.indexOf( QStringLiteral( "controlsLine = QStringLiteral(\"[BATCH] LOOK_ASSIST controls \")" ) );
+    const int applied = source.indexOf( QStringLiteral( "const QString appliedLine = QStringLiteral( \"[BATCH] LOOK_ASSIST applied " ), controls );
+    const int written = source.indexOf( QStringLiteral(
+        "if( !controlsLine.isEmpty() ) BatchLogger::out( controlsLine ); BatchLogger::out( appliedLine ); return true;" ), applied );
+    ASSERT_TRUE( controls > 0 && applied > controls && written > applied );
+    ASSERT_FALSE( source.mid( controls, written - controls ).contains( QStringLiteral( "BatchLogger::out(" ) ) );
 }
 
 // Everything that the white balance still asks for after a throw is refused, so nothing renders for a grade that cannot land. That is

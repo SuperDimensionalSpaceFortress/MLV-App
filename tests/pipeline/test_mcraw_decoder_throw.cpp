@@ -1007,6 +1007,76 @@ TEST(McrawDecoderThrow, ACallOfTheWindowFailsWhenItsPictureIsBlackAfterAThrow)
     }
 }
 
+// A call of the window takes memory itself before its measurement begins, and that exception went up through the window in front of the
+// count, past the undo and past the end of the session. Each of those allocations fails once here, on both routes. The measurement below
+// holds more than a std::function has room for, as those of the window do, so handing it over is one of them.
+TEST(McrawDecoderThrow, ACallOfTheWindowThatFindsNoMemoryToStartWithIsAFailedCall)
+{
+    look_assist_pump::AnalysisWorker worker;
+    for( const bool onTheWorker : { false, true } )
+    {
+        int refused = 0;
+        for( int n = 1; n <= 20; ++n )
+        {
+            look_assist_pump::AnalysisPump pump;
+            if( onTheWorker ) pump.beginSession( &worker );
+            int a = 0, b = 0, c = 0, d = 0;
+            bool answered = false, escaped = false, thrown;
+            {
+                const FailingAllocation fails( n );
+                try { answered = pump.call( std::chrono::steady_clock::time_point::max(), [&a, &b, &c, &d]() { a = b = c = d = 1; } ); }
+                catch( ... ) { escaped = true; }
+                thrown = fails.thrown();
+            }
+            const bool again = pump.call( std::chrono::steady_clock::time_point::max(), []() {} );
+            if( onTheWorker ) pump.endSession();
+            ASSERT_FALSE( escaped );
+            ASSERT_EQ( !thrown, answered );
+            ASSERT_EQ( thrown ? 0 : 4, a + b + c + d );
+            ASSERT_EQ( thrown ? 1ull : 0ull, pump.failedCalls() );
+            ASSERT_TRUE( again );
+            if( !thrown ) break;
+            ++refused;
+        }
+        std::printf( "[throw] worker=%d allocations before a measurement=%d\n", int( onTheWorker ), refused );
+        ASSERT_EQ( onTheWorker, refused >= 2 );   // what the worker needs to be asked; the other route needs none
+        ASSERT_TRUE( refused < 20 );
+    }
+}
+
+// The cleanup of an analysis thread has to come back later while a thread is counted, or while a session is open, and that takes memory.
+// Without it nothing gets out, and the clip does not stay in progress.
+TEST(McrawDecoderThrow, AQueuedCleanupThatFindsNoMemoryToComeBackWithIsGivenUp)
+{
+    look_assist_pump::AnalysisWorker worker;
+    for( const bool inASession : { false, true } )
+    {
+        int refused = 0;
+        for( int n = 1; n <= 20; ++n )
+        {
+            QObject window;
+            look_assist_pump::AnalysisPump pump;
+            if( inASession ) pump.beginSession( &worker );
+            int ran = 0, lost = 0;
+            bool escaped = false, thrown;
+            {
+                const FailingAllocation fails( n );
+                try { pump.runWhenIdle( &window, []() { return true; }, [&ran]() { ++ran; }, [&lost]() { ++lost; } ); }
+                catch( ... ) { escaped = true; }
+                thrown = fails.thrown();
+            }
+            const auto held = inASession ? pump.endSession().size() : 0;
+            ASSERT_FALSE( escaped );
+            ASSERT_EQ( 0, ran );
+            ASSERT_EQ( thrown ? 1 : 0, lost );
+            ASSERT_EQ( inASession && !thrown ? 1 : 0, static_cast<int>( held ) );
+            if( !thrown ) break;
+            ++refused;
+        }
+        ASSERT_TRUE( refused >= 1 && refused < 20 );
+    }
+}
+
 // The moving look refuses a curve with a missing reading. After a throw it does not measure the rest of the clip for that either.
 TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn)
 {
