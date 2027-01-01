@@ -28611,14 +28611,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
-    job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
-    if( job.requireDarkFrame )
-    {
-        job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
-        if( !job.receipt.darkFrameDigest().isEmpty()
-            && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
-            job.expectedDarkFrame.clear();
-    }
+    DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
     const auto sampledDarkFrame = job.expectedDarkFrame;
     const bool requireDarkFrame = job.requireDarkFrame;
     const auto sampledSourceStamp = job.expectedSourceStamp;
@@ -28627,13 +28620,15 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto launchCalibration = job.calibration;
     const auto launchDarkFrame = job.liveDarkFrame;
     // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the sampler works in a child process, so that its decoding is not in the process
-    // that presents (DynamicLookAssistProcess.h). A clip the child cannot take, and any failure, is sampled here instead.
+    // that presents (DynamicLookAssistProcess.h). While Play is on, that process gives way to playback, unless it is silent for
+    // long. A clip the child cannot take, and any failure, is sampled here instead, and that sampling does not give way.
     DynamicLookAssistSampler::IsolatedSampler childSampler;
 #ifdef Q_OS_WIN
     childSampler = DynamicLookAssistProcess::childSampler(
         m_pMlvObject,
         job.expectedSourceStamp,
-        &MainWindow::lookAssistSamplerReceiptXml );
+        &MainWindow::lookAssistSamplerReceiptXml,
+        DynamicLookAssistProcess::yieldingTo( m_playingForLookAssistSampler ) );
 #endif
     m_dynamicLookAssistSampler.start(
         std::move( job ),
@@ -42576,6 +42571,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
 {
     if( checked ) m_sessionPlayOrigin.started();
     m_sessionThumbnailLookAssistWorker.setPaused( checked );
+    m_playingForLookAssistSampler->store( checked );
     if( checked && !m_dynamicLookAssistSampler.isSamplingInFlight() )
     {
         clearLookAssistProgress();
