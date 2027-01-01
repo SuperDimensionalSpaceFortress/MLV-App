@@ -2180,6 +2180,7 @@ TEST(BatchManager, WarningsThatDifferInALineBreakLookDifferent)
 
 // BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r3 (adversary aa331474 A1): a file name may also hold the very sign that the tooltip
 // shows for a line break. The sign of a line break is marked and the one of a file name is not, so the two look different.
+// r4 (adversary 83232846 A1, A4): the mark is a colour behind the sign, which no font sets, and the row pins the whole line.
 TEST(BatchManager, ALineBreakAndItsSignInAFileNameLookDifferent)
 {
     const ushort pairs[][2] = { { 0x000A, 0x240A }, { 0x000D, 0x240D }, { 0x2028, 0x21B5 }, { 0x2029, 0x00B6 } };
@@ -2195,8 +2196,8 @@ TEST(BatchManager, ALineBreakAndItsSignInAFileNameLookDifferent)
         ASSERT_EQ(2, (int)q.warnings.size());
         const QStringList lines = BatchJobStore::rowToolTip( q ).remove( QStringLiteral("</p>") ).split( QLatin1Char('\n') );
         ASSERT_EQ(3, (int)lines.size());
-        ASSERT_TRUE(lines.at( 1 ).contains( QChar( pair[1] ) ));
-        ASSERT_TRUE(lines.at( 1 ) != lines.at( 2 ));
+        ASSERT_TRUE(lines.at( 1 ) == QStringLiteral("not found: /d/A<span style=\"background-color:#b00020;color:#ffffff\">")
+                                     + QChar( pair[1] ) + QStringLiteral("</span>B"));
         ASSERT_TRUE(lines.at( 2 ) == QStringLiteral("not found: /d/A") + QChar( pair[1] ) + QStringLiteral("B"));
     }
 }
