@@ -276,7 +276,7 @@ $script:blockSec = 0.0
 $script:appliedBlock = -1
 $script:appliedState = ''
 $script:appliedCount = 1
-$script:switchAttempts = New-Object System.Collections.Generic.List[object]    # in EVERY run: -ReportSwitchAttempts only prints it
+$script:switchAttempts = if ($ReportSwitchAttempts) { New-Object System.Collections.Generic.List[object] } else { $null }
 function New-SwitchText([string]$State, [int]$Count, [int]$Block) {
     $o = [ordered]@{
         schema = 'heavy-slot-ab.v1'; count = $Count; state = $State
@@ -298,7 +298,6 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block, $ChoseRead = $null
     $lastError = $null
     $giveUp = [DateTime]::UtcNow.AddSeconds($SwitchRetrySeconds)
     $jitter = New-Object System.Random
-    $owed = 0.0     # ms spent between an attempt's end and its retry pause that the pauses have not yet paid back
     while ($true) {
         $dueRead = $null
         if ($State -cne 'REVERTED' -and $Block -ge 0 -and $script:blockSec -gt 0) {
@@ -314,26 +313,19 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block, $ChoseRead = $null
             $wrote = $true
         }
         catch { $lastError = $_ }
-        $after = [DateTime]::UtcNow
-        $mayRetry = $false
-        if ($wrote) { $script:switchWrittenAt = $after }    # a landed write's stamp: read as the write returned, before anything else
-        # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget.
-        # Asked on the reading taken as the write returned, BEFORE the record, so the record's cost cannot end the retrying.
-        else { $mayRetry = Test-HeavySlotAbRetryMayStart -Now $after -GiveUp $giveUp -MaxJitterMs 40 }
-        # The attempt is recorded in MEMORY in every run, so -ReportSwitchAttempts changes no timing here: it is read only as the driver ends.
-        # The record stands after the write's stamp and the retry rule, outside the write's try, and swallows its own failure.
+        if ($wrote) { $script:switchWrittenAt = [DateTime]::UtcNow }    # a landed write's stamp: read as the write returned, before anything else
+        # test seam: a record is made ONLY under -ReportSwitchAttempts (no list otherwise), in memory, printed as the driver ends. A run that
+        # asks for none spends nothing here. One that does spends the record's time like any other delay of the host: every judge of the
+        # record goes by order, never by distance, and nothing below is shortened to make up for it (a clock step would shorten it too).
+        # The record stands after the write's stamp, outside the write's try, and swallows its own failure.
         if ($null -ne $script:switchAttempts) {
-            try { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = $after; result = $(if ($wrote) { 'landed' } else { 'refused' }) }) }
+            try { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = $(if ($wrote) { $script:switchWrittenAt } else { [DateTime]::UtcNow }); result = $(if ($wrote) { 'landed' } else { 'refused' }) }) }
             catch { }
         }
         if ($wrote) { return }
-        if (-not $mayRetry) { break }
-        # The time spent since that reading comes out of the pause, whole milliseconds now and the fraction carried to the next one: with a
-        # record shorter than the pause (10 ms or more), every retry starts no earlier than with no record and less than 1 ms later.
-        $owed += [Math]::Max(0.0, ([DateTime]::UtcNow - $after).TotalMilliseconds)
-        $back = [Math]::Floor($owed)
-        $owed -= $back
-        Start-Sleep -Milliseconds ([int][Math]::Max(0.0, 10 + $jitter.Next(0, 30) - $back))
+        # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
+        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
+        Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
         # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
         # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
         if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0)) { break }

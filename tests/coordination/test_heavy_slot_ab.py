@@ -2978,13 +2978,14 @@ def test_the_retry_loop_prints_nothing_and_the_record_holds_one_line_per_attempt
     assert out.stdout.strip().splitlines() == ["returned|4|0|4", "threw a reader holds the switch|8|0|8"], out.stdout + out.stderr
 
 
-def test_the_report_switch_changes_no_retry_however_much_a_record_costs(tmp_path):
-    # sol r18: held until 55 ms, 8 ms writes, 50 ms budget, a 39 ms pause and a 0.5 ms record: with recording off the retry landed, with it on
-    # it gave up. The record is now made in every run. The driver's own initial value of it is evaluated with the switch off and on; where that
-    # leaves a list, a list that costs `cost` ms per record takes its place. Everything Set-Switch then does must be equal.
-    budgets, writes, releases, jitters, costs = (50, 89), (0, 8), (20, 40, 55, 70, 120), (0, 29), (0.5, 3, 9, 50)
+def test_a_run_that_asks_for_no_report_makes_no_record_and_no_record_shortens_a_pause(tmp_path):
+    # sol r18 B1, adversary r19 A1-A3: a record between a write and its retry, or the next poll, takes time, so a run that prints none makes
+    # none; and time given back out of the pause is given back for a clock step too. The driver's own initial value of the record is
+    # evaluated with the switch off and on; where that leaves a list, one that costs `cost` ms per record takes its place. Cases are
+    # (budget, write, release, jitter, cost, clock step forward during the record), the last three the findings' own inputs.
+    cases = [(50, 8, 55, 29, 0.5, 0), (50, 8, 40, 29, 3, 0), (66.25, 8, 30, 0, 0.5, 0), (200, 8, 25, 20, 0.5, 25), (200, 0, 120, 0, 9, 0)]
     out = _driver_cut(tmp_path, "\n".join([
-        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost; public void Add(object o) { Sim.Work(Cost); } }"
+        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost, Jump; public void Add(object o) { Sim.Work(Cost); Sim.Offset += Jump; Jump = 0; } }"
         " public class Jit { public static int Add; public int Next(int low, int high) { return Add; } }'",
         "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[Jit]::new()')",
         ". ([scriptblock]::Create($fn))",
@@ -2993,73 +2994,39 @@ def test_the_report_switch_changes_no_retry_however_much_a_record_costs(tmp_path
         "$SwitchPath = 'unused'; $script:blockSec = 0",
         "function New-SwitchText { return 'x' }",
         "function Write-AtomicText([string]$Path, [string]$Text) { $script:starts.Add([Sim]::True); [Sim]::Work($script:writeTicks); if ([Sim]::Held()) { throw 'held' } }",
-        "function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }",
-        "function Invoke-Case($Release, $Cost, [bool]$On) {",
-        "    [Sim]::True = 0; [Sim]::HoldFrom = 0; [Sim]::HoldTo = 10000 * $Release",
-        "    $ReportSwitchAttempts = $On; . ([scriptblock]::Create($init[0].Extent.Text))",
-        "    if ($null -ne $script:switchAttempts) { $list = [CostList]::new(); $list.Cost = [long](10000 * $Cost); $script:switchAttempts = $list }",
-        "    $script:starts = New-Object System.Collections.Generic.List[long]",
+        "function Start-Sleep([int]$Milliseconds) { $script:asked.Add($Milliseconds); [Sim]::Nap($Milliseconds) }",
+        "foreach ($case in " + ", ".join("@(%s)" % ",".join(map(str, c)) for c in cases) + ") { foreach ($on in $false, $true) {",
+        "    $budget, $write, $release, $jit, $cost, $jump = $case",
+        "    [Sim]::True = 0; [Sim]::Offset = 0; [Sim]::HoldFrom = 0; [Sim]::HoldTo = [long](10000 * $release)",
+        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = [long](10000 * $write); [Jit]::Add = $jit",
+        "    $ReportSwitchAttempts = $on; . ([scriptblock]::Create($init[0].Extent.Text))",
+        "    $made = $null -ne $script:switchAttempts",
+        "    if ($made) { $list = [CostList]::new(); $list.Cost = [long](10000 * $cost); $list.Jump = [long](10000 * $jump); $script:switchAttempts = $list }",
+        "    $script:starts = New-Object System.Collections.Generic.List[long]; $script:asked = New-Object System.Collections.Generic.List[int]",
         "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw' }",
-        "    return ('{0} {1}' -f $r, (@($script:starts) -join ','))",
-        "}",
-        "foreach ($budget in " + ", ".join(map(str, budgets)) + ") { foreach ($write in " + ", ".join(map(str, writes)) + ") {",
-        "  foreach ($release in " + ", ".join(map(str, releases)) + ") { foreach ($jit in " + ", ".join(map(str, jitters)) + ") { foreach ($cost in " + ", ".join(map(str, costs)) + ") {",
-        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write; [Jit]::Add = $jit",
-        "    Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $budget, $write, $release, $jit, $cost, (Invoke-Case $release $cost $false), (Invoke-Case $release $cost $true))",
-        "} } } } }",
+        "    Write-Output ('{0}|{1}|{2}|{3}' -f $made, $r, (@($script:starts | ForEach-Object { $_ / 10000 }) -join ','), (@($script:asked | Sort-Object -Unique) -join ','))",
+        "} }",
     ]))
     assert out.returncode == 0, out.stdout + out.stderr
-    lines = out.stdout.strip().splitlines()
-    assert len(lines) == len(budgets) * len(writes) * len(releases) * len(jitters) * len(costs), out.stdout + out.stderr
-    moved = [line for line in lines if line.split("|")[5] != line.split("|")[6]]
-    assert not moved, ("budget|write|release|jitter|cost|switch off|switch on", moved[:20])
-    assert {line.split("|")[5].split()[0] for line in lines} == {"returned", "threw"}
+    lines = [line.split("|") for line in out.stdout.strip().splitlines()]
+    assert len(lines) == 2 * len(cases), out.stdout + out.stderr
+    for case, off, on in zip(cases, lines[::2], lines[1::2]):
+        jit, cost = case[3], case[4]
+        # no report: no record, and the starts are write + pause apart, which is all a run with no record does
+        assert off[0] == "False" and on[0] == "True", (case, off, on)
+        starts = [float(t) for t in off[2].split(",")]
+        assert off[1] == "returned" and all(b - a == case[1] + 10 + jit for a, b in zip(starts, starts[1:])), (case, off)
+        # with or without a record every pause asked for is the whole 10 ms + jitter (with one, the record may leave no retry to pause for:
+        # that is the seam's stated cost, and only a run that asked for the report pays it)
+        assert off[3] == str(10 + jit) and on[3] in ("", str(10 + jit)), (case, off, on)
 
 
-def test_a_record_shorter_than_the_pause_ends_no_retrying_and_starts_none_earlier(tmp_path):
-    # adversary r19 A1: both arms of the on/off comparison made the record, so neither showed what it costs. Here the other arm makes NO
-    # record. The record stood before the deadline rule: held until 40 ms, 8 ms writes, a 39 ms pause, 3 ms record, and no retry was left.
-    budgets, writes, releases, jitters, costs = (50, 89, 200), (0, 8), (13, 20, 40, 55, 70, 120, 300), (0, 10, 29), (0.5, 1, 3, 9)
-    out = _driver_cut(tmp_path, "\n".join([
-        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost; public void Add(object o) { Sim.Work(Cost); } }"
-        " public class Jit { public static int Add; public int Next(int low, int high) { return Add; } }'",
-        "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[Jit]::new()')",
-        ". ([scriptblock]::Create($fn))",
-        "$SwitchPath = 'unused'; $script:blockSec = 0",
-        "function New-SwitchText { return 'x' }",
-        "function Write-AtomicText([string]$Path, [string]$Text) { $script:starts.Add([Sim]::True); [Sim]::Work($script:writeTicks); if ([Sim]::Held()) { throw 'held' } }",
-        "function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }",
-        "function Invoke-Case($Release, $Cost, [bool]$Records) {",
-        "    [Sim]::True = 0; [Sim]::HoldFrom = 0; [Sim]::HoldTo = 10000 * $Release",
-        "    $list = [CostList]::new(); $list.Cost = [long](10000 * $Cost)",
-        "    $script:switchAttempts = if ($Records) { $list } else { $null }",
-        "    $script:starts = New-Object System.Collections.Generic.List[long]",
-        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw' }",
-        "    return ('{0} {1}' -f $r, (@($script:starts) -join ','))",
-        "}",
-        "foreach ($budget in " + ", ".join(map(str, budgets)) + ") { foreach ($write in " + ", ".join(map(str, writes)) + ") {",
-        "  foreach ($release in " + ", ".join(map(str, releases)) + ") { foreach ($jit in " + ", ".join(map(str, jitters)) + ") { foreach ($cost in " + ", ".join(map(str, costs)) + ") {",
-        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = 10000 * $write; [Jit]::Add = $jit",
-        "    Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $budget, $write, $release, $jit, $cost, (Invoke-Case $release $cost $false), (Invoke-Case $release $cost $true))",
-        "} } } } }",
-    ]))
-    assert out.returncode == 0, out.stdout + out.stderr
-    lines = out.stdout.strip().splitlines()
-    assert len(lines) == len(budgets) * len(writes) * len(releases) * len(jitters) * len(costs), out.stdout + out.stderr
-    results = set()
-    for line in lines:
-        none, made = (field.split() for field in line.split("|")[5:])
-        starts = [[int(t) for t in field[1].split(",")] for field in (none, made)]
-        results.add(none[0])
-        assert not (none[0] == "returned" and made[0] == "threw"), ("the record ended a retrying that had succeeded", line)
-        assert all(0 <= late - early < TICK_MS for early, late in zip(*starts)), ("a retry moved: 100 ns ticks, no record|with one", line)
-    assert results == {"returned", "threw"}
-
-
-def test_the_report_switch_is_read_only_where_the_record_is_printed():
+def test_the_report_switch_is_read_only_to_make_and_to_print_the_record():
     code = "\n".join(line.split("#", 1)[0] for line in DRIVER.read_text(encoding="ascii").split("<#", 1)[1].split("#>", 1)[1].split("\n"))
     uses = [line.strip() for line in code.split("\n") if re.search(r"\$ReportSwitchAttempts\b", line)]
-    assert uses == ["[switch]$ReportSwitchAttempts", "if ($ReportSwitchAttempts -and -not $revertFailed -and -not $script:refused) { Write-SwitchAttempts }"], uses
+    assert uses == ["[switch]$ReportSwitchAttempts",
+                    "$script:switchAttempts = if ($ReportSwitchAttempts) { New-Object System.Collections.Generic.List[object] } else { $null }",
+                    "if ($ReportSwitchAttempts -and -not $revertFailed -and -not $script:refused) { Write-SwitchAttempts }"], uses
 
 
 # Stands in a COPY of the driver right before the record is printed: it notes which of the window's three holds are still taken.
@@ -4052,7 +4019,7 @@ def test_a_clock_step_at_any_reading_of_a_window_fails_no_oracle_of_the_retry_te
 
 def test_the_attempts_seam_changes_no_reading_sleep_row_or_switch_text_of_the_window(tmp_path):
     # The driver with and without -ReportSwitchAttempts, on a clock that only sleeps and writes move: everything the window does is equal, and the
-    # seam reads the clock exactly as often.
+    # seam reads the clock once more per refused attempt only (the record's end).
     slow = {"Hours": 20 / 3600, "BlockMinutes": 0.07, "PollSeconds": POLL, "ProbeDelaySeconds": 5.0, "PostSwitchDelaySeconds": 0.2}
     short = {"Hours": 3 / 3600, "BlockMinutes": 0.01, "PollSeconds": POLL}
     cases = [{"params": short}, {"params": slow}, {"params": slow, "pauseAt": 10_600, "pauseFor": 11_200}, {"params": short, "holdFrom": 100, "holdTo": 1_900},
@@ -4061,10 +4028,11 @@ def test_the_attempts_seam_changes_no_reading_sleep_row_or_switch_text_of_the_wi
     runs = _simulate(tmp_path, cases + [{**c, "params": {**c["params"], "ReportSwitchAttempts": True}} for c in cases])
     for case, off, on in zip(cases, runs, runs[len(cases):]):
         assert off["attempts"] == "" and off["reads"] > 0 and off["naps"] and off["rows"] and off["texts"], (case, off)
-        assert off["reads"] == on["reads"] and _attempt_lines(on["attempts"]), (case, off["reads"], on["reads"])
+        refused = sum(a["result"] == "refused" for a in _attempt_lines(on["attempts"]))
+        assert on["reads"] == off["reads"] + refused and _attempt_lines(on["attempts"]), (case, off["reads"], on["reads"])
         for row in on["rows"]:      # a row's written stamp IS the end of the attempt that landed its block: nothing stands between them
             assert row["switchWrittenUtc"] == _landed(_attempt_lines(on["attempts"]), row["block"])["endUtc"], (case, row)
-        same = [{k: v for k, v in run.items() if k != "attempts"} for run in (off, on)]
+        same = [{k: v for k, v in run.items() if k not in ("reads", "attempts")} for run in (off, on)]
         assert same[0] == same[1], (case, same)
     # the first window's switch texts as a literal (the driver's own pid and start ticks aside), so a shift both arms share is seen too
     head = {"schema": "heavy-slot-ab.v1", "windowStartUtc": "2026-01-05T00:00:00.000Z", "endUtc": "2026-01-05T00:00:03.000Z"}
