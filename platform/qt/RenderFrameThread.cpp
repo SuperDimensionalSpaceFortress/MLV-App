@@ -4340,6 +4340,8 @@ void RenderFrameThread::drawFrame( int slotIndex,
     uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
     const bool workerRebuiltByCuda = slot.stageTimingTelemetry
         .value( QStringLiteral("picture_rebuilt_by_cuda") ).toBool();
+    const double workerReconMs = slot.stageTimingTelemetry
+        .value( QStringLiteral("cpu_dualiso_recon_worker_ms") ).toDouble();
     const bool detailedTimelineTelemetry =
         playbackSmokeTimelineTelemetryEnabled();
     const bool requestStateTelemetry =
@@ -6294,9 +6296,11 @@ bad_frame_redraw:
     {
         slot.stageTimingTelemetry.remove( QStringLiteral("cpu_dualiso_recon_worker_ms") );
     }
-    /* The Bayer that the worker saved keeps the worker's answer, whatever the draw made. */
+    /* The Bayer that the worker saved keeps the worker's answer and time, whatever the draw made. */
     slot.stageTimingTelemetry.insert(
         QStringLiteral("saved_bayer_rebuilt_by_cuda"), workerRebuiltByCuda );
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("saved_bayer_recon_worker_ms"), workerReconMs );
     {
         const size_t fullResPixelCount =
             static_cast<size_t>( qMax( 0, m_imageWidth ) )

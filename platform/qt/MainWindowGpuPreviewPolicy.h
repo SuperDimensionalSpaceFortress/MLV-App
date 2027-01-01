@@ -632,7 +632,7 @@ inline QStringList mainWindowCollectExtraGpuProcessingFallbackReasons(
 // frame says about CUDA.
 struct MainWindowCudaReconOfFrame
 {
-    bool playbackRecon = false; // a CUDA playback reconstruction was presented
+    bool playbackRecon = false; // sets the latch of the session, by the rule of master
     bool anyRecon = false;      // CUDA made the reconstruction, by whatever route
 };
 
@@ -644,13 +644,16 @@ inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJso
     // keys say.
     const QString textureSource =
         telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_source")).toString();
-    const bool cudaTexture =
-        telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool()
+    const bool textureShown =
+        telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool();
+    const bool cudaTexture = textureShown
         && textureSource.contains(QStringLiteral("cuda_"))
         && !textureSource.endsWith(QStringLiteral("_fallback"));
     MainWindowCudaReconOfFrame frame;
+    // r14: any texture, also one that the CPU rebuilt. The start scale of the next Play comes
+    // from this latch, and the owner of the scale does not read it.
     frame.playbackRecon =
-        telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool() || cudaTexture;
+        telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool() || textureShown;
     // The count of real runs answers for every route and for a cached frame. The flag above
     // is of the last run of the thread and stays set over frames that the CPU rebuilt, so it
     // says nothing here.
@@ -711,8 +714,13 @@ inline MainWindowCpuAutoScaleSample mainWindowCpuAutoScaleSample(
     const double renderMs =
         telemetry.value(QStringLiteral("render_thread_work_ms")).toDouble()
         + qMax(0.0, windowMs - mainWindowCpuAutoScaleWaitMs(telemetry));
+    // r14: the saved Bayer of the worker has a time of its own. The draw takes the other one out
+    // when it made a picture beside it.
+    const bool savedBayerShown =
+        telemetry.value(QStringLiteral("saved_bayer_presented")).toBool();
     const double workerMs =
-        telemetry.value(QStringLiteral("cpu_dualiso_recon_worker_ms")).toDouble();
+        telemetry.value(savedBayerShown ? QStringLiteral("saved_bayer_recon_worker_ms")
+                                        : QStringLiteral("cpu_dualiso_recon_worker_ms")).toDouble();
     sample.workMs = qMax(0.0, qMax(renderMs, workerMs));
     if (lastPresentTime > 0.0 && handOffTime >= lastPresentTime)
     {

@@ -33041,8 +33041,8 @@ bool MainWindow::isAutomationPlaybackSession( void ) const
         || qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SECONDS" ) > 0;
 }
 
-/* The owner of the scale asks about the pictures of this Play. The latch of the session is also set
- * by a flag that stays over pictures the CPU rebuilt; the other callers keep it. */
+/* The owner of the scale asks about the pictures of this Play. The latch of the session is set as on
+ * master, also by pictures that the CPU rebuilt; the other callers, one for the start scale, keep it. */
 bool MainWindow::cudaPlaybackReconBackendUsable( bool forScaleOwner ) const
 {
     const playback_backend::Decision &decision = playback_backend::sessionDecision();

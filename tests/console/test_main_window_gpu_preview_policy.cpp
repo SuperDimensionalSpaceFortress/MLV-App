@@ -932,8 +932,8 @@ TEST(MainWindowGpuPreviewPolicy, TheSavedPictureOnTheScreenAnswersForItself)
 }
 
 /* The way of that answer: the draw writes the worker's one under a key of its own, and both
- * places of the presenter that can show the saved picture say when they did. The second one
- * can also have taken the picture of the draw. */
+ * places of the presenter that can show the saved picture say when they did. One of them can
+ * also have taken the worker's own buffer, where the draw made no picture. */
 TEST(MainWindowGpuPreviewPolicy, ThePresenterSaysWhenItShowsTheSavedPicture)
 {
     const QString draw = functionBodyToBrace(
@@ -961,6 +961,138 @@ TEST(MainWindowGpuPreviewPolicy, ThePresenterSaysWhenItShowsTheSavedPicture)
     ASSERT_TRUE(saved > readback);
     ASSERT_TRUE(present.lastIndexOf(QStringLiteral("finishPresentedFrame(")) > saved);
     ASSERT_EQ(2, static_cast<int>(present.count(QStringLiteral("\"saved_bayer_presented\""))));
+}
+
+/* r14, sol on c7a52abac, blocker 1: the recon worker needs workerMs for its Bayer, the draw takes
+ * 10 ms for an RGB picture from a cache, and the window shows the Bayer. The draw has taken out
+ * the time of the worker, so the saved one has to say it: above 500 ms the interval counts as a
+ * pause. Without the saved picture on the screen the worker's time is no work of the frame. */
+TEST(MainWindowGpuPreviewPolicy, TheSavedPictureOnTheScreenBringsTheTimeOfItsWorker)
+{
+    const double period = 1000.0 / 24.0;
+    const auto scaleAfter = [period](const QJsonObject &last, double intervalMs)
+    {
+        UnmanagedPlay play;
+        for (int i = 0; i < 13; ++i) play.present(frameTelemetry(false, false), 10.0, period);
+        play.present(last, 10.0, intervalMs);
+        return play.scale;
+    };
+    const auto saved = [](double workerMs, bool shown, bool byCuda)
+    {
+        QJsonObject telemetry = textureTelemetry("none", "cpu16_reconstructed_bayer_fallback");
+        telemetry.insert(QStringLiteral("saved_bayer_rebuilt_by_cuda"), byCuda);
+        telemetry.insert(QStringLiteral("saved_bayer_recon_worker_ms"), workerMs);
+        telemetry.insert(QStringLiteral("saved_bayer_presented"), shown);
+        return telemetry;
+    };
+    // The frame of the key: 9 samples of 10 ms and one of 600 are a mean of 69.
+    ASSERT_EQ(2, scaleAfter(saved(600.0, true, false), 600.0));
+    ASSERT_NEAR(600.0, mainWindowCpuAutoScaleSample(saved(600.0, true, false), 0.0, 100.0, 99.4).workMs, 1e-9);
+
+    // The same on both sides of the limit for a late frame and of the limit for a pause.
+    for (int workerMs = 0; workerMs <= 1500; workerMs += 25)
+    {
+        const double intervalMs = std::max(static_cast<double>(workerMs), period);
+        ASSERT_EQ(workerMs > 2.0 * period ? 2 : 1, scaleAfter(saved(workerMs, true, false), intervalMs));
+        ASSERT_EQ(1, scaleAfter(saved(workerMs, false, false), period));
+        ASSERT_EQ(1, scaleAfter(saved(workerMs, true, true), intervalMs));
+    }
+
+    // The draw was skipped: its frame keeps the worker's time, whichever buffer is shown.
+    for (const bool shown : {false, true})
+    {
+        QJsonObject skipped = saved(600.0, shown, false);
+        skipped.insert(QStringLiteral("gpu_playback_recon_texture_present_source"),
+                       QStringLiteral("cuda_amaze_readback_rgb16_fallback"));
+        skipped.insert(QStringLiteral("cpu_dualiso_recon_worker_ms"), 600.0);
+        ASSERT_EQ(2, scaleAfter(skipped, 600.0));
+    }
+}
+
+/* The way of that time: the draw reads it before it clears the slot, and writes it under a key of
+ * its own whatever it takes out. A draw that was skipped counts as one that used the worker's
+ * reconstruction, and only after such a draw the AMaZE fallback reads the worker's buffer. */
+TEST(MainWindowGpuPreviewPolicy, TheDrawHandsOnTheTimeOfTheSavedPicture)
+{
+    const QString draw = functionBodyToBrace(
+        readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp")),
+        QStringLiteral("void RenderFrameThread::drawFrame(")).simplified();
+    const int read = draw.indexOf(QStringLiteral(
+        "const double workerReconMs = slot.stageTimingTelemetry .value( "
+        "QStringLiteral(\"cpu_dualiso_recon_worker_ms\") ).toDouble();"));
+    const int written = draw.indexOf(QStringLiteral(
+        "slot.stageTimingTelemetry.insert( QStringLiteral(\"saved_bayer_recon_worker_ms\"), "
+        "workerReconMs );"));
+    ASSERT_TRUE(read >= 0);
+    ASSERT_TRUE(draw.indexOf(QStringLiteral("slot.resetMetadata();")) > read);
+    ASSERT_TRUE(written > draw.lastIndexOf(QStringLiteral("goto bad_frame_redraw;")));
+    ASSERT_TRUE(draw.contains(QStringLiteral(
+        "if( skipCpuDebayerForGpuTextureNoReadback ) { "
+        "renderConsumedWorkerRecon = decodedRawFrameAlreadyReconned;")));
+    ASSERT_TRUE(draw.contains(QStringLiteral(
+        "slot.stageTimingTelemetry.insert( "
+        "QStringLiteral(\"render_thread_cpu_amaze_debayer_skipped_for_gpu_tex_nr\"), true );")));
+
+    const QString present = functionBodyToBrace(
+        readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")),
+        QStringLiteral("void MainWindow::presentPlaybackPreparedFrame(")).simplified();
+    ASSERT_TRUE(present.contains(QStringLiteral(
+        "const bool cpuAmazeSkippedForGpuTextureNoReadback = telemetryBoolValue( "
+        "readyFrame.stageTimingTelemetry, \"render_thread_cpu_amaze_debayer_skipped_for_gpu_tex_nr\" );")));
+    ASSERT_TRUE(present.contains(QStringLiteral(
+        "&& cpuAmazeSkippedForGpuTextureNoReadback && gpuReconTextureFullResolution ) { "
+        "const uint16_t *fallbackBayer16 = nullptr;")));
+}
+
+/* r14, sol on c7a52abac, blocker 2: what a session started by environment variables takes as the
+ * proof that it has CUDA, and the scale that the next HQ Play of a 3840x2160 clip starts with. On
+ * master the flag of the last run sets that latch, and so does every texture of the playback route,
+ * also one that the CPU rebuilt. The owner of the scale does not read it. */
+TEST(MainWindowGpuPreviewPolicy, TheNextPlayStartsAtTheScaleOfMaster)
+{
+    const auto startScale = [](PlaybackQualityMode mode, bool latch, int width, int height)
+    {
+        return playbackQualityScaleFactorForMode(
+            mode, /*dualIsoActive*/ true,
+            mainWindowCudaPlaybackReconBackendUsable(
+                /*cudaSuppressed*/ false, /*sessionDeviceLost*/ false, /*backendDecisionManaged*/ false,
+                /*backendDecisionEffectiveCuda*/ false, /*backendProbeCudaUsable*/ false, latch),
+            width, height);
+    };
+    // The frame of the key: a host upload, no CUDA run of the last frame, no validated texture.
+    const QJsonObject hostUpload = textureTelemetry("none", "cpu16_reconstructed_bayer_fallback");
+    ASSERT_EQ(4, startScale(PlaybackQualityMode::HighQuality,
+                            mainWindowCudaReconOfPresentedFrame(hostUpload).playbackRecon, 3840, 2160));
+
+    const char *sources[] = {
+        "", "cpu16_reconstructed_bayer_fallback", "cpu16_readback_reconstructed_bayer",
+        "cuda_amaze_readback_rgb16_fallback", "cuda_gl_r16_texture", "cuda_gl_r16_texture_failed",
+        "gl_compute_rgba16_amaze_texture", "gpu_window_cuda_device_bayer16_rgba16_amaze_texture"};
+    for (const char *source : sources)
+    {
+        for (int bits = 0; bits < 4; ++bits)
+        {
+            const bool used = (bits & 1) != 0;
+            const bool shown = (bits & 2) != 0;
+            QJsonObject telemetry = textureTelemetry("none", source);
+            telemetry.insert(QStringLiteral("gpu_playback_recon_used"), used);
+            telemetry.insert(QStringLiteral("gpu_playback_recon_texture_present_active"), shown);
+            const bool latchOfMaster = used || shown;
+            const bool latch = mainWindowCudaReconOfPresentedFrame(telemetry).playbackRecon;
+            for (const PlaybackQualityMode mode : {PlaybackQualityMode::HighQuality, PlaybackQualityMode::Auto})
+            {
+                ASSERT_EQ(latchOfMaster ? 4 : 2, startScale(mode, latch, 3840, 2160));
+                ASSERT_EQ(latchOfMaster ? 4 : 1, startScale(mode, latch, 1920, 1080));
+            }
+        }
+    }
+
+    // The three callers of before, the start scale among them, ask without the owner's word.
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_EQ(3, static_cast<int>(mw.count(QStringLiteral("cudaPlaybackReconBackendUsable()"))));
+    ASSERT_TRUE(functionBodyToBrace(
+        mw, QStringLiteral("void MainWindow::seedPlaybackQualityActiveStateForCurrentContext(")).simplified()
+            .contains(QStringLiteral("pqMode, dualIsoActive, cudaPlaybackReconBackendUsable(), clipWidth, clipHeight );")));
 }
 
 /* r7, adversary 892a2360 A4: the recon worker and the render thread work at the same time.
@@ -1093,7 +1225,8 @@ TEST(MainWindowGpuPreviewPolicy, AClipThatIsNeverReducedComesToRest)
 
 /* The other side: a Play that CUDA has no part in keeps its controller, whatever way its
  * pictures reach the screen. The last frame is debayered on the GPU, but the CPU rebuilt its
- * Bayer (r6, adversary c22a937a A1). */
+ * Bayer (r6, adversary c22a937a A1). r14: a texture sets the latch of the session, as on
+ * master, and that takes no scale from the controller. */
 TEST(MainWindowGpuPreviewPolicy, FramesWithoutCudaLeaveTheScaleToTheCpuController)
 {
     const QJsonObject frames[] = {
@@ -1109,7 +1242,8 @@ TEST(MainWindowGpuPreviewPolicy, FramesWithoutCudaLeaveTheScaleToTheCpuControlle
     {
         UnmanagedPlay play;
         for (int i = 0; i < 14; ++i) play.present(telemetry, 60.0, 60.0);
-        ASSERT_FALSE(play.observed);
+        ASSERT_EQ(telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool(),
+                  play.observed);
         ASSERT_FALSE(play.seen);
         ASSERT_EQ(2, play.scale);
     }

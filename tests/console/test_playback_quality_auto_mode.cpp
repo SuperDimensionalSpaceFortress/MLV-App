@@ -792,6 +792,23 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, PassingOverloadOfThreeStepsRecoversInT
     expect_recovery_after_passing_overload( 3 );
 }
 
+/* r14, sol on c7a52abac, blocker 3: a plain step down comes back only when the mean work of the last
+ * 24 samples is below 42 percent of the budget, 17.5 ms at 24 fps. With 18 ms, every frame on time,
+ * the scale stays at x2 for the rest of the Play, although x1 is not given up. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, AStepDownStaysWhileTheWorkLeavesTooLittleRoom)
+{
+    for ( const double workMs : { 10.0, 17.0, 17.4, 17.6, 18.0, 25.0, 39.0 } )
+    {
+        CpuScaleRun run( 1 );
+        run.feed( kCpuHeavy, 14 );
+        ASSERT_EQ( 2, run.scale );
+        const CpuSample onTime{ workMs, kCpuBudgetMs };
+        ASSERT_EQ( workMs < 17.5 ? 52 : -1, run.samplesUntil( 1, onTime, 20000 ) );
+        ASSERT_EQ( workMs < 17.5 ? 1 : 2, run.scale );
+        ASSERT_EQ( 1, run.ctrl.minAllowedScale() );
+    }
+}
+
 /* Row 2: one present interval of 90 ms is enough for a step down. */
 TEST(PlaybackQualityCpuAutoScaleRecovery, OneLateFrameCostsAtMostSixtySamples)
 {
