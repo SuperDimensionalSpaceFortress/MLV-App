@@ -1892,6 +1892,7 @@ class FifthPassTests(ReceiverCase):
             (f"ACK: Plan for [this](/{REPO}/pull/1#issuecomment-{self.A}) by noon.", True),
             (f"ACK: Plan for [this](#issuecomment-{self.A}) by noon.", True), (f"ACK: Plan for {there} by noon.", True),
             (f"\r\n  ACK: Plan for #issuecomment-{self.A} by noon.", True),
+            (f"ACK: Plan for #issuecomment-{self.A} by noon.\n\n<!--\n[x]: {there}\n-->", True),
         ):
             with self.subTest(body):
                 self.assertEqual(self.closed_by(body), closes)
@@ -1900,6 +1901,7 @@ class FifthPassTests(ReceiverCase):
         for body, want in (
             ("    ```\n\nDot: ACK required. Plan by noon.\n\n    ```", "dot"), ("- ```\n  log\nDot: ACK required\n```\nlog\n```", "dot"),
             ("    > done\nDot: ACK required", "dot"), ("```\nlog\n    ```\nDot: ACK required\n```", None),
+            ("    ```\n\nDot: ACK required\n\n```\nlog\n```", "dot"),
             ("## Gr\u200bok CoS ask", "grok"), ("## Gr&#8203;ok CoS ask", "grok"), ("## Grok CoS asks\uff0dtracker", None),
         ):
             with self.subTest(body):
