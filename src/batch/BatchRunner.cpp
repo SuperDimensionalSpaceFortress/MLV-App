@@ -234,7 +234,9 @@ QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemov
 }
 
 /* BATCH-SCALE-POOL-HOIST-1 r11 (sol r10 1): one step of a failed clip's exit that needs memory, a line above all. When it throws,
- * the step is lost and the exit goes on to its code. The caller has set the failure state before it. */
+ * the step is lost and the exit goes on to its code. The caller has set the failure state before it. An exit's own line and the warning
+ * that names the kept partial are two steps: neither one that is lost takes the other with it, and neither changes the exit code
+ * (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r5 1). */
 template <typename Step>
 void failedExitStep( const Step &step )
 {
@@ -273,9 +275,11 @@ int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExpo
     bool kept = false;
     const QString partialRemoved = encoderRan ? removeRenderedPartial( partialPath, stalePartialRemoved, &kept )
                                               : checkRenderedPartial( partialPath, stalePartialRemoved );
-    BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=0/%2 partial_removed=%3\n")
-        .arg(baseName, QString::number(framesToExport),
-             partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+    failedExitStep( [&]() {
+        BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=0/%2 partial_removed=%3\n")
+            .arg(baseName, QString::number(framesToExport),
+                 partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+    } );
     if( kept ) warnPartialKept( partialPath );
     return 4;
 }
@@ -289,14 +293,15 @@ int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExpo
  * It takes the partial's path, never a removal result: the cancelled exits remove it as their line is written, and the
  * failure removes it after its line (r15, adversary A1 on 8ce2e6ee: a removal answered before a blocked failure line
  * named a partial recreated during the block as removed). Only an exit whose encoder ran (encoderRan) removes on a
- * failure; one whose encoder never started deletes nothing (r15, adversary A1 on 828afe38). */
+ * failure; one whose encoder never started deletes nothing (r15, adversary A1 on 828afe38). The line is one step: an exit that owns a
+ * partial makes it in a step too, and hands over an empty one when there is no memory for it. */
 int renderedPreEncodeExit(int failureCode, const QString &failureLine, const QString &baseName,
                           uint32_t framesToExport, const QString &partialPath, bool stalePartialRemoved = false,
                           bool encoderRan = false)
 {
     if( BatchRenderCancelScope::cancelled() )
         return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
-    BatchLogger::err( failureLine );
+    failedExitStep( [&]() { BatchLogger::err( failureLine ); } );
     if( BatchRenderCancelScope::cancelled() )
         return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
     if( encoderRan ) removeRenderedPartial( partialPath, stalePartialRemoved );
@@ -1412,9 +1417,12 @@ int BatchRunner::exportRenderedVideoFile(
         /* adversary 86382f40 A2: a partial that cannot be created (a read-only or missing folder, a full disk) is a
          * runtime export failure, exit 4, the class the base's ffmpeg creation failure had; only an invocation that
          * cannot be built is the usage class 2. The reserved file, when there is one, is removed after the line. */
-        return renderedPreEncodeExit( partialPath.isEmpty() ? 4 : 2,
-            QStringLiteral("[BATCH] ERROR: BatchRunner could not reserve a partial file or build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
-                .arg(baseName, finalPath),
+        QString failureLine;
+        failedExitStep( [&]() {
+            failureLine = QStringLiteral("[BATCH] ERROR: BatchRunner could not reserve a partial file or build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
+                .arg(baseName, finalPath);
+        } );
+        return renderedPreEncodeExit( partialPath.isEmpty() ? 4 : 2, failureLine,
             baseName, framesToExport, partialPath, false, ownFile );
     }
 
@@ -1465,10 +1473,13 @@ int BatchRunner::exportRenderedVideoFile(
         freeProcessingObject( processingObject );
         /* adversary b8c1326a A4: the encoder never started, but the file at partialPath is this writer's own reserved
          * (empty) partial, so the exit removes it after its line (or as its cancelled line is written). */
-        return renderedPreEncodeExit( 4,
-            QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
+        QString failureLine;
+        failedExitStep( [&]() {
+            failureLine = QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
                 .arg(baseName, plan.ffmpegCommandPlan.executable,
-                     pipeline.diagnostics().trimmed()),
+                     pipeline.diagnostics().trimmed());
+        } );
+        return renderedPreEncodeExit( 4, failureLine,
             baseName, framesToExport, partialPath, false, ownFile );
     }
 
@@ -1492,10 +1503,13 @@ int BatchRunner::exportRenderedVideoFile(
         freeProcessingObject( processingObject );
         /* The encoder ran and is stopped; the exit removes its partial after the failure line, or as the cancelled line
          * is written, never from a removal answered before a line that can block (r15, adversary A1 on 8ce2e6ee). */
-        return renderedPreEncodeExit( 4,
-            QStringLiteral("[BATCH] ERROR: BatchRunner could not allocate rendered-video frame buffers. clip=%1 source=%2x%3 output=%4x%5.\n")
+        QString failureLine;
+        failedExitStep( [&]() {
+            failureLine = QStringLiteral("[BATCH] ERROR: BatchRunner could not allocate rendered-video frame buffers. clip=%1 source=%2x%3 output=%4x%5.\n")
                 .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
-                     QString::number(outWidth), QString::number(outHeight)),
+                     QString::number(outWidth), QString::number(outHeight));
+        } );
+        return renderedPreEncodeExit( 4, failureLine,
             baseName, framesToExport, partialPath, false, ownFile );
     }
 
@@ -1694,14 +1708,14 @@ int BatchRunner::exportRenderedVideoFile(
     freeProcessingObject( processingObject );
 
     auto cancelAfterEncode = [&]() {
+        bool kept = false;
+        const QString partialRemoved = removeRenderedPartial( partialPath, false, &kept );
         failedExitStep( [&]() {
-            bool kept = false;
-            const QString partialRemoved = removeRenderedPartial( partialPath, false, &kept );
             BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
                 .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                      partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
-            if( kept ) warnPartialKept( partialPath );
         } );
+        if( kept ) warnPartialKept( partialPath );
         return 4;
     };
     if( cancelled || BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
@@ -1710,9 +1724,11 @@ int BatchRunner::exportRenderedVideoFile(
     {
         bool kept = false;
         const QString removed = removeRenderedPartial( partialPath, false, &kept );
-        BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=%1 frames=%2/%3 partial_removed=%4\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 removed.isEmpty() ? QStringLiteral("none") : removed));
+        failedExitStep( [&]() {
+            BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=%1 frames=%2/%3 partial_removed=%4\n")
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     removed.isEmpty() ? QStringLiteral("none") : removed));
+        } );
         if( kept ) warnPartialKept( partialPath );
         return 4;
     }
@@ -1737,8 +1753,10 @@ int BatchRunner::exportRenderedVideoFile(
     {
         bool kept = false;
         failedExitStep( [&]() { removeRenderedPartial( partialPath, false, &kept ); } );
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video wrote %1 of %2 frames. clip=%3\n")
-            .arg(QString::number(framesWritten), QString::number(framesToExport), baseName));
+        failedExitStep( [&]() {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video wrote %1 of %2 frames. clip=%3\n")
+                .arg(QString::number(framesWritten), QString::number(framesToExport), baseName));
+        } );
         if( kept ) failedExitStep( [&]() { warnPartialKept( partialPath ); } );
         return 4;
     }
@@ -1924,8 +1942,10 @@ int BatchRunner::exportRenderedVideoFile(
          * destroyed before it knew whether the replacement was sound. */
         bool kept = false;
         failedExitStep( [&]() { removeRenderedPartial( partialPath, false, &kept ); } );
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=%1 out=%2 failures=[%3]\n")
-            .arg(baseName, finalPath, failures.join( QStringLiteral("; ") )));
+        failedExitStep( [&]() {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=%1 out=%2 failures=[%3]\n")
+                .arg(baseName, finalPath, failures.join( QStringLiteral("; ") )));
+        } );
         if( kept ) failedExitStep( [&]() { warnPartialKept( partialPath ); } );
         return 4;
     }
@@ -1937,8 +1957,10 @@ int BatchRunner::exportRenderedVideoFile(
     {
         bool kept = false;
         failedExitStep( [&]() { removeRenderedPartial( partialPath, false, &kept ); } );
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
-            .arg(baseName, partialPath, finalPath));
+        failedExitStep( [&]() {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
+                .arg(baseName, partialPath, finalPath));
+        } );
         if( kept ) failedExitStep( [&]() { warnPartialKept( partialPath ); } );
         return 4;
     }
