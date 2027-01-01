@@ -3355,6 +3355,7 @@ struct FakeRemoval
     QString heldPath;
     qint64 deletedAt = -1; /* the program that holds the file removes it itself then, -1: never */
     QString deletedPath;   /* that file, heldPath when empty */
+    int throwsAtRead = 0;  /* this read of the clock runs out of memory, counted from 1, 0: none. The first stands before the first try */
     void advance(qint64 ms)
     {
         now += ms;
@@ -3404,6 +3405,7 @@ struct FakeRemovalScope
         s_fakeRemoval = removal;
         clock.nowMs = []() -> qint64 {
             const bool follows = s_fakeRemoval->clockReads++ > 0 && !s_fakeRemoval->waited; /* a try or a look */
+            if( s_fakeRemoval->clockReads == s_fakeRemoval->throwsAtRead ) throw std::bad_alloc();
             if( follows ) s_fakeRemoval->advance(s_fakeRemoval->looks ? s_fakeRemoval->lookMs : s_fakeRemoval->tryMs);
             s_fakeRemoval->looks = follows && !s_fakeRemoval->looks;
             s_fakeRemoval->waited = false;
@@ -3488,8 +3490,9 @@ std::string sha1Of(const void *data, size_t size)
 }
 
 /* BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1: the failed exits that no failed render leads to, and the three older ones (r3, sol r2 1):
- * the reconstruction abort, the cancel before the encode, and the failure before the encode, here an encoder that cannot start. */
-enum class FailedExit { None, Encode, Verification, Publish, Reconstruction, CancelBeforeEncode, EncoderStart };
+ * the reconstruction abort, the cancel before the encode, and the failure before the encode, here an encoder that cannot start. And (r4)
+ * the cancel after the encode has begun. */
+enum class FailedExit { None, Encode, Verification, Publish, Reconstruction, CancelBeforeEncode, EncoderStart, CancelAfterEncode };
 bool isBeforeTheEncode(FailedExit exit) { return exit == FailedExit::CancelBeforeEncode || exit == FailedExit::EncoderStart; }
 struct FirstFrameHold { QString folder; FakeRemoval *removal; FailedExit exit; };
 FirstFrameHold *s_firstFrameHold = nullptr;
@@ -3504,7 +3507,7 @@ void holdAtTheFirstFrame(const QString &line)
     const bool early = isBeforeTheEncode(s_firstFrameHold->exit);
     if( !line.startsWith(early ? QStringLiteral("[BATCH] RENDER_START plain ") : QStringLiteral("[BATCH] RENDER_PROGRESS plain frames=1/3")) ) return;
     holdThePartialIn(s_firstFrameHold->folder, *s_firstFrameHold->removal);
-    if( s_firstFrameHold->exit == FailedExit::CancelBeforeEncode ) std::raise(SIGINT);
+    if( s_firstFrameHold->exit == FailedExit::CancelBeforeEncode || s_firstFrameHold->exit == FailedExit::CancelAfterEncode ) std::raise(SIGINT);
     if( s_firstFrameHold->exit == FailedExit::Verification )
         qputenv(kEncoderStandInVar, standInMark(kPlainHeight / 2).toLatin1());
 }
@@ -3827,6 +3830,7 @@ ExitLine lineOf(FailedExit exit)
         case FailedExit::Reconstruction: return { "reconstruction", QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain frames=1/3 partial_removed=none") };
         case FailedExit::CancelBeforeEncode: return { "cancel before the encode", QStringLiteral("[BATCH] RENDER_CANCELLED plain frames=0/3 partial_removed=none") };
         case FailedExit::EncoderStart: return { "encoder start", kErrorStart + QStringLiteral("BatchRunner could not start ffmpeg. clip=plain ") };
+        case FailedExit::CancelAfterEncode: return { "cancel after the encode", QStringLiteral("[BATCH] RENDER_CANCELLED plain frames=1/3 partial_removed=none") };
         case FailedExit::None: break;
     }
     return { "none", QString() };
@@ -3862,14 +3866,16 @@ KeptEvents keptEventsIn(const QList<QJsonObject> &events, const QString &exitMes
     return kept;
 }
 
-/* loseTheKeptLine: there is no memory for the kept-file line. deletedAt: the other program removes the partial itself then. */
-FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt, bool loseTheKeptLine = false, qint64 deletedAt = -1)
+/* loseTheKeptLine: there is no memory for the kept-file line. deletedAt: the other program removes the partial itself then. throwsAtRead:
+ * the removal throws at that read of its clock. */
+FailedExitRun exportThatFailsAt(FailedExit exit, qint64 releaseAt, bool loseTheKeptLine = false, qint64 deletedAt = -1, int throwsAtRead = 0)
 {
     const bool encode = exit == FailedExit::Encode;
     const QString errorLine = lineOf(exit).start;
     FakeRemoval removal;
     removal.releaseAt = releaseAt;
     removal.deletedAt = deletedAt;
+    removal.throwsAtRead = throwsAtRead;
     FailedExitRun run;
     run.name = lineOf(exit).name;
     s_keptLinesLost = 0;
@@ -3997,6 +4003,40 @@ TEST(BatchRunnerCli, AnOlderExitWhoseKeptLineCannotBeMadeIsStillAFailedClip)
         ASSERT_EQ(p.deletedAt < 0 ? 1 : 0, p.run.r.partials);
         ASSERT_EQ(p.lost ? 0 : 1, static_cast<int>(p.run.kept.size()));
         ASSERT_EQ(!p.lost, p.run.errorFirst);
+        ASSERT_TRUE(p.run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+    }
+}
+
+/* r4 (sol r3 1): the removal itself throws, before its first try (sol's input) or later, after a try that failed and a wait. Nobody knows
+ * then whether the partial is gone, so every exit that removes it names it after its own line, and keeps its exit code and its place in the
+ * count. All fourteen runs are printed first. */
+TEST(BatchRunnerCli, AnExitWhoseRemovalThrowsStillNamesThePartial)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    struct Point { FailedExitRun run; int waits; bool failure; };
+    std::vector<Point> points;
+    for( const int throwsAtRead : { 1, 4 } )
+    for( const FailedExit exit : { FailedExit::Encode, FailedExit::Verification, FailedExit::Publish, FailedExit::Reconstruction,
+                                   FailedExit::CancelBeforeEncode, FailedExit::EncoderStart, FailedExit::CancelAfterEncode } )
+    {
+        std::printf("[FAILED-EXIT] the removal throws at read %d of its clock\n", throwsAtRead);
+        points.push_back({ exportThatFailsAt(exit, -1, false, -1, throwsAtRead), throwsAtRead == 1 ? 0 : 1, lineOf(exit).start.startsWith(kErrorStart) });
+    }
+    for( const Point &p : points )
+    {
+        ASSERT_FALSE(p.run.heldPath.isEmpty());
+        ASSERT_FALSE(p.run.threw);
+        ASSERT_EQ(p.waits, p.run.waits); /* no further try after the throw */
+        ASSERT_EQ(4, p.run.r.exitCode);
+        ASSERT_EQ(1, p.run.errors);
+        ASSERT_EQ(0, p.run.r.finals);
+        ASSERT_EQ(1, p.run.r.partials);
+        ASSERT_EQ(1, static_cast<int>(p.run.kept.size()));
+        ASSERT_EQ(1, p.run.keptEvents);
+        ASSERT_TRUE(p.run.errorFirst);
+        if( p.failure ) ASSERT_TRUE(p.run.errorEventFirst);
+        ASSERT_EQ(QDir::cleanPath(p.run.heldPath).toStdString(), QDir::cleanPath(p.run.keptPath).toStdString());
+        ASSERT_EQ(QDir::cleanPath(p.run.heldPath).toStdString(), QDir::cleanPath(p.run.keptEventPath).toStdString());
         ASSERT_TRUE(p.run.r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
     }
 }
