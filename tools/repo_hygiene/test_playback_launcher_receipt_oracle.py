@@ -1060,7 +1060,11 @@ class CounterWritePinTests(unittest.TestCase):
                                 ("a requirement comparison", "const bool reqZero = ( m_playRequiredSourceFrames ) == 0;"),
                                 ("a requirement shift read", "const long long reqHalf = m_playRequiredSourceFrames >> 1;")):
             with self.subTest(name):
-                self.assertEqual(scan_app_play_sources(self.inject_in_smoke(statement)), [])
+                # APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1 r9 (hub ruling): the write pins still take no offence at a read, but any new
+                # statement that names the member is one finding of the reviewed-text pin, until it is re-reviewed.
+                problems = scan_app_play_sources(self.inject_in_smoke(statement))
+                self.assertEqual([p for p in problems if "pinned-capture names" not in p], [])
+                self.assertEqual(len(problems), 1, problems)
 
     def test_a_removed_or_extra_pinned_write_is_caught(self) -> None:
         self.assert_caught(self.mutated("m_sourceAdvance.begin( ui->horizontalSliderPosition->value() );\n        // CUDA-PERF",

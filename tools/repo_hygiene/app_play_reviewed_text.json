@@ -1,0 +1,461 @@
+{
+ "schema": "app-play-reviewed-text.v1",
+ "regions": {
+  "#define ACTIVE_RECEIPT": {
+   "sha256": "bca6971fbdf8cff2b7d74fd8fe7202858694e7abbe2286fe4d8a1b63ba693249",
+   "marks": "a7a606 a367a8"
+  },
+  "IntervalScope": {
+   "sha256": "cc793607195c7e5f57fd2fa72185235ccd6cf5e5df3cb6e41fdf1838a01f9280",
+   "marks": "c01727 c121a1 98e3ed 0dac7e d10b36 8b1fd4 10f94a d10b36 a08d68 a33986 b37357 8f5e32 55de95 359702 d10b36 41b805"
+  },
+  "PinnedWindowPresents": {
+   "sha256": "5d653edf5ca71e2b23050009b2173dd4628c9528fcd36fc713b15c5baabb6937",
+   "marks": "caa2b6 bfc8a4 80db4c cf2cc8 1eca93 9810cf e860b2 e6f4e5 f37e21 897eba 14b4f5 1897b3 960278 d10b36 3a2358 d64829 d5528c 3139da b0571c b386e5 39efe2 d10b36 75aa09 0c14c7 ebe408 e11a2a 99d65c d10b36 d2d824 785a2d 99d65c d10b36 860d07 18e1b1 e11a2a 99d65c d10b36 76cd81 375132 d10b36 d10b36 41b805"
+  },
+  "PlaybackGateCounters": {
+   "sha256": "8b23f65f56ad288435b6ad5c76713b3a6f2ceff6dd9fe9521bf0987606c9f42c",
+   "marks": "783a8d d63939 f6fe04 4bcbf9 01cb36 d9e1e9 d10b36 41b805"
+  },
+  "SourceFrameAdvanceCounter": {
+   "sha256": "519f19dfd3071a89cf360d7e1572de7f2c1953fb1beb863f80b3471a398356e4",
+   "marks": "caa2b6 99ace3 4f22b9 f2e83a 09da1d c06988 ada6d5 d76f22 dcf579 385af9 47d713 f8ad2f 99d65c d10b36 f08cbb f06fb9 d10b36 35b3c1 571029 de168b 7972b8 99d65c d10b36 c0d8ff 072f8d f1c9f1 a3a952 5d8d17 d10b36 28d3a2 424256 b0b021 d10b36 d10b36 9ae2db 5e6c90 d10b36 d10b36 41b805"
+  },
+  "acquire": {
+   "sha256": "eb0d290496282ebfe3df0d3edeb5632d8a1c19a777a6dd54f145b5d681bf8e1e",
+   "marks": "72a16d d098b9 5ae146 639ba6 ecff00 4ccc8e 3890c3 d10b36 3cd99e 99d65c d10b36 dc09bd d338f6 2e98b1 9030b3 4d7a61 70139d b0330f 24c6e4 658e0d f0a934 6d7538 752744 a68c5d 98dc77 dd745b 544fd5 d10b36 d10b36 d10b36 f53d0d d10d99 ccf996 ead062 72c2a1 05f7c9 d10b36 6c294e 25a1dd 3166f5 d10b36 45d645 3711d5 d10b36 13993f 95a11b d10b36 3df3bc 6db669"
+  },
+  "begin": {
+   "sha256": "9bb5403eccb4b715fb6e25c26f8c6cf7c465a32977088aaa5568e7da8bcc1472",
+   "marks": "72a16d ac2c76 5af088 36e940 6f90ff b5c91b ce3b2d 6ef71a 021fb5 608fd9 0b44d5 235a6f f2c014 9ac5f4 d10b36 876665 9d216e 8f2b0a cf9ea8 c2f8e7 5bd1cb c1659c dadd8b 1af3be 19ca36 66fda8 a11377 0cf400 3ef9a9 841ea8 47aaae 2aaddd 924763 cdeb8c 7bff00 d10b36 fbb881 74c773 66d24a e2050a f0ce85 e33d2a 312f72 674e2d 7dd2c7 3593f1 ed755c f332e1 b52968 8785e8 21eeec 45ad9f c13bd9 791cb6 f60785 06d498 8df1a3 6ae97d 3bb79b c5452d f75e07 d3ae33 6277dc 14e703 8d6953 5c518a df62ed 028f10 cef54c 1cc2af fa8706 d6dcd4 4e66a6 fc7ab4 c781a9 8e778b c2df92"
+  },
+  "bool01": {
+   "sha256": "64da96cea9799d88fbec435c9a730f15060c56e61f9a19cd81740a2d98b40c93",
+   "marks": "1f1a58 23e639 89af7a d10b36"
+  },
+  "contactSheetInPassTargetSourceFrames": {
+   "sha256": "79ee8f91435a549cc02fbc574c3c5a7efa984db98c4aa839454588807c384c27",
+   "marks": "caa2b6 74f603 07d5a2 8bdf5e b5d526 d10b36"
+  },
+  "contactSheetInPassTargetsAreSourceFrames": {
+   "sha256": "2778d45bd7e94d8cc963c769d0a6719370646a649b68d7de1f71fac5816c76a9",
+   "marks": "caa2b6 7f2e0b 51d39b d10b36"
+  },
+  "engine-holds": {
+   "sha256": "81dbfd644d746e95b8598e4db9fe47f1e8bca70ed6a5e8dfbb43bce063c823f1",
+   "marks": "72a16d 52c0d3 a77395 05bb30 c9090c 41a4c2 b97402 d10b36 d9f94b fe0d7c 90dbf4 95e380 8b4807 99d65c d10b36 adcd3a 5bd20e"
+  },
+  "evaluatePlayStop": {
+   "sha256": "51288edce57aa9a446b9483a7e3da98cc6aa8ae1ea3f801a037738a6e70a82bd",
+   "marks": "f2610c 3d8d1c c702eb fb6a18 33b978 1853e9 bebb1d d10b36"
+  },
+  "finish": {
+   "sha256": "430195f4afd099bbf039dfbcc57febdff750dbbdeac6a75e64187efda9b5ef49",
+   "marks": "72a16d 1067c2 b284ee ecaefc d452ec b0546e 8e83f8 2150bf 759b48 79abaf fa0824 f09fa0 2ccd45 6d912d fb5b0f d7fa7c f1948c 599cc0 313eca ce70e4 d10b36 41b805 77d915 fca518 d10b36 41b805 1f58a8 69d974 d10b36 41b805 39f17d e2ce48 c8f45c d10b36 41b805 c836d1 81548a 8ff8da 32e429 568601 635d71 f366d4 d10b36 41b805 8312a0 f4ff4f d10b36 41b805 01a165 7bbd6e 77b088 d301d1 1631cd f37f0f 2ae75a 4c348b d3bb12 d10b36 d10b36 85f0ab 64f259 531b5b"
+  },
+  "fpsAfterFirstPresent": {
+   "sha256": "16be580a9b7c87f3f97cdf7952b27e1025ea21056ebc93fb9c25270bc59e3e10",
+   "marks": "9084e1 e851b2 d4cb87 eec412 bfa360 d10b36"
+  },
+  "fpsExcludingGrabCost": {
+   "sha256": "09897eebe3757f5122cea2c1fc92a6f0c5769b0fc4aa24d6ebb73fafcdc40f63",
+   "marks": "caa2b6 feb1bf 42446c 73aafa 391ffe d10b36"
+  },
+  "getFramerate": {
+   "sha256": "17492d20fe082e2462c2471b473376462b6863dee67057f2fa8401f0d97b3295",
+   "marks": "72a16d db61fb 805ad9 0f35b6 d10b36"
+  },
+  "gpuPresentEventSetContext": {
+   "sha256": "8fe96891a11d82f955af957ba1cce0c73e5e4dac6fa58e7eb5367cab4f24acd5",
+   "marks": "bfa4a9 67a1b7"
+  },
+  "guardPaceFps": {
+   "sha256": "f771b89d54f61667ab850fdd78e4c689970bdd3df2d10defd5546645056583a8",
+   "marks": "9084e1 395abc 09a001 d10b36"
+  },
+  "isolateAutomationPacing": {
+   "sha256": "5879d76a43f7a01552ac05fa3a884806e41bd3741615d109c064788a33169fdb",
+   "marks": "72a16d 6b7b75 2662e6 645bea 4e38c8 d10b36"
+  },
+  "kMeasuredPlayMaxFramesInFlight": {
+   "sha256": "7c676ed10ed970c4c8096bfd22350fc2d17124c7d1f8e3e7eac0a920416d6684",
+   "marks": "caa2b6 76d426"
+  },
+  "measuredDispatchBegin": {
+   "sha256": "4e3106f84e42cacbccbb62dbeeaa511ac8b7cf599ca521959a925433e2a4186c",
+   "marks": "72a16d d9eee5 a96a9b 3593f1 89490a fc07cf 30b0f4 a8aefa d10b36 0b96da d10b36"
+  },
+  "measuredDispatchCounting": {
+   "sha256": "8fdb94a9c01c50f182db9a3b982f7eac96ab3d2eb6ee90950e1c2094b947442e",
+   "marks": "72a16d 7c8d59 0ffd9f d10b36"
+  },
+  "measuredPlayLoopShouldStop": {
+   "sha256": "82a99373e982ab76efd59929eb208f9ca55fe4710d0cbe81b1f4152193322e63",
+   "marks": "f2610c 89eecd b25ba8 fa8671 caff2c 0b6b27 bf9458 d10b36 edbf7c d10b36"
+  },
+  "mlvappPlaybackUnpacedRequested": {
+   "sha256": "a9cc412f12661d02898da8d4c0f3d8835adbe9accc0aee1ab3bf3955329bb7bb",
+   "marks": "bd4c58 db58bb 5dc3e7 97ef8e d10b36"
+  },
+  "pacedMeasuredHoldApplies": {
+   "sha256": "2119fdff24a9ee46b031d8f25e389a9cc71ae51f82d0c71096c3b22ca7bb8dc1",
+   "marks": "caa2b6 e26ee6 d42d9a d10b36"
+  },
+  "pacedMeasuredHoldLanding": {
+   "sha256": "4cabf2ca4f6c2258625b6fd5d3afb394bd49aa323dd07a204fe4681fb3371acd",
+   "marks": "caa2b6 134e44 0918d1 a49765 a11a60 7ba521 b883db c126af dcb5bd 65829e d10b36"
+  },
+  "pacedMeasuredHoldReached": {
+   "sha256": "987af791c53d713e7ce352f38ac088187a49173126a4770f083dafcd45a68c27",
+   "marks": "caa2b6 0e2400 5811e0 d10b36"
+  },
+  "pinnedCaptureObservedFrames": {
+   "sha256": "8c15045055f0c5a12a34168e9110a270dc1cbaf764daec025caa75191f0be329",
+   "marks": "caa2b6 0ff281 4b9c22 36593d d10b36"
+  },
+  "pinnedPresentStopCount": {
+   "sha256": "865a8cd1a8100d18908106285b853a15f3758aa7b3b034844b13b39c634c8434",
+   "marks": "caa2b6 ef7d40 fc2225 bf0f07 d10b36"
+  },
+  "pinnedUnpacedHoldReached": {
+   "sha256": "dc2acafdad22ec96aa10d68f56d664a8bf2fc033beb1d4bdf753925fe6e8ef9b",
+   "marks": "caa2b6 b4d63c a6e0ac d10b36"
+  },
+  "pinnedWindowFirstFrame": {
+   "sha256": "a087a08ad39561524587fe918678edc2324d2ac78a49d4b19a46c1ee82c8f35c",
+   "marks": "caa2b6 b15448 fac780 d10b36"
+  },
+  "pinnedWindowObservedFrames": {
+   "sha256": "a18a91c03c2b61d7c09753f72f51d668d5d6b0c7abbca952f62c63e4eecbbfca",
+   "marks": "caa2b6 57c4c9 4bae17 d10b36"
+  },
+  "pinnedWindowShownCount": {
+   "sha256": "3f69d037f9325639a38fe467065651a1ccb6782ef64746902d8e7e8602469e73",
+   "marks": "f2610c 0e5572 e7d051 500cda d10b36"
+  },
+  "playbackAcquiresOldestReadyFirst": {
+   "sha256": "168a291f610ab0583403b17614f5222a08c52328a751134cc0d12644618e4f96",
+   "marks": "caa2b6 e9549e 04eaa4 d10b36"
+  },
+  "playbackPaceGuardFps": {
+   "sha256": "0dbce834077b06fd053b79005f4be87b9343a9b7417ea445feeba89509a3cb3c",
+   "marks": "72a16d bd0684 377715 d10b36"
+  },
+  "present": {
+   "sha256": "61024f6bd88d5c1b5f96b6449ef739f92afd503c70e25758bd2778068b908653",
+   "marks": "72a16d a044fd b284ee ecaefc d452ec fd180f 81b516 f98990 9c0a62 6ef493 a734c0 f83d96 d10b36 053b41 c7ea98 32de14 d10b36 d10b36 45d645 b8acad 630117 c60450 d10b36 889139 f36e4d 659942 ac6ec1 887b31 eaa2fc f5bad4 fcc413 e023cb fe0bca d10b36 4ec44a 41ecca d59409 5ae347 624366 325872 fd290d"
+  },
+  "present-stop": {
+   "sha256": "f0d9e9da909d1c8bf018ecb7e78007d0dfec9270c0d7b32632a3fcd0d136f286",
+   "marks": "d71720 d6f732 c1fc88 ee9a77 cb39b3 ea386f 122efe 3cdc60 d10b36 d10b36"
+  },
+  "presentationLoopWraps": {
+   "sha256": "cd768a4f5dd4a485d8fd0e03b10594cea75f781e317985c8969b18e717a7d957",
+   "marks": "78dab7 354998 9d49ea 5e119a f7c30c 15e1db d10b36"
+  },
+  "presentedTransitionInfersLoopWrap": {
+   "sha256": "ff9a7b1164302806d8bc93c501098acf605909e7436fe6c725515f4db7647775",
+   "marks": "caa2b6 da0907 5bb1a0 98a772 d10b36"
+  },
+  "programmaticPlay": {
+   "sha256": "97a5cc89f1ed718a42a0f72c4ea013e813853f4ebdf480b90e7d22bf7283f37a",
+   "marks": "72a16d 593117 fd6005 d764b4 ad1a66 8e1184 ddee88 393fe5 127ae1 1d425f a29215 d10b36 e9e0b5 fad72d c5a380 d2ec2c 35137a d10b36 3147a0 7c4719 d10b36 57f5a9 faa723 d10b36 19d027 208ab4 d10b36 45d645 1e5888 d10b36 d6bf14 edbf7c d10b36 5b4fc2 8e1184 393fe5 127ae1 1d425f b62da2 593d66 a29215 d10b36"
+  },
+  "programmaticPlayConsumed": {
+   "sha256": "71403bee555d7481945ab5faa1f54a5813c9c834cca600666a3a2eb496ad3562",
+   "marks": "72a16d 005816 30a14b d10b36"
+  },
+  "programmaticPlayState": {
+   "sha256": "9d7e10b9d0f16281474167f7f7fe2f4d12ad605b842dda61dd9a9d2c05574fcd",
+   "marks": "72a16d 29fd82 3fd509 f999f8 d10b36"
+  },
+  "resetSwapTelemetry": {
+   "sha256": "c04cc4f12abb80cbf2a72408db28fbe97872c01d18c5093c75dd7d27e03578cb",
+   "marks": "8ce60e 6f4a16"
+  },
+  "setGuiTraceActive": {
+   "sha256": "fbcc0b77a7163b8aa72bef7c0712b5b74bd0e4fa6dd3d179fe6ef7daefe96c65",
+   "marks": "ebf6f5 130e9f"
+  },
+  "smoke-loop": {
+   "sha256": "7d3ecd03abf9b77cf122259f42929f58ae2df41e1e000dd99cf8cbd71ba0bcc1",
+   "marks": "4c1a6b c10505 084c8a d44dee b5394d 41b805 abfa59 8338e1 2f45d9 c36aa4 9023ef 8a28ea 0a83d9 c7553f 71dde1 075fdb 6efd06 d10b36 d10b36 f62c89 a6f4ec d3bb12 d10b36 9378e4 3a9c64 4dc086 737009 c8682f 274d35 9c8e56 31bdb3 881f3d d16306 160c97 d10b36 0c209f a20856 d10b36 85f0ab be55e2"
+  },
+  "smoke-target": {
+   "sha256": "ea4dc829e4e644867fc8aed4cf8d6f0f86387b6e3658ad60d893d8972d740373",
+   "marks": "72a16d 8b1596 6924dd 75fa1b 280a1c 2a791d 8a08b0 d673d3 5de7f3 81deff bdb758 d10b36 8c7ffc ed7fad 900a31 c6c40c d10b36 b2fec2 bda096 f33ee7 c6c40c d10b36 f3b3af 683d7e 5f3a70 c5bf19 d10b36 f29acb 2a4c43 11926f 992970 6a80d6 c98cf8 1628fa d10b36 41b805 819886 2d967a 2dd499 bc2d2f 43775e fc3031 d10b36 f1deb8 160c97 fe63e0 d44d44 a1c05f 8db148 985c16 d10b36 11f09a 77d21d 1ea351 d10b36 c4b89f df7a7c c12760 f0a5a6 39c64b d10b36 021fb5 7910cd 08573e f5843e 8b48a4 ae5b2e adeb0a b3e90a 024802 03d119 39c64b d10b36 d10b36 92c532 df7a7c c12760 66a649 39c64b d10b36 573575 8f5f06 535be7 2a1f75 4586f5 97871e d10b36 41b805 3ca265 d2ac41 d10b36 41b805 d7fb24 c7d567 cbb9a0 f32db0 af71d2 39c64b d10b36 d10b36 d7ce02 5a4dbf 04ac47 f3ce66 b59270 763c8b d0ec5e d10b36 fb2a06 c1985d d10b36 5f3a70 49f5e6 9e5c3e d10b36 45d645 5dfeca d10b36 160c97 920364 d44d44 d10b36 4f5e5f 5b6869 de86fa 02e3a0 e54902 1eeee4 d5dc06 920364 d10b36 98fdf4 86a2fc 920364 d10b36 17dea1 6bcaaf 920364 d10b36 19e956 b1dca1 a41540 d10b36 51f1d3 d05f4f e3052a 59b25f f0a934 963861 9b27f7 dcd4b2 d10b36 d89aef 00b943 685754 dcd4b2 d10b36 12a69c 0dbc03 920364 770dcc 160c97 d10b36 2669f6 b1c3a7 c4cd01 cbf955 94ad76 1e1639 7531ea 462003 12462f 72dc49 b259e1 d10b36 437fa8 160c97 86a7b8 7531ea d10b36 de0253 d10b36 ec2120 d10b36 9ebc0a cb83e5 762268 fae551 520eb3 72bfb3 09a17a b7ee99 330684 ba8e5a 160c97 6b075e 89b3d3 08627e d10b36 4cef76 d10b36 160c97 19c796 79761e 5af3be 95e66b c9e9d6 839725 d10b36 d10b36 8ff5e7 f4b57f bb777b 75ffaa c417aa e84b58 0590e3 7a730a 388586 1c2426 142af5 b38f44 663560 f75e44 160c97 de0253 99d38f 03b492 12cc0f 35ac65 25fc7a b9acea 61fee1 704cca caefc6 d10b36 31cffb 4fcc56 d10b36 d10b36 d10b36 1969b4 996d5c 0df22f 6c0644 5314e2 449622 160c97 0c3cd5 d10b36 2832c5 af2949 d742a4"
+  },
+  "smoke-verdict": {
+   "sha256": "3785543b925683ee1ebc358a7dc0eb670c1eb3f7ab84f0d205318163a35eb5f4",
+   "marks": "843d46 e664a3 d10b36 a2fd56 27a52c 1522ba 350a64 193502 416589 a72f05 d10b36"
+  },
+  "sourceFrameInsideAdmittedWindow": {
+   "sha256": "3f064fc3c34308816e0c82255753f6a030135212c5bc36ddb7e251c2181a2373",
+   "marks": "caa2b6 97aee9 485976 d10b36"
+  }
+ },
+ "exits": {
+  "notePlaybackSmokePresentedFrame": {
+   "sha256": "6ae2af36b8b8d8dfcfe054a528420320ec6c8978f601c010bf8335cb7d508453",
+   "marks": "306195 0ec0cc 3ee182 3b0c43 18d831 18d831 18d831 18d831 18d831 322e70 60fe54 60fe54 60fe54 d827ba"
+  },
+  "runGuiPlaybackSmoke": {
+   "sha256": "aa20500de0f1053f63556be842343981938f820a877709e737fbc19ac31b5d63",
+   "marks": "096d6a 1a6b00 20e9da 85971f 2b6ead a46923 6a075b 3b9aa1 532159 0dccf5 a9c610 e1b04a e45a26 ecb79b 66b1fe c411e3 c7079d 2981b5 976e81 4b7f9b 096100 c2b5c4 b1b27f 50bbdf 3d9a2a 7ce4ea 331119 95c715 3d922f 83ae20 e31204 8b7fb5 0bbdef c34298 c0ad95 800c0a cc0ca1 9cf439 dec06b bf7e31 9bf7a8 6427b8 6427b8 f6746b 6427b8 2e9b22 11ef5a 2791bf b73e5e 3daafc 82adf7 623ca1"
+  }
+ },
+ "names": {
+  "displayFrame @ platform/qt/MainWindow.cpp": {
+   "sha256": "be8de7a9814cd5503f19c25c63807fe124539b12fd9ba3fcb889005864e5b15a",
+   "marks": "a044fd 336cd0 6bdb4d 872563 5ae5fa 2ca0b3 4d5354 d0cc53 23e657 23e657 59eae2 90c613 80a7f6 3948fd f140c4 26a006 321293 3b6449 4848ab 9f1887 47dcc6 a33bc1"
+  },
+  "m_automationPacingIsolated @ platform/qt/MainWindow.cpp": {
+   "sha256": "9365bf9fd198dfd96ee169a4d5b1b7ad4379b0ea8e3abffc9ea20eec5b1eec28",
+   "marks": "8926c2 816ddc 98f9a9 d99b6f 1d0f36 b80eca 9ac52c 147c85 abba85 131b2e 2c4d31 c0f14f a220ff"
+  },
+  "m_automationPacingIsolated @ platform/qt/MainWindow.h": {
+   "sha256": "5ba46c89b9fd24fee5b510a2096a201e8440f10d78f6c83252f4c89a8f75dc2b",
+   "marks": "5ba46c"
+  },
+  "m_automationVerdict @ platform/qt/MainWindow.cpp": {
+   "sha256": "6d675ba30e6cfa06758955a9f4a0c11db374bec12f2e15f071e638e2acb05649",
+   "marks": "a23d30 814712 c3b6ed e1f0f4"
+  },
+  "m_automationVerdict @ platform/qt/MainWindow.h": {
+   "sha256": "29ae24c135f4c5bf61f7c5206937a028965937d77635333b19b8757b489b03fa",
+   "marks": "13ef3c cf0c32"
+  },
+  "m_pacedMeasuredHoldSession @ platform/qt/MainWindow.cpp": {
+   "sha256": "331347a85878f4fa25be9bdb4b05c3932f15f0fd825b573ef172d579442ce181",
+   "marks": "24238d 4f29fe 4c0826 a23fa4 a23fa4 4c0826"
+  },
+  "m_pacedMeasuredHoldSession @ platform/qt/MainWindow.h": {
+   "sha256": "885ef316e726cd849f89658250885a69dc7c1a033d9ad0875fb4ddecbf4e374e",
+   "marks": "885ef3"
+  },
+  "m_playPaceFps @ platform/qt/MainWindow.cpp": {
+   "sha256": "3fe5736038907200c586ccdb61928c35845c580742447e885429ce930d0e70a3",
+   "marks": "cb9db6 131b2e 3c5764 c0f14f 95515e 95515e"
+  },
+  "m_playPaceFps @ platform/qt/MainWindow.h": {
+   "sha256": "f88f89e8aede70043a36bcf93d22073778445070cf831eff82b884d868f80600",
+   "marks": "f88f89"
+  },
+  "m_playRequestedSeconds @ platform/qt/MainWindow.cpp": {
+   "sha256": "7cb6962271c11037d782c5268de7cfdee607986bb8f2e49c0591cd3518d4080b",
+   "marks": "2ca3fe 483552 57876d 377aa7 378430 378430"
+  },
+  "m_playRequestedSeconds @ platform/qt/MainWindow.h": {
+   "sha256": "3ae188ba21fc9db9d3d0a5e597328f93628589e141261fe9b3abda9ea3924362",
+   "marks": "3ae188"
+  },
+  "m_playRequiredSourceFrames @ platform/qt/MainWindow.cpp": {
+   "sha256": "18a5538383e38cc4279b4acde5a18b8252060d9f56ffb06dc37faa0a3317041c",
+   "marks": "5ff094 d44bf8 641a96 d36bd9 816ddc 624732 d80b68 f40ec4 d99b6f 1d0f36 b80eca 8288b7 7a3146 131b2e 95ee7d c0f14f caaece caaece 33f79d bfe331 bfe331"
+  },
+  "m_playRequiredSourceFrames @ platform/qt/MainWindow.h": {
+   "sha256": "82c3d7cf60b3570b7bb67a5f123835cfb1c07de8f818af17f43cc81e10bd0e75",
+   "marks": "82c3d7"
+  },
+  "m_playbackSmokeActive @ platform/qt/MainWindow.cpp": {
+   "sha256": "1640a022d20200ea1411847bda7042ab0f5e4fd1a5025672711ae6f92a922839",
+   "marks": "565753 4cb474 855bc6 9804e2 b8d2c4 7baff8 ad28af bcd5dc d4103f c86c8f f476d6 f69ace 513931 6f33ec 513931 513931 4f29fe a23fa4 925456 be875b 513931 74833f c0390f 806727 705f56 20f5c3 ca45ae 806727 806727 e3fd0f 18a4ce b0fe0a 797cfd 5f1f72 17a650 7b374c"
+  },
+  "m_playbackSmokeActive @ platform/qt/MainWindow.h": {
+   "sha256": "e608fb1e7f985a847489b7c8e33a2aad7de421a42d5695620f0d82ec6bff20b2",
+   "marks": "e608fb"
+  },
+  "m_playbackSmokeLastPresentedFrame @ platform/qt/MainWindow.cpp": {
+   "sha256": "596f7870bae7ade3db9c4f61c0ca8b48ba7b56d3ac68a488375ebda82ec99db2",
+   "marks": "4d2abb 4d2abb 37c800 149050 5ae5fa 4d5354 131b2e"
+  },
+  "m_playbackSmokeLastPresentedFrame @ platform/qt/MainWindow.h": {
+   "sha256": "4f4e572a317c707c8fbe87257d793678d989efc591886dad2b514298b8c5697c",
+   "marks": "4f4e57"
+  },
+  "m_playbackSmokePinnedWindow @ platform/qt/MainWindow.cpp": {
+   "sha256": "aaf332b79efd8b78ad17c4907c8f92844a2c08a314fa0f5ecb13554e2fb7c705",
+   "marks": "d80b68 f7dbe9 f5da05 7a3146 d0cc53 3cc137"
+  },
+  "m_playbackSmokePinnedWindow @ platform/qt/MainWindow.h": {
+   "sha256": "efe47b3f8d4f8921c1b9a5a76a584bb00af94113a5b5e6309629a2410a3be8b1",
+   "marks": "efe47b"
+  },
+  "m_playbackSmokePresentedFrames @ platform/qt/MainWindow.cpp": {
+   "sha256": "62b3c5dbe99dc6e351e73beec46f73e02522f6edbf1b15bbb61499256a28eaef",
+   "marks": "61b77d 25debe 0cd11d 37c800 1be66f 197ff8 7b8c1d 9766df 4decd7 44beba 5ae5fa ba77a5 5c524c 5c524c 90c613 272103 80a7f6 3948fd f140c4 26a006 321293 3b6449 4848ab 9f1887 7a6af8 5f4ab2 00eda9 f9072f 61ab1e a8e60f 57fb4c 0cda01 bd04ce b814d5 b19926 84d188 bbd8e6 bbd8e6 6a791b 6a791b 053028 053028 ec1c51 ec1c51 b20cc9 b20cc9 230b5b 230b5b 5c524c 5c524c 131b2e 3c5764 3c5764 3c5764 3c5764 a19e24 dc69e3 5a507f 5a507f 4bad0a abb118 71d4d5 2e18e1 33596f 5c2b7a 81a303 c0f14f 2f4e8d 2f4e8d 18a4ce af30f9"
+  },
+  "m_playbackSmokePresentedFrames @ platform/qt/MainWindow.h": {
+   "sha256": "b73d65e765b256c919e53153323666528afd714ba79e26f5fc12942550e65332",
+   "marks": "b73d65"
+  },
+  "m_playbackSmokeSessionId @ platform/qt/MainWindow.cpp": {
+   "sha256": "c06c7171f8923404b84e0e384836f3e638321546fffa0795eb00b6acd0dfd3ec",
+   "marks": "b8d2c4 7baff8 ad28af bcd5dc 61b77d 25debe 0cd11d a05715 4f29fe da8316 a23fa4 eb8cf9 9f532f 9f532f 95e40e 07c4b1 7d1811 51ffa8 8846cd 9c31e0 872563 90c613 272103 80a7f6 3948fd f140c4 26a006 321293 3b6449 4848ab 9f1887 7a6af8 5f4ab2 00eda9 f9072f 61ab1e a8e60f 57fb4c 0cda01 bd04ce 290265 131b2e 2c4d31 95ee7d 3c5764 a19e24 cc71a9 7e9bab 38f699 98568f 7457b4 a94130 990939 c70992 9d408d 6d7ef8 46125f eac98f 0fc407 e85f70 7dab45 02ed39 8f6bc7 0e3447 2af402 4bad0a abb118 7bc902 7540be 3514b2 cfe7a5 71d4d5 2e18e1 33596f 5c2b7a f2d347 efd7a5 c0f14f 79e44b 8df2a4 af30f9"
+  },
+  "m_playbackSmokeSessionId @ platform/qt/MainWindow.h": {
+   "sha256": "96d4f450d35bbae1140aa733aa559d4387e89a36b861afa3aa74dde5e07385f9",
+   "marks": "96d4f4"
+  },
+  "m_playbackSmokeTargetPresentedFrames @ platform/qt/MainWindow.cpp": {
+   "sha256": "400b67e8a9b49e9b413325c83bd418c9a6c156bf4f54547c111dbc0d1cda99b2",
+   "marks": "d19852 d80b68 b90d1e 1309a3 1309a3 e44d45 d99b6f 1d0f36 b80eca 7a3146 7a3146 b814d5 b814d5 3cc137 81a303 c0f14f b08cd2"
+  },
+  "m_playbackSmokeTargetPresentedFrames @ platform/qt/MainWindow.h": {
+   "sha256": "7cf6766e54d644ed9ee18b3aed67633d2b7174c22dfa858b3f034abfc10cb724",
+   "marks": "7cf676"
+  },
+  "m_sourceAdvance @ platform/qt/MainWindow.cpp": {
+   "sha256": "b7684227d90c0f647e96695f967cca21e99f40177dbf25c75687e3ca1913f335",
+   "marks": "5ff094 9a9394 d44bf8 641a96 811f9e d80b68 f40ec4 41bce6 d99b6f b80eca 49531d 904ab9 8288b7 8288b7 df02e5 7a3146 7a3146 83bb81 131b2e 131b2e c0f14f 79e44b 79e44b 9d1da6 b2cf78 9d1da6 81dcbe d013e6 33f79d bfe331"
+  },
+  "m_sourceAdvance @ platform/qt/MainWindow.h": {
+   "sha256": "05649dfaf8418904e59ccd8eeeee14c48d57e266b66d5c8f2301802d430595d5",
+   "marks": "05649d"
+  }
+ },
+ "callees": {
+  "IntervalScope": {
+   "platform/qt/GuiHopWaitSplit.h": 7,
+   "platform/qt/MainWindow.cpp": 1
+  },
+  "PinnedWindowPresents": {
+   "platform/qt/MainWindow.cpp": 2,
+   "platform/qt/MainWindow.h": 1,
+   "platform/qt/PlaybackFrameRange.h": 4
+  },
+  "PlaybackGateCounters": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackGatePolicy.h": 3
+  },
+  "arm": {
+   "platform/qt/MainWindow.cpp": 6,
+   "platform/qt/PlaybackDueWake.h": 2,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "bool01": {
+   "platform/qt/MainWindow.cpp": 422
+  },
+  "contactSheetInPassTargetSourceFrames": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "contactSheetInPassTargetsAreSourceFrames": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "evaluatePlayStop": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "fpsAfterFirstPresent": {
+   "platform/qt/MainWindow.cpp": 2,
+   "platform/qt/PlaybackNativePaceGuard.h": 1
+  },
+  "fpsExcludingGrabCost": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "gpuPresentEventSetContext": {
+   "platform/qt/GpuPreviewProcessing.h": 1,
+   "platform/qt/MainWindow.cpp": 2
+  },
+  "guardPaceFps": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackNativePaceGuard.h": 1
+  },
+  "hopPresentInterval": {
+   "platform/qt/MainWindow.cpp": 1
+  },
+  "m_window": {
+   "platform/qt/MainWindow.cpp": 22,
+   "platform/qt/MainWindow.h": 3
+  },
+  "measuredPlayLoopShouldStop": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "mlvappPlaybackUnpacedRequested": {
+   "platform/qt/MainWindow.cpp": 8
+  },
+  "notePresent": {
+   "platform/qt/MainWindow.cpp": 4,
+   "platform/qt/PlaybackFrameRange.h": 1,
+   "platform/qt/PlaybackNativePaceGuard.h": 1
+  },
+  "pacedMeasuredHoldApplies": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 2
+  },
+  "pacedMeasuredHoldLanding": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "pacedMeasuredHoldReached": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "pinnedCaptureObservedFrames": {
+   "platform/qt/PlaybackFrameRange.h": 2
+  },
+  "pinnedPresentStopCount": {
+   "platform/qt/MainWindow.cpp": 2,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "pinnedUnpacedHoldReached": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "pinnedWindowFirstFrame": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "pinnedWindowObservedFrames": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "pinnedWindowShownCount": {
+   "platform/qt/PlaybackFrameRange.h": 3
+  },
+  "playbackAcquiresOldestReadyFirst": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "presentationLoopWraps": {
+   "platform/qt/MainWindow.cpp": 2,
+   "platform/qt/PlaybackSourceAdvanceTracker.h": 1
+  },
+  "presentedTransitionInfersLoopWrap": {
+   "platform/qt/MainWindow.cpp": 1,
+   "platform/qt/PlaybackFrameRange.h": 1
+  },
+  "programmaticPlayConsumed": {
+   "platform/qt/MainWindow.cpp": 4,
+   "platform/qt/MainWindow.h": 1
+  },
+  "qAbs": {
+   "platform/qt/MainWindow.cpp": 1
+  },
+  "qMax": {
+   "platform/qt/GuiPresentGapIdle.h": 2,
+   "platform/qt/MainWindow.cpp": 73,
+   "platform/qt/PlayerTransportToolbar.h": 1
+  },
+  "qMin": {
+   "platform/qt/GuiPresentGapIdle.h": 2,
+   "platform/qt/MainWindow.cpp": 8,
+   "platform/qt/PlayerTransportToolbar.h": 1
+  },
+  "resetSwapTelemetry": {
+   "platform/qt/GpuDisplayWindow.h": 1,
+   "platform/qt/MainWindow.cpp": 1
+  },
+  "setGuiTraceActive": {
+   "platform/qt/MainWindow.cpp": 3,
+   "platform/qt/PlaybackDueWake.h": 1
+  },
+  "sourceFrameInsideAdmittedWindow": {
+   "platform/qt/PlaybackFrameRange.h": 2
+  }
+ }
+}
