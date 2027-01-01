@@ -20,12 +20,6 @@ public:
     /* Write a line to stderr (and mirror to log file if open). */
     static void err(const QString &line);
 
-    /* RAWC-ASPECT-ANOMALY-WARNING-1: err() for a line that the run can do without (the crop shape warning, no other caller).
-     * Rule: line is one whole line with its line feed, is written between whole lines and holds no half of a surrogate pair, so
-     * it needs no encoder state from an earlier call. A failed write loses the line, whole or in part, and is not reported; no
-     * byte of it waits for a later line. An exception (no memory) can leave this function; the caller catches it. */
-    static void optionalWarning(const QString &line);
-
     /* Flush and close the log file. */
     static void shutdown();
 

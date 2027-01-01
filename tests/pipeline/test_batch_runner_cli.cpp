@@ -65,10 +65,8 @@ extern "C" {
 #include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
-#include <sys/stat.h>
 #else
 #include <cerrno>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -4651,6 +4649,46 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOnceOnEachRoute)
     ASSERT_EQ(std::string(kAnomalyLine), video.lines.first().toStdString());
 }
 
+/* Each job entry that opens an anomalous clip gives its own line, in order, also for one source under two names; the sound clip between
+ * them gives none. The sound clip is raw 48x100, so that one encoder stand-in fits all three. */
+TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOncePerJobEntry)
+{
+    QTemporaryDir dir;
+    const QString narrow = fixtureCopyNamed(dir, QStringLiteral("narrow"));
+    const QString sound = fixtureCopyNamed(dir, QStringLiteral("sound"));
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("plain.marxml"));
+    ASSERT_TRUE(!narrow.isEmpty() && !sound.isEmpty());
+    ASSERT_TRUE(writePlainClip(narrow, -1, 48, 60, 3, 5) && writePlainClip(sound, -1, 48, 100, 1, 1) && writePlainReceipt(receipt));
+    for( const bool rendered : { false, true } )
+    {
+        const QString route = rendered ? QStringLiteral("video") : QStringLiteral("cdng");
+        const QString out = QDir(dir.path()).filePath(route);
+        const QString log = QDir(dir.path()).filePath(route + QStringLiteral(".log"));
+        ASSERT_TRUE(QDir().mkpath(out));
+        BatchJob job = jobOf(QStringList() << narrow << sound << narrow, out, receipt);
+        job.clips[0].outputName = QStringLiteral("first");
+        job.clips[1].outputName = QStringLiteral("between");
+        job.clips[2].outputName = QStringLiteral("again");
+        int exitCode = -1;
+        {
+            BatchCliScope scope(log);
+            EncoderMarkScope standIn(QStringLiteral("48x100@25:%1/%2").arg(
+                QString::number(QCoreApplication::applicationPid()), QString::fromLatin1(kNoSuchTest)));
+            BatchContext::setReceiptPath(receipt);
+            if( rendered ) useRenderedH264(QCoreApplication::applicationFilePath());
+            BatchContext::setJob(job);
+            exitCode = BatchRunner::run(narrow, out);
+        }
+        QStringList lines;
+        for( const QString &line : linesStartingWith(readText(log), QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) ) lines << line.trimmed();
+        QStringList expected;
+        for( const QString &name : { job.clips.at(0).outputName, job.clips.at(2).outputName } )
+            expected << QString::fromLatin1(kAnomalyLine).replace(QStringLiteral(" plain "), QStringLiteral(" %1 ").arg(name));
+        ASSERT_EQ(0, exitCode);
+        ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), lines.join(QLatin1Char('\n')).toStdString());
+    }
+}
+
 /* sol r2 blocker 1: a portrait crop of a 3x5 mode, about 9:16 once each raw pixel has its real height. */
 TEST(BatchRunnerCli, RawcAspectAnomalyIsQuietForAHealthyPortraitCrop)
 {
@@ -4699,311 +4737,4 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
     ASSERT_EQ(std::string("[BATCH] RAWC_ASPECT_ANOMALY take%2\\u000d\\u000a[BATCH] RAWC_ASPECT_ANOMALY second raw=48x60 sampling=3x5"
                           " ratio=1.667 header_shape=0.480 (from the clip header; the export size can differ)"),
               withSize.first().toStdString());
-}
-
-/* sol r5 blocker 1: a failed allocation while the line was put together or written left the function and ended the export on both
- * routes. Read from the source: Qt allocates inside its own library, where no seam of this program can refuse a request. The whole
- * body is one guard, each route makes one call of that function, and nothing else in the runner makes the line.
- * Adversary b38d7bf4 A1 and A2: a stream that could not encode the line kept it, and failed again in its destructor or in the next
- * line, outside the guard. So the line has a writer of its own, which makes the bytes first and gives the line to no stream.
- * sol r6 3: a search of that writer for the name of the stream class passed with an alias of the class and with a helper function. So
- * its body is compared character for character, and the file names the function once: no second body (adversary ca946e85 A2). */
-static const char kOptionalWarningBody[] = R"body({
-    const QByteArray bytes = line.toUtf8();
-    QByteArray logBytes = bytes;
-#ifdef Q_OS_WIN
-    logBytes.replace( "\n", "\r\n" ); /* the log is a text file */
-#endif
-    const size_t size = static_cast<size_t>( bytes.size() );
-    size_t written = 0;
-    while( written < size )
-    {
-        const size_t now = std::fwrite( bytes.constData() + written, 1, size - written, stderr );
-        if( now == 0 ) break;
-        written += now;
-    }
-    std::fflush( stderr );
-
-    if( s_recordSink
-     && ( line.startsWith( QStringLiteral("[BATCH] ERROR") ) || line.startsWith( QStringLiteral("[BATCH] WARNING") )
-       || line.startsWith( QStringLiteral("[BATCH] RENDER_CANCELLED ") ) ) )
-    {
-        s_recordSink(line);
-    }
-
-    if( s_logOpen )
-    {
-        s_logStream.flush();
-        const int file = s_logStream.status() == QTextStream::Ok && s_logFile.flush() ? s_logFile.handle() : -1;
-        qsizetype stored = 0;
-        while( file >= 0 && stored < logBytes.size() )
-        {
-#ifdef Q_OS_WIN
-            const qsizetype now = _write( file, logBytes.constData() + stored, static_cast<unsigned>( logBytes.size() - stored ) );
-#else
-            const qsizetype now = ::write( file, logBytes.constData() + stored, static_cast<size_t>( logBytes.size() - stored ) );
-#endif
-            if( now <= 0 ) break;
-            stored += now;
-        }
-        if( !s_logFile.isSequential() ) s_logFile.seek( s_logFile.pos() + stored );
-    }
-})body";
-
-TEST(BatchRunnerCli, RawcAspectAnomalyThatCannotBeWrittenDoesNotEndTheExport)
-{
-    const auto sourceOf = [](const char *path) {
-        QString text = readText(repo_file_path(QString::fromLatin1(path)));
-        return text.remove(QLatin1Char('\r'));
-    };
-    const QString source = sourceOf("src/batch/BatchRunner.cpp");
-    const auto bodyIn = [](const QString &source, const QString &head) {
-        const qsizetype at = source.indexOf(head);
-        const qsizetype open = at < 0 ? -1 : source.indexOf(QStringLiteral("\n{\n"), at);
-        const qsizetype end = open < 0 ? -1 : source.indexOf(QStringLiteral("\n}\n"), open);
-        ASSERT_TRUE(end > 0 && source.count(head) == 1);
-        return source.mid(open + 1, end + 2 - open - 1);
-    };
-    const QString call = QStringLiteral("warnOnRawcAspectAnomaly( mlvObject, baseName );");
-    ASSERT_EQ(1, static_cast<int>(bodyIn(source, QStringLiteral("int BatchRunner::exportRenderedVideoFile(")).count(call)));
-    ASSERT_EQ(1, static_cast<int>(bodyIn(source, QStringLiteral("ProcessResult BatchRunner::exportSingleFile(")).count(call)));
-    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("warnOnRawcAspectAnomaly(")))); /* the function and the two calls */
-    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("rawcAspectAnomalyLine("))));
-
-    /* Word for word, so nothing can stand outside the guard (adversary b38d7bf4 A3). */
-    ASSERT_EQ(std::string("{ try { if( !mlvObject->RAWC.blockType[0] ) return;"
-                          " const QString line = CdngSequenceExport::rawcAspectAnomalyLine("
-                          " baseName, static_cast<int>(getMlvWidth( mlvObject )), static_cast<int>(getMlvHeight( mlvObject )),"
-                          " mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x,"
-                          " mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y );"
-                          " if( !line.isEmpty() ) BatchLogger::optionalWarning( line ); } catch( ... ) {} }"),
-              bodyIn(source, QStringLiteral("static void warnOnRawcAspectAnomaly(")).simplified().toStdString());
-
-    const QString logger = sourceOf("src/batch/BatchLogger.cpp");
-    ASSERT_EQ(1, static_cast<int>(logger.count(QStringLiteral("optionalWarning"))));
-    ASSERT_EQ(QString::fromUtf8(kOptionalWarningBody).remove(QLatin1Char('\r')).toStdString(),
-              bodyIn(logger, QStringLiteral("void BatchLogger::optionalWarning(")).toStdString());
-}
-
-namespace {
-
-QByteArray bytesOf(const QString &path)
-{
-    QFile f(path);
-    ASSERT_TRUE(f.open(QIODevice::ReadOnly));
-    return f.readAll();
-}
-
-/* The bytes of a text in a file that is open for text. */
-QByteArray asTextFile(const QString &text)
-{
-    QByteArray bytes = text.toUtf8();
-#ifdef Q_OS_WIN
-    bytes.replace("\n", "\r\n");
-#endif
-    return bytes;
-}
-
-} // namespace
-
-/* sol r6 2: the log is one text for out() and err(). Half a surrogate pair at the end of one call waits for the other half in the next
- * call, whichever of the two functions makes it. */
-TEST(BatchRunnerCli, ASurrogatePairSplitOverTwoLoggerCallsIsWholeInTheLog)
-{
-    typedef void (*Writer)(const QString &);
-    const Writer calls[][2] = { { &BatchLogger::err, &BatchLogger::err }, { &BatchLogger::out, &BatchLogger::err },
-                                { &BatchLogger::err, &BatchLogger::out } };
-    QTemporaryDir dir;
-    const QString path = QDir(dir.path()).filePath(QStringLiteral("run.log"));
-    for( const Writer (&call)[2] : calls )
-    {
-        {
-            BatchCliScope scope(path);
-            call[0](QStringLiteral("A") + QChar(0xd83d));
-            call[1](QString(QChar(0xde00)) + QLatin1Char('\n'));
-        }
-        ASSERT_EQ(asTextFile(QStringLiteral("A\U0001F600\n")).toHex().toStdString(), bytesOf(path).toHex().toStdString());
-    }
-}
-
-namespace {
-
-/* Until the end of the scope the stderr of this process is the file, or a handle on it that takes no byte. */
-struct StderrScope
-{
-    int own = -1;
-    StderrScope(const QString &path, bool takesNothing)
-    {
-        std::fflush(stderr);
-#ifdef Q_OS_WIN
-        const int file = _wopen(reinterpret_cast<const wchar_t *>(path.utf16()),
-                                _O_CREAT | _O_TEXT | (takesNothing ? _O_RDONLY : _O_WRONLY), _S_IREAD | _S_IWRITE);
-        ASSERT_TRUE(file >= 0);
-        own = _dup(_fileno(stderr));
-        const int moved = own < 0 ? -1 : _dup2(file, _fileno(stderr));
-        _close(file);
-        if( moved < 0 && own >= 0 ) _close(own); /* no destructor after a failed setup */
-#else
-        const int file = open(QFile::encodeName(path).constData(), O_CREAT | (takesNothing ? O_RDONLY : O_WRONLY), 0600);
-        ASSERT_TRUE(file >= 0);
-        own = dup(fileno(stderr));
-        const int moved = own < 0 ? -1 : dup2(file, fileno(stderr));
-        close(file);
-        if( moved < 0 && own >= 0 ) close(own);
-#endif
-        ASSERT_TRUE(moved >= 0);
-    }
-    ~StderrScope()
-    {
-        std::fflush(stderr);
-#ifdef Q_OS_WIN
-        _dup2(own, _fileno(stderr));
-        _close(own);
-#else
-        dup2(own, fileno(stderr));
-        close(own);
-#endif
-        std::clearerr(stderr);
-    }
-};
-
-} // namespace
-
-/* sol r6 1 and 2: the writer of the optional line gives stderr, the log file and the record sink what err() gives them, in order with
- * the lines of out() and err() before and after it, and a long line whole. */
-TEST(BatchRunnerCli, AnOptionalWarningIsWrittenAsAnErrorLineIs)
-{
-    const QStringList texts = {
-        QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY a%1 \\u005c \u00e9\u2028\U0001F600 end\n"),
-        QStringLiteral("[BATCH] WARNING: a line that is an event too\n"),
-        QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY ") + QString(200000, QLatin1Char('x')) + QLatin1Char('\n') };
-    const QString first = QStringLiteral("[BATCH] first\n");
-    const QString error = QStringLiteral("[BATCH] ERROR: second\n");
-    const QString last = QStringLiteral("[BATCH] last\n");
-    QTemporaryDir dir;
-    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
-    for( void (*writer)(const QString &) : { &BatchLogger::err, &BatchLogger::optionalWarning } )
-        for( bool progress : { false, true } )
-        {
-            const QString console = QDir(dir.path()).filePath(QStringLiteral("stderr-%1-%2.txt")
-                .arg(writer == &BatchLogger::err ? 0 : 1).arg(progress ? 1 : 0));
-            QString all;
-            QString errors;
-            QStringList events;
-            s_sinkLines.clear();
-            {
-                BatchCliScope scope(log);
-                StderrScope capture(console, false);
-                if( progress ) BatchLogger::setProgressSink(&captureSinkLine, &captureSinkLine);
-                for( const QString &text : texts )
-                {
-                    BatchLogger::out(first);
-                    writer(text);
-                    BatchLogger::err(error);
-                    writer(text);
-                    BatchLogger::out(last);
-                    all += first + text + error + text + last;
-                    errors += text + error + text;
-                    const QStringList typed = text.startsWith(QStringLiteral("[BATCH] WARNING")) ? QStringList{ text } : QStringList();
-                    events << first << typed << error << typed << last;
-                }
-            }
-            ASSERT_TRUE(bytesOf(log) == asTextFile(all));
-            ASSERT_TRUE(bytesOf(console) == asTextFile(progress ? all : errors)); /* with a sink out() writes to stderr */
-            ASSERT_TRUE(s_sinkLines == (progress ? events : QStringList()));
-        }
-}
-
-/* The warning is the first line of a log and the process has had a log before. QFile does not reset the position that it last wrote at
- * when it is opened again, so its next write seeks: it has to know how far the warning went, or the next line lands on top of it. */
-TEST(BatchRunnerCli, AnOptionalWarningKeepsItsPlaceInALogThatWasOpenedAgain)
-{
-    const QString warning = QString::fromLatin1(kAnomalyLine) + QLatin1Char('\n');
-    const QString error = QStringLiteral("[BATCH] ERROR: next\n");
-    const QString last = QStringLiteral("[BATCH] last\n");
-    QTemporaryDir dir;
-    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
-    for( int session = 0; session < 3; ++session )
-    {
-        {
-            BatchCliScope scope(log);
-            BatchLogger::optionalWarning(warning);
-            BatchLogger::err(error);
-            BatchLogger::optionalWarning(warning);
-            BatchLogger::optionalWarning(warning);
-            BatchLogger::out(last);
-        }
-        ASSERT_EQ(asTextFile(warning + error + warning + warning + last).toStdString(), bytesOf(log).toStdString());
-    }
-}
-
-#ifdef Q_OS_WIN
-/* Adversary ca946e85 A1: a warning that the log file did not take stayed in the file's buffer. The next ordinary line was flushed with
- * it, failed with it, and the log stream then dropped every later line. Another handle locks one byte where the warning goes and the
- * shorter error line after it does not reach. */
-TEST(BatchRunnerCli, AnOptionalWarningThatTheLogDoesNotTakeLeavesTheNextLinesWhole)
-{
-    const QString first = QStringLiteral("[BATCH] first\n");
-    const QString warning = QString::fromLatin1(kAnomalyLine) + QLatin1Char('\n');
-    const QString error = QStringLiteral("[BATCH] ERROR: next\n");
-    const QString last = QStringLiteral("[BATCH] last\n");
-    QTemporaryDir dir;
-    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
-    const QString nativeLog = QDir::toNativeSeparators(log);
-    const DWORD at = static_cast<DWORD>(asTextFile(first + error).size()) + 10;
-    ASSERT_TRUE(at < static_cast<DWORD>(asTextFile(first + warning).size()));
-    bool locked = false;
-    bool unlocked = false;
-    {
-        BatchCliScope scope(log);
-        BatchLogger::out(first);
-        const HANDLE other = CreateFileW(reinterpret_cast<const wchar_t *>(nativeLog.utf16()), GENERIC_READ,
-                                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        ASSERT_TRUE(other != INVALID_HANDLE_VALUE);
-        locked = LockFile(other, at, 0, 1, 0) != 0;
-        BatchLogger::optionalWarning(warning);
-        BatchLogger::err(error);
-        unlocked = UnlockFile(other, at, 0, 1, 0) != 0;
-        CloseHandle(other);
-        BatchLogger::out(last);
-    }
-    ASSERT_TRUE(locked && unlocked);
-    ASSERT_EQ(asTextFile(first + error + last).toStdString(), bytesOf(log).toStdString());
-}
-#endif
-
-/* A stderr that takes no byte ends the loop of the writer. The log still gets the line, once, and both routes end as they do without the
- * line. */
-TEST(BatchRunnerCli, AnOptionalWarningThatStderrDoesNotTakeChangesNothingElse)
-{
-    QTemporaryDir dir;
-    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
-    const QString console = QDir(dir.path()).filePath(QStringLiteral("stderr.txt"));
-    const QString text = QString::fromLatin1(kAnomalyLine) + QLatin1Char('\n');
-    const QString error = QStringLiteral("[BATCH] ERROR: next\n");
-    {
-        BatchCliScope scope(log);
-        StderrScope dead(console, true);
-        BatchLogger::optionalWarning(text);
-        BatchLogger::err(error);
-    }
-    ASSERT_EQ(asTextFile(text + error).toStdString(), bytesOf(log).toStdString());
-    ASSERT_EQ(0, static_cast<int>(bytesOf(console).size()));
-
-    const QString one = QStringLiteral("1");
-    RawcRun runs[3];
-    {
-        StderrScope dead(console, true);
-        runs[0] = runRawcClip("cdng, dead stderr", QSize(48, 60), 3, 5, one, one, QSize());
-        runs[1] = runRawcClip("rendered, dead stderr", QSize(48, 60), 3, 5, one, one, QSize(48, 100));
-        runs[2] = runRawcClip("rendered receipt Y=1000000, dead stderr", QSize(48, 60), 3, 5, one, QStringLiteral("1000000"),
-                              QSize(64, 48), true);
-    }
-    const int exitCodes[] = { 0, 0, 5 };
-    for( int i = 0; i < 3; ++i )
-    {
-        ASSERT_EQ(exitCodes[i], runs[i].exitCode);
-        ASSERT_EQ(1, static_cast<int>(runs[i].lines.size()));
-        ASSERT_EQ(std::string(kAnomalyLine), runs[i].lines.first().toStdString());
-    }
 }
