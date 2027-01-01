@@ -18179,6 +18179,12 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
                  "a batch of two Plays before the header": (log(["playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", *two], 2), False),
                  "a batch of this Play in another spelling": (log([*two, "playback_smoke.handoff_batch session=03 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0"], 2), False),
                  "a summary of two Plays": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9 session=3", *two], 2), False),
+                 "a summary of two Plays, with a tab": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9\tsession=3", *two], 2), False),
+                 # r43, the same class as A3: the counts as the app writes them, without a sign or a zero before them
+                 "counts with a sign": (log([two[0].replace("seen=2 rows=2", "seen=+2 rows=+2"), two[1]], 2), False),
+                 "counts with a zero before them": (log([two[0].replace("seen=2 rows=2", "seen=02 rows=02"), two[1]], 2), False),
+                 "a number seen with a zero before it": (log([two[0].replace("seen=2 rows=2", "seen=02 rows=2"), two[1]], 2), False),
+                 "a number shown with a sign": (log(two, 2).replace("presented_frames=2", "presented_frames=+2"), False),
                  "another Play's batch between": (log([two[0], *handoff_lines(1, session=2), two[1]], 2), True)}
         got, no_log, unasked = self.judged([text for text, _ in cases.values()])
         reasons = {name: v["reason"] for name, v in zip(cases, got)}
