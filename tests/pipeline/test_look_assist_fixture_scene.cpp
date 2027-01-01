@@ -585,9 +585,34 @@ TEST(LookAssistFixtureScene, PiecewiseReadGivesWhatFreadGives)
     ASSERT_EQ(0, memcmp(buffer.data(), pattern.constData(), present / item * item));
 }
 
-// What src/mlv/video_mlv.c prints on this thread while a row collects it (video_mlv_with_prints.c).
+// What the engine sources of engine_test_seams.h print, open and close on this thread while a row collects it.
 namespace
 {
+
+struct EngineFiles
+{
+    int opened = 0;
+    int mutexes = 0;            // made and not destroyed
+    std::vector<FILE *> open;   // opened and not closed
+    bool endSeen = false;       // kept: a later seek takes the mark off the file
+    EngineFiles() { current = this; }
+    ~EngineFiles() { current = nullptr; }
+    EngineFiles(const EngineFiles &) = delete;
+    EngineFiles &operator=(const EngineFiles &) = delete;
+    // Whether a read has hit the end of one of these files by now.
+    bool atEnd()
+    {
+        for (FILE *file : open) endSeen = endSeen || feof(file) != 0;
+        return endSeen;
+    }
+    void forget(FILE *file)
+    {
+        endSeen = endSeen || feof(file) != 0;
+        open.erase(std::remove(open.begin(), open.end(), file), open.end());
+    }
+    static thread_local EngineFiles *current;
+};
+thread_local EngineFiles *EngineFiles::current = nullptr;
 
 struct EnginePrints
 {
@@ -636,18 +661,54 @@ const uint32_t kPayloadClasses[] = { 0, MLV_VIDEO_CLASS_FLAG_LJ92, MLV_VIDEO_CLA
 
 } // namespace
 
-extern "C" int videoMlvPrintForTest(const char *format, ...)
+// The functions of engine_test_seams.h.
+extern "C" int engineVPrintForTest(const char *format, va_list args)
 {
     EnginePrints *const prints = EnginePrints::current;
     if (!prints) return 0;
     char line[2048];
-    va_list args;
-    va_start(args, format);
     const int length = std::vsnprintf(line, sizeof(line), format, args);
-    va_end(args);
     prints->lines.emplace_back(line);
     if (prints->onPrint) prints->onPrint();
     return length;
+}
+
+extern "C" int videoMlvPrintForTest(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    const int length = engineVPrintForTest(format, args);
+    va_end(args);
+    return length;
+}
+
+extern "C" FILE *engineOpenForTest(const char *path, const char *mode)
+{
+    FILE *const file = fopen(path, mode);
+    if (file && EngineFiles::current)
+    {
+        ++EngineFiles::current->opened;
+        EngineFiles::current->open.push_back(file);
+    }
+    return file;
+}
+
+extern "C" int engineCloseForTest(FILE *file)
+{
+    if (EngineFiles::current) EngineFiles::current->forget(file);
+    return fclose(file);
+}
+
+extern "C" int engineMutexInitForTest(pthread_mutex_t *mutex, const pthread_mutexattr_t *attributes)
+{
+    if (EngineFiles::current) ++EngineFiles::current->mutexes;
+    return pthread_mutex_init(mutex, attributes);
+}
+
+extern "C" int engineMutexDestroyForTest(pthread_mutex_t *mutex)
+{
+    if (EngineFiles::current) --EngineFiles::current->mutexes;
+    return pthread_mutex_destroy(mutex);
 }
 
 // A print can block (a full pipe that nobody reads), so a frame read that the stop ended must not print on its way to the

@@ -8,7 +8,8 @@ TEMPLATE = app
 TARGET = pipeline_tests
 
 DEFINES += STDOUT_SILENT
-# src/mlv/video_mlv.c is compiled through tests/pipeline/video_mlv_with_prints.c: its prints go to a seam, not to stdout.
+# video_mlv.c, audio_mlv.c, mcraw.c and darkframe.c are compiled through tests/pipeline/*_with_prints.c: their prints go to
+# a seam, not to stdout (engine_test_seams.h).
 
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than
@@ -82,10 +83,10 @@ SOURCES += \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
     $$REPO_ROOT/tests/pipeline/video_mlv_with_prints.c \
     $$REPO_ROOT/src/mlv/video_mlv_misc.c \
-    $$REPO_ROOT/src/mlv/audio_mlv.c \
+    $$REPO_ROOT/tests/pipeline/audio_mlv_with_prints.c \
     $$REPO_ROOT/src/mlv/liblj92/lj92.c \
     $$REPO_ROOT/src/mlv/camid/camera_id.c \
-    $$REPO_ROOT/src/mlv/mcraw/mcraw.c \
+    $$REPO_ROOT/tests/pipeline/mcraw_with_prints.c \
     $$REPO_ROOT/src/mlv/mcraw/cJSON.c \
     $$REPO_ROOT/src/mlv/mcraw/RawData.cpp \
     $$REPO_ROOT/src/mlv/mcraw/RawData_Legacy.cpp \
@@ -95,7 +96,7 @@ SOURCES += \
     $$REPO_ROOT/src/mlv/llrawproc/patternnoise.c \
     $$REPO_ROOT/src/mlv/llrawproc/chroma_smooth.c \
     $$REPO_ROOT/src/mlv/llrawproc/hist.c \
-    $$REPO_ROOT/src/mlv/llrawproc/darkframe.c \
+    $$REPO_ROOT/tests/pipeline/darkframe_with_prints.c \
     $$REPO_ROOT/src/mlv/llrawproc/dualiso.c \
     $$REPO_ROOT/src/processing/raw_processing.c \
     $$REPO_ROOT/src/processing/playback_downsample.c \
@@ -212,6 +213,7 @@ RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
 
 HEADERS += \
+    $$REPO_ROOT/tests/pipeline/engine_test_seams.h \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
