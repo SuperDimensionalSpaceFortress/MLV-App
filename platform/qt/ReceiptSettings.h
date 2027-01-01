@@ -341,6 +341,15 @@ public:
     int caRadius( void ){return m_caRadius;}
     uint32_t cutIn( void ) {return m_cutIn;}
     uint32_t cutOut( void ){return m_cutOut;}
+    uint32_t savedCutIn( void ) const  {return m_cutIn;}
+    uint32_t savedCutOut( void ) const {return m_cutOut;}
+    void restoreSavedCut( void ) {}
+    void takeCutForClip( uint32_t shownIn, uint32_t shownOut, uint32_t totalFrames )
+    {
+        Q_UNUSED( totalFrames );
+        m_cutIn = shownIn;
+        m_cutOut = shownOut;
+    }
     uint8_t profile( void ){return m_profile;}
     int8_t tonemap( void ){return m_tonemap;}
     QString transferFunction( void ){return m_transferFunction;}
