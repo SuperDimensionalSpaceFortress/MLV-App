@@ -183,7 +183,7 @@ class ShardRunnerTests(unittest.TestCase):
 # PYTHONINSPECT: with stdin on NUL a failing run can end with code 0. PYTHONOPTIMIZE: a helper's assert is dropped.
 # PYTHONPATH: another folder's modules in front of the installed ones.
 HANDED_DOWN = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONINSPECT", "PYTHONOPTIMIZE", "PYTHONPATH")
-# The jobs that can move to a self-hosted machine and run Python tests.
+# The jobs that are kept ready for a self-hosted machine and run Python tests.
 PYTHON_TEST_JOBS = {
     "repo-hygiene-python-windows-shard",
     "repo-hygiene-python-windows-containment",
@@ -227,10 +227,15 @@ CALLS_MAKE = r"make(?:\.exe)?\b"
 
 
 def movable_jobs(workflow_text: str) -> dict[str, str]:
-    """Each job that can move to a self-hosted machine, with its text without comments."""
+    """Each job that can run on a self-hosted machine or is kept ready for one, with its text without comments.
+
+    CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: most of them are hosted until they are shown to pass and to fit there. They
+    keep their self-hosted steps, so they stay in these checks and a changed runs-on alone brings them back safely.
+    """
     workflow = re.sub(r"(?m)^[ \t]*#.*\n", "", workflow_text.replace("\r\n", "\n"))
     blocks = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]
-    return {block.split(":", 1)[0]: block for block in blocks if "vars.CI_MQ_SELF_HOSTED" in block}
+    marks = ("vars.CI_MQ_SELF_HOSTED", "runner.environment == 'self-hosted'")
+    return {block.split(":", 1)[0]: block for block in blocks if any(mark in block for mark in marks)}
 
 
 def handed_down_problems(workflow_text: str, calls: str, values: dict[str, str]) -> tuple[set[str], list[str]]:
@@ -403,7 +408,7 @@ class PytestJobTests(unittest.TestCase):
         self.assertEqual(problems, [])
         # Every movable job is of one kind or the other, so no job drops out of both checks without a sound.
         self.assertEqual(checked | handed_down_problems(workflow, CALLS_PYTHON_TESTS, {})[0], set(movable_jobs(workflow)))
-        self.assertTrue(checked)
+        self.assertEqual(checked, {"windows-product-oracles-part", "windows-gui-pilot", "batch-compile"})
         self.assert_every_mutant_is_refused(workflow, CALLS_MAKE, BUILD_VALUES)
         added = '  extra-build:\n    runs-on: ${{ vars.CI_MQ_SELF_HOSTED }}\n    steps:\n      - run: mingw32-make -j4\n'
         self.assertEqual(len(handed_down_problems(workflow + added, CALLS_MAKE, BUILD_VALUES)[1]), len(BUILD_VALUES))
