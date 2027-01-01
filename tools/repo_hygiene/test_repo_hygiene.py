@@ -275,7 +275,7 @@ PREFETCH_ENV = {
 }
 # r8: the text of the step, from its name to the end of `run`, with LF line ends. One edit of all seven
 # copies would pass a comparison of the copies.
-PREFETCH_STEP_SHA256 = "145083958586c6a12a83b837d2bad0c3e8c449658f62a1876e4431213b7b7243"
+PREFETCH_STEP_SHA256 = "156ed720053cf94c6ce29dd3c019c63728dd047172783af38a54c28410835d5d"
 
 # r8: the inputs of every checkout step that the guard covers, by workflow and job. Another `ref`
 # tests another commit than the one the job reports on.
@@ -5152,6 +5152,45 @@ class RepoHygieneTests(unittest.TestCase):
             retuned = workflow.replace('PREFETCH_SILENT_SECONDS: "180"', f'PREFETCH_SILENT_SECONDS: "{value}"')
             self.assertIn("has other keys", "\n".join(prefetch_wiring_problems(retuned)))
 
+    def test_a_held_prefetch_sign_silences_no_run_and_a_kept_folder_survives_the_stop(self) -> None:
+        # r28, the script's own functions for the signs and its own clean-up, with real files.
+        script = prefetch_script((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+        clear = re.search(r"(?ms)^if \(\$args\[0\] -eq 'clear'\) \{\n(.*?)^\}\n", script)
+        self.assertIsNotNone(clear)
+        stand_ins = """
+            $ErrorActionPreference = 'Stop'
+            $tmp = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
+            $ws = Join-Path $tmp 'workspace'; $sign = Join-Path $tmp 'sign'
+            function Write-Host([string]$Text) { $said.Add($Text) }
+            $said = [System.Collections.Generic.List[string]]::new()
+            $clear = {
+            BODY
+            }
+            # No sign: the run stood still before its look for a kept .git, or it found one.
+            $signs = @{ Number = 0 }
+            $null = New-Item -ItemType Directory -Path "$ws/.git"
+            & $clear clear 2147480012
+            "kept: $(Test-Path -LiteralPath "$ws/.git")"
+            # Each sign counts while another program holds all the files of the signs before it.
+            $held = [System.Collections.Generic.List[object]]::new()
+            $counts = foreach ($n in 1..4) {
+              Write-PrefetchSign
+              $signs = @{ Number = 0 }  # another process asks
+              Read-PrefetchSign
+              foreach ($f in Get-ChildItem -LiteralPath $tmp -File) { $held.Add([System.IO.File]::Open($f.FullName, 'Open', 'Read', 'Read')) }
+            }
+            "signs: $($counts -join ',') not written: $($said.Count)"
+            # With a sign the .git is the one that a run began.
+            & $clear clear 2147480012
+            "begun: $(Test-Path -LiteralPath "$ws/.git")"
+            foreach ($file in $held) { $file.Dispose() }
+            Remove-Item -LiteralPath $tmp -Recurse -Force
+            """
+        self.assertEqual(
+            self.run_with_stand_ins(("Read-PrefetchSign", "Write-PrefetchSign"), stand_ins, clear.group(1)).splitlines(),
+            ["kept: True", "signs: 1,2,3,4 not written: 0", "begun: False"],
+        )
+
     def test_a_failed_evidence_command_does_not_fail_a_good_second_try(self) -> None:
         # r28: the first try ends with an error and `ss` fails while its evidence is read. Its exit code must
         # not become the one of the run: the last `git checkout` is called directly and sets its own.
@@ -5255,11 +5294,11 @@ class RepoHygieneTests(unittest.TestCase):
               $children.Add($child)
               return $child
             }
-            # The size of the file of signs: one byte for each sign of any run up to now.
+            # The number of signs of all runs up to now.
             function Read-PrefetchSign {
-              $size = 0
-              foreach ($child in $children) { foreach ($at in $child.Signs) { if ($child.Began + $at -le [Child]::Now) { $size++ } } }
-              return $size
+              $number = 0
+              foreach ($child in $children) { foreach ($at in $child.Signs) { if ($child.Began + $at -le [Child]::Now) { $number++ } } }
+              return $number
             }
             function Write-Host([string]$Text) {
               $said.Add(@([Child]::Now, $Text))
@@ -5293,7 +5332,7 @@ class RepoHygieneTests(unittest.TestCase):
               try { $null = & $Parent; $got = 'ended 0' } catch {
                 $got = switch -Regex ("$_") {
                   'run [12] ended with code ([0-9]+)$' { "ended $($Matches[1])" }
-                  'stopping run [12] or emptying .git failed; no other run starts$' { 'not cleared' }
+                  'stopping run [12] or deleting its .git failed; no other run starts$' { 'not cleared' }
                   'both runs gave no sign of life for [0-9]+ s$' { 'both runs silent' }
                   default { $_ }
                 }
@@ -5458,7 +5497,7 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertRegex(
                 output,
                 r"(?s)run 1 starts; .*try 1 starts.*run 1 gave no sign of life for 20 s; now trying to stop it"
-                r".*run 1 is stopped and \.git is emptied.*run 2 starts; .*try 1 fetched in ",
+                r".*run 1 is stopped; a \.git that it began is deleted.*run 2 starts; .*try 1 fetched in ",
             )
             self.assertNotIn("run 2 gave no sign of life", output)
             self.assert_prefetched(root, workspace)
@@ -5490,7 +5529,7 @@ class RepoHygieneTests(unittest.TestCase):
             for run in (1, 2):
                 self.assertRegex(
                     output,
-                    rf"(?s)run {run} gave no sign of life for 3 s; now trying to stop it.*run {run} is stopped and \.git is emptied",
+                    rf"(?s)run {run} gave no sign of life for 3 s; now trying to stop it.*run {run} is stopped; a \.git that it began",
                 )
             self.assertIn("both runs gave no sign of life for 3 s", output)
             # On a slow machine a run can be stopped before its server is up.
