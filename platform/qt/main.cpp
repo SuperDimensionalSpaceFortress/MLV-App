@@ -20,6 +20,7 @@
 #include "ReceiptParityPaths.h"
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchRunner.h"
+#include "../../src/batch/BatchConsoleGuard.h"
 #include "../../src/batch/BatchLogger.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/MlvTrim.h"
@@ -56,6 +57,16 @@ static bool hasBatchFlag(int argc, char *argv[])
     }
     return false;
 }
+
+#ifdef Q_OS_LINUX
+/* BATCH-LOGGER-STDERR-READER-GONE-1: the loader runs the executable's .preinit_array before the initialisers of the shared
+ * libraries, and one of those may write to stderr (BatchConsoleGuard.h, holdEarlyStderr). main() installs the guard. */
+static void holdEarlyBatchStderr(int argc, char **argv, char **)
+{
+    if (hasBatchFlag(argc, argv)) batch_console_guard::holdEarlyStderr();
+}
+__attribute__((section(".preinit_array"), used)) static void (*s_holdEarlyBatchStderr)(int, char **, char **) = &holdEarlyBatchStderr;
+#endif
 
 static bool hasTrimMlvFlag(int argc, char *argv[])
 {

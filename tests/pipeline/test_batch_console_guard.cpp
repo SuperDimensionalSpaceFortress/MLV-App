@@ -197,6 +197,15 @@ long partialWrite(batch_console_guard::Stream stream, const char *data, std::siz
     return static_cast<long>(part);
 }
 
+/* stderr's reader takes nothing; stdout's is healthy and needs 30 ms for a write */
+long slowStdoutWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(stream == batch_console_guard::Stream::Stdout ? 30 : 5));
+    if( stream == batch_console_guard::Stream::Stderr ) return 0;
+    s_taken.append(data, size);
+    return static_cast<long>(size);
+}
+
 QString padded(const char *start, int bytes)
 {
 #ifdef Q_OS_WIN
@@ -255,6 +264,37 @@ int childReuse(const QString &folder)
     writeFile(QDir(folder).filePath(QStringLiteral("result.txt")), wrong.isEmpty() ? QByteArray("ok") : wrong);
     closeFd(saved);
     return 0;
+}
+
+#ifdef Q_OS_WIN
+HANDLE s_reader = nullptr;
+/* A writer thread that is held up between the decision to write and the write, until the stream was retired. */
+long lateWrite(batch_console_guard::Stream stream, const char *data, std::size_t size)
+{
+    if( stream == batch_console_guard::Stream::Stdout ) return static_cast<long>(size);
+    while( batch_console_guard::healthy(batch_console_guard::Stream::Stderr) ) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    DWORD done = 0;
+    if( WriteFile(s_reader, data, static_cast<DWORD>(size), &done, nullptr) ) return static_cast<long>(done);
+    return GetLastError() == ERROR_OPERATION_ABORTED ? 0 : -1;
+}
+#endif
+
+/* both readers stuck, and a thread that is writing more than the guard keeps while the run ends */
+int childBusyAtTheEnd(const QString &folder)
+{
+    std::thread printer([] {
+        const std::string block(1024, 'b');
+        for( int i = 0; i < 600; ++i ) std::fwrite(block.data(), 1, block.size(), stdout);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    BatchLogger::err(QString::fromLatin1(kError));
+    QElapsedTimer clock;
+    clock.start();
+    BatchLogger::shutdown();
+    writeFile(QDir(folder).filePath(QStringLiteral("result.txt")), QByteArray::number(clock.elapsed()));
+    printer.join();
+    return 2;
 }
 
 int childEngine()
@@ -336,14 +376,22 @@ int batchConsoleTestChild(int argc, char **argv)
         return childReuse(folder);
     }
 
-    if( scenario == QStringLiteral("no-setup") ) batch_console_guard::failNextSetupForTest(true);
+    if( scenario == QStringLiteral("no-setup") ) batch_console_guard::failSetupForTest(true);
+#ifdef Q_OS_WIN
+    if( scenario == QStringLiteral("late-write") )
+    {
+        DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(), &s_reader, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        batch_console_guard::setDestinationWriteForTest(&lateWrite);
+    }
+#endif
     const bool partial = scenario.startsWith(QStringLiteral("partial"));
-    if( partial )
+    if( partial && scenario != QStringLiteral("partial-none") )
     {
         s_endsInError = scenario.endsWith(QStringLiteral("error"));
         if( s_endsInError ) s_mostPerWrite = 50;
         batch_console_guard::setDestinationWriteForTest(&partialWrite);
     }
+    if( scenario == QStringLiteral("slow-stdout") ) batch_console_guard::setDestinationWriteForTest(&slowStdoutWrite);
     BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
     CrashForensics::install(argc, argv);
 
@@ -360,7 +408,32 @@ int batchConsoleTestChild(int argc, char **argv)
     BatchLogger::init(log);
     if( scenario == QStringLiteral("engine") ) return childEngine();
     if( scenario == QStringLiteral("children") ) return childWithChildren(argc, argv, folder);
-    if( scenario == QStringLiteral("usage") || scenario == QStringLiteral("no-setup") )
+    if( scenario == QStringLiteral("slow-stdout") )
+    {
+        BatchLogger::err(QString::fromLatin1(kError));
+        BatchLogger::shutdown();
+        const bool kept = batch_console_guard::healthy(batch_console_guard::Stream::Stdout);
+        writeFile(QDir(folder).filePath(QStringLiteral("result.txt")), (kept ? "kept " : "given up ") + QByteArray::fromStdString(s_taken));
+        return 2;
+    }
+    if( scenario == QStringLiteral("busy") ) return childBusyAtTheEnd(folder);
+    if( scenario == QStringLiteral("late-write") )
+    {
+        for( int i = 0; i < 4000; ++i ) std::fprintf(stderr, "%s", padded(QStringLiteral("late %1 ").arg(i).toLatin1().constData(), 100).toLatin1().constData());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1600)); /* the reader comes back meanwhile */
+        BatchLogger::shutdown();
+        return 2;
+    }
+    if( scenario == QStringLiteral("no-setup") )
+    {
+        BatchLogger::out(QStringLiteral("[BATCH] NOTE\n"));
+        BatchLogger::err(QString::fromLatin1(kError));
+        BatchLogger::shutdown();
+        batch_console_guard::uninstall(); /* the descriptors are the original ones again */
+        if( QString::fromLocal8Bit(argv[5]) == QStringLiteral("json") ) std::fprintf(stderr, "after\n");
+        return 2;
+    }
+    if( scenario == QStringLiteral("usage") )
     {
         BatchLogger::err(QString::fromLatin1(kError));
         BatchLogger::err(QString::fromLatin1(helpText()));
@@ -415,7 +488,7 @@ namespace {
 
 /* ---- the parent ---- */
 
-enum class Reads { Everything, Gone, Stuck, Late };
+enum class Reads { Everything, Gone, Stuck, Late, Resumes /* stuck, and read after 1200 ms */ };
 
 struct ConsoleRun
 {
@@ -437,6 +510,7 @@ struct Row
     bool json = false;
     bool noForensics = false; /* the rotating log's folder is a file */
     bool ignoreSigpipe = false;
+    bool onePipe = false; /* stderr is stdout's pipe (2>&1) */
     Reads out = Reads::Everything;
     Reads err = Reads::Everything;
     QString logPath;
@@ -455,10 +529,12 @@ struct Row
         for( int i = 0; i < 2; ++i )
         {
             const Reads how = i ? err : out;
+            if( i && onePipe ) break;
             ASSERT_TRUE(makePipe(&readers[i], &writers[i]));
-            if( how == Reads::Stuck ) fill(writers[i]);
+            if( how == Reads::Stuck || how == Reads::Resumes ) fill(writers[i]);
             if( how == Reads::Gone ) { closeEnd(readers[i]); readers[i] = kNoEnd; }
         }
+        const End given[2] = { writers[0], onePipe ? writers[0] : writers[1] };
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_CRASH_FORENSICS_LOG_DIR"), forensics);
         env.remove(QStringLiteral("MLVAPP_CRASH_FORENSICS_AUTOINSTALL"));
@@ -468,11 +544,11 @@ struct Row
         child.setWorkingDirectory(folder);
         child.setStandardInputFile(QProcess::nullDevice());
 #ifdef Q_OS_WIN
-        for( const End w : writers ) ASSERT_TRUE(SetHandleInformation(w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
-        child.setCreateProcessArgumentsModifier([&writers](QProcess::CreateProcessArguments *args) {
+        for( const End w : given ) ASSERT_TRUE(SetHandleInformation(w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+        child.setCreateProcessArgumentsModifier([&given](QProcess::CreateProcessArguments *args) {
             args->startupInfo->dwFlags |= STARTF_USESTDHANDLES;
-            args->startupInfo->hStdOutput = writers[0];
-            args->startupInfo->hStdError = writers[1];
+            args->startupInfo->hStdOutput = given[0];
+            args->startupInfo->hStdError = given[1];
             args->inheritHandles = true;
         });
         /* everything the child starts ends with this handle */
@@ -483,9 +559,10 @@ struct Row
         ASSERT_TRUE(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits) != 0);
 #else
         const bool ignore = ignoreSigpipe;
-        child.setChildProcessModifier([&writers, ignore] {
-            ::dup2(writers[0], STDOUT_FILENO);
-            ::dup2(writers[1], STDERR_FILENO);
+        child.setChildProcessModifier([&given, ignore] {
+            ::setpgid(0, 0); /* so that everything it starts can be ended with it */
+            ::dup2(given[0], STDOUT_FILENO);
+            ::dup2(given[1], STDERR_FILENO);
             ::signal(SIGPIPE, ignore ? SIG_IGN : SIG_DFL);
         });
 #endif
@@ -498,16 +575,20 @@ struct Row
         const bool started = child.waitForStarted(5000);
 #ifdef Q_OS_WIN
         const HANDLE process = started ? OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(child.processId())) : nullptr;
-        if( process ) { AssignProcessToJobObject(job.get(), process); CloseHandle(process); }
+        const bool inJob = process && AssignProcessToJobObject(job.get(), process) != 0;
+        if( process ) CloseHandle(process);
+#else
+        const bool inJob = true;
+        const pid_t group = static_cast<pid_t>(child.processId());
 #endif
         for( const End w : writers ) closeEnd(w);
         std::thread reading[2];
         for( int i = 0; i < 2; ++i )
         {
             const Reads how = i ? err : out;
-            if( how != Reads::Everything && how != Reads::Late ) continue;
+            if( how == Reads::Gone || how == Reads::Stuck || ( i && onePipe ) ) continue;
             reading[i] = std::thread([&r, &clock, &readers, how, i] {
-                if( how == Reads::Late ) std::this_thread::sleep_for(std::chrono::milliseconds(600));
+                if( how != Reads::Everything ) std::this_thread::sleep_for(std::chrono::milliseconds(how == Reads::Late ? 600 : 1200));
                 (i ? r.err : r.out) = unixLines(readAll(readers[i]));
                 if( i ) r.stderrEndMs = clock.elapsed();
             });
@@ -518,12 +599,15 @@ struct Row
         {
 #ifdef Q_OS_WIN
             TerminateJobObject(job.get(), 99);
+#else
+            if( group > 0 ) ::kill(-group, SIGKILL);
 #endif
             child.kill();
             child.waitForFinished(5000);
         }
         for( std::thread &t : reading ) if( t.joinable() ) t.join();
         for( const End e : readers ) closeEnd(e);
+        ASSERT_TRUE(started && inJob);
         r.code = r.ended && child.exitStatus() == QProcess::NormalExit ? child.exitCode() : -1;
         if( withLog ) take(fileBytes(logPath), &r.log, &r.traces);
         QDirIterator logs(forensics, QStringList() << QStringLiteral("mlvapp-*.log"), QDir::Files);
@@ -703,24 +787,94 @@ TEST(BatchConsoleGuard, WithoutItsOwnLogTheRecordGoesToTheRotatingLog)
         }
 }
 
-/* No log and no rotating log: plain runs say it on the other console stream; with --progress-json that stream carries
- * events only, and nothing is left that could keep the record. The run ends the same way. */
+/* No log and no rotating log: plain runs say it on the other console stream, also when the failed one used the waiting
+ * time; with --progress-json that stream carries events only, and nothing is left that could keep the record. The run ends
+ * the same way. */
 TEST(BatchConsoleGuard, WithNoFileAtAllTheOtherStreamGetsTheRecord)
 {
     for( const bool json : { false, true } )
+        for( const Fault &fault : kFaults )
+        {
+            Row row;
+            row.json = json;
+            row.withLog = false;
+            row.noForensics = true;
+            row.err = fault.reads;
+            const ConsoleRun r = row.run("usage", 5);
+            ASSERT_TRUE(r.ended);
+            ASSERT_EQ(2, r.code);
+            ASSERT_TRUE(r.fileTraces.isEmpty());
+            ASSERT_EQ(json ? 0 : 1, static_cast<int>(r.out.count(QByteArray(kTrace) + fault.trace + ' ')));
+            if( json ) ASSERT_EQ(1, static_cast<int>(eventsOf(r.out).size()));
+        }
+}
+
+TEST(BatchConsoleGuard, TheRecordHasTimeToReachASlowerReader)
+{
+    Row row;
+    row.withLog = false;
+    row.noForensics = true;
+    const ConsoleRun r = row.run("slow-stdout", 5);
+    ASSERT_TRUE(r.ended);
+    ASSERT_EQ(2, r.code);
+    ASSERT_TRUE(r.result.startsWith("kept " + QByteArray(kTrace) + "stream=stderr reason=backpressure ") && r.result.count('\n') == 1);
+}
+
+/* 2>&1: one reader for both streams, one guard, one record. */
+TEST(BatchConsoleGuard, TwoStreamsOnOnePipeFailAsOne)
+{
+    for( const Reads reads : { Reads::Everything, Reads::Gone, Reads::Stuck } )
     {
         Row row;
-        row.json = json;
-        row.withLog = false;
-        row.noForensics = true;
-        row.err = Reads::Gone;
-        const ConsoleRun r = row.run("usage", 5);
+        row.onePipe = true;
+        row.out = reads;
+        const ConsoleRun r = row.run("partial-none", 5);
+        ASSERT_TRUE(r.ended);
+        ASSERT_EQ(4, r.code);
+        ASSERT_EQ(1, static_cast<int>(r.log.count("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+        if( reads == Reads::Everything )
+        {
+            assertNoTrace(r);
+            ASSERT_TRUE(r.out == r.log); /* in the order they were written */
+        }
+        else assertOneTrace(r, reads == Reads::Gone ? "stream=stdout+stderr reason=broken_pipe" : "stream=stdout+stderr reason=backpressure");
+    }
+}
+
+/* All waiting at the end fits one budget of 500 ms, also while a thread still writes. Other programs on the machine only add
+ * time, so the quickest of five runs counts. */
+TEST(BatchConsoleGuard, TwoStuckReadersCostOneBudget)
+{
+    int best = 100000;
+    for( int i = 0; i < 5 && best > 600; ++i )
+    {
+        Row row;
+        row.out = Reads::Stuck;
+        row.err = Reads::Stuck;
+        const ConsoleRun r = row.run("busy", 8);
         ASSERT_TRUE(r.ended);
         ASSERT_EQ(2, r.code);
-        ASSERT_TRUE(r.fileTraces.isEmpty());
-        ASSERT_EQ(json ? 0 : 1, static_cast<int>(r.out.count(QByteArray(kTrace) + "stream=stderr reason=broken_pipe ")));
-        if( json ) ASSERT_EQ(1, static_cast<int>(eventsOf(r.out).size()));
+        ASSERT_EQ(2, static_cast<int>(r.traces.size()));
+        best = std::min(best, r.result.toInt());
     }
+    std::printf("[BATCH-CONSOLE] two stuck readers: %d ms\n", best);
+    ASSERT_TRUE(best > 0 && best <= 600);
+}
+
+/* A write that was decided on before the stream was retired, and comes after it, does not reach a reader that comes back. */
+TEST(BatchConsoleGuard, NothingReachesAReaderThatWasGivenUp)
+{
+#ifdef Q_OS_WIN
+    Row row;
+    row.err = Reads::Resumes;
+    const ConsoleRun r = row.run("late-write", 10);
+    ASSERT_TRUE(r.ended);
+    ASSERT_EQ(2, r.code);
+    assertOneTrace(r, "stream=stderr reason=backpressure");
+    ASSERT_TRUE(!r.err.isEmpty() && r.err.count('f') == r.err.size()); /* what filled the pipe, and nothing of the run */
+#else
+    SKIP_TEST("POSIX gives up a write with pthread_cancel, which also ends one that has not started");
+#endif
 }
 
 /* F */
@@ -895,14 +1049,25 @@ TEST(BatchConsoleGuard, ASecondRunInOneProcessStartsClean)
 
 TEST(BatchConsoleGuard, AGuardThatCannotBeSetUpStillLetsTheRunEnd)
 {
-    Row row;
-    row.err = Reads::Stuck;
+    for( const Reads reads : { Reads::Gone, Reads::Stuck } )
+        for( const bool onePipe : { false, true } )
+        {
+            Row row;
+            row.out = reads;
+            row.err = reads;
+            row.onePipe = onePipe;
+            const ConsoleRun r = row.run("no-setup", 10);
+            ASSERT_TRUE(r.ended);
+            ASSERT_EQ(2, r.code);
+            ASSERT_TRUE(r.log == "[BATCH] NOTE\n" + QByteArray(kError));
+            ASSERT_EQ(onePipe ? 1 : 2, static_cast<int>(r.traces.size()));
+            for( const QByteArray &trace : r.traces ) ASSERT_TRUE(trace.endsWith(" reason=setup_failed undelivered_bytes=unknown"));
+        }
+    Row row; /* and uninstall() gives the original stream back */
+    row.json = true;
     const ConsoleRun r = row.run("no-setup", 10);
     ASSERT_TRUE(r.ended);
-    ASSERT_EQ(2, r.code);
-    ASSERT_TRUE(r.log == QByteArray(kError) + helpText());
-    ASSERT_EQ(1, static_cast<int>(r.traces.size()));
-    ASSERT_TRUE(r.traces.first() == "stream=stderr reason=setup_failed undelivered_bytes=unknown");
+    ASSERT_EQ(std::string("after\n"), r.err.toStdString());
 }
 
 TEST(BatchConsoleGuard, AChildProcessGetsNothingOfTheGuard)

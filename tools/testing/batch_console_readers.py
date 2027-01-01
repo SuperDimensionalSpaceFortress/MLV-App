@@ -81,7 +81,8 @@ class Reader(threading.Thread):
 
 
 class Run:
-    """One start of the app. ``out`` and ``err`` are gone, full, read or (err only) same: one pipe for both streams."""
+    """One start of the app. ``out`` and ``err`` are gone, full or read; ``err`` also same (one pipe for both streams) or
+    read-end (the read end of stdout's pipe: a descriptor that takes no output)."""
 
     def __init__(self, app: str, arguments: list[str], root: Path, *, out: str = "read", err: str = "read",
                  sigpipe: str = "default", environment: dict[str, str] | None = None) -> None:
@@ -105,12 +106,13 @@ class Run:
             return writer
 
         stdout = end(out, "out")
-        stderr = stdout if err == "same" else end(err, "err")
+        stderr = stdout if err == "same" else os.dup(readers["out"].fd) if err == "read-end" else end(err, "err")
 
         def before_exec() -> None:
+            os.setpgid(0, 0)  # a group and no session: the app's worker start makes its own group, which a session leader cannot
             signal.signal(signal.SIGPIPE, signal.SIG_IGN if sigpipe == "ignored" else signal.SIG_DFL)
 
-        extra = {"preexec_fn": before_exec, "start_new_session": True, "restore_signals": False} if POSIX else {}
+        extra = {"preexec_fn": before_exec, "restore_signals": False} if POSIX else {}
         started = time.monotonic()
         child = subprocess.Popen([app, *arguments], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env,
                                  cwd=root, **extra)
@@ -212,6 +214,12 @@ class Rows:
         self.check("help stdout gone", helped, 0, log_body=self.help, out="gone", trace="stream=stdout reason=broken_pipe")
         self.check("help stdout full", helped, 0, log_body=self.help, out="full", trace="stream=stdout reason=backpressure")
 
+        if POSIX:
+            run = self.check("stderr is a read end", helped, 0, log_body=self.help, trace=None, err="read-end")
+            if run.out != self.help:
+                self.red += 1
+                print(json.dumps({"row": "stderr is a read end, stdout", "verdict": "RED", "out": run.out[:200]}), flush=True)
+
         # no log, a log that cannot be opened, and the option parser ending the process itself
         self.check("no log stderr gone", ["--batch"], 2, log_body=None, err="gone", trace="stream=stderr reason=broken_pipe")
         self.check("no log stderr full", ["--batch"], 2, log_body=None, err="full", trace="stream=stderr reason=backpressure")
@@ -252,8 +260,9 @@ class Rows:
             events = [json.loads(line) for line in text.splitlines()]
         except ValueError:
             return []
-        if [e.pop("seq", None) for e in events] != list(range(1, len(events) + 1)):
-            return []
+        for number, event in enumerate(events, 1):
+            if not isinstance(event, dict) or type(event.get("seq")) is not int or event.pop("seq") != number:
+                return []
         for event in events:
             event.pop("ms", None)
         return events

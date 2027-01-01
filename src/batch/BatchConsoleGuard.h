@@ -18,8 +18,10 @@
  * thread's mask does not help. While the writer thread runs, the reader's pipe has F_SETNOSIGPIPE; the earlier value is put
  * back when that thread has ended.
  *
- * A stream that cannot be delivered is retired once: nothing more is written to its reader, the process goes on, and
- * takeTraces() gives one line that says so. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
+ * A stream that cannot be delivered is retired once: no further write to its reader is started (on Windows a write that was
+ * already decided on is given up until it ends), the process goes on, and takeTraces() gives one line that says so. When the
+ * local pipe or a thread cannot be made, the stream goes to the null device and is retired the same way, stdout too: the run
+ * is worth more than its console. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
 
 #include <cstddef>
 #include <string>
@@ -34,7 +36,8 @@ constexpr std::size_t kFifoBytes = 262144;
  * byte now and then cannot hold the export's threads. */
 constexpr int kRoomWaitMs = 250;
 constexpr std::size_t kRoomRefillBytes = 16384;
-/* All waiting for readers at the end of the run, both streams and every settle() together. */
+/* All waiting for readers at the end of the run, both streams and every settle() together. One settle() may use four fifths
+ * of what is left of it, so a healthy reader still gets what is written after a stuck one used its share. */
 constexpr int kFinalDrainMs = 500;
 /* Extra wait, per stream, for a writer thread that was told to give up a blocked write. */
 constexpr int kWriterAbortMs = 100;
@@ -45,6 +48,11 @@ enum class Stream { Stdout, Stderr };
  * order is kept). Call before the first output and before threads start. A second call without uninstall() does nothing. */
 void install();
 bool installed();
+
+/* Linux, before any library is initialised (main.cpp): a shared library can write to stderr before main() runs, Qt Multimedia
+ * does when a sound library is missing. Puts a local pipe under stderr that nobody reads yet, up to 1 MiB of text fits, and
+ * install() takes it over with what is in it. System calls only: no C++ library, no threads. */
+void holdEarlyStderr();
 
 /* Flushes stdio and waits, within kFinalDrainMs for the whole run, until the readers have what was written. A stream that
  * is not through by then is retired (backpressure). Always returns. */
@@ -83,7 +91,7 @@ Stats statsForTest( Stream stream );
 /* Replaces the write to the reader. Returns the bytes taken, 0 for "no room now", -1 reader gone, -2 another error. */
 typedef long ( *DestinationWriteFn )( Stream stream, const char *data, std::size_t size );
 void setDestinationWriteForTest( DestinationWriteFn fn );
-void failNextSetupForTest( bool fail );
+void failSetupForTest( bool fail );
 
 } // namespace batch_console_guard
 
