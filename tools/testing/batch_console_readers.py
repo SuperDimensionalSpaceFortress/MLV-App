@@ -266,8 +266,9 @@ class Rows:
         log = root / "run.log"
         return Run(self.app, [a.replace("{log}", str(log)) for a in arguments], root, **how), log, root  # type: ignore[arg-type]
 
-    def check(self, name: str, arguments: list[str], code: int, *, log_body: str | None, trace: str | None,
+    def check(self, name: str, arguments: list[str], code: int, *, log_body: str | None, trace: str | tuple[str, ...] | None,
               **how: object) -> Run:
+        wanted = () if trace is None else (trace,) if isinstance(trace, str) else trace
         run, log, _ = self.start(name, arguments, **how)
         problems = []
         if run.timed_out:
@@ -284,10 +285,10 @@ class Rows:
                 problems.append("the record went to the rotating log although the run has its own log")
         else:
             traces = run.file_traces()
-        if trace is None and traces:
+        if not wanted and traces:
             problems.append("a stream was given up in a healthy run")
-        if trace is not None and (len(traces) != 1 or trace not in traces[0] or "undelivered_bytes=" not in traces[0]):
-            problems.append(f"expected one record with {trace!r}, found {traces}")
+        elif len(traces) != len(wanted) or any(f"{want} undelivered_bytes=" not in line for want, line in zip(wanted, traces)):
+            problems.append(f"expected one record each of {wanted}, found {traces}")
         self.row(name, run, problems, log)
         return run
 
@@ -389,7 +390,8 @@ class Rows:
         refused_file = {"EARLY_LIBRARY": str(library), "EARLY_BYTES": "1"}
         for kind in ("gone", "full"):
             self.check(f"no file in memory, reader {kind}", ["--batch", "--log", "{log}"], 2, log_body=logged, err=kind,
-                       trace="stream=stderr reason=setup_failed", environment=refused_file, through=launcher)
+                       trace=("stream=stderr reason=setup_failed", "stream=stdout reason=setup_failed"),  # stdout, a pipe too, had no file either
+                       environment=refused_file, through=launcher)
             self.check(f"no file in memory, both on one pipe, reader {kind}", ["--batch", "--log", "{log}"], 2, log_body=logged, out=kind,
                        err="same", trace="stream=stdout+stderr reason=setup_failed", environment=refused_file, through=launcher)
         for name, err, size, trace in (("early text", "read", 1048577, None), ("early text, reader full", "full", 1048577, "stream=stderr reason=backpressure")):
