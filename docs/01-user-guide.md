@@ -1243,7 +1243,8 @@ never takes the window down.
   (for example a dark frame file that was not found) still says done, and
   its Message column shows the number of warnings and the text of one. The
   tooltip lists the kept texts, at most four different ones. Starting the
-  job again clears them.
+  job again clears them. If you close MLV App while a job runs, the
+  warnings of that run may be lost.
 - The queue is saved in the app data folder (`batch-queue/`) and comes
   back when you reopen the panel. Jobs that were running come back
   paused. Only one MLV App window can change the queue at a time; a second

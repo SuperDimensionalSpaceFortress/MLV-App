@@ -130,10 +130,12 @@ public:
     static void settleUncommitted( QueuedJob *job );
 
     /* Count one warning and keep its text if it is new: the first different texts stay and the last place holds the
-     * newest. A long text is cut in its middle, because a path with its file name stands at the end. */
+     * newest different one (a text that comes again is counted and keeps its place). A long text is cut in its middle,
+     * because a path with its file name stands at the end. */
     static void addWarning( QueuedJob *job, const QString &text );
     /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the text of a job's Message cell in the panel, and its tooltip: the
-     * message, then the warnings if there are any. */
+     * message, then the warnings if there are any. The cell is plain text; the tooltip with warnings is rich text with
+     * the message and the warnings escaped. */
     static QString rowText( const QueuedJob &job );
     static QString rowToolTip( const QueuedJob &job );
 

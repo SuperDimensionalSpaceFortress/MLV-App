@@ -153,7 +153,7 @@ bool BatchJobStore::load( QString *error )
         /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a key that is missing or has another type is no warning, never an error */
         const QJsonArray savedWarnings = o.value( QStringLiteral("warnings") ).toArray();
         for( const QJsonValue &text : savedWarnings )
-            if( !text.toString().isEmpty() ) addWarning( &q, text.toString() );
+            if( !text.toString().trimmed().isEmpty() ) addWarning( &q, text.toString() );
         const double savedCount = qBound( 0.0, o.value( QStringLiteral("warningCount") ).toDouble( 0.0 ), 1e9 );
         q.warningCount = qMax( q.warningCount, static_cast<int>( savedCount ) );
         readable.append( qMakePair( q, value ) );
@@ -403,9 +403,9 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a warning changes no state, no count and not the message */
     if( kind == QLatin1String("warning") )
     {
-        const QString text = event.value( QStringLiteral("message") ).toString().trimmed();
-        if( text.isEmpty() ) return false;
-        addWarning( job, text );
+        const QString text = event.value( QStringLiteral("message") ).toString();
+        if( text.trimmed().isEmpty() ) return false;
+        addWarning( job, text ); /* as it was sent: a path at its end may end in a space */
         return true;
     }
     /* sol r4b A7: a job can export one clip twice (two output names), and both exports report the clip's
@@ -579,6 +579,16 @@ QString onOneLine( QString text )
     return text;
 }
 
+/* The same for the tooltip, where each kind of line break has a sign of its own: two texts that differ look different. */
+QString withVisibleLineBreaks( QString text )
+{
+    text.replace( QChar( 0x000A ), QChar( 0x240A ) ); /* SYMBOL FOR LINE FEED */
+    text.replace( QChar( 0x000D ), QChar( 0x240D ) ); /* SYMBOL FOR CARRIAGE RETURN */
+    text.replace( QChar( 0x2028 ), QChar( 0x21B5 ) );
+    text.replace( QChar( 0x2029 ), QChar( 0x00B6 ) );
+    return text;
+}
+
 } // namespace
 
 QString BatchJobStore::rowText( const QueuedJob &job )
@@ -596,8 +606,10 @@ QString BatchJobStore::rowToolTip( const QueuedJob &job )
     QString text = job.message.isEmpty() ? QString() : job.message + QLatin1Char('\n');
     text += warningCountText( job.warningCount ) + QStringLiteral(", different texts kept: ")
           + QString::number( job.warnings.size() );
-    for( const QString &warning : job.warnings ) text += QLatin1Char('\n') + onOneLine( warning );
-    return text;
+    for( const QString &warning : job.warnings ) text += QLatin1Char('\n') + withVisibleLineBreaks( warning );
+    /* Qt reads a tooltip as rich text when its first line holds a known tag, and a file name may hold one (POSIX). So it is
+     * always rich text here, with every character of the texts escaped and every space and line kept. */
+    return QStringLiteral("<p style=\"white-space:pre-wrap\">") + text.toHtmlEscaped() + QStringLiteral("</p>");
 }
 
 qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )
