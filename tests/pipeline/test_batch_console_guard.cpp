@@ -692,13 +692,14 @@ QString withoutRunNames(const Exported &of, QString text)
     return text.replace(of.folder, QStringLiteral("<folder>")).replace(partial, QStringLiteral("\\1#"));
 }
 
-/* One record without its own time, in the place where BatchRunner.cpp and RawLevelsValidator.cpp print it. */
+/* One record without its own time, in the place where BatchRunner.cpp, RawLevelsValidator.cpp and DebayerAdvisor.cpp print it. */
 QString withoutTime(QString record)
 {
     static const QRegularExpression times[] = {
         QRegularExpression(QStringLiteral("^(\\[BATCH\\] (?:DONE|FAIL|RENDER_PROGRESS) .* elapsed=)\\d+(?:\\.\\d+)?$")),
         QRegularExpression(QStringLiteral("^(\\[BATCH\\] COMPLETE .* total_elapsed=)\\d+(?:\\.\\d+)?$")),
-        QRegularExpression(QStringLiteral("^(\\[BATCH\\] RAW_LEVELS .* ms=)\\d+(?:\\.\\d+)?(?= version=\\d+ rawi_blocks=)"))
+        QRegularExpression(QStringLiteral("^(\\[BATCH\\] RAW_LEVELS .* ms=)\\d+(?:\\.\\d+)?(?= version=\\d+ rawi_blocks=)")),
+        QRegularExpression(QStringLiteral("^(\\[BATCH\\] DEBAYER_ADVISOR .* frames=\\d+ analysis_ms=)\\d+(?= rules=\\S+ apply_requested=)"))
     };
     for( const QRegularExpression &time : times ) record.replace(time, QStringLiteral("\\1#"));
     return record;
@@ -757,6 +758,11 @@ TEST(BatchConsoleGuard, TheComparisonSeesEveryDifferenceButTimesAndGeneratedName
     ASSERT_TRUE(sameLogs("[BATCH] DONE plain exported=3 skipped=0 elapsed=1.5\n", "[BATCH] DONE plain exported=3 skipped=0 elapsed=12.0\n"));
     ASSERT_TRUE(sameLogs("[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=1.5\n", "[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=2\n"));
     ASSERT_TRUE(sameLogs("[BATCH] RAW_LEVELS frames=3/3 ms=0.5 version=1 rawi_blocks=1\n", "[BATCH] RAW_LEVELS frames=3/3 ms=0.6 version=1 rawi_blocks=1\n"));
+    ASSERT_TRUE(sameLogs("[BATCH] DEBAYER_ADVISOR plain status=ok frames=3 analysis_ms=0 rules=paper-v1 apply_requested=0\n",
+                         "[BATCH] DEBAYER_ADVISOR plain status=ok frames=3 analysis_ms=12 rules=paper-v1 apply_requested=0\n"));
+    ASSERT_FALSE(sameLogs("[BATCH] DEBAYER_ADVISOR plain status=ok frames=3 analysis_ms=0 rules=paper-v1 apply_requested=0\n",
+                          "[BATCH] DEBAYER_ADVISOR plain status=ok frames=2 analysis_ms=0 rules=paper-v1 apply_requested=0\n"));
+    ASSERT_FALSE(sameLogs("[BATCH] ERROR: encoder rejected analysis_ms=12\n", "[BATCH] ERROR: encoder rejected analysis_ms=97\n"));
     ASSERT_TRUE(sameLogs("partial_removed=/t/aaaaaa/out/plain.mlvapp-partial-1-1.mp4\n", "partial_removed=/t/bbbbbb/out/plain.mlvapp-partial-22-7.mp4\n"));
     ASSERT_FALSE(sameLogs("[BATCH] ERROR: encoder rejected elapsed=12 ms\n", "[BATCH] ERROR: encoder rejected elapsed=97 ms\n"));
     ASSERT_FALSE(sameLogs("[BATCH] FAIL plain error=rejected elapsed=12 exported=0 skipped=0 elapsed=1.5\n",
@@ -776,6 +782,8 @@ TEST(BatchConsoleGuard, TheComparisonSeesEveryDifferenceButTimesAndGeneratedName
     ASSERT_TRUE(sameEvents("{\"seq\":1,\"ms\":5,\"event\":\"done\",\"elapsed\":1.5}\n", "{\"seq\":1,\"ms\":9,\"event\":\"done\",\"elapsed\":2}\n"));
     ASSERT_TRUE(sameEvents("{\"seq\":1,\"event\":\"log\",\"text\":\"[BATCH] RAW_LEVELS frames=3/3 ms=0.5 version=1 rawi_blocks=1\"}\n",
                            "{\"seq\":1,\"event\":\"log\",\"text\":\"[BATCH] RAW_LEVELS frames=3/3 ms=0.6 version=1 rawi_blocks=1\"}\n"));
+    ASSERT_TRUE(sameEvents("{\"seq\":1,\"event\":\"log\",\"text\":\"[BATCH] DEBAYER_ADVISOR plain frames=3 analysis_ms=0 rules=paper-v1 apply_requested=0\"}\n",
+                           "{\"seq\":1,\"event\":\"log\",\"text\":\"[BATCH] DEBAYER_ADVISOR plain frames=3 analysis_ms=2 rules=paper-v1 apply_requested=0\"}\n"));
     ASSERT_FALSE(sameEvents("{\"seq\":1,\"event\":\"error\",\"message\":\"rejected elapsed=12 ms\"}\n",
                             "{\"seq\":1,\"event\":\"error\",\"message\":\"rejected elapsed=97 ms\"}\n"));
 
