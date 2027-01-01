@@ -41,15 +41,17 @@ function New-Stub([string]$Command) {
 """
 
 
-def run_ps(body: str, **extra_env: str) -> dict:
+def run_ps(body: str, scripted_steps: int = 0, **extra_env: str) -> dict:
+    # each scripted step may use its whole 30 s bound; a row that declares fewer steps than it runs is refused by Step-Watch
+    limit_s = 180 + 30 * scripted_steps
     assert PWSH, "pwsh is required"
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "probe.ps1"
         script.write_text(_PRELUDE + body, encoding="utf-8")
-        env = dict(os.environ, GS_MODULE=str(MODULE), GS_PWSH=PWSH, GS_TMP=tmp, **extra_env)
+        env = dict(os.environ, GS_MODULE=str(MODULE), GS_PWSH=PWSH, GS_TMP=tmp, GS_SCRIPTED_STEPS=str(scripted_steps), **extra_env)
         proc = subprocess.run(
             [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)],
-            capture_output=True, text=True, timeout=180, env=env, creationflags=_NO_WINDOW,
+            capture_output=True, text=True, timeout=limit_s, env=env, creationflags=_NO_WINDOW,
         )
     if proc.returncode != 0:
         raise AssertionError(f"probe failed rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}")
@@ -60,20 +62,24 @@ def run_ps(body: str, **extra_env: str) -> dict:
 # The watch's clock as a value the row sets (the seam of TheDeadlineIsReachedWithUnderOneMsOfItLeft._scripted), and a step that ends only when the
 # probe it started has been collected. A row then reads what the watch decides at the times IT chose, however slow the host is: on a real clock a
 # fixed count of polls, or a fixed end, can pass before the probe has answered. Step-Watch is true when any of its polls returned a stall verdict.
-# A step gives up when its probe is still unfinished 30 s after the step began; the module's own wait inside a poll counts toward those 30 s.
+# A step fails unless its probe is collected within 30 s of the step's start, the module's own wait inside a poll included.
 _SCRIPTED_WATCH_CLOCK = r"""
 $global:WatchNowMs = [double]0
+$global:StepsRun = 0
 & (Get-Module gui-smoke-process-boundary) {
     function script:Get-GuiSmokeSinceLaunchMs { param([Nullable[int64]]$LaunchTimestamp = $null) return $global:WatchNowMs }
 }
 function Get-StepClockMs { [double][Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
 function Step-Watch($Watch, [double]$AtMs, [long]$DeadlineMs = 0) {
+    $global:StepsRun++
+    if ($global:StepsRun -gt [int]$env:GS_SCRIPTED_STEPS) { throw 'the row ran more scripted steps than it declared' }
     $global:WatchNowMs = $AtMs
     $stalled = $false
     $giveUpAt = (Get-StepClockMs) + 30000
     do {
         if (Test-GuiSmokeLogProgressStalled -Watch $Watch -DeadlineMs $DeadlineMs) { $stalled = $true }
-        if ($null -ne $Watch.Pending -and -not $Watch.Pending.Finished.WaitOne([int][Math]::Max([double]0, $giveUpAt - (Get-StepClockMs)))) {
+        $unfinished = $null -ne $Watch.Pending -and -not $Watch.Pending.Finished.WaitOne([int][Math]::Max([double]0, [Math]::Floor($giveUpAt - (Get-StepClockMs))))
+        if ($unfinished -or (Get-StepClockMs) -gt $giveUpAt) {
             throw 'the log probe did not finish within 30 s of the step start'
         }
     } while ($null -ne $Watch.Pending)
@@ -551,8 +557,9 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 do {
     $stalledAtAnnouncement = [bool](Test-GuiSmokeLogProgressStalled -Watch $w)
     $known = @($w.Files.Keys) -contains 'mlvapp-b.log'
+    if ($sw.ElapsedMilliseconds -gt 30000) { throw 'b was not announced within 30 s' }
     if (-not $known) { Start-Sleep -Milliseconds 50 }
-} while (-not $known -and $sw.ElapsedMilliseconds -lt 30000)
+} while (-not $known)
 $quietAfter = [int]($global:WatchNowMs - $w.LastProgressMs)
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ stalledAtAnnouncement = $stalledAtAnnouncement; quietBefore = $quietBefore; quietAfter = $quietAfter; known = $known } | ConvertTo-Json -Compress
@@ -1320,14 +1327,15 @@ Set-Content -LiteralPath (Join-Path $dir 'mlvapp-1.log') -Value ('x' * 500) -NoN
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 50 -ProbeWaitMs 2000
 # armed on the real clock (P is well under a second after the watch's own launch), so E = P + 50 is long past at every scripted reading below
 $armPollStalled = $false
+$arming = [Diagnostics.Stopwatch]::StartNew()
 for ($i = 0; $i -lt 5 -and (-not $w.Armed -or $null -ne $w.Pending); $i++) {
-    if ($null -ne $w.Pending) { [void]$w.Pending.Finished.WaitOne(30000) }
+    if ($null -ne $w.Pending) { [void]$w.Pending.Finished.WaitOne([int][Math]::Max(0, 30000 - $arming.ElapsedMilliseconds)) }
     $wasArmed = [bool]$w.Armed
     $pollStalled = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 3600000)
     # the poll(s) that arm the watch return no verdict (P and the verdict share one reading, so E = P + 50 is ahead of it): kept, not discarded
     if (-not $wasArmed -and $pollStalled) { $armPollStalled = $true }
 }
-if (-not $w.Armed -or $null -ne $w.Pending) { throw 'the arming probe did not finish' }
+if (-not $w.Armed -or $null -ne $w.Pending -or $arming.ElapsedMilliseconds -gt 30000) { throw 'the arming probe did not finish within 30 s' }
 # P is pinned to the launch (adversary 2e95fdc8 A2): a parent descheduled during the real arming poll would otherwise credit P late, and E = P + 50 could land past a scripted reading
 $w.LastProgressMs = [int64]0
 # the next probe blocks for the rest of the test: it never answers, as on a stalled share
@@ -1536,7 +1544,7 @@ $stalled = [bool](Step-Watch $w 1900 60000)
 $active = [int64]$w.ActiveWindowMs
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ arm = $arm; quietLoad = $quietLoad; grew = $grew; stalled = $stalled; active = $active } | ConvertTo-Json -Compress
-""")
+""", scripted_steps=4)
         self.assertFalse(out["arm"])
         self.assertFalse(out["quietLoad"], "a silent first stretch (the load) keeps its load window (r9: a healthy silent load is not a stall)")
         self.assertFalse(out["grew"])
@@ -1727,7 +1735,7 @@ $judged = [bool](Step-Watch $w 3000)
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ atArm = $atArm; armed = $armed; atQuiet = $atQuiet; atGrowth = $atGrowth; credited = $credited; progressMs = $progressMs; judged = $judged
     phase = $w.Phase; expiry = $w.ExpiryMs } | ConvertTo-Json -Compress
-""")
+""", scripted_steps=4)
         self.assertFalse(out["atQuiet"], "no stall verdict before the first growth")
         self.assertTrue(out["armed"])
         self.assertGreater(out["credited"], len("Qt start-up line"), "the growth was credited")
@@ -1759,7 +1767,7 @@ $rows = foreach ($delay in %s) {
     [pscustomobject]@{ delay = $delay; verdicts = $v; credited = $credited; progressMs = $progressMs }
 }
 [pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
-""" % ", ".join(str(d) for d in delays))
+""" % ", ".join(str(d) for d in delays), scripted_steps=42)
         self.assertEqual(list(delays), [row["delay"] for row in out["rows"]])
         for row in out["rows"]:
             with self.subTest(probe_delay_ms=row["delay"]):
@@ -1767,14 +1775,17 @@ $rows = foreach ($delay in %s) {
                 self.assertEqual(500, row["progressMs"])
                 self.assertEqual([False, False, False, False, False, True], row["verdicts"], "arm, quiet 499, growth, 3000, 5999, 6000 = WL")
 
-    def test_a_scripted_step_fails_when_its_probe_is_unfinished_30_s_after_the_step_began(self) -> None:
-        # the step helper's own bound, on a fake clock (no sleeps): every probe duration around 30 s against every module wait in its 50..5000 range.
-        # The module's wait is part of the 30 s, so the step gives up at 30000 ms, never at 30000 ms plus that wait.
+    def test_a_scripted_step_fails_unless_its_probe_is_collected_within_30_s_of_its_start(self) -> None:
+        # the step helper's own bound, on a fake clock (no sleeps): every probe duration around 30 s against every module wait in its 50..5000 range,
+        # with the caller held before the poll (0, almost the whole bound, past it), and a wait with under 1 ms left. Times are ms from the step start.
         waits = (50, 300, 2000, 5000)
+        holds = (0, 29900, 35000)
         durations = (0, 50, 150, 300, 2000, 5000, 15000, 25000, 29999, 30000, 30001, 31000, 35000, 60000)
+        cases = [(w, h, d) for w in waits for h in holds for d in durations] + [(w, 29999.25 - w, 30000.25) for w in waits]
         out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $global:FakeNow = [double]0
 $global:FakeDone = [double]0
+$global:FakeHold = [double]0
 function Get-StepClockMs { $global:FakeNow }
 function Wait-FakeProbe([double]$Ms) {
     $global:FakeNow += [Math]::Max([double]0, [Math]::Min($Ms, $global:FakeDone - $global:FakeNow))
@@ -1782,27 +1793,31 @@ function Wait-FakeProbe([double]$Ms) {
 }
 # one poll of the module: it waits for the probe once (0 ms after it has outrun that wait) and collects it if it finished
 function Test-GuiSmokeLogProgressStalled { param($Watch, $DeadlineMs)
+    $global:FakeNow += $global:FakeHold; $global:FakeHold = [double]0
     if (Wait-FakeProbe $(if ($Watch.Hung) { 0 } else { $Watch.ProbeWaitMs })) { $Watch.Pending = $null } else { $Watch.Hung = $true }
     $false
 }
-$rows = foreach ($wait in %s) {
-    foreach ($duration in %s) {
-        $global:FakeNow = [double]1000; $global:FakeDone = [double](1000 + $duration)
-        $finished = [pscustomobject]@{}
-        $finished | Add-Member -MemberType ScriptMethod -Name WaitOne -Value { param($ms) Wait-FakeProbe $ms }
-        $w = [pscustomobject]@{ Pending = [pscustomobject]@{ Finished = $finished }; Hung = $false; ProbeWaitMs = $wait }
-        $gaveUp = $false
-        try { [void](Step-Watch $w 0) } catch { if ("$_" -notlike 'the log probe did not finish within 30 s*') { throw }; $gaveUp = $true }
-        [pscustomobject]@{ wait = $wait; duration = $duration; gaveUp = $gaveUp; elapsed = $global:FakeNow - 1000 }
-    }
+$rows = foreach ($case in ($env:GS_CASES | ConvertFrom-Json)) {
+    $wait, $hold, $duration = $case
+    $global:FakeNow = [double]1000; $global:FakeDone = [double](1000 + $duration); $global:FakeHold = [double]$hold
+    $finished = [pscustomobject]@{}
+    $finished | Add-Member -MemberType ScriptMethod -Name WaitOne -Value { param($ms) Wait-FakeProbe $ms }
+    $w = [pscustomobject]@{ Pending = [pscustomobject]@{ Finished = $finished }; Hung = $false; ProbeWaitMs = $wait }
+    $gaveUp = $false
+    try { [void](Step-Watch $w 0) } catch { if ("$_" -notlike 'the log probe did not finish within 30 s*') { throw }; $gaveUp = $true }
+    [pscustomobject]@{ wait = $wait; hold = $hold; duration = $duration; gaveUp = $gaveUp; elapsed = $global:FakeNow - 1000 }
 }
 [pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
-""" % (", ".join(str(w) for w in waits), ", ".join(str(d) for d in durations)))
-        self.assertEqual([(w, d) for w in waits for d in durations], [(row["wait"], row["duration"]) for row in out["rows"]])
+""", scripted_steps=len(cases), GS_CASES=json.dumps(cases))
+        self.assertEqual(cases, [(row["wait"], row["hold"], row["duration"]) for row in out["rows"]])
         for row in out["rows"]:
-            with self.subTest(module_wait_ms=row["wait"], probe_ms=row["duration"]):
-                self.assertEqual(row["duration"] > 30000, row["gaveUp"])
-                self.assertEqual(min(row["duration"], 30000), row["elapsed"], "the time the step held its caller")
+            wait, hold, duration = row["wait"], row["hold"], row["duration"]
+            with self.subTest(module_wait_ms=wait, held_ms=hold, probe_ms=duration):
+                gave_up = max(hold, duration) > 30000
+                self.assertEqual(gave_up, row["gaveUp"])
+                # the step cannot cut short the hold or the module's own wait; a wait rounds down, so it may give up under 1 ms early
+                expected = max(30000, hold + min(wait, max(0, duration - hold))) if gave_up else max(hold, duration)
+                self.assertAlmostEqual(expected, row["elapsed"], delta=1, msg="the time the step held its caller")
 
     def test_the_gui_smoke_marker_switches_the_watch_to_loaded_and_the_leg_window(self) -> None:
         out = run_ps(r"""
@@ -1895,7 +1910,7 @@ for ($at = 0; $at -lt 3900 -and $stalledAt -lt 0; $at += 200) {
 $phase = [string]$w.Phase
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ stalledAt = $stalledAt; lastP = $lastP; noneSeen = $noneSeen; phase = $phase } | ConvertTo-Json -Compress
-""")
+""", scripted_steps=20)
         self.assertEqual("LOADED", out["phase"])
         self.assertEqual(-1, out["stalledAt"], "a log still growing at L was judged stalled at %s ms since launch, its last progress at %s ms"
                          % (out["stalledAt"], out["lastP"]))
@@ -1943,7 +1958,7 @@ $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -Standar
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ stalled = $stalled; early = $early; phase = $w.Phase; p = $w.LastProgressMs; expiry = $w.ExpiryMs; active = [int64]$w.ActiveWindowMs; window = $r.noProgressWindowMs
     failures = @($r.failures) } | ConvertTo-Json -Compress -Depth 4
-""")
+""", scripted_steps=5)
         self.assertFalse(out["early"], "no stall verdict before E = WL")
         self.assertTrue(out["stalled"])
         self.assertEqual("LOADING", out["phase"])
