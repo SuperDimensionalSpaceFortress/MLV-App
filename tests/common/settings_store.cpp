@@ -5,6 +5,8 @@
 
 #ifdef _WIN32
 
+#include "bounded_wait.h"
+
 #include <windows.h>
 #include <winternl.h>
 
@@ -261,12 +263,13 @@ void remove_leftovers()
 // HKEY_CURRENT_USER stays on the removed key: an open by a late destructor fails, it does not reach the user's store.
 bool remove_own_store()
 {
-    for (int attempt = 0; g_store_exists && attempt < 20; ++attempt) {
-        if (attempt > 0) Sleep(50);
+    if (!g_store_exists) return true;
+    const auto remove = [] {
         const LSTATUS code = RegDeleteTreeW(g_container, g_run_name.c_str());
         g_store_exists = code != ERROR_SUCCESS && code != ERROR_FILE_NOT_FOUND;
-    }
-    return !g_store_exists;
+        return !g_store_exists;
+    };
+    return bounded_wait::try_times(settings_store::kRemoveTries, remove, [] { Sleep(settings_store::kRemovePauseMs); });
 }
 
 bool refuse(std::string * error, const char * step, LSTATUS code)

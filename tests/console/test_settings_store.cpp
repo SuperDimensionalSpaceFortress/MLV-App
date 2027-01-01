@@ -4,6 +4,7 @@
  * again in the --settings-store-child mode, which runs the suites that empty and write the playback settings. The child
  * gets a stand-in for the user's HKEY_CURRENT_USER: a key inside the store of this run. No row opens the real one. */
 
+#include "../common/bounded_wait.h"
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 #include "../common/settings_store.h"
@@ -11,9 +12,16 @@
 #include <QFile>
 #include <QString>
 
+#include <algorithm>
+#include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
+
+// How long a row waits for a child that runs its suites, and for one read of its output.
+constexpr int kReadyLimitMs = 120000;
+constexpr int kReadyReadMs = 500;
 
 QString readMain()
 {
@@ -48,6 +56,145 @@ TEST(SettingsStore, MainTakesTheStoreOfTheRunBeforeAnythingElse)
     ASSERT_TRUE(mainTakesTheStoreFirst(readMain()));
 }
 
+namespace {
+
+// What a loop did on a clock that only its own calls move.
+struct Waited
+{
+    bool ok = false;
+    long long ms = 0;
+    int calls = 0;
+    int pauses = 0;
+    bool operator==(const Waited & other) const
+    {
+        return ok == other.ok && ms == other.ms && calls == other.calls && pauses == other.pauses;
+    }
+};
+
+// Loops that are wrong by one try, one pause or one read. The sweeps below have to tell each of them from the real one.
+enum class Loop { Real, OneTryMore, PauseAfterTheLast, BoundIncluded, BoundNotLooked, LastReadNotUsed };
+
+// A store that something holds until `free_at`, and a removal that takes `cost` ms.
+Waited removal(Loop loop, int tries, int pause_ms, long long cost, long long free_at)
+{
+    Waited w;
+    const auto attempt = [&] { const bool is_free = w.ms >= free_at; w.ms += cost; ++w.calls; return is_free; };
+    const auto pause = [&] { w.ms += pause_ms; ++w.pauses; };
+    w.ok = bounded_wait::try_times(loop == Loop::OneTryMore ? tries + 1 : tries, attempt, pause);
+    if (loop == Loop::PauseAfterTheLast && !w.ok) pause();
+    return w;
+}
+
+// The same by arithmetic: try k (from 0) starts at k * (cost + pause).
+Waited removalExpected(int tries, int pause_ms, long long cost, long long free_at)
+{
+    const long long period = cost + pause_ms;
+    const long long k = (free_at + period - 1) / period;
+    Waited w;
+    w.ok = k < tries;
+    w.calls = w.ok ? static_cast<int>(k) + 1 : tries;
+    w.pauses = w.calls - 1;
+    w.ms = w.calls * cost + w.pauses * static_cast<long long>(pause_ms);
+    return w;
+}
+
+// A child that says it is ready at `ready_at` or ends at `ends_at`; each read of its output takes `read` ms.
+Waited readiness(Loop loop, long long limit, long long read, long long ready_at, long long ends_at)
+{
+    Waited w;
+    const auto elapsed = [&] {
+        if (loop == Loop::BoundNotLooked) return 0LL;
+        return loop == Loop::BoundIncluded ? w.ms - 1 : w.ms;
+    };
+    const auto step = [&] {
+        w.ms += read;
+        ++w.calls;
+        w.ok = ready_at <= w.ms && ready_at <= ends_at;
+        if (loop == Loop::LastReadNotUsed && w.ms >= limit) w.ok = false;
+        return w.ok || ends_at <= w.ms || w.calls > 1000000;
+    };
+    bounded_wait::poll_below(limit, elapsed, step);
+    return w;
+}
+
+// The same by arithmetic: reads end at each multiple of `read`, and the last one is the first to end at the limit or later.
+Waited readinessExpected(long long limit, long long read, long long ready_at, long long ends_at)
+{
+    const long long last = (limit + read - 1) / read;
+    const long long event = (std::max(1LL, std::min(ready_at, ends_at)) + read - 1) / read;
+    Waited w;
+    w.ok = ready_at <= ends_at && event <= last;
+    w.calls = static_cast<int>(std::min(event, last));
+    w.ms = w.calls * read;
+    return w;
+}
+
+} // namespace
+
+// Every timing input of the two loops, on both sides of its bound, against the answer by arithmetic. No real waiting.
+TEST(SettingsStore, EachBoundedWaitEndsExactlyAtItsBound)
+{
+    // Removing the store: when it becomes free, how long a try takes, how many tries, how far apart.
+    int points = 0, wrong = 0, seen_more = 0, seen_pause = 0;
+    for (const int tries : { 1, 2, 10, 20, 40, 80 }) {
+        for (const int pause_ms : { 1, 25, 50, 100 }) {
+            for (const long long cost : { 0, 1, 49, 50, 51, 500, 680, 750 }) {
+                const long long last_start = (tries - 1) * (cost + pause_ms);
+                std::vector<long long> free_at = { last_start - 1, last_start, last_start + 1, last_start + cost + pause_ms };
+                for (long long at = 0; at <= 1200; at += 25) free_at.push_back(at);
+                for (const long long at : free_at) {
+                    if (at < 0) continue;
+                    const Waited expected = removalExpected(tries, pause_ms, cost, at);
+                    ++points;
+                    if (!(removal(Loop::Real, tries, pause_ms, cost, at) == expected)) ++wrong;
+                    if (!(removal(Loop::OneTryMore, tries, pause_ms, cost, at) == expected)) ++seen_more;
+                    if (!(removal(Loop::PauseAfterTheLast, tries, pause_ms, cost, at) == expected)) ++seen_pause;
+                }
+            }
+        }
+    }
+    ASSERT_EQ(0, wrong);
+    ASSERT_TRUE(seen_more > 0);
+    ASSERT_TRUE(seen_pause > 0);
+
+    // Waiting for a child: when it is ready, when it ends, how long a read takes, the limit. The limits n, 2n and 4n also
+    // pin that the number of reads grows with the limit and no faster.
+    int read_points = 0, read_wrong = 0, seen_included = 0, seen_unlooked = 0, seen_unused = 0;
+    const long long never = 1000000000LL;
+    for (const long long limit : { 500LL, 30000LL, 60000LL, 120000LL }) {
+        for (const long long read : { 25LL, 499LL, 500LL, 501LL, 680LL, 750LL }) {
+            std::vector<long long> ready_at = { 0, 1, read, limit - 1, limit, limit + 1, limit + read, never };
+            for (long long at = limit > 1000 ? limit - 1000 : 0; at <= limit + 1000; at += 25) ready_at.push_back(at);
+            for (const long long ready : ready_at) {
+                for (const long long ends : { never, ready, ready + 1, ready > 0 ? ready - 1 : never, limit - 1, limit, limit + 1 }) {
+                    const Waited expected = readinessExpected(limit, read, ready, ends);
+                    ++read_points;
+                    if (!(readiness(Loop::Real, limit, read, ready, ends) == expected)) ++read_wrong;
+                    if (!(readiness(Loop::BoundIncluded, limit, read, ready, ends) == expected)) ++seen_included;
+                    if (!(readiness(Loop::LastReadNotUsed, limit, read, ready, ends) == expected)) ++seen_unused;
+                }
+            }
+            if (!(readiness(Loop::BoundNotLooked, limit, read, limit + 2 * read, never)
+                  == readinessExpected(limit, read, limit + 2 * read, never))) {
+                ++seen_unlooked;
+            }
+        }
+    }
+    ASSERT_EQ(0, read_wrong);
+    ASSERT_TRUE(seen_included > 0);
+    ASSERT_TRUE(seen_unused > 0);
+    ASSERT_EQ(24, seen_unlooked);
+    std::cout << "SETTINGS_STORE_WAITS removal_points=" << points << " ready_points=" << read_points << "\n";
+
+#ifdef Q_OS_WIN
+    // The values that the two loops run with: at most 20 tries and 950 ms of pauses; 120 s and the rest of one read.
+    ASSERT_EQ(20, settings_store::kRemoveTries);
+    ASSERT_EQ(50, settings_store::kRemovePauseMs);
+#endif
+    ASSERT_EQ(120000, kReadyLimitMs);
+    ASSERT_EQ(500, kReadyReadMs);
+}
+
 #ifdef Q_OS_WIN
 
 #include "../../platform/qt/AutomationSettings.h"
@@ -64,11 +211,8 @@ TEST(SettingsStore, MainTakesTheStoreOfTheRunBeforeAnythingElse)
 
 #include <windows.h>
 
-#include <algorithm>
 #include <cstdlib>
-#include <iostream>
 #include <memory>
-#include <vector>
 
 namespace {
 
@@ -206,11 +350,12 @@ struct Child
         QElapsedTimer timer;
         timer.start();
         int failed = -1;
-        while (failed < 0 && timer.elapsed() < 120000 && process.state() != QProcess::NotRunning) {
-            process.waitForReadyRead(500);
+        bounded_wait::poll_below(kReadyLimitMs, [&] { return timer.elapsed(); }, [&] {
+            process.waitForReadyRead(kReadyReadMs);
             log += process.readAll();
             failed = reported(log, "SETTINGS_STORE_CHILD ready failed");
-        }
+            return failed >= 0 || process.state() == QProcess::NotRunning;
+        });
         if (failed == 0) return true;
         std::cout << log.toStdString() << "\n";
         return false;

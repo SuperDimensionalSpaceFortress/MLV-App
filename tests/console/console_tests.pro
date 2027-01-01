@@ -212,6 +212,7 @@ HEADERS += \
     $$REPO_ROOT/tests/common/frame_compare.h \
     $$REPO_ROOT/tests/common/hash_helpers.h \
     $$REPO_ROOT/tests/common/repo_paths.h \
+    $$REPO_ROOT/tests/common/bounded_wait.h \
     $$REPO_ROOT/tests/common/settings_store.h \
     $$REPO_ROOT/src/batch/BatchTypes.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \

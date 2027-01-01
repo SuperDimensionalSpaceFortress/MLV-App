@@ -49,6 +49,11 @@ constexpr wchar_t kStandInVariable[] = L"MLVAPP_TEST_SETTINGS_STAND_IN";
 // The value that marks the key of a run. Its data is the name of the key.
 constexpr wchar_t kMark[] = L"MLVAppConsoleTestsRun";
 
+// Removing the store of a run: that many tries, that far apart. A run that cannot remove it does this twice, in finish() and
+// when the process ends.
+constexpr int kRemoveTries = 20;
+constexpr int kRemovePauseMs = 50;
+
 // Key paths below HKEY_USERS: of the user's own HKEY_CURRENT_USER, of the store of this run, and of what
 // HKEY_CURRENT_USER is at this moment.
 std::wstring real_user_path();
