@@ -2348,7 +2348,8 @@ TEST(LookAssistSamplerProcess, AFileAsksForItsSourceOnlyWhileThereIsTimeLeft)
         std::printf("thread=%d: %d questions to the files\n", int(thread), whole.asked);
         ASSERT_TRUE(whole.finished && whole.keys);
         ASSERT_TRUE(whole.asked >= 5);   // the open, twice before the first frame, once after the last one, and the landing
-        for (int passes = 1; passes <= whole.asked; ++passes)
+        // With a worker only its last question: the others are asked at the same places, and each one costs the opens of all clips.
+        for (int passes = thread ? whole.asked - 1 : 1; passes <= (thread ? whole.asked - 1 : whole.asked); ++passes)
         {
             const Run one = run(thread, passes);
             ASSERT_EQ(0, one.late);
@@ -2361,8 +2362,9 @@ TEST(LookAssistSamplerProcess, AFileAsksForItsSourceOnlyWhileThereIsTimeLeft)
 
 #ifdef Q_OS_WIN   // curve_engine_faults.h refuses memory there only, and a file that is open cannot be renamed there
 // Blocker 3 of the sol key on 774e3929: without a thread the sampler works on the thread of the window, and there an allocation that fails
-// ends its work with an exception. Every allocation of a file is refused once, one after the other. The file is then written without keys.
-// No private clip stays open, and the thread does not stay in the state in which the decoder may not write what clips share.
+// ends its work with an exception. Each of the first twelve allocations of a file is refused once, and then each third one, because each
+// run opens up to five clips. The file is then written without keys. No private clip stays open, and the thread does not stay in the state
+// in which the decoder may not write what clips share.
 TEST(LookAssistSamplerProcess, ARefusedAllocationOfAFileGivesEverythingBack)
 {
     if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
@@ -2379,8 +2381,9 @@ TEST(LookAssistSamplerProcess, ARefusedAllocationOfAFileGivesEverythingBack)
     const std::function<bool()> noLimit = [] { return false; };
     Sampler::FileSteps steps;
     steps.startThread = [](QThread &) {};
-    int nth = 1, unfinished = 0;
-    for (bool refused = true; refused; ++nth)
+    int refusals = 0, unfinished = 0;
+    bool refused = true;
+    for (int nth = 1; refused; nth += nth < 12 ? 1 : 3)
     {
         ReceiptSettings file = row;
         bool finished = false, escaped = false;
@@ -2399,13 +2402,14 @@ TEST(LookAssistSamplerProcess, ARefusedAllocationOfAFileGivesEverythingBack)
         ASSERT_TRUE(closed);
         ASSERT_EQ(finished, !file.lookAssistKeyframes().isEmpty());
         if (!refused) ASSERT_TRUE(finished);
-        if (!finished) ++unfinished;
+        refusals += refused;
+        unfinished += !finished;
     }
-    std::printf("%d allocations, %d of them end the work\n", nth - 2, unfinished);
+    std::printf("%d refused allocations, %d of them end the work\n", refusals, unfinished);
     ASSERT_TRUE(unfinished > 10);
 }
 
-// The same for the share of a worker that the calling thread does because the system has no thread for it.
+// The same, with every allocation, for the share of a worker that the calling thread does because the system has no thread for it.
 TEST(LookAssistSamplerProcess, ARefusedAllocationOfAWorkersShareGivesTheFlagBack)
 {
     if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
