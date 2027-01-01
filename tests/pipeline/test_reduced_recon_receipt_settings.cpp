@@ -15,13 +15,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <set>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <QDir>
+#include <QFile>
 #include <QString>
+#include <QTemporaryDir>
 
 extern "C" void dualisoSetAmazeThreadCreateFailureForTesting(int thread_index);
 
@@ -113,17 +117,23 @@ private:
     std::thread m_thread;
 };
 
-void openFixtureWithAllSettingsOn(MlvPipelineFixture & fixture)
+void openFixtureWithSettings(MlvPipelineFixture & fixture, const SharedSettings & settings, int bad_pixel_search = 0)
 {
     QString error_message;
     ASSERT_TRUE(fixture.openTinyDualIso(&error_message));
     ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"), &error_message));
-    fixture.receipt().setFocusPixels(1);
-    fixture.receipt().setBadPixels(1);
-    fixture.receipt().setVerticalStripes(1);
-    fixture.receipt().setPatternNoise(1);
+    fixture.receipt().setFocusPixels(settings.focus_pixels);
+    fixture.receipt().setBadPixels(settings.bad_pixels);
+    fixture.receipt().setBpsMethod(bad_pixel_search);
+    fixture.receipt().setVerticalStripes(settings.vertical_stripes);
+    fixture.receipt().setPatternNoise(settings.pattern_noise);
     ASSERT_TRUE(fixture.applyReceipt(&error_message));
     ASSERT_TRUE(llrpHQDualIso(fixture.video()));
+}
+
+void openFixtureWithAllSettingsOn(MlvPipelineFixture & fixture)
+{
+    openFixtureWithSettings(fixture, SharedSettings{ 1, 1, 1, 1 });
 }
 
 void selectRoute(const CorrectedRoute & route)
@@ -282,11 +292,31 @@ TEST(ReducedReconReceiptSettings, StayVisibleWhenTheReducedReconFails)
     }
 }
 
-/* A route may call its source corrected only when the corrections really ran.
- * Here the receipt has a focus pixel map and the thread cannot get its copy of
- * it, so the full-resolution pass ends without that correction: the reduced
- * recon must refuse the frame. With the copy back, the next frame is corrected. */
-TEST(ReducedReconReceiptSettings, AFrameWhoseCorrectionWasLeftOutIsNotReconstructedReduced)
+namespace
+{
+
+/* Every route: the first frame must leave the reduced recon for the
+ * full-resolution fallback, the second must be reconstructed reduced. */
+void assertRefusedThenReduced(const std::vector<RouteRun> & refused, const std::vector<RouteRun> & reduced)
+{
+    ASSERT_EQ(std::size(kCorrectedRoutes), refused.size());
+    ASSERT_EQ(refused.size(), reduced.size());
+    for (std::size_t i = 0; i < refused.size(); ++i)
+    {
+        ASSERT_TRUE(refused[i].parked);
+        ASSERT_EQ(0, refused[i].render_failed);
+        ASSERT_EQ(0, refused[i].path);
+        ASSERT_TRUE(reduced[i].parked);
+        ASSERT_EQ(0, reduced[i].render_failed);
+        ASSERT_EQ(kCorrectedRoutes[i].expected_path, reduced[i].path);
+    }
+}
+
+/* A map with one pixel is there, and the rendering thread cannot get its copy. */
+void checkFailedMapCopy(const SharedSettings & settings,
+                        pixel_map llrawprocObject_t::* map,
+                        uint32_t llrawprocObject_t::* version,
+                        int llrawprocObject_t::* status)
 {
     ScopedPlaybackPathTestState playback_path_state(
         ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
@@ -301,35 +331,219 @@ TEST(ReducedReconReceiptSettings, AFrameWhoseCorrectionWasLeftOutIsNotReconstruc
     {
         selectRoute(route);
         MlvPipelineFixture fixture;
-        openFixtureWithAllSettingsOn(fixture);
+        openFixtureWithSettings(fixture, settings);
         llrawprocObject_t * const shared = fixture.video()->llrawproc;
         pixel_xy * const pixels = static_cast<pixel_xy *>(std::calloc(1, sizeof(pixel_xy)));
         ASSERT_TRUE(pixels != nullptr);
         pixels->x = 64;
         pixels->y = 64;
         pthread_mutex_lock(&fixture.video()->llrawproc_mutex);
-        std::free(shared->focus_pixel_map.pixels);
-        shared->focus_pixel_map.pixels = pixels;
-        shared->focus_pixel_map.count = 1;
-        shared->focus_pixel_map.capacity = 1;
-        shared->focus_pixel_map_version++;
-        shared->fpm_status = 2;
+        std::free((shared->*map).pixels);
+        (shared->*map).pixels = pixels;
+        (shared->*map).count = 1;
+        (shared->*map).capacity = 1;
+        (shared->*version)++;
+        shared->*status = 2;
         pthread_mutex_unlock(&fixture.video()->llrawproc_mutex);
 
         llrpFailPixelMapCopyForTesting(1);
         uncorrected.push_back(renderParked(fixture, route, 0, false));
         llrpFailPixelMapCopyForTesting(0);
         corrected.push_back(renderParked(fixture, route, 1, false));
+        ASSERT_EQ(describe(settings), describe(uncorrected.back().during));
     }
+    assertRefusedThenReduced(uncorrected, corrected);
+}
 
-    for (std::size_t i = 0; i < uncorrected.size(); ++i)
+/* The pixel map files are looked for in the current folder. */
+class ScopedMapFolder
+{
+public:
+    ScopedMapFolder() : m_before(QDir::currentPath()) { m_entered = m_dir.isValid() && QDir::setCurrent(m_dir.path()); }
+    ~ScopedMapFolder() { QDir::setCurrent(m_before); }
+    bool entered() const { return m_entered; }
+    ScopedMapFolder(const ScopedMapFolder &) = delete;
+    ScopedMapFolder & operator=(const ScopedMapFolder &) = delete;
+
+private:
+    QTemporaryDir m_dir;
+    QString m_before;
+    bool m_entered = false;
+};
+
+bool writeMapFile(const mlvObject_t * video, const char * suffix)
+{
+    QFile file(QString::asprintf("%x_%ix%i%s", video->IDNT.cameraModel, video->RAWI.raw_info.width,
+                                 video->RAWI.raw_info.height, suffix));
+    return file.open(QIODevice::WriteOnly) && file.write("64 64\n") == 6;
+}
+
+const uint32_t kCameraWithFocusPattern = 0x80000331;    /* EOS M */
+const uint32_t kCameraWithoutFocusPattern = 0x80000285; /* 5D Mark III */
+const int kRawWidthWithFocusPattern = 1808;             /* the 1080p pattern; the clip's own width has none */
+const int kBlackLevelWithoutBadPixels = 1500;           /* the clip's own, 2047, makes the normal search find 180 */
+const int kAggressiveSearch = 1;
+
+/* One way the full-resolution pass comes by a pixel map. */
+struct MapSource
+{
+    const char * name;
+    SharedSettings settings;
+    int bad_pixel_search;
+    uint32_t camera;
+    const char * map_file; /* suffix, or null for none */
+    int raw_width = 0;     /* 0 = the clip's own */
+    int black_level = 0;   /* 0 = the clip's own */
+};
+
+void openFixtureWithMapSource(MlvPipelineFixture & fixture, const MapSource & source)
+{
+    openFixtureWithSettings(fixture, source.settings, source.bad_pixel_search);
+    fixture.video()->IDNT.cameraModel = source.camera;
+    if (source.raw_width) { fixture.video()->RAWI.raw_info.width = source.raw_width; }
+    if (source.black_level) { fixture.video()->RAWI.raw_info.black_level = source.black_level; }
+    if (source.map_file)
     {
-        ASSERT_TRUE(uncorrected[i].parked);
-        ASSERT_EQ(0, uncorrected[i].render_failed);
-        ASSERT_EQ(0, uncorrected[i].path);
-        assertAllSettingsOn(uncorrected[i].during);
-        ASSERT_TRUE(corrected[i].parked);
-        ASSERT_EQ(0, corrected[i].render_failed);
-        ASSERT_EQ(kCorrectedRoutes[i].expected_path, corrected[i].path);
+        ASSERT_TRUE(writeMapFile(fixture.video(), source.map_file));
+    }
+}
+
+struct MapState
+{
+    int status = -1;
+    int alloc_failed = -1;
+    std::size_t count = 0;
+};
+
+/* The state of the one map that the source's receipt uses. */
+MapState readMapState(mlvObject_t * video, const MapSource & source)
+{
+    const llrawprocObject_t * const shared = video->llrawproc;
+    const bool focus = source.settings.focus_pixels != 0;
+    MapState state;
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    const pixel_map & map = focus ? shared->focus_pixel_map : shared->bad_pixel_map;
+    state.status = focus ? shared->fpm_status : shared->bpm_status;
+    state.alloc_failed = map.alloc_failed;
+    state.count = map.count;
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+    std::printf("ReducedReconReceiptSettings map from %s: status=%d alloc_failed=%d pixels=%zu\n",
+                source.name, state.status, state.alloc_failed, state.count);
+    std::fflush(stdout);
+    return state;
+}
+
+/* The first allocation for the map fails, so pixels that need the correction do
+ * not get it. Once the map is reset and can be built, the next frame does. */
+void checkFailedMapAllocation(const MapSource & source)
+{
+    ScopedPlaybackPathTestState playback_path_state(
+        ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
+    struct ScopedMapAllocationFailureReset
+    {
+        ~ScopedMapAllocationFailureReset() { pixelprocFailMapAllocationForTesting(0); }
+    } allocation_failure_reset;
+    const ScopedMapFolder folder;
+    ASSERT_TRUE(folder.entered());
+
+    std::vector<RouteRun> uncorrected;
+    std::vector<RouteRun> corrected;
+    for (const CorrectedRoute & route : kCorrectedRoutes)
+    {
+        selectRoute(route);
+        MlvPipelineFixture fixture;
+        openFixtureWithMapSource(fixture, source);
+
+        pixelprocFailMapAllocationForTesting(1);
+        uncorrected.push_back(renderParked(fixture, route, 0, false));
+        pixelprocFailMapAllocationForTesting(0);
+        ASSERT_EQ(1, readMapState(fixture.video(), source).alloc_failed);
+
+        llrpResetFpmStatus(fixture.video());
+        llrpResetBpmStatus(fixture.video());
+        corrected.push_back(renderParked(fixture, route, 1, false));
+        const MapState built = readMapState(fixture.video(), source);
+        ASSERT_EQ(2, built.status);
+        ASSERT_EQ(0, built.alloc_failed);
+        ASSERT_TRUE(built.count > 0);
+    }
+    assertRefusedThenReduced(uncorrected, corrected);
+}
+
+} // namespace
+
+/* A route may call its source corrected only when the corrections really ran.
+ * With the copy of the map back, the next frame is corrected. */
+TEST(ReducedReconReceiptSettings, AFrameWhoseCorrectionWasLeftOutIsNotReconstructedReduced)
+{
+    checkFailedMapCopy(SharedSettings{ 1, 1, 1, 1 }, &llrawprocObject_t::focus_pixel_map,
+                       &llrawprocObject_t::focus_pixel_map_version, &llrawprocObject_t::fpm_status);
+}
+
+/* Bad pixels are the only correction here, so nothing else can refuse the frame. */
+TEST(ReducedReconReceiptSettings, AFrameWhoseBadPixelsWereLeftOutIsNotReconstructedReduced)
+{
+    checkFailedMapCopy(SharedSettings{ 0, 1, 0, 0 }, &llrawprocObject_t::bad_pixel_map,
+                       &llrawprocObject_t::bad_pixel_map_version, &llrawprocObject_t::bpm_status);
+}
+
+TEST(ReducedReconReceiptSettings, AFocusPatternThatCouldNotBeBuiltKeepsTheFrameFullResolution)
+{
+    checkFailedMapAllocation({ "focus pattern", { 1, 0, 0, 0 }, 0, kCameraWithFocusPattern, nullptr,
+                               kRawWidthWithFocusPattern });
+}
+
+/* This camera has no pattern to fall back on. */
+TEST(ReducedReconReceiptSettings, AFocusMapFileThatCouldNotBeLoadedKeepsTheFrameFullResolution)
+{
+    checkFailedMapAllocation({ ".fpm file", { 1, 0, 0, 0 }, 0, kCameraWithoutFocusPattern, ".fpm" });
+}
+
+/* The clip has hot pixels that the aggressive search finds. */
+TEST(ReducedReconReceiptSettings, ABadPixelSearchThatRanOutOfMemoryKeepsTheFrameFullResolution)
+{
+    checkFailedMapAllocation({ "bad pixel search", { 0, 1, 0, 0 }, kAggressiveSearch, kCameraWithoutFocusPattern, nullptr });
+}
+
+TEST(ReducedReconReceiptSettings, ABadPixelMapFileThatCouldNotBeLoadedKeepsTheFrameFullResolution)
+{
+    checkFailedMapAllocation({ ".bpm file", { 0, 3, 0, 0 }, 0, kCameraWithoutFocusPattern, ".bpm" });
+}
+
+/* A correction that is on but has nothing to do is no reason to refuse. */
+TEST(ReducedReconReceiptSettings, AFrameWithNoPixelToCorrectIsReconstructedReduced)
+{
+    ScopedPlaybackPathTestState playback_path_state(
+        ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
+    const ScopedMapFolder folder;
+    ASSERT_TRUE(folder.entered());
+
+    struct NothingToCorrect
+    {
+        MapSource source;
+        int status;
+    };
+    const NothingToCorrect kinds[] = {
+        { { "camera without a focus pattern", { 1, 0, 0, 0 }, 0, kCameraWithoutFocusPattern, nullptr }, 3 },
+        { { "search that finds no bad pixel", { 0, 1, 0, 0 }, 0, kCameraWithoutFocusPattern, nullptr, 0,
+            kBlackLevelWithoutBadPixels }, 3 },
+        { { "no .bpm file",                   { 0, 3, 0, 0 }, 0, kCameraWithoutFocusPattern, nullptr }, 2 },
+    };
+    for (const NothingToCorrect & kind : kinds)
+    {
+        for (const CorrectedRoute & route : kCorrectedRoutes)
+        {
+            selectRoute(route);
+            MlvPipelineFixture fixture;
+            openFixtureWithMapSource(fixture, kind.source);
+            const RouteRun run = renderParked(fixture, route, 0, false);
+            const MapState state = readMapState(fixture.video(), kind.source);
+            ASSERT_EQ(kind.status, state.status);
+            ASSERT_EQ(0, state.alloc_failed);
+            ASSERT_EQ(static_cast<std::size_t>(0), state.count);
+            ASSERT_TRUE(run.parked);
+            ASSERT_EQ(0, run.render_failed);
+            ASSERT_EQ(route.expected_path, run.path);
+        }
     }
 }

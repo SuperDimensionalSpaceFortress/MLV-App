@@ -432,19 +432,33 @@ enum pattern { PATTERN_NONE = 0,
 enum video_mode { MV_NONE, MV_720,   MV_1080,   MV_1080CROP,   MV_ZOOM,   MV_CROPREC,
                            MV_720_U, MV_1080_U, MV_1080CROP_U, MV_ZOOM_U, MV_CROPREC_U };
 
+static int g_map_allocation_to_fail_for_testing = 0;
+
+void pixelprocFailMapAllocationForTesting(int nth)
+{
+    g_map_allocation_to_fail_for_testing = nth;
+}
+
+static int map_allocation_fails_for_testing(void)
+{
+    return g_map_allocation_to_fail_for_testing > 0 && --g_map_allocation_to_fail_for_testing == 0;
+}
+
 static int add_pixel_to_map(pixel_map * map, int x, int y)
 {
     if(!map->capacity)
     {
         map->capacity = 50;
         if(!map->type) map->capacity = 25000;
-        map->pixels = malloc(sizeof(pixel_xy) * map->capacity);
+        map->pixels = map_allocation_fails_for_testing() ? NULL : malloc(sizeof(pixel_xy) * map->capacity);
         if(!map->pixels) goto malloc_error;
     }
     else if(map->count >= map->capacity)
     {
         map->capacity *= 2;
-        pixel_xy * pixels = realloc(map->pixels, sizeof(pixel_xy) * map->capacity);
+        pixel_xy * pixels = map_allocation_fails_for_testing()
+            ? NULL
+            : realloc(map->pixels, sizeof(pixel_xy) * map->capacity);
         if(!pixels) goto malloc_error;
         map->pixels = pixels;
     }
@@ -458,6 +472,7 @@ malloc_error:
 #ifndef STDOUT_SILENT
     err_printf("malloc error\n");
 #endif
+    map->alloc_failed = 1;
     map->count = 0;
     map->capacity = 0;
     if(map->pixels) free(map->pixels);
@@ -1562,6 +1577,7 @@ bpm_check:
         }
         case 1: // search for bad pixels
         {
+            bad_pixel_map->alloc_failed = 0; // Force mode searches again for every frame
 #ifndef STDOUT_SILENT
             const char * method = NULL;
             if (search_method == 1)
@@ -1720,6 +1736,7 @@ void reset_fpm_status(pixel_map * focus_pixel_map, int * fpm_status)
 {
     if( !focus_pixel_map ) return;
     *fpm_status = 0;
+    focus_pixel_map->alloc_failed = 0;
     focus_pixel_map->count = 0;
     focus_pixel_map->capacity = 0;
     if(focus_pixel_map->pixels)
@@ -1733,6 +1750,7 @@ void reset_bpm_status(pixel_map * bad_pixel_map, int * bpm_status)
 {
     if( !bad_pixel_map ) return;
     *bpm_status = 0;
+    bad_pixel_map->alloc_failed = 0;
     bad_pixel_map->count = 0;
     bad_pixel_map->capacity = 0;
     if(bad_pixel_map->pixels)
