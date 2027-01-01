@@ -20445,20 +20445,16 @@ bool MainWindow::isFileInSession(QString fileName)
 //paste the clipboard to the clip in row
 void MainWindow::pasteReceiptFromClipboardTo(int row)
 {
+    // r4 (adversary A2): while detached, the loaded clip is not this row's; the receipt keeps the paste and the
+    // sliders take it when the clip opens, so nothing sanitizes it against another clip now. The same while an
+    // import has made its new row active and the earlier clip is still the loaded one (addFileToSession pumps events).
+    const bool onSliders = row == SESSION_ACTIVE_CLIP_ROW && receiptOwnedByLoadedClip( "paste-receipt" );
     //Save current settings into receipt
-    if( row == SESSION_ACTIVE_CLIP_ROW )
-    {
-        setReceipt( GET_RECEIPT(row) );
-    }
+    if( onSliders ) setReceipt( GET_RECEIPT(row) );
     //Each selected clip gets the copied receipt
     replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true );
     //If the actual is selected (may have changed since copy action), set sliders and get receipt
-    // r4 (adversary A2): while detached, the loaded clip is not this row's; the receipt keeps the paste and the
-    // sliders take it when the clip opens, so nothing sanitizes it against another clip now.
-    if( row == SESSION_ACTIVE_CLIP_ROW && !m_slidersDetachedFromReceipt )
-    {
-        setSliders( GET_RECEIPT(row), true );
-    }
+    if( onSliders ) setSliders( GET_RECEIPT(row), true );
 }
 
 //Set the edit sliders to settings

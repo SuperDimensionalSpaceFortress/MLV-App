@@ -225,7 +225,7 @@
       "clock": "other",
       "justification": "nextClipLookMayBecomeReady() only chooses whether Auto Play Next starts a wait for the next clip's look: not when the look is ready, not when a kept grade has failed, not when the steady-clock admission deadline has no whole millisecond left. A false answer is no proof of readiness: the request goes to maybeResumeAutoPlayNextAfterLookAssist, where NextClipAdmission::complete plays only if automatedLookState().ready() is among the true checks and the deadline has not passed, and refuses otherwise.",
       "lines": [
-        34659
+        34577
       ]
     },
     {
@@ -4863,7 +4863,7 @@
       "clock": "other",
       "justification": "LOOK-ASSIST-REOPEN-KEEPS-MANUAL-EDIT-1 source pin: the text of nextClipLookMayBecomeReady() that the test requires in MainWindow.cpp. A string literal matched against the source; no duration is read or compared.",
       "lines": [
-        15289
+        15339
       ]
     },
     {
