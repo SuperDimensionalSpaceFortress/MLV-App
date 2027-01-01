@@ -494,19 +494,52 @@ TEST(LookAssistSamplerFrameReuse, AFrameWithoutItsPixelMapFileIsNotKept)
     }
 }
 
-// No run took place for a copy, so it has none of the times of a Fast Dual ISO run either.
-TEST(LookAssistSamplerFrameReuse, ACopyHasNoFastDualIsoTimesOfTheRunBefore)
+// The three times of a Fast Dual ISO run belong to the whole process. The renderer reads them after its own run, and a sampler can work
+// beside it. A copy did no Fast work, so it writes none of them. A real run sets all three to zero and then to its own, as on master.
+// RED on 75301356f: after the copy the three times of playback are zero.
+TEST(LookAssistSamplerFrameReuse, ACopyLeavesTheFastDualIsoTimesOfPlaybackAlone)
 {
-    DualIsoClip dual(tinyFixture);
-    ASSERT_TRUE(dual.clip != nullptr);
-    dual.clip->llrawproc->dual_iso = DISO_FAST;
-    const Armed armed(dual.clip, 1);
-    ASSERT_EQ(uint64_t(1), decode(dual.clip, 1).repairs);
-    ASSERT_TRUE(llrpGetLastDualIsoPreviewRowscaleMilliseconds() > 0.0);
-    ASSERT_EQ(uint64_t(0), decode(dual.clip, 1).repairs);
-    ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewHistogramMilliseconds());
-    ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRegressionMilliseconds());
-    ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRowscaleMilliseconds());
+    const auto times = [] {
+        return std::make_tuple(llrpGetLastDualIsoPreviewHistogramMilliseconds(), llrpGetLastDualIsoPreviewRegressionMilliseconds(),
+                               llrpGetLastDualIsoPreviewRowscaleMilliseconds());
+    };
+    const auto allPublished = [] {
+        ASSERT_TRUE(llrpGetLastDualIsoPreviewHistogramMilliseconds() > 0.0);
+        ASSERT_TRUE(llrpGetLastDualIsoPreviewRegressionMilliseconds() > 0.0);
+        ASSERT_TRUE(llrpGetLastDualIsoPreviewRowscaleMilliseconds() > 0.0);
+    };
+    const auto allZero = [] {
+        ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewHistogramMilliseconds());
+        ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRegressionMilliseconds());
+        ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRowscaleMilliseconds());
+    };
+    DualIsoClip sampled(tinyFixture), playback(tinyFixture);
+    ASSERT_TRUE(sampled.clip != nullptr && playback.clip != nullptr);
+    sampled.clip->llrawproc->dual_iso = playback.clip->llrawproc->dual_iso = DISO_FAST;
+    const Armed armed(sampled.clip, 1);
+    ASSERT_EQ(uint64_t(1), decode(sampled.clip, 1).repairs);
+
+    // Playback publishes on its own thread, through its own entry. Then the sampler takes its copy, and then playback reads.
+    int failed = 1;
+    std::thread([&] {
+        std::vector<uint16_t> bayer(size_t(playback.clip->RAWI.xRes) * playback.clip->RAWI.yRes);
+        int shift = 0;
+        failed = getMlvRawFrameProcessedUint16(playback.clip, 0, bayer.data(), &shift);
+    }).join();
+    ASSERT_EQ(0, failed);
+    allPublished();
+    const auto published = times();
+    ASSERT_EQ(uint64_t(0), decode(sampled.clip, 1).repairs);
+    ASSERT_TRUE(times() == published);
+
+    // Real runs, here of a frame that is not kept: one without Dual ISO leaves three zeros, and a Fast one its own times.
+    playback.clip->llrawproc->dual_iso = DISO_OFF;
+    ASSERT_EQ(uint64_t(1), decode(playback.clip, 0).repairs);
+    allZero();
+    ASSERT_EQ(uint64_t(0), decode(sampled.clip, 1).repairs);
+    allZero();   // nor does a copy bring back those of its frame's own run
+    ASSERT_EQ(uint64_t(1), decode(sampled.clip, 0).repairs);
+    allPublished();
 }
 
 #ifdef Q_OS_WIN
@@ -694,6 +727,13 @@ TEST(LookAssistSamplerFrameReuse, NoRequestOfASampleFindsLessMemoryWithTheStore)
     ASSERT_EQ(uint64_t(1), decodes[1].repairs);
     ASSERT_TRUE(decodes[1].sameFrame(decodes[0]));
     ASSERT_EQ(requests[0], requests[1]);
+
+    // malloc itself, which curve_engine_faults.cpp wraps for this file, asks here too and can be refused.
+    threadMemory.start(4321);
+    void *volatile refused = malloc(4321);
+    threadMemory.stop();
+    free(refused);
+    ASSERT_EQ(1, threadMemory.refused);
 }
 
 #endif // Q_OS_WIN

@@ -6298,9 +6298,9 @@ void llrpSetLastRunResultForCurrentThread(const mlvObject_t * video, const llrpL
 {
     if (!video || !result) return;
     llrpResetLastRunTimingForCurrentThread();
-    g_llrawproc_last_preview_histogram_ms = 0.0;    /* not in that reset */
-    g_llrawproc_last_preview_regression_ms = 0.0;
-    g_llrawproc_last_preview_rowscale_ms = 0.0;
+    /* The three Fast preview times (histogram, regression, rowscale) are left alone. They belong to the whole process
+     * and not to this thread, so they can be the ones that playback has just published for its own frame. A copy did
+     * no Fast work, and its caller, the dynamic Look Assist sampler, reads none of them. */
     llrp_step_allocation_clear();                   /* a run with such a failure was not kept */
     g_llrawproc_last_dual_iso_outcome = result->dual_iso_outcome;
     g_llrawproc_subtracted_video = result->dark_frame_applied ? video : NULL;

@@ -87,7 +87,8 @@ typedef struct
  * did not get its memory or its pixel map file (step_alloc.h). Reset the output levels before the run, or an older run's levels answer. */
 int llrpGetLastRunResultForCurrentThread(const mlvObject_t * video, llrpLastRunResult_t * result);
 /* For a frame that is copied and not run again: the getters above, and llrpGetLastDualIsoOutcome(), answer as they did right
- * after that frame's own run. Its stage timings read as none, because no run took place. */
+ * after that frame's own run. This thread's stage timings read as none, because no run took place. The three Fast Dual ISO
+ * preview times belong to the whole process and stay as the last real run left them. */
 void llrpSetLastRunResultForCurrentThread(const mlvObject_t * video, const llrpLastRunResult_t * result);
 void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePresentPreferredForCurrentThread(int enabled);
