@@ -83,6 +83,31 @@ protected:
     }
 };
 
+// The disk also refuses to cut the file back to its old size
+class NoWayBackFile : public ShortWriteFile
+{
+public:
+    explicit NoWayBackFile(const QString &path) : ShortWriteFile(path) {}
+    bool resize(qint64) override { return false; }
+};
+
+#ifndef Q_OS_WIN
+// A second copy of the app adds its pixel between the look at the size and the write
+class SecondWriterFile : public QFile
+{
+public:
+    explicit SecondWriterFile(const QString &path) : QFile(path) {}
+protected:
+    qint64 writeData(const char *data, qint64 length) override
+    {
+        QFile other(fileName());
+        if (!other.open(QIODevice::WriteOnly | QIODevice::Append) || other.write("70 80\n") != 6) return -1;
+        other.close();
+        return QFile::writeData(data, length);
+    }
+};
+#endif
+
 // Gives the permissions back also when an assertion throws
 class ReadOnlyGuard
 {
@@ -264,6 +289,39 @@ TEST(BadPixelMapFile, R07_ShortWriteLeavesNoNewFile)
     ASSERT_FALSE(saved);
 }
 
+TEST(BadPixelMapFile, R07_ShortWriteAndNoCutLeaveTheOldBytes)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QByteArray map("50 60\n70 80\n");
+    writeFile(path, map);
+    bool saved = true;
+    {
+        NoWayBackFile file(path);
+        saved = bad_pixel_map_file::appendLine(file, "12 34\n");
+    }
+    ASSERT_EQ(show(map), show(readFile(path)));
+    ASSERT_TRUE(entries(dir) == QStringList{ "map.bpm" });
+    ASSERT_FALSE(saved);
+}
+
+#ifndef Q_OS_WIN
+// Not on Windows: Qt writes there at the place of its own handle, also in append mode
+TEST(BadPixelMapFile, R07_AddingKeepsThePixelOfASecondCopyOfTheApp)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    writeFile(path, "50 60\n");
+    {
+        SecondWriterFile file(path);
+        ASSERT_TRUE(bad_pixel_map_file::appendLine(file, "12 34\n"));
+    }
+    ASSERT_EQ(show(QByteArray("50 60\n70 80\n12 34\n")), show(readFile(path)));
+}
+#endif
+
 // ---- 8: a removal never writes over the old bytes
 
 TEST(BadPixelMapFile, R08_RemovalReplacesTheFileAsAWhole)
@@ -410,6 +468,12 @@ TEST(BadPixelMapFile, R12_PickerTellsAFailedSaveLast)
     const auto end = picked.indexOf(QStringLiteral(");\n    }\n}\n"), message);
     ASSERT_TRUE(end > message);
     ASSERT_FALSE(picked.mid(message, end - message).contains(QStringLiteral(";\n")));
+}
+
+TEST(BadPixelMapFile, R12_PlacesInTheMapAreNotCutTo32Bits)
+{
+    // A map of 2 GiB is too large for a test. An int place would turn negative there, and the walk would never end.
+    ASSERT_EQ(sizeof(qint64), sizeof(bad_pixel_map_file::lineEnd(QByteArray(), 0)));
 }
 
 // ---- 13: every short line against an independent reading of the rule
