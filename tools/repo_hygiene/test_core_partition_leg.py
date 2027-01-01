@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -3458,6 +3459,11 @@ LATE_READ_SCENARIOS = {
     **{f"helper-stall-{ms}": {"helperStallMs": ms, "procs": [_APP]} for ms in (*HELPER_STALLS_IN_BOUND_MS, *HELPER_STALLS_PAST_BOUND_MS)},
     # adversary A1 on 815060ee: the load worker ends 1500 ms after its stop flag, and the helper waits for it before it stamps the app gone
     "load-join-held": {"threads": 1, "joinHoldMs": 1500, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]},
+    # sol r1 on 913dd0fe (B1): the join across the 1000 ms endpoint bound (the gap is one 20 ms poll plus the hold), and a host stall between the join's return
+    # and the helper's next clock read, alone and at the bound
+    **{f"load-join-{ms}": {"threads": 1, "joinHoldMs": ms, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]} for ms in (979, 980, 981)},
+    **{f"host-stall-join-{ms}": {"threads": 1, "hostStall": {"at": "join", "ms": ms}, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]} for ms in HOST_STALLS_MS},
+    "host-stall-join-at-bound": {"threads": 1, "joinHoldMs": 980, "hostStall": {"at": "join", "ms": 1500}, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]},
 }
 _LATE_READ_DRIVER_BODY = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
@@ -3490,8 +3496,9 @@ function New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
     $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
     $w }
 function Get-CpNow { $n = Get-CpUnstepped; if ($global:cpPoll -ge [math]::Max(1, [int]$global:cpSpec.stepFrom) -and $global:cpSpec.stepMs) { $n.AddMilliseconds(-$global:cpSpec.stepMs) } else { $n } }
-function Stop-CpLoad($Load) { $w = [Diagnostics.Stopwatch]::StartNew(); $joined = $Load.Halt(); $global:cpMs += $w.ElapsedMilliseconds; $joined }
-function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and $global:cpPoll -eq 1 -and -not $global:cpHeld) { $global:cpHeld = $true; [Threading.Thread]::Sleep([int]$global:cpSpec.hostStall.ms) } }
+function Stop-CpLoad($Load) { $w = [Diagnostics.Stopwatch]::StartNew(); $joined = $Load.Halt(); Wait-CpHost 'join'; $global:cpMs += $w.ElapsedMilliseconds; $joined }
+# enum, path and start hold the first pass; join holds the helper between its load worker's join returning and its next clock read, at whatever pass that is
+function Wait-CpHost([string]$At) { if ($global:cpSpec.hostStall.at -eq $At -and ($At -eq 'join' -or $global:cpPoll -eq 1) -and -not $global:cpHeld) { $global:cpHeld = $true; [Threading.Thread]::Sleep([int]$global:cpSpec.hostStall.ms) } }
 function Test-CpFails($Up, $From) { ($Up -eq -1) -or ($null -ne $Up -and $global:cpPoll -le $Up) -or ($null -ne $From -and $global:cpPoll -ge $From) }
 $global:cpDoubles = @(foreach ($s in @($global:cpSpec.procs)) {
     $d = [pscustomobject]@{ Id = [int]$s.id; cpS = $s; PriorityClass = 'Normal'; ProcessorAffinity = [int64]4095 }
@@ -3543,7 +3550,7 @@ $out = [ordered]@{}
 $names = @($scenarios.PSObject.Properties.Name)
 # a stall this driver would skip, round or read backwards is refused, never run as no stall (adversary A2 and A4 on 815060ee)
 foreach ($n in $names) { $s = $scenarios.$n
-    if ($null -ne $s.hostStall -and $s.hostStall.at -cnotin 'enum', 'path', 'start') { throw "$n names no stall point: $($s.hostStall.at)" }
+    if ($null -ne $s.hostStall -and $s.hostStall.at -cnotin 'enum', 'path', 'start', 'join') { throw "$n names no stall point: $($s.hostStall.at)" }
     foreach ($ms in @($s.hostStall.ms, $s.helperStallMs, $s.joinHoldMs)) { if ($null -ne $ms -and ($ms -isnot [long] -or $ms -lt 1)) { throw "$n has a stall that is no positive whole number of ms: $ms" } } }
 for ($b = 0; $b -lt $names.Count; $b += 4) {
     $runs = @(foreach ($mode in @($names[$b..([math]::Min($b + 3, $names.Count - 1))])) {
@@ -3994,6 +4001,103 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
         rec = case["by"]["5000"]
         self.assertGreaterEqual(rec["goneMs"] - rec["aliveMs"], 1500, f"the join is not in the endpoint gap: {case}")
         self.assertEqual([case["app"], case["unidentified"], case["vwhy"]], [5000, [], "coverage-endpoint-gap"], case)
+
+    def test_the_helpers_load_join_counts_the_planned_hold_and_no_host_time(self) -> None:
+        """sol r1 on 913dd0fe (B1), the sweep across the job's 1000 ms endpoint bound at the helper's join of its load worker: the gap from the last alive poll
+        is one 20 ms poll plus exactly the hold the scenario plans. A host stall after the join returns is in neither."""
+        for mode, hold in (("load-join-979", 979), ("load-join-980", 980), ("load-join-981", 981), ("load-join-held", 1500), ("host-stall-join-900", 0),
+                           ("host-stall-join-2500", 0), ("host-stall-join-at-bound", 980)):
+            with self.subTest(mode=mode):
+                case = self.late_read(mode)
+                rec = case["by"]["5000"]
+                why = "coverage-endpoint-gap" if 20 + hold > 1000 else ""
+                self.assertEqual([rec["goneMs"] - rec["aliveMs"], case["vwhy"]], [20 + hold, why], case)
+
+    def test_the_late_read_driver_refuses_a_stall_it_would_not_perform(self) -> None:
+        """sol r1 on 913dd0fe (B2): a declared stall with no duration slept 0 ms and passed as the ordinary outcome, and 2147483648 failed only at its cast. The
+        driver's own check, sliced out of it, judges generated declarations against the exact rule: a JSON integer from 1 to the field's cap."""
+        start, end = "# a stall this driver would skip", "for ($b = 0; $b -lt $names.Count; $b += 4) {"
+        self.assertEqual((LATE_READ_DRIVER.count(start), LATE_READ_DRIVER.count(end)), (1, 1), "the late-read driver changed shape around its stall check")
+        block = LATE_READ_DRIVER.split(start)[1].split(end)[0]
+        judge = ("foreach ($row in ([IO.File]::ReadAllText($env:CP_ROWS) | ConvertFrom-Json)) {\n    $scenarios = $row; $names = @($row.PSObject.Properties.Name)\n"
+                 "    try {\n#" + block + "\n        'accepted'\n    } catch { 'refused' }\n}\n")
+        caps = {"hostStall": 10000, "helperStallMs": 10000, "joinHoldMs": 4000}
+        rng, rows, want = random.Random(913), [], []
+        for field, cap in caps.items():
+            values = [-(2**63) - 1, -(2**31) - 1, -1, 0, 1, 2, cap - 1, cap, cap + 1, 2**31 - 1, 2**31, 2**32, 2**63 - 1, 2**63, 10**30, 0.5, 1.0, 1.5, 900.0,
+                      "900", "", True, False, None, [], [900], [1, 2], {}]
+            values += [rng.randint(-cap, 2 * cap) for _ in range(40)] + [rng.randint(-(2**70), 2**70) for _ in range(10)]
+            for v in values:
+                declared = {"at": rng.choice(("enum", "path", "start", "join")), "ms": v} if field == "hostStall" else v
+                rows.append({"row": {"procs": [], field: declared}})
+                want.append("accepted" if type(v) is int and 1 <= v <= cap else "refused")
+        bad_shapes = [{"hostStall": {"at": at}} for at in ("enum", "path", "start", "join")]
+        bad_shapes += [{"hostStall": h} for h in (None, {}, [], 0, False, {"ms": 900}, {"at": "START", "ms": 900}, {"at": "poll", "ms": 900})]
+        bad_shapes += [{"hostStal": {"at": "enum", "ms": 900}}, {"helperStall": 900}, {"joinHold": 900}]
+        rows += [{"row": {"procs": [], **shape}} for shape in bad_shapes]
+        want += ["refused"] * len(bad_shapes)
+        rows += [{name: spec} for name, spec in LATE_READ_SCENARIOS.items()]  # the control: every scenario the driver runs
+        want += ["accepted"] * len(LATE_READ_SCENARIOS)
+        script, listed = self.tmp / "late-read-stalls.ps1", self.tmp / "late-read-stalls.json"
+        script.write_text(judge, encoding="utf-8")
+        listed.write_text(json.dumps(rows), encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_ROWS": str(listed)})
+        said = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual((proc.returncode, len(said)), (0, len(rows)), f"the check did not judge every row: {proc.stdout[-1500:]}{proc.stderr[-1500:]}")
+        wrong = [(row, got) for row, got, expected in zip(rows, said, want) if got != expected]
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(rows)} declarations judged wrongly: {wrong[:12]}")
+
+    def test_the_late_read_driver_refuses_an_uncounted_clock_or_wait_in_the_helper(self) -> None:
+        """sol r1 on 913dd0fe (B3): the late-read driver's own guard took a stopwatch made with ::new() and .Start(), and a Thread sleep. The guard, sliced out of
+        the driver, judges the unchanged helper (accepted) and each mutant (refused by the helper pin)."""
+        end = "# joinHoldMs: the load worker ends"
+        self.assertEqual((_LATE_READ_DRIVER_BODY.count(HELPER_SOURCE), _LATE_READ_DRIVER_BODY.count(end)), (1, 1), "the late-read driver changed shape around its guard")
+        guard = _LATE_READ_DRIVER_BODY.split(HELPER_SOURCE)[1].split(end)[0]
+        judge = r"""
+$base = $hb; $baseFns = $fn.Clone()
+foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
+    $hb = $base; $fn = $baseFns.Clone()
+    if ($m.at) {
+        if ([regex]::Matches($hb, [regex]::Escape($m.at)).Count -ne 1) { throw "the wait-mutant anchor changed: $($m.at)" }
+        $hb = $hb.Replace($m.at, $m.becomes)
+    }
+    try {
+""" + guard + r"""
+        'accepted'
+    } catch { ([string]$_.Exception.Message -split "`n")[0] }
+}
+"""
+        gone, poll = "$q.r.goneUtcTicks = & $clk", "Start-Sleep -m 200"
+        mutants = [(gone, added + gone) for added in ("$x = [Diagnostics.Stopwatch]::new(); $x.Start(); $null = $x.ElapsedMilliseconds; ",
+                                                      "[Threading.Thread]::Sleep(1500); ", "$null = [DateTimeOffset]::Now.Ticks; ", "Start-Sleep -m 1200; ")]
+        mutants.append((poll, "Start-Sleep -m 1200"))
+        rows = [{"at": "", "becomes": ""}] + [{"at": at, "becomes": becomes} for at, becomes in mutants]
+        script, listed = self.tmp / "late-read-guard.ps1", self.tmp / "late-read-guard.json"
+        script.write_text(LIFT + HELPER_SOURCE + judge, encoding="utf-8")
+        listed.write_text(json.dumps(rows), encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_DIR": str(self.tmp), "CP_MUTANTS": str(listed)})
+        said = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual((proc.returncode, len(said)), (0, len(rows)), f"the guard did not judge every row: {proc.stdout[-1500:]}{proc.stderr[-1500:]}")
+        self.assertEqual(said[0], "accepted", "the unchanged helper text was refused")
+        for row, verdict in zip(rows[1:], said[1:]):
+            with self.subTest(becomes=row["becomes"]):
+                self.assertTrue(verdict.startswith("the helper body is not the pinned one"), f"an uncounted clock or wait was not refused by the pin: {verdict}")
+
+    def test_the_b1_fixture_refuses_a_host_pause_it_would_not_perform(self) -> None:
+        """The same class in B1_DRIVER's CP_HOST_PAUSE knob: a point it does not have, or a pause with no duration, was no pause at all."""
+        m = re.search(r"\$prelude = @'\n(.*?)\n'@", B1_DRIVER, re.S)
+        self.assertIsNotNone(m, "the B1 driver's prelude changed shape")
+        good = ["", "alive-read=7000", "enum=2500,birth=2500,gone-read=2500", "birth=2500,alive-read=2500"]
+        bad = ["enum", "enum=", "enum=0", "enum=-1", "enum=1.5", "enm=2500", "join=2500", "enum=2147483648", "enum=2500;birth=2500", "enum=2500,birth"]
+        prelude, listed, script = (self.tmp / f"b1-pause{ext}" for ext in ("-prelude.ps1", ".json", ".ps1"))
+        prelude.write_text(m.group(1), encoding="utf-8")
+        listed.write_text(json.dumps(good + bad), encoding="utf-8")
+        script.write_text("$prelude = [IO.File]::ReadAllText($env:CP_PRELUDE)\nforeach ($row in ([IO.File]::ReadAllText($env:CP_ROWS) | ConvertFrom-Json)) {\n"
+                          "    $env:CP_HOST_PAUSE = [string]$row\n    try { & ([scriptblock]::Create($prelude)); 'accepted' } catch { 'refused' }\n}\n", encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_PRELUDE": str(prelude), "CP_ROWS": str(listed)})
+        said = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual((proc.returncode, len(said)), (0, len(good + bad)), f"{proc.stdout[-1500:]}{proc.stderr[-1500:]}")
+        self.assertEqual(dict(zip(good + bad, said)), {**dict.fromkeys(good, "accepted"), **dict.fromkeys(bad, "refused")})
 
     def test_handover_a_late_classed_process_keeps_its_real_first_sight(self) -> None:
         """The job orders start, first sight and exit from these. The first sight is the enumeration that first listed the process, which is before the
