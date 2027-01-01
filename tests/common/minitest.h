@@ -283,10 +283,11 @@ inline bool take_selection_option(int argc, const char * const * argv, int * ind
     return true;
 }
 
+// The text with a space in place of every byte outside printable ASCII (0x20 to 0x7E), so that it is one line also for a reader that
+// splits at more than CR and LF, as str.splitlines() of Python does. A character outside ASCII leaves one space for each of its bytes.
 inline std::string in_one_line(std::string text)
 {
-    std::replace(text.begin(), text.end(), '\r', ' ');
-    std::replace(text.begin(), text.end(), '\n', ' ');
+    std::replace_if(text.begin(), text.end(), [](unsigned char byte) { return byte < 0x20 || byte > 0x7e; }, ' ');
     return text;
 }
 

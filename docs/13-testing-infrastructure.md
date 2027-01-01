@@ -105,6 +105,10 @@ suite. The `perf_tests` workflow specifically is documented separately in
 - A child mode that the tests start, chosen by the first argument (the helpers of
   `console_tests`, the Look Assist sampler children of `pipeline_tests`), runs no
   registered test and reads neither option.
+- Where such an error line repeats a filter or a wrong `<n>`, it shows a space in
+  place of every byte outside printable ASCII (0x20 to 0x7E), so the line stays
+  one line for a reader that splits like Python `str.splitlines()`. The
+  `[RECEIVED-FILTER]` and `[NARROWED]` lines of `pipeline_tests` do the same.
 - Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
 - In the `[SUMMARY]` line, `tests=` is the size of the registry after filtering.
   A filter that names something to leave out, or holds two names or more before
