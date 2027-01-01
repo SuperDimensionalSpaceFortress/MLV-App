@@ -20,6 +20,8 @@ SOURCES += \
     $$REPO_ROOT/tests/common/frame_compare.cpp \
     $$REPO_ROOT/tests/common/hash_helpers.cpp \
     $$REPO_ROOT/tests/common/repo_paths.cpp \
+    $$REPO_ROOT/tests/common/settings_store.cpp \
+    $$REPO_ROOT/tests/console/test_settings_store.cpp \
     $$REPO_ROOT/platform/qt/ReceiptSettings.cpp \
     $$REPO_ROOT/platform/qt/DownloadManager.cpp \
     $$REPO_ROOT/platform/qt/Updater/Updater.cpp \
@@ -210,6 +212,7 @@ HEADERS += \
     $$REPO_ROOT/tests/common/frame_compare.h \
     $$REPO_ROOT/tests/common/hash_helpers.h \
     $$REPO_ROOT/tests/common/repo_paths.h \
+    $$REPO_ROOT/tests/common/settings_store.h \
     $$REPO_ROOT/src/batch/BatchTypes.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \
     $$REPO_ROOT/src/batch/EnvFlags.h \

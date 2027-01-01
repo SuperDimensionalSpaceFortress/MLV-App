@@ -6,8 +6,8 @@
 // a guard band on both sides catches an overrun. The actual team is read through the test-only seam (compiled in only here).
 //
 // OMP_THREAD_LIMIT is read once, when the runtime starts, so the reduced-team cases run in a fresh child of this same executable
-// (tests/pipeline/test_prep_pointwise_fast.cpp explains the limit), in the --rgb16to8-child mode of test_main.cpp. That mode returns
-// before main() takes the Playback settings snapshot; the child's report line is required.
+// (tests/pipeline/test_prep_pointwise_fast.cpp explains the limit), in the --rgb16to8-child mode of test_main.cpp. The child's
+// report line is required; it says that the child never opened the user's own settings (tests/common/settings_store.h).
 
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
@@ -19,7 +19,6 @@
 #include <QFile>
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QRegularExpression>
 #include <QStringList>
 #include <omp.h>
 
@@ -193,7 +192,7 @@ void requireAvx2(const char * what)
 }
 
 // Runs this executable again in its child mode (test_main.cpp) and environment; returns false (with a message) unless the child
-// finished clean and reports that it never took the Playback settings snapshot.
+// finished clean and reports that it never opened the user's own settings.
 bool runChild(const char * mode, const char * threadLimit, QString * log)
 {
     QProcess child;
@@ -212,7 +211,7 @@ bool runChild(const char * mode, const char * threadLimit, QString * log)
     *log = QString::fromLocal8Bit(child.readAll());
     std::cout << log->toStdString() << "\n";
     return child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0
-        && log->contains(QStringLiteral("RGB16TO8_CHILD mode=%1 exit=0 settings_snapshots=0").arg(QString::fromLatin1(mode)));
+        && log->contains(QStringLiteral("RGB16TO8_CHILD mode=%1 exit=0 real_store_opens=0").arg(QString::fromLatin1(mode)));
 }
 
 QString readRepoText(const QString & relativePath)
@@ -221,38 +220,7 @@ QString readRepoText(const QString & relativePath)
     return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
 }
 
-// True when main() in this source returns from the child mode, on the argument alone, before its only PlaybackSettingsSnapshot.
-bool childModeReturnsBeforeSnapshot(const QString & source)
-{
-    const QRegularExpression snapshot(QStringLiteral("\\bPlaybackSettingsSnapshot\\s+\\w+\\s*[;({=]"));
-    const QRegularExpression route(QStringLiteral("\"--rgb16to8-child\"\\)\\s*\\{[^}]*\\breturn\\b"));
-    const auto mainAt = source.indexOf(QStringLiteral("int main("));
-    const auto snapshotAt = source.indexOf(snapshot);
-    const auto routeAt = source.indexOf(route);
-    return mainAt >= 0 && source.count(snapshot) == 1 && mainAt < routeAt && routeAt < snapshotAt;
-}
-
 } // namespace
-
-// The snapshot's destructor writes the user's Playback settings back. A child that outlives a stopped parent would undo a save the
-// user made in between, so the child must never take one. Source text only: no settings store is opened here.
-TEST(PlaybackRgb16ToRgb8, ChildModeReturnsBeforeThePlaybackSettingsSnapshot)
-{
-    const QString route = QStringLiteral("if (arg == \"--rgb16to8-child\") {\n return child();\n }\n");
-    const QString snapshot = QStringLiteral("PlaybackSettingsSnapshot s;\n");
-    const QString open = QStringLiteral("int main(int argc, char ** argv) {\n");
-    ASSERT_TRUE(childModeReturnsBeforeSnapshot(open + route + snapshot));
-    ASSERT_FALSE(childModeReturnsBeforeSnapshot(open + snapshot));
-    ASSERT_FALSE(childModeReturnsBeforeSnapshot(open + snapshot + route));
-    ASSERT_FALSE(childModeReturnsBeforeSnapshot(snapshot + open + route));
-    ASSERT_FALSE(childModeReturnsBeforeSnapshot(open + snapshot + route + snapshot));
-    ASSERT_FALSE(childModeReturnsBeforeSnapshot(
-        open + QStringLiteral("if (arg == \"--rgb16to8-child\") {\n child();\n }\n") + snapshot));
-    ASSERT_FALSE(childModeReturnsBeforeSnapshot(
-        open + QStringLiteral("if (arg == \"--rgb16to8-child\" && marked) {\n return child();\n }\n") + snapshot));
-
-    ASSERT_TRUE(childModeReturnsBeforeSnapshot(readRepoText(QStringLiteral("tests/console/test_main.cpp"))));
-}
 
 // Adversary r9 A1: a helper mode's name given as the value of a suite option stays that option's value.
 TEST(PlaybackRgb16ToRgb8, AHelperModeIsOnlyTheFirstArgument)
@@ -264,7 +232,7 @@ TEST(PlaybackRgb16ToRgb8, AHelperModeIsOnlyTheFirstArgument)
         return console_helper_mode(static_cast<int>(argv.size()), argv.data());
     };
     const char * const helpers[] = { "--rgb16to8-child", "--pipeline-noisy-helper", "--pipeline-match-helper", "--batch-pool-holder",
-                                     "--batch" };
+                                     "--batch", "--settings-store-child" };
     for (const char * helper : helpers) {
         ASSERT_EQ(std::string(helper), modeOf({ helper, "x" }));
         ASSERT_EQ(std::string("--gtest-filter=A.B"), modeOf({ "--gtest-filter=A.B", "--hash-output", helper }));
@@ -300,7 +268,7 @@ TEST(PlaybackRgb16ToRgb8, TheHelperModeIsReadBeforeQtEditsTheArguments)
     ASSERT_TRUE(readBeforeQt(readRepoText(QStringLiteral("tests/console/test_main.cpp"))));
 }
 
-// Class pin: a relaunch with a test filter runs main() past the snapshot, so only test_main.cpp may spell that option.
+// Class pin: a test starts this executable again in a helper mode, never in a filtered run, so only test_main.cpp may spell that option.
 TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
 {
     const QString option = QStringLiteral("--gtest") + QStringLiteral("_filter");

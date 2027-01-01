@@ -1,8 +1,8 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "../common/settings_store.h"
 #include "../common/test_artifacts.h"
 #include "../common/test_runtime.h"
-#include "../../platform/qt/PlaybackQualityPolicy.h"
 #include "../../platform/qt/BatchWorkerPool.h"
 
 #include <QCoreApplication>
@@ -12,11 +12,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QMap>
 #include <QProcess>
-#include <QSettings>
 #include <QStringList>
-#include <QVariant>
 
 #include <iostream>
 #include <map>
@@ -165,6 +162,8 @@ static int run_batch_pool_holder(const QString & dir)
 
 // test_playback_rgb16_to_rgb8.cpp
 int run_playback_rgb16_to_rgb8_child(const std::string & mode);
+// test_settings_store.cpp
+int run_settings_store_child(const std::string & mode);
 
 static bool compare_against_golden(const QString & golden_path, std::string * error_message)
 {
@@ -200,54 +199,27 @@ static bool compare_against_golden(const QString & golden_path, std::string * er
     return true;
 }
 
-class PlaybackSettingsSnapshot
-{
-public:
-    static int & constructed()
-    {
-        static int count = 0;
-        return count;
-    }
-
-    PlaybackSettingsSnapshot()
-    {
-        ++constructed();
-        QSettings set( QSettings::UserScope,
-                       PlaybackQualitySettings::kOrganization(),
-                       PlaybackQualitySettings::kApplication() );
-        set.beginGroup(QStringLiteral("Playback"));
-        const QStringList keys = set.allKeys();
-        for (const QString & key : keys) {
-            m_values.insert(key, set.value(key));
-        }
-        set.endGroup();
-    }
-
-    ~PlaybackSettingsSnapshot()
-    {
-        QSettings set( QSettings::UserScope,
-                       PlaybackQualitySettings::kOrganization(),
-                       PlaybackQualitySettings::kApplication() );
-        set.beginGroup(QStringLiteral("Playback"));
-        set.remove(QString());
-        for (auto it = m_values.constBegin(); it != m_values.constEnd(); ++it) {
-            set.setValue(it.key(), it.value());
-        }
-        set.endGroup();
-        set.sync();
-    }
-
-private:
-    QMap<QString, QVariant> m_values;
-};
-
 // A helper mode is always the first argument. Anywhere else the same text is the value of a suite option (--hash-output <file>).
 std::string console_helper_mode(int argc, char ** argv)
 {
     return argc > 1 ? argv[1] : "";
 }
 
+static int run_console_tests(int argc, char ** argv);
+
+// The tests empty and write the app's settings. Each run, a helper mode too, does that in a store of its own, so the saved
+// settings of the user are never opened (tests/common/settings_store.h).
 int main(int argc, char ** argv)
+{
+    std::string error;
+    if (!settings_store::take_own_store(&error)) {
+        std::cerr << "[ERROR] SETTINGS_STORE REFUSED: " << error << std::endl;
+        return settings_store::kRefusedExitCode;
+    }
+    return settings_store::finish(run_console_tests(argc, argv));
+}
+
+static int run_console_tests(int argc, char ** argv)
 {
     // Read before QCoreApplication: it removes its own options (-qmljsdebugger=...) from argv, which moves a later argument to the front.
     const std::string helper = console_helper_mode(argc, argv);
@@ -272,12 +244,12 @@ int main(int argc, char ** argv)
     if (helper == "--rgb16to8-child") {
         const int code = run_playback_rgb16_to_rgb8_child(helper_value);
         std::cout << "RGB16TO8_CHILD mode=" << helper_value << " exit=" << code
-                  << " settings_snapshots=" << PlaybackSettingsSnapshot::constructed() << std::endl;
+                  << " real_store_opens=" << settings_store::real_store_opens() << std::endl;
         return code;
     }
-
-    // Every mode that starts this executable again must return above: the destructor writes the user's settings back.
-    PlaybackSettingsSnapshot playback_settings_snapshot;
+    if (helper == "--settings-store-child") {
+        return run_settings_store_child(helper_value);
+    }
 
     std::string hash_output_path;
     std::string test_filter;
@@ -304,6 +276,9 @@ int main(int argc, char ** argv)
     }
 
     const int failed = minitest::run_all();
+    const std::string store_complaint = settings_store::guard_complaint();
+    std::cout << "[SETTINGS_STORE] real_store_opens=" << settings_store::real_store_opens()
+              << " guard=" << (store_complaint.empty() ? "ok" : store_complaint) << "\n";
 
     if (!hash_output_path.empty()) {
         std::string error_message;
