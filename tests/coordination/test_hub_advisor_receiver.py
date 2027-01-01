@@ -555,7 +555,7 @@ class ProcessTests(unittest.TestCase):
         ar.open_state(self.db, REPO, T0).close()
         lock = ar.take_lock(self.dir / "state.sqlite3.lock")
         before = self.snapshot()
-        for more in ((), ("--loop",), ("--start-at", "2026-01-01T00:00:00Z")):
+        for more in ((), ("--until-stopped",), ("--start-at", "2026-01-01T00:00:00Z")):
             self.assertEqual(self.run_script(*more), (3, "ADVISOR_RECEIVER_REFUSED reason=already-running\n", ""))
         self.assertEqual(self.snapshot(), before)
         lock.close()
@@ -590,6 +590,7 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.db.read_bytes(), before)
         self.assertEqual(self.run_script("--start-at", "yesterday")[0], 2)
         self.assertEqual(self.run_script("--start-at", "0001-01-01T00:00:00Z")[0], 2)
+        self.assertEqual(self.run_script("--loop")[0], 2)   # no second name for --until-stopped
         for seconds in ("1", "3601", "1" + "0" * 400):
             self.assertEqual(self.run_script("--interval-sec", seconds)[0], 2)
 
@@ -627,7 +628,7 @@ class ProcessTests(unittest.TestCase):
 
         out = io.StringIO()
         with mock.patch.object(ar, "gh_fetch", lambda repo: hub.fetch), contextlib.redirect_stdout(out):
-            code = ar.main(["--repo", REPO, "--state-db", str(self.db), "--answer-login", HUB, "--start-at", ar.iso(T0), "--loop"], sleep=sleep)
+            code = ar.main(["--repo", REPO, "--state-db", str(self.db), "--answer-login", HUB, "--start-at", ar.iso(T0), "--until-stopped"], sleep=sleep)
         self.assertEqual((code, pauses), (0, [20, 20, 20]))
         self.assertEqual([line.split()[1:5] for line in out.getvalue().splitlines()], [
             ["status=unknown", "reason=answer-unreadable", "new=0", "open=UNKNOWN"],

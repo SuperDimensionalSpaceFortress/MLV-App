@@ -3,7 +3,7 @@
 
 Discovery only: it reads one feed and writes one SQLite file. It posts nothing, answers nothing, starts nothing.
 
-    py -3 advisor_receiver.py --repo <owner/name> --state-db <file> --answer-login <login> [--start-at <UTC>] [--loop]
+    py -3 advisor_receiver.py --repo <owner/name> --state-db <file> --answer-login <login> [--start-at <UTC>] [--until-stopped]
 
 The feed is every comment of the repository's pull requests and issues, oldest change first. It does not depend on
 whether a thread is open, closed or merged, nor on how long it is.
@@ -436,7 +436,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--state-db", required=True, type=Path, help="the SQLite file; its own, not shared with another tool")
     parser.add_argument("--answer-login", required=True, action="append", help="account whose ACK:/DISTINGUISH: counts as an answer; may be repeated")
     parser.add_argument("--start-at", type=start, help="YYYY-MM-DDTHH:MM:SSZ: where to begin while the state has no place for this repository")
-    parser.add_argument("--loop", action="store_true", help="go on until stopped; without it, one pass")
+    parser.add_argument("--until-stopped", action="store_true", help="pass after pass until stopped; without it, one pass")
     parser.add_argument("--interval-sec", type=interval, default=20, help="pause between passes (5 to 3600)")
     return parser.parse_args(argv)
 
@@ -457,7 +457,7 @@ def main(argv: list[str] | None = None, sleep: Callable[[float], None] = time.sl
         assign_all(conn, args.repo, logins)
         while True:
             code = report_pass(conn, args.repo, gh_fetch(args.repo), logins)
-            if not args.loop:
+            if not args.until_stopped:
                 return code
             sleep(args.interval_sec)
     except Refused as exc:
