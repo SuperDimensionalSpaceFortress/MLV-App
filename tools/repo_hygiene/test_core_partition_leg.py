@@ -3178,7 +3178,7 @@ foreach ($mode in @('delayed', 'tight')) {
     if ($env:CP_TEARDOWN_DELAY_MS) { $w = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS); try { [IO.File]::WriteAllText((Join-Path $dir 'helper.json.injected.CP_TEARDOWN_DELAY_MS'), [string]$w.ElapsedMilliseconds) } catch { } }
     # a witness that cannot be listed or read is a fault of its mode (injection_faults), never a throw that drops the next mode; nor is a stop file or a record
     # that cannot be read afterwards (sol r3 on cbdeaa6c, B5)
-    $injected =@(try { Get-ChildItem -LiteralPath $dir -Filter 'helper.json.injected.*' | ForEach-Object { $cpName = $_.Name.Substring('helper.json.injected.'.Length); try { "$cpName $([IO.File]::ReadAllText($_.FullName))" } catch { "$cpName unreadable" } } } catch { 'the witnesses could not be listed' })
+    $injected = @(try { Get-ChildItem -LiteralPath $dir -Filter 'helper.json.injected.*' | ForEach-Object { $cpName = $_.Name.Substring('helper.json.injected.'.Length); try { "$cpName $([IO.File]::ReadAllText($_.FullName))" } catch { "$cpName unreadable" } } } catch { 'the witnesses could not be listed' })
     $end = [DateTime]::UtcNow.Ticks
     # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's exit is the moment the double's exit was first read, which is when the job writes the stop: the
     # counted time the double writes into the stop file (the helper only looks for the file; no extra write in the double's exit path, which runs before
@@ -3722,7 +3722,8 @@ foreach ($n in $names) { $s = $scenarios.$n
     foreach ($d in @($s.procs)) { foreach ($k in 'id', 'from', 'to', 'goneAt', 'startSec') { $v = $d.$k; if ($null -ne $v -and ($v -isnot [long] -or $v -lt -100000 -or $v -gt 100000)) { throw "$n has a double's $k that is no whole number from -100000 to 100000: $v" } } }
     # adversary A1 on 64c54bcd: every double can own a load session, and each join of one takes the hold and the lag in real time; with the host stall they
     # must leave half of the 120 s kill to the helper, with the poll sleeps up to the stop (sol r3 B3: each one 20 ms at the least, as Start-Sleep runs it)
-    $real = ([long]$s.joinHoldMs + [long]$s.joinLagMs) * [math]::Max(1, @($s.procs).Count) + [long]$s.hostStall.ms + [math]::Max(20, [long]$s.sleepMs) * $(if ($s.stopAt) { [long]$s.stopAt } else { 8 })
+    # adversary A1 on 3bcefd6f: a recycled double has two start keys, so two sessions
+    $real = ([long]$s.joinHoldMs + [long]$s.joinLagMs) * [math]::Max(1, @($s.procs).Count + @($s.procs | Where-Object { $null -ne $_.recycleAt }).Count) +[long]$s.hostStall.ms + [math]::Max(20, [long]$s.sleepMs) * $(if ($s.stopAt) { [long]$s.stopAt } else { 8 })
     if ($real -gt 60000) { throw "$n declares $real ms of real stalls, over the 60000 ms that fit the helper's kill" } }
 for ($b = 0; $b -lt $names.Count; $b += 4) {
     $runs = @(foreach ($mode in @($names[$b..([math]::Min($b + 3, $names.Count - 1))])) {
@@ -4378,7 +4379,8 @@ $out | ConvertTo-Json -Compress -Depth 4
 
     def test_the_late_read_sleep_and_helper_witnesses_are_not_the_number_asked_for(self) -> None:
         """sol r3 on cbdeaa6c (B1): with the poll's real sleep removed, the witness still said 'sleep 250'; the helper stall's witness was the declared number
-        too. The driver's own prelude leaves a proof of both as it is, and of neither with the sleep and the counted stall removed. sleepMs crosses the floor."""
+        too. The driver's own prelude leaves a proof of both as it is, and of neither with the sleep and the counted stall removed. Long sleeps only (adversary
+        A2 on 3bcefd6f): a short one is within a timer tick or a short deschedule of the reading, either way."""
         m = re.search(r"\$prelude = @'\n(.*?)\n'@", LATE_READ_DRIVER, re.S)
         self.assertIsNotNone(m, "the late-read driver's prelude changed shape")
         mutant = m.group(1)
@@ -4387,7 +4389,7 @@ $out | ConvertTo-Json -Compress -Depth 4
             mutant = mutant.replace(text, without)
         (self.tmp / "witness-real.ps1").write_text(m.group(1), encoding="utf-8")
         (self.tmp / "witness-removed.ps1").write_text(mutant, encoding="utf-8")
-        script, sleeps = self.tmp / "witness-sleeps.ps1", (1, 19, 20, 21, 250, 1000)
+        script, sleeps = self.tmp / "witness-sleeps.ps1", (250, 1000)
         script.write_text("""$ErrorActionPreference = 'Stop'; $env:CP_LAUNCH_TICKS = '0'
 $out = [ordered]@{}
 foreach ($kind in 'real', 'removed') { foreach ($ms in ($env:CP_SLEEPS -split ',')) {
@@ -4481,6 +4483,10 @@ $out | ConvertTo-Json -Compress
                     want.append("accepted" if total == 60000 else "refused")
         rows.append({"row": {"procs": [_APP] * 4, "joinHoldMs": 4000, "joinLagMs": 10000, "hostStall": {"at": "join", "ms": 3900}, "sleepMs": 1, "stopAt": 100}})
         want.append("refused")
+        # adversary A1 on 3bcefd6f: a recycled double has two start keys, so it can own and join two load sessions. Three of them at 60000 and 60001 ms
+        for host, verdict in ((5840, "accepted"), (5841, "refused")):
+            rows.append({"row": {"procs": [{**_APP, "recycleAt": 2}] * 3, "joinHoldMs": 4000, "joinLagMs": 5000, "hostStall": {"at": "join", "ms": host}}})
+            want.append(verdict)
         # sol r3 on cbdeaa6c (B4): a double's id, from, to, goneAt and startSec are each absent or a whole number from -100000 to 100000
         for name in ("id", "from", "to", "goneAt", "startSec"):
             for v in (-(2**70), -100001, -100000, -5, 0, 100000, 100001, 2147483648, 2**70, 1.5, "5", "", True, [], [1], {}):
