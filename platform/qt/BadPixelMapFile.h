@@ -10,6 +10,7 @@
 
 #include <QByteArray>
 #include <QFile>
+#include <QLockFile>
 #include <QString>
 #include <QVector>
 
@@ -102,20 +103,32 @@ inline QByteArray withoutPixel( const QByteArray &bytes, const Pixel &pixel )
     return rest;
 }
 
-//Read the whole map
+//Read the whole map; no file is an empty map. False when there is a map and it cannot be read.
 inline bool readMap( const QString &path, QByteArray *bytes )
 {
+    bytes->clear();
     QFile file( path );
-    file.open( QIODevice::ReadOnly );
+    if( !file.exists() ) return true;
+    if( !file.open( QIODevice::ReadOnly ) ) return false;
     *bytes = file.readAll();
-    return true;
+    return file.error() == QFileDevice::NoError;
 }
 
-//Add a line to the map. False when it could not be saved; the file then holds its old bytes.
+//Take the lock that a copy of the app holds while it changes the map. It never waits. A lock whose process has died does not count.
+inline bool lockMap( QLockFile *lock )
+{
+    lock->setStaleLockTime( 0 );
+    return lock->tryLock( 0 );
+}
+
+//Add a line to the map. False when it could not be saved; the file then holds its old bytes, unless the system allows neither to cut
+//it nor to replace it.
 inline bool appendLine( QFile &file, const QByteArray &line )
 {
+    QLockFile lock( file.fileName() + QStringLiteral( ".lock" ) );
+    if( !lockMap( &lock ) ) return false;
     const bool existed = file.exists();
-    //ReadWrite does not empty an existing file. Append: where the system can, a second copy of the app does not write over us.
+    //ReadWrite does not empty an existing file. Append: where the system can, a program without our lock is not written over.
     if( !file.open( QIODevice::ReadWrite | QIODevice::Append | QIODevice::Unbuffered ) ) return false;
     const qint64 oldSize = file.size();
     QByteArray bytes = line;
@@ -145,6 +158,8 @@ inline bool appendLine( QFile &file, const QByteArray &line )
 //Remove a pixel from the map file. False when it could not be saved; the file then holds its old bytes.
 inline bool removePixel( const QString &path, const Pixel &pixel )
 {
+    QLockFile lock( path + QStringLiteral( ".lock" ) );
+    if( !lockMap( &lock ) ) return false;
     QFile file( path );
     if( !file.open( QIODevice::ReadOnly ) ) return false;
     const QByteArray bytes = file.readAll();

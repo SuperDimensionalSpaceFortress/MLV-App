@@ -59,17 +59,15 @@ QString BadPixelFileHandler::mapFilePath(mlvObject_t *pMlvObject)
     return QFileInfo( getFileName( pMlvObject ) ).absoluteFilePath();
 }
 
-//Is pixel included in the bpm file?
-bool BadPixelFileHandler::isPixelIncluded(mlvObject_t *pMlvObject, uint32_t x, uint32_t y)
+//Is pixel included in the bpm file? readable is false when there is a file that cannot be read: then nobody knows
+bool BadPixelFileHandler::isPixelIncluded(mlvObject_t *pMlvObject, uint32_t x, uint32_t y, bool *readable)
 {
     QString fileName = getFileName( pMlvObject );
-    if( !QFileInfo( fileName ).exists() ) return false;
-
     uint32_t xCor = getRealX( pMlvObject, x );
     uint32_t yCor = getRealY( pMlvObject, y );
 
     QByteArray bytes;
-    bad_pixel_map_file::readMap( fileName, &bytes );
+    *readable = bad_pixel_map_file::readMap( fileName, &bytes );
 
     return bad_pixel_map_file::containsPixel( bytes, { xCor, yCor } );
 }
