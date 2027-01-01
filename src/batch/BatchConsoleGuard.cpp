@@ -154,6 +154,8 @@ Native openNull()
     return h == INVALID_HANDLE_VALUE ? kNoNative : h;
 }
 int descriptorOf( FILE *file ) { return _fileno( file ); }
+bool setPipeSignal( Native, bool ) { return true; } /* there is no such signal */
+bool pipeSignal( Native ) { return false; }
 #else
 typedef int Native;
 const Native kNoNative = -1;
@@ -181,7 +183,7 @@ bool writeLocal( Native fd, const char *data, std::size_t size )
 /* bytes taken, 0 no room now, -1 reader gone, -2 another error. Called on the writer thread only. Cancellation is on for
  * exactly the two calls that can wait, and nothing with a destructor is alive in this frame or its caller's: macOS ends a
  * cancelled thread without unwinding it. SIGPIPE is blocked in this thread, so a gone reader is EPIPE; the signal stays
- * pending on the thread and goes with it. */
+ * pending on the thread and goes with it. (macOS: setPipeSignal.) */
 long writeDestination( Native fd, const char *data, std::size_t size )
 {
     int before = 0;
@@ -213,6 +215,16 @@ bool samePipe( int a, int b )
 }
 
 Native duplicatePrivate( int fd ) { return ::fcntl( fd, F_DUPFD_CLOEXEC, 3 ); }
+
+/* Whether a write to this pipe without a reader raises SIGPIPE. Only macOS can say so per pipe, and only there it is
+ * needed: its kernel sends the signal to the process, and a thread's mask does not hold it back. */
+#ifdef F_SETNOSIGPIPE
+bool setPipeSignal( Native fd, bool raised ) { return ::fcntl( fd, F_SETNOSIGPIPE, raised ? 0 : 1 ) != -1; }
+bool pipeSignal( Native fd ) { return ::fcntl( fd, F_GETNOSIGPIPE ) <= 0; }
+#else
+bool setPipeSignal( Native, bool ) { return true; }
+bool pipeSignal( Native ) { return false; } /* nothing to put back */
+#endif
 
 bool makeLocalPipe( Native *readEnd, Native *writeEnd )
 {
@@ -296,6 +308,7 @@ struct Mirror
 #endif
     bool drainerStarted = false;
     bool writerStarted = false;
+    bool signalToRestore = false; /* setPipeSignal was called on the reader's pipe */
 
     Mirror() { std::memset( token, 0, sizeof token ); }
     Mirror( const Mirror & ) = delete;
@@ -432,6 +445,13 @@ struct Mirror
         writerStarted = false;
         lock.unlock();
         reap( writer, !writerAbandoned );
+        if( !writerAbandoned ) restoreSignal();
+    }
+
+    void restoreSignal()
+    {
+        if( signalToRestore ) setPipeSignal( destination, true );
+        signalToRestore = false;
     }
 
     void endDrainer()
@@ -660,6 +680,8 @@ bool setUp( const std::shared_ptr<Mirror> &m, int firstFd, int secondFd )
     makeToken( m->token );
     m->destination = duplicatePrivate( firstFd );
     if( m->destination == kNoNative || !makeLocalPipe( &m->localRead, &m->localWrite ) ) return false;
+    m->signalToRestore = pipeSignal( m->destination );
+    if( !setPipeSignal( m->destination, false ) ) { m->signalToRestore = false; return false; }
     m->drainerStarted = startThread( m, Role::Drainer );
     m->writerStarted = m->drainerStarted && startThread( m, Role::Writer );
     bool ok = m->writerStarted && putUnder( firstFd, m->localWrite );
@@ -674,6 +696,7 @@ bool setUp( const std::shared_ptr<Mirror> &m, int firstFd, int secondFd )
         m->finished = true;
     }
     m->endWriter();
+    m->restoreSignal(); /* when the writer was never started */
     m->endDrainer();
     return false;
 }

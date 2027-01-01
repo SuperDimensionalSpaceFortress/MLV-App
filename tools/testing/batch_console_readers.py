@@ -50,6 +50,17 @@ def full_pipe() -> tuple[int, int]:
     return reader, writer
 
 
+def where_it_waits(pid: int) -> str:
+    """Linux: each thread's name and the system call it is in, as the kernel says them. Empty elsewhere."""
+    threads = []
+    for task in sorted(Path(f"/proc/{pid}/task").glob("*")):
+        try:
+            threads.append((task / "comm").read_text().strip() + " " + " ".join((task / "syscall").read_text().split()[:4]))
+        except OSError as error:
+            threads.append(f"{task.name} {error.strerror}")
+    return "; ".join(threads)
+
+
 class Reader(threading.Thread):
     def __init__(self, fd: int) -> None:
         super().__init__(daemon=True)
@@ -106,10 +117,12 @@ class Run:
         for writer in {stdout, stderr}:
             os.close(writer)
         self.timed_out = False
+        self.stuck_in = ""
         try:
             child.wait(ROW_SECONDS)
         except subprocess.TimeoutExpired:
             self.timed_out = True
+            self.stuck_in = where_it_waits(child.pid)
             if POSIX:
                 os.killpg(child.pid, signal.SIGKILL)
             else:
@@ -142,7 +155,8 @@ class Rows:
         logged = log.read_text("utf-8", "replace") if log and log.is_file() else None
         print(json.dumps({"row": name, "verdict": "RED" if problems else "GREEN", "ended": state, "seconds": run.seconds,
                           "problems": problems, "logBytes": None if logged is None else len(logged),
-                          "logHead": None if logged is None else logged[:60], "fileTraces": run.file_traces()}), flush=True)
+                          "logHead": None if logged is None else logged[:60], "stuckIn": run.stuck_in,
+                          "errHead": run.err[:400], "fileTraces": run.file_traces()}), flush=True)
 
     def start(self, name: str, arguments: list[str], **how: object) -> tuple[Run, Path, Path]:
         root = self.base / name.replace(" ", "-")

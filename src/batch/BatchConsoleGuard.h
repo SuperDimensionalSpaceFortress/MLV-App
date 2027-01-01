@@ -14,6 +14,10 @@
  * it; that thread alone has SIGPIPE blocked. No signal disposition, no other thread's mask and no flag of the inherited
  * pipe is changed. Files, terminals and the null device are left exactly as they are.
  *
+ * One exception, macOS only: there a write to a pipe without a reader signals the process, not the writing thread, so the
+ * thread's mask does not help. While the writer thread runs, the reader's pipe has F_SETNOSIGPIPE; the earlier value is put
+ * back when that thread has ended.
+ *
  * A stream that cannot be delivered is retired once: nothing more is written to its reader, the process goes on, and
  * takeTraces() gives one line that says so. Used by BatchLogger only; no Qt here, so the unit also builds alone. */
 

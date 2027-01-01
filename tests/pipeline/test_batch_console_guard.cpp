@@ -61,6 +61,7 @@ typedef HANDLE End;
 const End kNoEnd = nullptr;
 void closeEnd(End e) { if( e ) CloseHandle(e); }
 bool makePipe(End *reader, End *writer) { return CreatePipe(reader, writer, nullptr, 4096) != 0; }
+QByteArray signalState() { return QByteArray(); }
 long readEnd(End e, char *data, int size)
 {
     DWORD got = 0;
@@ -83,6 +84,13 @@ int dupFd(int fd) { return _dup(fd); }
 void closeFd(int fd) { _close(fd); }
 void putUnderStderr(int fd) { _dup2(fd, standardErrorFd()); }
 int fdOf(End e) { return _open_osfhandle(reinterpret_cast<intptr_t>(e), _O_BINARY); }
+/* what this process and the pipe under stderr were given by the parent */
+QByteArray inheritedState()
+{
+    DWORD mode = 0;
+    GetNamedPipeHandleStateW(reinterpret_cast<HANDLE>(_get_osfhandle(standardErrorFd())), &mode, nullptr, nullptr, nullptr, nullptr, 0);
+    return "pipe " + QByteArray::number(static_cast<int>(mode & PIPE_NOWAIT));
+}
 int openHandles()
 {
     DWORD count = 0;
@@ -116,6 +124,25 @@ int dupFd(int fd) { return ::fcntl(fd, F_DUPFD_CLOEXEC, 3); }
 void closeFd(int fd) { ::close(fd); }
 void putUnderStderr(int fd) { ::dup2(fd, STDERR_FILENO); }
 int fdOf(End e) { return e; }
+QByteArray inheritedState()
+{
+    QByteArray state = "flags " + QByteArray::number(::fcntl(STDERR_FILENO, F_GETFL) & ~O_ACCMODE);
+#ifdef F_GETNOSIGPIPE
+    state += " nosigpipe " + QByteArray::number(::fcntl(STDERR_FILENO, F_GETNOSIGPIPE));
+#endif
+    return state;
+}
+/* the signal state of the calling thread and of the process */
+QByteArray signalState()
+{
+    sigset_t mask;
+    ::pthread_sigmask(SIG_SETMASK, nullptr, &mask);
+    struct sigaction now;
+    ::sigaction(SIGPIPE, nullptr, &now);
+    QByteArray state = now.sa_handler == SIG_DFL ? "default" : now.sa_handler == SIG_IGN ? "ignored" : "handled";
+    for( int s = 1; s < 32; ++s ) if( ::sigismember(&mask, s) == 1 ) state += " " + QByteArray::number(s);
+    return state;
+}
 int openHandles() { return static_cast<int>(QDir(QStringLiteral("/dev/fd")).entryList(QDir::AllEntries | QDir::System).size()); }
 #endif
 
@@ -197,11 +224,16 @@ int childReuse(const QString &folder)
         putUnderStderr(fd);
         closeFd(fd);
         const QString log = QDir(folder).filePath(QStringLiteral("reuse-%1.log").arg(i));
+        const QByteArray given = inheritedState();
+        const QByteArray signalsBefore = signalState();
         BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
+        if( signalState() != signalsBefore ) wrong += "signals " + signalsBefore + " -> " + signalState();
         BatchLogger::init(log);
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: run %1\n").arg(i));
         BatchLogger::shutdown();
         batch_console_guard::uninstall();
+        if( inheritedState() != given ) wrong += "pipe " + given + " -> " + inheritedState();
+        if( signalState() != signalsBefore ) wrong += "signals afterwards " + signalState();
         putUnderStderr(saved); /* the last write end of this run's pipe */
         const QByteArray own = "[BATCH] ERROR: run " + QByteArray::number(i) + "\n";
         const QByteArray logged = fileBytes(log);
@@ -318,7 +350,7 @@ int batchConsoleTestChild(int argc, char **argv)
     if( scenario.startsWith(QStringLiteral("export")) )
     {
         QCoreApplication app(argc, argv);
-        return batchConsoleExport(folder, log, scenario == QStringLiteral("export-fails") ? 2 : 0, json);
+        return batchConsoleExport(folder, log, scenario == QStringLiteral("export-fails") ? 2 : scenario == QStringLiteral("export-interrupted") ? -1 : 0, json);
     }
     if( json )
     {
@@ -828,6 +860,26 @@ TEST(BatchConsoleGuard, AFailedGeneratedExportFailsTheSameWay)
             assertOneTrace(e.run, fault.trace);
             if( json ) ASSERT_EQ(eventsOf(control.run.out).size(), eventsOf(e.run.out).size());
         }
+    }
+}
+
+/* K: the user's interrupt while the reader is gone or stuck ends the run as it does with a healthy one. */
+TEST(BatchConsoleGuard, AnInterruptedGeneratedExportEndsTheSameWay)
+{
+    const Exported control = exportWith("export-interrupted", Reads::Everything, true);
+    ASSERT_TRUE(control.run.ended);
+    ASSERT_NE(0, control.run.code);
+    ASSERT_EQ(0, control.finals);
+    ASSERT_TRUE(control.run.log.contains("RENDER_CANCELLED"));
+    for( const Fault &fault : kFaults )
+    {
+        const Exported e = exportWith("export-interrupted", fault.reads, true);
+        ASSERT_TRUE(e.run.ended);
+        ASSERT_EQ(control.run.code, e.run.code);
+        ASSERT_EQ(0, e.finals);
+        ASSERT_EQ(control.others, e.others);
+        ASSERT_TRUE(withoutTimes(e.run.log) == withoutTimes(control.run.log));
+        assertOneTrace(e.run, fault.trace);
     }
 }
 

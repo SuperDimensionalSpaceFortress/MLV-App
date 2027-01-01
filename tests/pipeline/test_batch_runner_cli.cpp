@@ -3632,7 +3632,12 @@ int batchConsoleExport(const QString &folder, const QString &logPath, int failed
         if( !BatchProgressJson::setEnabled(true) ) return 32;
         BatchLogger::setProgressSink(&BatchProgressJson::emitText, &BatchProgressJson::emitRecord);
     }
-    ExportLoopMutatorScope engine([](mlvObject_t *, int) { std::fprintf(stderr, "[engine] the clip's frames start\n"); });
+    static bool interrupt = false;
+    interrupt = failedCall < 0;
+    ExportLoopMutatorScope engine([](mlvObject_t *, int) {
+        std::fprintf(stderr, "[engine] the clip's frames start\n");
+        if( interrupt ) std::raise(SIGINT);
+    });
     useRenderedH264(QCoreApplication::applicationFilePath());
     BatchContext::setReceiptPath(receipt);
     if( failedCall > 0 ) amazeDemosaicSetAllocationFailureForTesting(failedCall + 1);
