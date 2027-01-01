@@ -55,7 +55,7 @@ _CAP_AT_MARKER = r"""& (Get-Module VenueChain) { param($MarkerPath, $GuardSec)  
             if ($c.spoke -or $c.guardHit) { $c.nowMs = [Math]::Max($c.nowMs, $BoundMs); return $false }
         }
     }
-} '@@MARKER@@' @@GUARD@@
+} '%s' %d
 function Invoke-VenueBoundedProcess {   # TEST FIXTURE: the product's call, whose result is an error when the guard ended the child
     $r = VenueChain\Invoke-VenueBoundedProcess @args
     & (Get-Module VenueChain) { param($r) if ($script:TestCapClock.guardHit) { throw "TEST_CAP_GUARD the child neither wrote its marker nor ended in $($script:TestCapGuardSec) s (killConfirmed=$($r.killConfirmed)): $($script:TestCapMarker)" } } $r
@@ -67,8 +67,9 @@ function Invoke-VenueBoundedProcess {   # TEST FIXTURE: the product's call, whos
 def cap_starts_at_marker(marker: Path) -> str:
     """The PowerShell statements that put every later Invoke-VenueBoundedProcess call of their script on a clock that reaches the cap when `marker` grows (run them after VenueChain.psm1 is
     imported, in the scope that makes the call). Use a cap of 5 s or more: under 5 s the product lists the processes before the kill, out of the same 15 s cleanup budget the child's output is read in."""
-    quoted = re.sub("(['\u2018-\u201b])", r"\1\1", str(marker))   # each character PowerShell reads as a single quote
-    return _CAP_AT_MARKER.replace("@@GUARD@@", str(CAP_GUARD_SEC)).replace("@@MARKER@@", quoted)
+    # each character PowerShell reads as a single quote is doubled
+    quoted = str(marker).replace("'", "''").replace("\u2018", "\u2018\u2018").replace("\u2019", "\u2019\u2019").replace("\u201a", "\u201a\u201a").replace("\u201b", "\u201b\u201b")
+    return _CAP_AT_MARKER % (quoted, CAP_GUARD_SEC)
 
 
 def edit_copy(copy: Path, old: str, new: str) -> Path:
