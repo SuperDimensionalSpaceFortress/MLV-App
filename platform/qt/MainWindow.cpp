@@ -22362,15 +22362,31 @@ void MainWindow::undoLookAssistAfterAnalysisException( ReceiptSettings *receipt 
     if( !look_assist_lifecycle::undoAfterAnalysisException(
             callFailed, receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) )
         return;
-    hideAutoPlayNextFullscreenOverlay();   // takes no memory, so it goes in front of what does
-    // Detached sliders take no baseline (captureLookAssistBaseline), so there is none to put back or to mark.
-    if( receipt->lookAssistBaselineValid() )
+    // No exception leaves the undo: a caller behind it still has to end the session of the pump.
+    look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); },
+        [this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]()
     {
+        // Detached sliders take no baseline (captureLookAssistBaseline), so there is none to put back or to mark.
+        if( !receipt->lookAssistBaselineValid() ) return;
         restoreLookAssistBaseline( receipt );
         look_assist_lifecycle::baselineCaptured( *receipt );
-    }
-    clearLookAssistProgress();
-    logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
+    }, [this]() { tellBaselineSettingsAgain(); } );
+    try { logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") ); }
+    catch( ... ) {}
+}
+
+// For putBackWithTwoTries: the settings that restoreLookAssistBaseline puts back, each in a guard of its own. The values are those that
+// the sliders show, so nothing moves here.
+void MainWindow::tellBaselineSettingsAgain()
+{
+    look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
+    const std::initializer_list<QAbstractSlider *> sliders = {
+        ui->horizontalSliderExposure, ui->horizontalSliderContrast, ui->horizontalSliderPivot, ui->horizontalSliderTemperature,
+        ui->horizontalSliderTint, ui->horizontalSliderVibrance, ui->horizontalSliderShadows, ui->horizontalSliderHighlights,
+        ui->horizontalSliderRawBlack, ui->horizontalSliderRawWhite };
+    for( QAbstractSlider *slider : sliders )
+        look_assist_lifecycle::deliver( [slider]() { emit slider->valueChanged( slider->value() ); } );
+    look_assist_lifecycle::deliver( [this]() { toolButtonChromaSmoothChanged(); } );
 }
 
 // An edit ended the analysis on its own thread before the thread threw. The picture is the user's then. What the apply had moved for that
@@ -22424,9 +22440,9 @@ void MainWindow::endAsyncLookAssistWithoutResult( int generation, ReceiptSetting
             if( !current() )
             {
                 if( !threw || !editedSince() ) return;
-                // Two tries, as for the whole baseline.
-                const auto putBack = [this, receipt]() { putBackSettingsMovedByApply( receipt ); };
-                if( !look_assist_lifecycle::deliver( putBack ) ) look_assist_lifecycle::deliver( putBack );
+                // Two tries, as for the whole baseline. The second one skips a setting that the first one has moved already.
+                look_assist_lifecycle::putBackWithTwoTries( [this, receipt]() { putBackSettingsMovedByApply( receipt ); },
+                    [this]() { tellBaselineSettingsAgain(); } );
                 return;
             }
             m_lookAssistAsyncTarget = nullptr;
@@ -22442,7 +22458,7 @@ void MainWindow::endAsyncLookAssistWithoutResult( int generation, ReceiptSetting
                 {
                     restoreLookAssistBaseline( receipt );
                     if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
-                } );
+                }, [this]() { tellBaselineSettingsAgain(); } );
                 logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
                 return;
             }
@@ -34019,7 +34035,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                 {
                     restoreLookAssistBaseline( receipt );
                     if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
-                } );
+                }, [this]() { tellBaselineSettingsAgain(); } );
                 m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();
                 try { logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") ); }
                 catch( ... ) {}

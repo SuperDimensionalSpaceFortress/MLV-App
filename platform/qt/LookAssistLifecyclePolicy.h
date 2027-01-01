@@ -18,15 +18,25 @@ template<class Body> inline bool deliver( Body &&body ) noexcept
     catch( ... ) { return false; }
 }
 
-// What a failed measurement leaves for the window when no undo comes behind it. Putting the settings back takes memory, which can be
-// what ran out, so there are two tries, and the progress goes first: nothing that follows can keep it on the screen. The full screen has
-// a progress of its own, which covers the picture, and it goes also when the other one does not.
-template<class ClearProgress, class LeaveOverlay, class PutBack>
-inline void endAfterAnalysisException( ClearProgress clearProgress, LeaveOverlay leaveOverlay, PutBack putBack ) noexcept
+// Putting the settings back takes memory, which can be what ran out, so there are two tries. A slider tells the clip only about a value
+// that changes: one that had moved when the first try threw is in place for the second one, which says nothing, and the clip keeps the
+// value of the failed apply. So after a try that threw, every setting is told to the clip once more.
+template<class PutBack, class TellAgain>
+inline void putBackWithTwoTries( PutBack putBack, TellAgain tellAgain ) noexcept
+{
+    if( deliver( putBack ) ) return;
+    deliver( putBack );
+    deliver( tellAgain );
+}
+
+// What a failed measurement leaves for the window. The progress goes first: nothing that follows can keep it on the screen. The full
+// screen has a progress of its own, which covers the picture, and it goes also when the other one does not.
+template<class ClearProgress, class LeaveOverlay, class PutBack, class TellAgain>
+inline void endAfterAnalysisException( ClearProgress clearProgress, LeaveOverlay leaveOverlay, PutBack putBack, TellAgain tellAgain ) noexcept
 {
     deliver( clearProgress );
     deliver( leaveOverlay );
-    if( !deliver( putBack ) ) deliver( putBack );
+    putBackWithTwoTries( putBack, tellAgain );
 }
 
 // A setting that an apply moved before it gave its analysis to a thread. An edit of something else ends that analysis, and when the

@@ -2901,6 +2901,7 @@ private:
     void undoLookAssistAfterAnalysisException( ReceiptSettings *receipt );
     void endAsyncLookAssistWithoutResult( int generation, ReceiptSettings *receipt, bool threw );
     void putBackSettingsMovedByApply( ReceiptSettings *receipt );
+    void tellBaselineSettingsAgain();
     void syncLookAssistDerivedUiToReceipt( ReceiptSettings *receipt );
     lookassist::LookAssistFlavor currentLookAssistFlavor();
     void updateLookAssistFlavorSummary( void );
