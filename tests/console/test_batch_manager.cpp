@@ -2172,10 +2172,33 @@ TEST(BatchManager, WarningsThatDifferInALineBreakLookDifferent)
     QueuedJob q;
     for( const char *name : { "A B", "A\nB", "A\rB", "A\r\nB" } )
         ASSERT_TRUE(BatchJobStore::applyEvent( &q, warningEvent( QStringLiteral("not found: /d/") + QString::fromLatin1( name ) ) ));
-    const QStringList lines = BatchJobStore::rowToolTip( q ).split( QLatin1Char('\n') );
+    const QStringList lines = BatchJobStore::rowToolTip( q ).remove( QStringLiteral("</p>") ).split( QLatin1Char('\n') );
     ASSERT_EQ(5, (int)lines.size());
     const QSet<QString> shown( lines.constBegin() + 1, lines.constEnd() );
     ASSERT_EQ(4, (int)shown.size());
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r3 (adversary aa331474 A1): a file name may also hold the very sign that the tooltip
+// shows for a line break. The sign of a line break is marked and the one of a file name is not, so the two look different.
+TEST(BatchManager, ALineBreakAndItsSignInAFileNameLookDifferent)
+{
+    const ushort pairs[][2] = { { 0x000A, 0x240A }, { 0x000D, 0x240D }, { 0x2028, 0x21B5 }, { 0x2029, 0x00B6 } };
+    for( const auto &pair : pairs )
+    {
+        QueuedJob q;
+        for( const ushort code : pair )
+        {
+            QJsonObject warning = event( "warning" );
+            warning.insert( QStringLiteral("message"), QStringLiteral("not found: /d/A") + QChar( code ) + QStringLiteral("B") );
+            ASSERT_TRUE(BatchJobStore::applyEvent( &q, warning ));
+        }
+        ASSERT_EQ(2, (int)q.warnings.size());
+        const QStringList lines = BatchJobStore::rowToolTip( q ).remove( QStringLiteral("</p>") ).split( QLatin1Char('\n') );
+        ASSERT_EQ(3, (int)lines.size());
+        ASSERT_TRUE(lines.at( 1 ).contains( QChar( pair[1] ) ));
+        ASSERT_TRUE(lines.at( 1 ) != lines.at( 2 ));
+        ASSERT_TRUE(lines.at( 2 ) == QStringLiteral("not found: /d/A") + QChar( pair[1] ) + QStringLiteral("B"));
+    }
 }
 
 // BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r2 (adversary 63ef992a A6): a tooltip whose first line holds a known tag is read as
