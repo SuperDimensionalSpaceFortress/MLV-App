@@ -140,6 +140,7 @@ void selectRoute(const CorrectedRoute & route)
 {
     playbackPathTestSetEnv("MLVAPP_ENABLE_DUAL_ISO_X2_FULLRES_FIXES", "1");
     playbackPathTestSetEnv("MLVAPP_ENABLE_DUAL_ISO_X4_FULLRES_FIXES", "1");
+    playbackPathTestUnsetEnv("MLVAPP_DISABLE_PHASE4BV2");
     if (route.x_only)
     {
         playbackPathTestSetEnv("MLVAPP_DISABLE_PHASE4BV3", "1");
@@ -371,10 +372,15 @@ private:
     bool m_entered = false;
 };
 
-bool writeMapFile(const mlvObject_t * video, const char * suffix)
+QString mapFileName(const mlvObject_t * video, const char * suffix)
 {
-    QFile file(QString::asprintf("%x_%ix%i%s", video->IDNT.cameraModel, video->RAWI.raw_info.width,
-                                 video->RAWI.raw_info.height, suffix));
+    return QString::asprintf("%x_%ix%i%s", video->IDNT.cameraModel, video->RAWI.raw_info.width,
+                             video->RAWI.raw_info.height, suffix);
+}
+
+bool writeMapFile(const QString & name)
+{
+    QFile file(name);
     return file.open(QIODevice::WriteOnly) && file.write("64 64\n") == 6;
 }
 
@@ -383,6 +389,7 @@ const uint32_t kCameraWithoutFocusPattern = 0x80000285; /* 5D Mark III */
 const int kRawWidthWithFocusPattern = 1808;             /* the 1080p pattern; the clip's own width has none */
 const int kBlackLevelWithoutBadPixels = 1500;           /* the clip's own, 2047, makes the normal search find 180 */
 const int kAggressiveSearch = 1;
+const int kForcedSearch = 2;                            /* bad_pixels: search every frame */
 
 /* One way the full-resolution pass comes by a pixel map. */
 struct MapSource
@@ -402,16 +409,12 @@ void openFixtureWithMapSource(MlvPipelineFixture & fixture, const MapSource & so
     fixture.video()->IDNT.cameraModel = source.camera;
     if (source.raw_width) { fixture.video()->RAWI.raw_info.width = source.raw_width; }
     if (source.black_level) { fixture.video()->RAWI.raw_info.black_level = source.black_level; }
-    if (source.map_file)
-    {
-        ASSERT_TRUE(writeMapFile(fixture.video(), source.map_file));
-    }
 }
 
 struct MapState
 {
     int status = -1;
-    int alloc_failed = -1;
+    int build_failed = -1;
     std::size_t count = 0;
 };
 
@@ -424,18 +427,24 @@ MapState readMapState(mlvObject_t * video, const MapSource & source)
     pthread_mutex_lock(&video->llrawproc_mutex);
     const pixel_map & map = focus ? shared->focus_pixel_map : shared->bad_pixel_map;
     state.status = focus ? shared->fpm_status : shared->bpm_status;
-    state.alloc_failed = map.alloc_failed;
+    state.build_failed = map.build_failed;
     state.count = map.count;
     pthread_mutex_unlock(&video->llrawproc_mutex);
-    std::printf("ReducedReconReceiptSettings map from %s: status=%d alloc_failed=%d pixels=%zu\n",
-                source.name, state.status, state.alloc_failed, state.count);
+    std::printf("ReducedReconReceiptSettings map from %s: status=%d build_failed=%d pixels=%zu\n",
+                source.name, state.status, state.build_failed, state.count);
     std::fflush(stdout);
     return state;
 }
 
-/* The first allocation for the map fails, so pixels that need the correction do
- * not get it. Once the map is reset and can be built, the next frame does. */
-void checkFailedMapAllocation(const MapSource & source)
+enum class MapFailure
+{
+    FirstAllocation,
+    UnreadableFile, /* a folder has the name of the map file */
+};
+
+/* The map cannot be built for the first frame, so pixels that need the
+ * correction do not get it. Nobody resets the map: the next frame builds it. */
+void checkFailedMapBuild(const MapSource & source, MapFailure failure)
 {
     ScopedPlaybackPathTestState playback_path_state(
         ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
@@ -453,19 +462,38 @@ void checkFailedMapAllocation(const MapSource & source)
         selectRoute(route);
         MlvPipelineFixture fixture;
         openFixtureWithMapSource(fixture, source);
+        const QString map_file = source.map_file ? mapFileName(fixture.video(), source.map_file) : QString();
+        QFile::remove(map_file);
 
-        pixelprocFailMapAllocationForTesting(1);
-        uncorrected.push_back(renderParked(fixture, route, 0, false));
-        pixelprocFailMapAllocationForTesting(0);
-        ASSERT_EQ(1, readMapState(fixture.video(), source).alloc_failed);
+        if (failure == MapFailure::UnreadableFile)
+        {
+            ASSERT_TRUE(QDir().mkdir(map_file));
+            uncorrected.push_back(renderParked(fixture, route, 0, false));
+            ASSERT_EQ(1, readMapState(fixture.video(), source).build_failed);
+            ASSERT_TRUE(QDir().rmdir(map_file));
+            ASSERT_TRUE(writeMapFile(map_file));
+        }
+        else
+        {
+            if (source.map_file) { ASSERT_TRUE(writeMapFile(map_file)); }
+            pixelprocFailMapAllocationForTesting(1);
+            uncorrected.push_back(renderParked(fixture, route, 0, false));
+            pixelprocFailMapAllocationForTesting(0);
+        }
 
-        llrpResetFpmStatus(fixture.video());
-        llrpResetBpmStatus(fixture.video());
         corrected.push_back(renderParked(fixture, route, 1, false));
         const MapState built = readMapState(fixture.video(), source);
-        ASSERT_EQ(2, built.status);
-        ASSERT_EQ(0, built.alloc_failed);
-        ASSERT_TRUE(built.count > 0);
+        ASSERT_EQ(0, built.build_failed);
+        if (source.settings.bad_pixels == kForcedSearch)
+        {
+            ASSERT_EQ(1, built.status); /* a forced search drops its map after each frame */
+        }
+        else
+        {
+            ASSERT_EQ(2, built.status);
+            ASSERT_TRUE(built.count > 0);
+            if (source.map_file) { ASSERT_EQ(static_cast<std::size_t>(1), built.count); }
+        }
     }
     assertRefusedThenReduced(uncorrected, corrected);
 }
@@ -489,25 +517,55 @@ TEST(ReducedReconReceiptSettings, AFrameWhoseBadPixelsWereLeftOutIsNotReconstruc
 
 TEST(ReducedReconReceiptSettings, AFocusPatternThatCouldNotBeBuiltKeepsTheFrameFullResolution)
 {
-    checkFailedMapAllocation({ "focus pattern", { 1, 0, 0, 0 }, 0, kCameraWithFocusPattern, nullptr,
-                               kRawWidthWithFocusPattern });
+    checkFailedMapBuild({ "focus pattern", { 1, 0, 0, 0 }, 0, kCameraWithFocusPattern, nullptr,
+                          kRawWidthWithFocusPattern }, MapFailure::FirstAllocation);
 }
 
 /* This camera has no pattern to fall back on. */
 TEST(ReducedReconReceiptSettings, AFocusMapFileThatCouldNotBeLoadedKeepsTheFrameFullResolution)
 {
-    checkFailedMapAllocation({ ".fpm file", { 1, 0, 0, 0 }, 0, kCameraWithoutFocusPattern, ".fpm" });
+    checkFailedMapBuild({ ".fpm file", { 1, 0, 0, 0 }, 0, kCameraWithoutFocusPattern, ".fpm" },
+                        MapFailure::FirstAllocation);
+}
+
+/* The built-in pattern steps in for the file, and it is not the file's map: the
+ * first frame is refused, and the next one gets the file. */
+TEST(ReducedReconReceiptSettings, AFocusMapFileReplacedByThePatternIsLoadedForTheNextFrame)
+{
+    checkFailedMapBuild({ ".fpm file and pattern", { 1, 0, 0, 0 }, 0, kCameraWithFocusPattern, ".fpm",
+                          kRawWidthWithFocusPattern }, MapFailure::FirstAllocation);
 }
 
 /* The clip has hot pixels that the aggressive search finds. */
 TEST(ReducedReconReceiptSettings, ABadPixelSearchThatRanOutOfMemoryKeepsTheFrameFullResolution)
 {
-    checkFailedMapAllocation({ "bad pixel search", { 0, 1, 0, 0 }, kAggressiveSearch, kCameraWithoutFocusPattern, nullptr });
+    checkFailedMapBuild({ "bad pixel search", { 0, 1, 0, 0 }, kAggressiveSearch, kCameraWithoutFocusPattern, nullptr },
+                        MapFailure::FirstAllocation);
+}
+
+TEST(ReducedReconReceiptSettings, AForcedBadPixelSearchThatRanOutOfMemorySearchesTheNextFrame)
+{
+    checkFailedMapBuild({ "forced search", { 0, kForcedSearch, 0, 0 }, kAggressiveSearch, kCameraWithoutFocusPattern,
+                          nullptr }, MapFailure::FirstAllocation);
 }
 
 TEST(ReducedReconReceiptSettings, ABadPixelMapFileThatCouldNotBeLoadedKeepsTheFrameFullResolution)
 {
-    checkFailedMapAllocation({ ".bpm file", { 0, 3, 0, 0 }, 0, kCameraWithoutFocusPattern, ".bpm" });
+    checkFailedMapBuild({ ".bpm file", { 0, 3, 0, 0 }, 0, kCameraWithoutFocusPattern, ".bpm" },
+                        MapFailure::FirstAllocation);
+}
+
+/* A map file that is there and cannot be read is not the same as no map file. */
+TEST(ReducedReconReceiptSettings, AnUnreadableFocusMapFileKeepsTheFrameFullResolution)
+{
+    checkFailedMapBuild({ "unreadable .fpm", { 1, 0, 0, 0 }, 0, kCameraWithoutFocusPattern, ".fpm" },
+                        MapFailure::UnreadableFile);
+}
+
+TEST(ReducedReconReceiptSettings, AnUnreadableBadPixelMapFileKeepsTheFrameFullResolution)
+{
+    checkFailedMapBuild({ "unreadable .bpm", { 0, 3, 0, 0 }, 0, kCameraWithoutFocusPattern, ".bpm" },
+                        MapFailure::UnreadableFile);
 }
 
 /* A correction that is on but has nothing to do is no reason to refuse. */
@@ -539,7 +597,7 @@ TEST(ReducedReconReceiptSettings, AFrameWithNoPixelToCorrectIsReconstructedReduc
             const RouteRun run = renderParked(fixture, route, 0, false);
             const MapState state = readMapState(fixture.video(), kind.source);
             ASSERT_EQ(kind.status, state.status);
-            ASSERT_EQ(0, state.alloc_failed);
+            ASSERT_EQ(0, state.build_failed);
             ASSERT_EQ(static_cast<std::size_t>(0), state.count);
             ASSERT_TRUE(run.parked);
             ASSERT_EQ(0, run.render_failed);

@@ -6017,7 +6017,7 @@ static int llrawproc_worker_copy_pixel_map(pixel_map * destination,
 
     destination->type = source->type;
     destination->count = source->count;
-    destination->alloc_failed = source->alloc_failed;
+    destination->build_failed = source->build_failed;
 
     if (!source->pixels || source->count == 0)
     {
@@ -6032,7 +6032,7 @@ static int llrawproc_worker_copy_pixel_map(pixel_map * destination,
         if (!resized)
         {
             destination->count = 0;
-            destination->alloc_failed = 1;
+            destination->build_failed = 1;
             return 0;
         }
         destination->pixels = resized;
@@ -6200,15 +6200,15 @@ static const pixel_map * llrawproc_worker_get_bad_map_copy(llrawprocWorkerState_
 }
 
 /* 1 when an enabled focus or bad pixel correction did not reach every pixel it
- * should have: its map lost pixels to a failed allocation, or there is a map
- * (any status but 3 = nothing to correct) and no copy or EV table to apply it
- * with. */
+ * should have: its map could not be built completely (the next pass builds it
+ * again), or there is a map (any status but 3 = nothing to correct) and no copy
+ * or EV table to apply it with. */
 static int llrawproc_map_correction_left_out(int status,
-                                             int alloc_failed,
+                                             int build_failed,
                                              const pixel_map * copy,
                                              const llrawprocWorkerState_t * worker)
 {
-    if (alloc_failed) return 1;
+    if (build_failed) return 1;
     return status != 3 && (!copy || !worker->raw2ev);
 }
 
@@ -7000,8 +7000,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     const pixel_map * bad_map_for_interpolation = NULL;
     int focus_status_snapshot = 0;
     int bad_status_snapshot = 0;
-    int focus_map_alloc_failed = 0;
-    int bad_map_alloc_failed = 0;
+    int focus_map_build_failed = 0;
+    int bad_map_build_failed = 0;
     int focus_interpolate_outside_lock = 0;
     int bad_interpolate_outside_lock = 0;
     int bad_force_reset_after_interpolation = 0;
@@ -7202,7 +7202,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     if (focus_pixels)
     {
         const double focus_pixels_start = mlv_stage_timing_now();
-        if (shared->fpm_status < 2)
+        if (shared->fpm_status < 2 || shared->focus_pixel_map.build_failed)
         {
             int crop_rec = crop_rec_mode ? 1 : (focus_pixels == 2);
             prepare_focus_pixel_map(&shared->focus_pixel_map,
@@ -7215,7 +7215,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             llrawproc_bump_focus_map_version(shared);
         }
         focus_status_snapshot = shared->fpm_status;
-        focus_map_alloc_failed = shared->focus_pixel_map.alloc_failed;
+        focus_map_build_failed = shared->focus_pixel_map.build_failed;
         if (focus_status_snapshot == 2)
         {
             focus_map_for_interpolation = llrawproc_worker_get_focus_map_copy(worker, shared);
@@ -7228,7 +7228,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     if (bad_pixels)
     {
         const double bad_pixels_start = mlv_stage_timing_now();
-        if (shared->bpm_status < 2 || (shared->bpm_status == 2 && bad_pixels == 2))
+        if (shared->bpm_status < 2 || (shared->bpm_status == 2 && bad_pixels == 2) || shared->bad_pixel_map.build_failed)
         {
             bad_force_reset_after_interpolation = prepare_bad_pixel_map(&shared->bad_pixel_map,
                                                                         &shared->bpm_status,
@@ -7247,7 +7247,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             llrawproc_bump_bad_map_version(shared);
         }
         bad_status_snapshot = shared->bpm_status;
-        bad_map_alloc_failed = shared->bad_pixel_map.alloc_failed;
+        bad_map_build_failed = shared->bad_pixel_map.build_failed;
         if (bad_status_snapshot == 2)
         {
             bad_map_for_interpolation = llrawproc_worker_get_bad_map_copy(worker, shared);
@@ -7351,11 +7351,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         g_llrawproc_last_pre_dualiso_fix_completed = 1;
         g_llrawproc_last_pre_dualiso_fix_skipped =
             (focus_pixels && llrawproc_map_correction_left_out(focus_status_snapshot,
-                                                               focus_map_alloc_failed,
+                                                               focus_map_build_failed,
                                                                focus_map_for_interpolation,
                                                                worker))
             || (bad_pixels && llrawproc_map_correction_left_out(bad_status_snapshot,
-                                                                bad_map_alloc_failed,
+                                                                bad_map_build_failed,
                                                                 bad_map_for_interpolation,
                                                                 worker));
         if (shared)
@@ -8010,7 +8010,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             pthread_mutex_lock(&video->llrawproc_mutex);
             if (focus_pixels)
             {
-                if (shared->fpm_status < 2)
+                if (shared->fpm_status < 2 || shared->focus_pixel_map.build_failed)
                 {
                     int crop_rec = crop_rec_mode ? 1 : (focus_pixels == 2);
                     prepare_focus_pixel_map(&shared->focus_pixel_map,
@@ -8033,7 +8033,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
 
             if (bad_pixels)
             {
-                if (shared->bpm_status < 2 || (shared->bpm_status == 2 && bad_pixels == 2))
+                if (shared->bpm_status < 2 || (shared->bpm_status == 2 && bad_pixels == 2) || shared->bad_pixel_map.build_failed)
                 {
                     bad_force_reset_after_interpolation = prepare_bad_pixel_map(&shared->bad_pixel_map,
                                                                                 &shared->bpm_status,
