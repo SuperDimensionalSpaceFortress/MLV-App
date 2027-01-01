@@ -21,25 +21,25 @@ BadPixelFileHandler::BadPixelFileHandler()
 
 }
 
-//Add a pixel to bpm file
-void BadPixelFileHandler::addPixel(mlvObject_t *pMlvObject, uint32_t x, uint32_t y)
+//Add a pixel to bpm file, false when it could not be saved
+bool BadPixelFileHandler::addPixel(mlvObject_t *pMlvObject, uint32_t x, uint32_t y)
 {
     QString fileName = getFileName( pMlvObject );
     uint32_t xCor = getRealX( pMlvObject, x );
     uint32_t yCor = getRealY( pMlvObject, y );
     //qDebug() << x << y << xCor << yCor << pMlvObject->VIDF.cropPosX << pMlvObject->VIDF.cropPosY;
     QFile file( fileName );
-    bad_pixel_map_file::appendLine( file, getPixelLine( xCor, yCor ).toLatin1() );
+    return bad_pixel_map_file::appendLine( file, getPixelLine( xCor, yCor ).toLatin1() );
 }
 
-//Delete a pixel from bpm file
-void BadPixelFileHandler::removePixel(mlvObject_t *pMlvObject, uint32_t x, uint32_t y)
+//Delete a pixel from bpm file, false when it could not be saved
+bool BadPixelFileHandler::removePixel(mlvObject_t *pMlvObject, uint32_t x, uint32_t y)
 {
     QString fileName = getFileName( pMlvObject );
     uint32_t xCor = getRealX( pMlvObject, x );
     uint32_t yCor = getRealY( pMlvObject, y );
 
-    bad_pixel_map_file::removePixel( fileName, { xCor, yCor } );
+    return bad_pixel_map_file::removePixel( fileName, { xCor, yCor } );
 }
 
 //Delete the current bad pixel map
@@ -51,6 +51,12 @@ int BadPixelFileHandler::deleteCurrentMap(mlvObject_t *pMlvObject)
         return MoveToTrash( QFileInfo( fileName ).absoluteFilePath() );
     }
     return 1;
+}
+
+//The full path of the bpm file, for a message to the user
+QString BadPixelFileHandler::mapFilePath(mlvObject_t *pMlvObject)
+{
+    return QFileInfo( getFileName( pMlvObject ) ).absoluteFilePath();
 }
 
 //Is pixel included in the bpm file?

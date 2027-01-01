@@ -44711,10 +44711,10 @@ void MainWindow::badPixelPicked( int x, int y )
 
     //qDebug() << "Click in Scene:" << x << y;
     //pixel in BPM available?
-    if( BadPixelFileHandler::isPixelIncluded( m_pMlvObject, x, y ) )
-        BadPixelFileHandler::removePixel( m_pMlvObject, x, y ); //remove it
-    else
-        BadPixelFileHandler::addPixel( m_pMlvObject, x, y ); //add it
+    const bool included = BadPixelFileHandler::isPixelIncluded( m_pMlvObject, x, y );
+    const bool saved = included
+            ? BadPixelFileHandler::removePixel( m_pMlvObject, x, y ) //remove it
+            : BadPixelFileHandler::addPixel( m_pMlvObject, x, y ); //add it
 
     //Prepare crosses for bad pixel map
     BadPixelFileHandler::crossesPrepareAll( m_pMlvObject, &m_pBadPixelCrosses, m_pScene );
@@ -44726,6 +44726,16 @@ void MainWindow::badPixelPicked( int x, int y )
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
+
+    //Tell the user about a failed save last: timers run while the message is open, so nothing may be read or changed after it
+    if( !saved )
+    {
+        QMessageBox::critical( this, included ? tr( "%1 - Remove bad pixel" ).arg( APPNAME )
+                                              : tr( "%1 - Add bad pixel" ).arg( APPNAME ),
+                               ( included ? tr( "The bad pixel was not removed, because\n%1\ncould not be written. It stays in the map." )
+                                          : tr( "The bad pixel was not saved, because\n%1\ncould not be written. The pixel is not corrected." ) )
+                               .arg( QDir::toNativeSeparators( BadPixelFileHandler::mapFilePath( m_pMlvObject ) ) ) );
+    }
 }
 
 //Activate & Deactivate wbPicker
