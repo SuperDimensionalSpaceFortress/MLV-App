@@ -1190,7 +1190,7 @@ TEST(LookAssistDynamicPipeline, TheSamplerNeverGetsAChangedDarkFrameForTheOneOfT
 
 // A solver's curve for editing keeps the dark frame that the solver had. With the same one on screen the curve can get its credit. With
 // another one, or none, the job is the same and only the credit is lost.
-TEST(LookAssistDynamicPipeline, ASolversCurveKeepsItsDarkFrameAndLosesOnlyTheCreditToAnotherOne)
+TEST(LookAssistDynamicPipeline, TheSolversCurveKeepsItsDarkFrameAndLosesOnlyTheCreditToAnotherOne)
 {
     using Sampler = DynamicLookAssistSampler;
     for (const uint16_t later : {3, 4, 0})   // on screen by now: the same picture, another one, none
