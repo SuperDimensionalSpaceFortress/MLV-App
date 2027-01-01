@@ -1870,8 +1870,10 @@ function Get-DvUnpacedEvidence {
     [ordered]@{ requested = $requested; active = $active; dropFrame = $dropFrame; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
-# The columns every frame hand-off record starts with (PlaybackFrameHandoff.h columns(); playback_handoffs.py COLUMNS). Later builds added theirs at the end.
-$script:DvHandoffColumns = 'serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter'
+# The columns of a frame hand-off record (PlaybackFrameHandoff.h columns()). The first builds wrote twelve, and later ones added the rest one by one at the end, so a record
+# has the first 12, 13, 14, 15 or 16 of them (playback_handoffs.py COLUMNS to RENDER_COLUMNS). And how many rows the app keeps (Recorder::limit).
+$script:DvHandoffColumns = 'serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us,handoff_at_swap,render_failed'
+$script:DvHandoffRowLimit = 4096
 
 function Get-DvFrameHandoffsEvidence {
     <#
@@ -1894,7 +1896,8 @@ function Get-DvFrameHandoffsEvidence {
         $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'handoffs'
         $rows = ConvertTo-DvInt64 $read.fields['rows']
         $seen = ConvertTo-DvInt64 $read.fields['seen']
-        $columns = [string]$read.fields['cols']
+        $columns = @(([string]$read.fields['cols']).Split(','))
+        $known = @($script:DvHandoffColumns.Split(','))
         $session = [regex]::Escape([string]$read.fields['session'])
         $bodies = Get-DvLogRecordBodies -LogText $LogText
         # how many records name the measured Play, and how many sum it up (in any case, as the session readers find theirs)
@@ -1911,12 +1914,14 @@ function Get-DvFrameHandoffsEvidence {
         elseif (-not $read.found) { $reason = 'the run log has no playback_smoke.handoffs line for the measured session, so this build wrote no frame hand-off record' }
         elseif ($marks -ne 1 -or $summaries -ne 1) { $reason = "the run log has $marks playback_smoke.measured_session lines and $summaries playback_smoke.summary lines of that session, not one of each, so it does not say which Play the record is of" }
         elseif ($null -eq $rows -or $rows -lt 1) { $reason = "playback_smoke.handoffs says rows=$($read.fields['rows']), so the record holds no frame" }
+        elseif ($rows -gt $script:DvHandoffRowLimit) { $reason = "playback_smoke.handoffs says rows=$rows, and the app keeps no more than $($script:DvHandoffRowLimit)" }
         elseif ($seen -ne $rows) { $reason = "playback_smoke.handoffs says seen=$($read.fields['seen']) rows=$rows, so the record does not hold every frame" }
         elseif ((ConvertTo-DvInt64 $shown) -ne $rows) { $reason = "playback_smoke.summary says presented_frames=$shown and playback_smoke.handoffs says rows=$rows, so the record is not the one of these frames" }
-        elseif (-not ($columns + ',').StartsWith($script:DvHandoffColumns + ',', [StringComparison]::Ordinal)) { $reason = "playback_smoke.handoffs names columns this reader does not know (cols=$columns)" }
+        elseif ($columns.Count -lt 12 -or $columns.Count -gt $known.Count -or ($columns -join ',') -cne ($known[0..($columns.Count - 1)] -join ',')) { $reason = "playback_smoke.handoffs names columns this reader does not know (cols=$($columns -join ','))" }
         else {
             # the batches in the app's order: after the header, each starts at the count of the rows before it and holds eight rows, or the rest
-            $row = '-?[0-9]{1,20}(?:,-?[0-9]{1,20}){' + ($columns.Split(',').Count - 1) + '}'
+            # a value is a count without a sign or a zero before it; only render_input and engine_mode can be -1, for unknown (playback_handoffs.py takes the same)
+            $row = @(foreach ($column in $columns) { $(if ($column -cin @('render_input', 'engine_mode')) { '(?:-1|0|[1-9][0-9]{0,18})' } else { '(?:0|[1-9][0-9]{0,18})' }) }) -join ','
             $invariant = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
             $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + $session + ' first=(?<first>0|[1-9][0-9]{0,9}) data=(?<data>' + $row + '(?:;' + $row + '){0,7})\z', $invariant)
             $header = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoffs session=' + $session + ' ', $invariant)
