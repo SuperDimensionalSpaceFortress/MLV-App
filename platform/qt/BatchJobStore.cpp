@@ -579,14 +579,17 @@ QString onOneLine( QString text )
     return text;
 }
 
-/* The same for the tooltip, where each kind of line break has a sign of its own: two texts that differ look different. */
-QString withVisibleLineBreaks( QString text )
+/* The same for the tooltip, as rich text, where each kind of line break has a sign of its own, underlined. An escaped text
+ * holds no tag, so a sign that is part of a file name is not underlined: two texts that differ look different. */
+QString warningAsRichText( const QString &text )
 {
-    text.replace( QChar( 0x000A ), QChar( 0x240A ) ); /* SYMBOL FOR LINE FEED */
-    text.replace( QChar( 0x000D ), QChar( 0x240D ) ); /* SYMBOL FOR CARRIAGE RETURN */
-    text.replace( QChar( 0x2028 ), QChar( 0x21B5 ) );
-    text.replace( QChar( 0x2029 ), QChar( 0x00B6 ) );
-    return text;
+    const auto sign = []( ushort code ) -> QString { return QStringLiteral("<u>") + QChar( code ) + QStringLiteral("</u>"); };
+    QString html = text.toHtmlEscaped();
+    html.replace( QChar( 0x000A ), sign( 0x240A ) ); /* SYMBOL FOR LINE FEED */
+    html.replace( QChar( 0x000D ), sign( 0x240D ) ); /* SYMBOL FOR CARRIAGE RETURN */
+    html.replace( QChar( 0x2028 ), sign( 0x21B5 ) );
+    html.replace( QChar( 0x2029 ), sign( 0x00B6 ) );
+    return html;
 }
 
 } // namespace
@@ -606,10 +609,11 @@ QString BatchJobStore::rowToolTip( const QueuedJob &job )
     QString text = job.message.isEmpty() ? QString() : job.message + QLatin1Char('\n');
     text += warningCountText( job.warningCount ) + QStringLiteral(", different texts kept: ")
           + QString::number( job.warnings.size() );
-    for( const QString &warning : job.warnings ) text += QLatin1Char('\n') + withVisibleLineBreaks( warning );
     /* Qt reads a tooltip as rich text when its first line holds a known tag, and a file name may hold one (POSIX). So it is
      * always rich text here, with every character of the texts escaped and every space and line kept. */
-    return QStringLiteral("<p style=\"white-space:pre-wrap\">") + text.toHtmlEscaped() + QStringLiteral("</p>");
+    QString html = text.toHtmlEscaped();
+    for( const QString &warning : job.warnings ) html += QLatin1Char('\n') + warningAsRichText( warning );
+    return QStringLiteral("<p style=\"white-space:pre-wrap\">") + html + QStringLiteral("</p>");
 }
 
 qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )
