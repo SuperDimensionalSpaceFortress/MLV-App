@@ -515,6 +515,20 @@ public:
     using JobWatch = void ( * )( const DynamicLookAssistSampler &, const Job & );
     static JobWatch &jobWatchForTest() { static JobWatch watch = nullptr; return watch; }
 
+    // Calls attempt() again, 100 ms after it has thrown, until it does not throw. Once two seconds have passed on the clock of now(), no
+    // other try begins; one that runs by then may end. pause() returns true to end this earlier. True: a try succeeded.
+    template<typename Attempt, typename Now, typename Pause>
+    static bool triedForTwoSeconds( const Attempt &attempt, const Now &now, const Pause &pause )
+    {
+        const auto end = now() + std::chrono::seconds( 2 );
+        for( ;; )
+        {
+            try { attempt(); return true; }
+            catch( ... ) {}
+            if( pause( std::chrono::milliseconds( 100 ) ) || now() >= end ) return false;
+        }
+    }
+
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
 
@@ -1380,21 +1394,20 @@ private:
     // there is no answer, and the request is not in flight any more.
     void answerWithoutMemory( const PendingTask &task ) noexcept
     {
-        for( int left = 20; ; --left )
-        {
-            try
-            {
+        const bool answered = triedForTwoSeconds(
+            [this, &task]() {
                 Result failed;
                 failed.generation = task.job.generation;
                 failed.receiptIdentity = task.job.receiptIdentity;
                 failed.fallback = QStringLiteral( "no_memory" );
                 deliver( task, std::move( failed ) );
-                return;
-            }
-            catch( ... ) {}
-            std::unique_lock<std::mutex> lock( m_mutex );
-            if( left <= 0 || m_cv.wait_for( lock, std::chrono::milliseconds( 100 ), [this]() { return m_stop || m_hasPending; } ) ) break;
-        }
+            },
+            []() { return std::chrono::steady_clock::now(); },
+            [this]( std::chrono::milliseconds time ) {
+                std::unique_lock<std::mutex> lock( m_mutex );
+                return m_cv.wait_for( lock, time, [this]() { return m_stop || m_hasPending; } );
+            } );
+        if( answered ) return;
         uint64_t current = task.job.generation;
         m_inFlightGeneration->compare_exchange_strong( current, 0, std::memory_order_acq_rel );
     }

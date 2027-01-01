@@ -2760,6 +2760,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     if( allSamplesMeasured ) *allSamplesMeasured = false;
     if( workersStarted ) *workersStarted = 0;
     if( workersSampled ) *workersSampled = 0;
+    if( threadThrew ) *threadThrew = false;
     if( outCurve ) outCurve->keyframes.clear();   // a run that is stopped before it starts leaves no older curve either
     if( isCancelled && isCancelled() ) return false;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;

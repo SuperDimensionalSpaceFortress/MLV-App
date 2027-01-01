@@ -2622,13 +2622,19 @@ TEST(LookAssistSamplerProcess, AFailedSamplingThreadStopsTheOtherAndNamesItsReas
             failed = false;
             LookAssistKeyframeCurve curve;
             const std::vector<mlvObject_t *> others{second.clip};
+            bool threw = false;
             const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve(
                 first.clip, first.proc, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &curve, question,
-                nullptr, others, nullptr, nullptr, nullptr, &grade);
+                nullptr, others, nullptr, nullptr, nullptr, &grade, &threw);
             if (after) std::printf("moment %d: %d questions after the failure\n", moment, int(after));
             ASSERT_TRUE(failed && asked >= moment);
             ASSERT_TRUE(!sampled && curve.isEmpty());
             ASSERT_EQ(0, int(after));
+            ASSERT_TRUE(threw);
+            // Adversary A3 on feb440d1: a later call that has no thread does not repeat that.
+            ReceiptApplier::sampleDynamicLookAssistCurve(nullptr, nullptr, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1,
+                                                         job.config, &curve, nullptr, nullptr, {}, nullptr, nullptr, nullptr, nullptr, &threw);
+            ASSERT_FALSE(threw);
         }
     }
 
@@ -2651,6 +2657,45 @@ TEST(LookAssistSamplerProcess, AFailedSamplingThreadStopsTheOtherAndNamesItsReas
 // without memory for two seconds there is none and the request is no longer in flight. The worker takes the next request either way.
 TEST(LookAssistSamplerProcess, AnExceptionInTheWorkerIsAnsweredAsAFailedSample)
 {
+    // Adversary A1 on feb440d1: the tries were counted and not timed, so a slow refusal let them go on for longer. Here on a clock that
+    // only the tries and the waits move: the time that a refused try takes, the time from which there is memory again, and the wait that
+    // another task ends. Each answer that a try before the two seconds can give is given, and no try begins after them.
+    using std::chrono::milliseconds;
+    int cases = 0;
+    for (const int takes : {6, 0, 1, 50, 99, 100, 101, 150, 700, 1899, 1900, 1901, 1999, 2000, 2001, 5000})
+    {
+        for (int back = 0; back <= 2200; back += 25)
+        {
+            for (const int ends : {0, 1, 7, 1000000})   // the number of the wait that is ended early
+            {
+                std::chrono::steady_clock::time_point clock{};
+                const auto passed = [&clock] { return int(std::chrono::duration_cast<milliseconds>(clock.time_since_epoch()).count()); };
+                int last = -1, waits = 0;
+                const bool answered = Sampler::triedForTwoSeconds(
+                    [&] {
+                        last = passed();
+                        if (last >= back) return;
+                        clock += milliseconds(takes);
+                        throw std::bad_alloc();
+                    },
+                    [&clock] { return clock; },
+                    [&](milliseconds time) {
+                        if (waits++ == ends) return true;
+                        clock += time;
+                        return false;
+                    });
+                const int step = takes + 100, needed = (back + step - 1) / step;   // the refused tries before the first one with memory
+                const bool expected = needed * step < 2000 && needed <= ends;
+                if (last >= 2000 || answered != expected)
+                    std::printf("takes %d, back %d, ends %d: answered=%d, last try at %d ms\n", takes, back, ends, int(answered), last);
+                ASSERT_TRUE(last < 2000);
+                ASSERT_EQ(expected, answered);
+                ++cases;
+            }
+        }
+    }
+    std::printf("%d cases on a clock of their own\n", cases);
+
     // A delivery copies the callback on the thread of the worker. There is no memory for the next refusals of them.
     struct Keep
     {
