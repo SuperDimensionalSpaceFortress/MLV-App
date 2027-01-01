@@ -412,6 +412,7 @@ HEADERS += MainWindow.h \
            HubHostPlaybackGuard.h \
            ReceiptParityPaths.h \
            PlaybackFrameRange.h \
+           ReceiptCut.h \
            BadFramePlaybackPolicy.h \
            BadFrameTickStrip.h \
            OutputDirIdentity.h \

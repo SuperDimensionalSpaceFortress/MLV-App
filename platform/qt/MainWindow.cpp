@@ -48,6 +48,7 @@
 #include "PlaybackGatePolicy.h"
 #include "PlaybackPrepPresentationPolicy.h"
 #include "PresentSetupSampleReader.h"
+#include "ReceiptCut.h"
 #include "VisualCaptureSourceDifference.h"
 #include "ClipOpenAbortPolicy.h"
 #include "ResizeStillDrawingWait.h"
@@ -19429,8 +19430,7 @@ void MainWindow::on_actionExportReceipt_triggered()
     xmlWriter.writeAttribute( "mlvapp", VERSION );
 
     //A cut that is only shown shortened, because the clip opened short, goes out as it was saved
-    ReceiptSettings saved = *GET_RECEIPT( clipToExport );
-    saved.restoreSavedCut();
+    ReceiptSettings saved = receipt_cut::savedCopy( *GET_RECEIPT( clipToExport ) );
     writeXmlElementsToFile( &xmlWriter, &saved );
 
     xmlWriter.writeEndElement();
@@ -20290,8 +20290,7 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     xmlWriter->writeTextElement( "vidstabZoom",             QString( "%1" ).arg( receipt->vidStabZoom() ) );
     xmlWriter->writeTextElement( "vidstabSmoothing",        QString( "%1" ).arg( receipt->vidStabSmoothing() ) );
     xmlWriter->writeTextElement( "vidstabTripod",           QString( "%1" ).arg( receipt->vidStabTripod() ) );
-    xmlWriter->writeTextElement( "cutIn",                   QString( "%1" ).arg( receipt->cutIn() ) );
-    xmlWriter->writeTextElement( "cutOut",                  QString( "%1" ).arg( receipt->cutOut() ) );
+    receipt_cut::writeXml( *xmlWriter, *receipt );
     xmlWriter->writeTextElement( "debayer",                 QString( "%1" ).arg( receipt->debayer() ) );
 }
 
@@ -20829,44 +20828,20 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     {
         const int totalFrames = m_pMlvObject ? getMlvFrames( m_pMlvObject ) : 0;
         const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment();
-        // The saved cut is clamped to this open of the clip, not the cut that an earlier, shorter open left
-        if( totalFrames > 0 ) receipt->restoreSavedCut();
-        const playback_frame_range::CutRange normalized =
-            playback_frame_range::normalizeCutRange(
-                static_cast<int>( receipt->cutIn() ),
-                static_cast<int>( receipt->cutOut() ),
-                totalFrames );
-        if( normalized.valid && normalized.changed )
+        const receipt_cut::OpenedCut opened = receipt_cut::openFor( *receipt, totalFrames, repairDisabled );
+        if( opened.repairSkipped || opened.repaired )
         {
-            if( repairDisabled )
-            {
-                logInteractionEvent(
-                    QStringLiteral("play.cut_range_repair_disabled"),
-                    QStringLiteral("where=setSliders cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6")
-                        .arg( static_cast<int>( receipt->cutIn() ) )
-                        .arg( static_cast<int>( receipt->cutOut() ) )
-                        .arg( normalized.cutIn )
-                        .arg( normalized.cutOut )
-                        .arg( totalFrames )
-                        .arg( ui->horizontalSliderPosition->value() ) );
-            }
-            else
-            {
-                logInteractionEvent(
-                    QStringLiteral("play.cut_range_repaired"),
-                    QStringLiteral("where=setSliders cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6")
-                        .arg( static_cast<int>( receipt->cutIn() ) )
-                        .arg( static_cast<int>( receipt->cutOut() ) )
-                        .arg( normalized.cutIn )
-                        .arg( normalized.cutOut )
-                        .arg( totalFrames )
-                        .arg( ui->horizontalSliderPosition->value() ) );
-                receipt->takeCutForClip( static_cast<uint32_t>( normalized.cutIn ),
-                                         static_cast<uint32_t>( normalized.cutOut ),
-                                         static_cast<uint32_t>( totalFrames ) );
-            }
+            logInteractionEvent(
+                opened.repaired ? QStringLiteral("play.cut_range_repaired") : QStringLiteral("play.cut_range_repair_disabled"),
+                QStringLiteral("where=setSliders cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6")
+                    .arg( opened.beforeIn )
+                    .arg( opened.beforeOut )
+                    .arg( opened.normalized.cutIn )
+                    .arg( opened.normalized.cutOut )
+                    .arg( totalFrames )
+                    .arg( ui->horizontalSliderPosition->value() ) );
         }
-        if( totalFrames > 0 && normalized.valid && ( !repairDisabled || !normalized.changed ) )
+        if( opened.setsBoxes )
         {
             const int minCut = repairDisabled ? 0 : 1;
             const int targetCutIn = static_cast<int>( receipt->cutIn() );
@@ -26143,8 +26118,7 @@ void MainWindow::captureReceiptControls( ReceiptSettings *receipt )
     receipt->setStretchFactorX( getHorizontalStretchFactor(true) );
     receipt->setStretchFactorY( getVerticalStretchFactor(true) );
 
-    receipt->setCutIn( ui->spinBoxCutIn->value() );
-    receipt->setCutOut( ui->spinBoxCutOut->value() );
+    receipt_cut::capture( *receipt, ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value() );
 
     if( ui->actionPlaybackPosition->isChecked() ) receipt->setLastPlaybackPosition( ui->horizontalSliderPosition->value() );
     else receipt->setLastPlaybackPosition( 0 );
@@ -47350,11 +47324,7 @@ bool MainWindow::normalizePlaybackCutRangeForLoadedClip( const char *where )
     // unlike the receipt-load and clip-load call sites, which must leave a deliberate
     // single-frame trim untouched.
     const playback_frame_range::CutRange normalized =
-        playback_frame_range::normalizeCutRange(
-            ui->spinBoxCutIn->value(),
-            ui->spinBoxCutOut->value(),
-            totalFrames,
-            true );
+        receipt_cut::forPlay( ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), totalFrames );
     if( !normalized.valid ) return false;
 
     const int cutInBefore = ui->spinBoxCutIn->value();
@@ -47491,25 +47461,10 @@ bool MainWindow::initCutInOut(int frames, const QString &loadedFileName)
               && SESSION_ACTIVE_CLIP_ROW >= 0
               && SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT
               && ACTIVE_RECEIPT != nullptr );
-        const bool receiptMatchesClip =
-            hasActiveRow
-            && ( loadedFileName.isEmpty()
-                 || ACTIVE_RECEIPT->fileName() == loadedFileName
-                 || ( !ACTIVE_RECEIPT->fileName().isEmpty()
-                      && QFileInfo( ACTIVE_RECEIPT->fileName() ) == QFileInfo( loadedFileName ) )
-                 || ( ACTIVE_CLIP != nullptr
-                      && ( ACTIVE_CLIP->getPath() == loadedFileName
-                           || ( !ACTIVE_CLIP->getPath().isEmpty()
-                                && QFileInfo( ACTIVE_CLIP->getPath() ) == QFileInfo( loadedFileName ) ) ) ) );
-        const bool hasActiveReceipt = receiptMatchesClip;
-        const playback_frame_range::InitialCutRangePlan plan =
-            playback_frame_range::initialCutRangeForLoadedClip(
-                frames,
-                hasActiveReceipt,
-                hasActiveReceipt ? ACTIVE_RECEIPT->wasNeverLoaded() : true,
-                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->savedCutIn() ) : 1,
-                hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->savedCutOut() ) : frames,
-                repairDisabled );
+        const playback_frame_range::InitialCutRangePlan plan = receipt_cut::initialRange(
+            hasActiveRow ? ACTIVE_RECEIPT : nullptr,
+            hasActiveRow && ACTIVE_CLIP != nullptr ? ACTIVE_CLIP->getPath() : QString(),
+            loadedFileName, frames, repairDisabled );
         if( plan.logRepairDisabled )
         {
             {
