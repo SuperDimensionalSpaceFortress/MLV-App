@@ -133,14 +133,17 @@ namespace
 
 /* Installs the cancel handlers for the lifetime of one rendered export and restores the
  * previous dispositions afterwards, so a batch run of several clips cannot leave a stale
- * handler behind and CDNG runs in the same process are unaffected. */
+ * handler behind and CDNG runs in the same process are unaffected.
+ * The flag belongs to the run, not to one clip (BATCH-CANCEL-SKIP-ERRORS-STARTS-NEXT-CLIP-1): BatchRunner::run resets it
+ * once, before its first clip, so a cancel that comes after a clip's last check still ends the run. */
 class BatchRenderCancelScope
 {
 public:
+    static void reset() { g_batchRenderCancelRequested = 0; }
+
     BatchRenderCancelScope()
     {
-        g_batchRenderCancelRequested = 0;
-        m_previousInt  = std::signal( SIGINT,  batchRenderCancelSignalHandler );
+        m_previousInt  = std::signal( SIGINT, batchRenderCancelSignalHandler );
         m_previousTerm = std::signal( SIGTERM, batchRenderCancelSignalHandler );
     }
 
@@ -2490,6 +2493,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
          * DONE or FAIL record, so a progress consumer never keeps the credit of a clip that published nothing. The
          * plain single-clip CLI keeps master's log and exit codes: no FAIL line, and a preflight refusal exits 2. */
         const bool reportEachClip = clipCount > 1 || jobMode || BatchProgressJson::enabled();
+        bool cancelledRun = false;
+        BatchRenderCancelScope::reset();
 
         for( int clipIndex = 0; clipIndex < clipCount; ++clipIndex )
         {
@@ -2614,11 +2619,26 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             {
                 failed++;
                 lastFailureExit = clipExit;
-                if( !BatchContext::skipErrors() ) break;
             }
+
+            /* --skip-errors goes on after a failure, never after a cancel. A cancel that comes after the last clip was
+             * published cuts nothing. */
+            const bool cancelStopsRun = BatchRenderCancelScope::cancelled()
+                                     && ( clipExit != 0 || clipIndex + 1 < clipCount );
+            if( cancelStopsRun )
+            {
+                cancelledRun = true;
+                break;
+            }
+            if( clipExit != 0 && !BatchContext::skipErrors() ) break;
         }
 
         const double totalElapsedRendered = totalTimer.elapsed() / 1000.0;
+        if( cancelledRun && clipCount > 1 )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] WARNING BATCH_CANCELLED not_started=%1\n")
+                       .arg( clipCount - succeeded - failed ));
+        }
         BatchLogger::out(QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=%1 mismatched=%2 applied=%3 not_analysed=%4 rules=%5\n")
                    .arg( QString::number( advisorAnalysed ), QString::number( advisorMismatched ),
                          QString::number( advisorApplied ), QString::number( advisorNotAnalysed ),
@@ -2627,6 +2647,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                    .arg( QString::number( clipCount ), QString::number( succeeded ),
                          QString::number( failed ), QString::number( totalElapsedRendered, 'f', 1 ) ));
         if( clipCount == 1 ) return singleClipExit;
+        if( cancelledRun ) return 4; /* the typed cancellation, also with --skip-errors */
         if( failed == 0 ) return 0;
         if( !BatchContext::skipErrors() ) return lastFailureExit;
         return 1;
