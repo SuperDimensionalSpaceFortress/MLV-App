@@ -20,6 +20,7 @@
 #include <initializer_list>
 #include <new>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1609,9 +1610,15 @@ struct Editor
     }
 };
 
+/* The record of a merged clip with the default reconstruction. */
+std::string mergedRecord( int mode, int ev, int black, int pattern, bool perFrame, const std::string &levels )
+{
+    return batch_resume::recordOfMergedClip( levels, mode, ev, black, pattern, perFrame, 0, 0, 1 );
 }
 
-/* Every pair of receipts of one forced clip, for two attempts of a CDNG export. The frames of the first one are continued exactly when both
+}
+
+/* Every pair of receipts of one forced clip, for two attempts of a CDNG export.The frames of the first one are continued exactly when both
  * receipts give the same match; which one that is, is written out here. A pipeline row holds the same function against the decoder. */
 TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
 {
@@ -1637,7 +1644,7 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
                                          pattern, got.evSlider, got.blackDelta, got.pattern );
                         ASSERT_TRUE( equal );
                         attempts.push_back(
-                            { levels + batch_resume::forcedMatchRecord( true, got.evSlider, got.blackDelta, got.pattern ), want } );
+                            { mergedRecord( DISO_20BIT, got.evSlider, got.blackDelta, got.pattern, true, levels ), want } );
                     }
     ASSERT_EQ( 504, static_cast<int>( attempts.size() ) );
     int wrong = 0;
@@ -1654,13 +1661,13 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
     // an earlier build wrote no match, so its frames are written again, once
     for( const Attempt &now : attempts ) ASSERT_EQ( 1u, batch_resume::resumeCutInForLevels( 3, 1, levels, now.record ) );
     // nothing changes for a clip that is not forced
-    ASSERT_TRUE( batch_resume::forcedMatchRecord( false, -400, 7, 3 ).empty() );
-    ASSERT_TRUE( batch_resume::forcedMatchRecord( false, -400, 7, 0, false ).empty() );
+    ASSERT_EQ( levels, mergedRecord( DISO_OFF, -400, 7, 3, true, levels ) );
+    ASSERT_EQ( levels, mergedRecord( DISO_OFF, -400, 7, 0, false, levels ) );
     // MLVAPP_DISO_PER_FRAME_PHASE=0 keeps the pattern of the first frame. Only an automatic pattern depends on it.
     for( int pattern = 0; pattern <= 5; ++pattern )
     {
-        const std::string perFrame = levels + batch_resume::forcedMatchRecord( true, -400, 0, pattern, true );
-        const std::string held = levels + batch_resume::forcedMatchRecord( true, -400, 0, pattern, false );
+        const std::string perFrame = mergedRecord( DISO_20BIT, -400, 0, pattern, true, levels );
+        const std::string held = mergedRecord( DISO_20BIT, -400, 0, pattern, false, levels );
         ASSERT_EQ( pattern == 0 ? 1u : 3u, batch_resume::resumeCutInForLevels( 3, 1, held, perFrame ) );
         ASSERT_EQ( pattern == 0 ? 1u : 3u, batch_resume::resumeCutInForLevels( 3, 1, perFrame, held ) );
         ASSERT_EQ( 3u, batch_resume::resumeCutInForLevels( 3, 1, held, held ) );
@@ -1674,48 +1681,108 @@ TEST(DualIsoPixelDecision, AResumeContinuesExactlyTheFramesOfTheSameMatch)
         "const bool forcedClipIsMerged = receipt->dualIsoForced() == DISO_FORCED "
         "&& !CdngSequenceExport::writesRecordedFrames( cdngCodecProfile, isMcrawLoaded( mlvObject ) ) "
         "&& CdngSequenceExport::writesWithRawFixes( receipt->rawFixesEnabled(), lookAssistApplied ); "
-        "levelsRecord += batch_resume::forcedMatchRecord( forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF, "
+        "levelsRecord = batch_resume::recordOfMergedClip( levelsRecord, forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF, "
         "forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern, "
-        "!qgetenv( \"MLVAPP_DISO_PER_FRAME_PHASE\" ).startsWith( '0' ) );" ) );
+        "!qgetenv( \"MLVAPP_DISO_PER_FRAME_PHASE\" ).startsWith( '0' ), // as dualiso_phase_verify_enabled() reads it "
+        "llrpGetDualIsoInterpolationMethod( mlvObject ), llrpGetDualIsoAliasMapMode( mlvObject ), "
+        "llrpGetDualIsoFullResBlendingMode( mlvObject ) ); std::string priorRecord;" ) );
+    // the last word of the record: nothing is added to it after the match
+    ASSERT_TRUE( added >= 0 && added > batch.indexOf( QStringLiteral( "levelsRecord += \" dyn=\"" ) ) );
     ASSERT_TRUE( repoText( "src/mlv/llrawproc/dualiso.c" ).simplified().contains( QStringLiteral(
         "getenv(\"MLVAPP_DISO_PER_FRAME_PHASE\"); g_dualiso_phase_verify_enabled_cache = (v && v[0] == '0') ? 0 : 1;" ) ) );
-    ASSERT_TRUE( added >= 0 && added < batch.indexOf( QStringLiteral( "std::string priorRecord;" ) ) );
 }
 
 // The record names what the merge of each mode uses, and nothing else. Preview uses the row pattern alone (diso_get_preview): 1 to 4 as it is,
 // anything else is found in the first frame and then kept, whatever the diagnostic switch says.
 TEST(DualIsoPixelDecision, TheRecordNamesOnlyWhatTheMergeOfItsModeUses)
 {
-    const auto record = []( int mode, int ev, int black, int pattern, bool perFrame )
-        { return batch_resume::forcedMatchRecord( mode, ev, black, pattern, perFrame ); };
     int wrong = 0;
     for( const int ev : { -600, -400, 0, 1 } )
         for( const int black : { -1, 0, 7 } )
-            for( const bool perFrame : { true, false } )
-                for( int pattern = -4; pattern <= 6; ++pattern )
-                {
-                    const std::string preview = pattern == 1 ? " match=preview/1" : pattern == 2 ? " match=preview/2"
-                        : pattern == 3 ? " match=preview/3" : pattern == 4 ? " match=preview/4" : " match=preview/0";
-                    wrong += record( DISO_FAST, ev, black, pattern, perFrame ) != preview;
-                    // Off, and a mode that the decoder does not know: nothing is merged
-                    wrong += !record( DISO_OFF, ev, black, pattern, perFrame ).empty();
-                    wrong += !record( 3, ev, black, pattern, perFrame ).empty() || !record( -1, ev, black, pattern, perFrame ).empty();
-                }
+            for( const int reconstruction : { 0, 1, 2, 3, 4, 5, 6, 7 } )
+                for( const bool perFrame : { true, false } )
+                    for( int pattern = -4; pattern <= 6; ++pattern )
+                    {
+                        const auto record = [&]( int mode )
+                            { return batch_resume::recordOfMergedClip( "x", mode, ev, black, pattern, perFrame, reconstruction & 1,
+                                                                       reconstruction & 2, reconstruction & 4 ); };
+                        const std::string preview = pattern == 1 ? "merged x match=preview/1 end" : pattern == 2 ? "merged x match=preview/2 end"
+                            : pattern == 3 ? "merged x match=preview/3 end" : pattern == 4 ? "merged x match=preview/4 end"
+                                                                                           : "merged x match=preview/0 end";
+                        wrong += record( DISO_FAST ) != preview;
+                        // Off, and a mode that the decoder does not know: nothing is merged
+                        wrong += record( DISO_OFF ) != "x" || record( 3 ) != "x" || record( -1 ) != "x";
+                    }
     ASSERT_EQ( 0, wrong );
     // On keeps its full text
-    ASSERT_EQ( std::string( " match=-400/0/2" ), record( DISO_20BIT, -400, 0, 2, true ) );
-    ASSERT_EQ( std::string( " match=-600/7/2" ), record( DISO_20BIT, -600, 7, 2, true ) );
-    ASSERT_EQ( std::string( " match=1/-1/0" ), record( DISO_20BIT, 1, -1, 0, true ) );
-    ASSERT_EQ( std::string( " match=1/-1/0/held" ), record( DISO_20BIT, 1, -1, 0, false ) );
-    // the decoder: Preview gets the pattern and no other value of the match, and reads no switch
-    ASSERT_TRUE( repoText( "src/mlv/llrawproc/llrawproc.c" ).simplified().contains( QStringLiteral(
+    const auto on = []( int ev, int black, int pattern, bool perFrame, int interpolation, int aliasMap, int fullRes )
+        { return batch_resume::recordOfMergedClip( "x", DISO_20BIT, ev, black, pattern, perFrame, interpolation, aliasMap, fullRes ); };
+    ASSERT_EQ( std::string( "merged x match=-400/0/2 interpolation=0 aliasmap=0 fullres=1 end" ), on( -400, 0, 2, true, 0, 0, 1 ) );
+    ASSERT_EQ( std::string( "merged x match=-400/0/2 interpolation=0 aliasmap=0 fullres=1 end" ), on( -400, 0, 2, false, 0, 0, 1 ) );
+    ASSERT_EQ( std::string( "merged x match=-600/7/2 interpolation=1 aliasmap=0 fullres=1 end" ), on( -600, 7, 2, true, 1, 0, 1 ) );
+    ASSERT_EQ( std::string( "merged x match=1/-1/0/each interpolation=0 aliasmap=1 fullres=1 end" ), on( 1, -1, 0, true, 0, 1, 1 ) );
+    ASSERT_EQ( std::string( "merged x match=1/-1/0/held interpolation=0 aliasmap=0 fullres=0 end" ), on( 1, -1, 0, false, 0, 0, 0 ) );
+    // the alias map and the blending are on with any value but 0, as the decoder reads them
+    ASSERT_EQ( on( 1, -1, 0, true, 0, 1, 1 ), on( 1, -1, 0, true, 0, 2, -1 ) );
+    // the decoder: Preview gets the pattern and no other value of the match, and reads no switch. On gets the three settings of the reconstruction.
+    const QString decoder = repoText( "src/mlv/llrawproc/llrawproc.c" ).simplified();
+    ASSERT_TRUE( decoder.contains( QStringLiteral(
         "diso_get_preview(raw_image_buff, raw_info.width, raw_info.height, raw_info.black_level, raw_info.white_level, "
         "&worker->diso_pattern, 0, &worker->diso_preview_scratch);" ) ) );
+    ASSERT_TRUE( decoder.contains( QStringLiteral(
+        "diso_get_full20bit(raw_info, raw_image_buff, dark_frame_mode, diso1, diso2, &worker->diso_pattern, auto_correction_ptr, "
+        "ev_correction_ptr, black_delta_ptr, diso_averaging, diso_alias_map, diso_frblending," ) ) );
     // the writer and the check of a written DNG ask the same function as the record
     ASSERT_TRUE( repoText( "src/batch/CdngSequenceExport.cpp" ).simplified().contains( QStringLiteral(
         "if( writesWithRawFixes( rawFixEnabled, applyLookAssistDngDefaults ) ) { mlvObject->llrawproc->fix_raw = 1; }" ) ) );
     ASSERT_TRUE( repoText( "src/batch/BatchRunner.cpp" ).simplified().contains( QStringLiteral(
         "if( CdngSequenceExport::writesWithRawFixes( rawFixesEnabled, lookAssistApplied ) ) mlvObject->llrawproc->fix_raw = 1;" ) ) );
+}
+
+/* r21: a record that lost its end, cut at every byte and held against the record of every setting: the same and other merges, and clips that are
+ * not merged. Until r20 the record of a held pattern, cut before "/held", was the record of a pattern found in each frame. */
+TEST(DualIsoPixelDecision, ARecordThatWasCutShortIsNoRecord)
+{
+    std::set<std::string> whole;
+    std::vector<std::string> merged;
+    for( const int mode : { DISO_OFF, DISO_20BIT, DISO_FAST } )
+        for( const std::string tail : { "", " laGrade=10,1.5,1,2.25", " laGrade=100,1.5,1,2.25", " laGrade=100,1.5,1,2.25 dyn=0123456789abcdef" } )
+        {
+            const std::string levels = batch_resume::rawLevelsRecord( 2048, 15000, 2, true, mode, 0, std::string(), !tail.empty() ) + tail;
+            whole.insert( levels );   // a clip that is not merged, for example a forced one that is set back to its header
+            if( mode == DISO_OFF ) continue;
+            for( const int ev : { -400, -40, 1 } )
+                for( const int black : { -1, 1, 10 } )
+                    for( int pattern = 0; pattern <= 5; ++pattern )
+                        for( const bool perFrame : { true, false } )
+                            for( int reconstruction = 0; reconstruction < 8; ++reconstruction )
+                            {
+                                merged.push_back( batch_resume::recordOfMergedClip( levels, mode, ev, black, pattern, perFrame,
+                                                                                    reconstruction & 1, reconstruction & 2, reconstruction & 4 ) );
+                                whole.insert( merged.back() );
+                            }
+        }
+    // On: 3 EV x 3 black x (2 automatic + 5 picked patterns) x 8; Preview: patterns 0 to 4; 4 tails each; and 12 records without a merge
+    ASSERT_EQ( 4 * ( 3 * 3 * 7 * 8 + 5 ) + 12, static_cast<int>( whole.size() ) );
+    int cuts = 0;
+    int accepted = 0;
+    for( const std::string &record : std::set<std::string>( merged.begin(), merged.end() ) )
+    {
+        ASSERT_EQ( 3u, batch_resume::resumeCutInForLevels( 3, 1, record, record ) );
+        for( size_t length = 0; length < record.size(); ++length )
+        {
+            // as the runner reads the file: without white space at its ends
+            const std::string cut = QByteArray::fromStdString( record.substr( 0, length ) ).trimmed().toStdString();
+            const auto same = whole.find( cut );
+            ++cuts;
+            if( same == whole.end() ) continue;
+            accepted += batch_resume::resumeCutInForLevels( 3, 1, cut, *same ) != 1u;
+            if( accepted == 1 ) std::printf( "    '%s' is taken for '%s'\n", cut.c_str(), same->c_str() );
+        }
+    }
+    std::printf( "    %d cuts of %d records, %d accepted\n", cuts, 4 * ( 3 * 3 * 7 * 8 + 5 ), accepted );
+    ASSERT_TRUE( cuts > 200000 );
+    ASSERT_EQ( 0, accepted );
 }
 
 /* A found clip, saved at every moment. What its receipt holds is what the user chose, and automatic otherwise. */

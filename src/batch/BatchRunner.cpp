@@ -3022,13 +3022,6 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
             receipt->rawLevelsSource(), receipt->rawFixesEnabled(), llrpGetDualIsoMode( mlvObject ), cdngCodecProfile,
             propertiesAtPublish, lookAssistApplied );
-        const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
-        const bool forcedClipIsMerged = receipt->dualIsoForced() == DISO_FORCED
-            && !CdngSequenceExport::writesRecordedFrames( cdngCodecProfile, isMcrawLoaded( mlvObject ) )
-            && CdngSequenceExport::writesWithRawFixes( receipt->rawFixesEnabled(), lookAssistApplied );
-        levelsRecord += batch_resume::forcedMatchRecord( forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF,
-            forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern,
-            !qgetenv( "MLVAPP_DISO_PER_FRAME_PHASE" ).startsWith( '0' ) );   // as dualiso_phase_verify_enabled() reads it
         if( lookAssistApplied )
         {
             levelsRecord += CdngSequenceExport::lookAssistResumeGrade(
@@ -3038,6 +3031,16 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         {
             levelsRecord += " dyn=" + lookassist::lookAssistDynamicCurveDigest( cdngDynamicCurve ).toStdString();
         }
+        /* AUTO-DISO-PIXEL-RESCUE-1: last, because it closes the record */
+        const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
+        const bool forcedClipIsMerged = receipt->dualIsoForced() == DISO_FORCED
+            && !CdngSequenceExport::writesRecordedFrames( cdngCodecProfile, isMcrawLoaded( mlvObject ) )
+            && CdngSequenceExport::writesWithRawFixes( receipt->rawFixesEnabled(), lookAssistApplied );
+        levelsRecord = batch_resume::recordOfMergedClip( levelsRecord, forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF,
+            forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern,
+            !qgetenv( "MLVAPP_DISO_PER_FRAME_PHASE" ).startsWith( '0' ),   // as dualiso_phase_verify_enabled() reads it
+            llrpGetDualIsoInterpolationMethod( mlvObject ), llrpGetDualIsoAliasMapMode( mlvObject ),
+            llrpGetDualIsoFullResBlendingMode( mlvObject ) );
         std::string priorRecord;
         {
             QFile prior( levelsRecordPath );

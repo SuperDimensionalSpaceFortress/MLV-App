@@ -701,14 +701,14 @@ TEST(DualIsoPixelCheckPipeline, TheDecoderTheSeedAndTheRecordHaveTheSameMatch)
                             && seed.diso_black_delta == match.blackDelta && seed.diso_auto_correction == -2;
                         const std::array<int, 3> decoder = { static_cast<int>( std::lround( raw->diso_ev_correction * 200.0 ) ),
                                                              raw->diso_black_delta, raw->diso_pattern };
-                        const std::string record =
-                            batch_resume::forcedMatchRecord( true, match.evSlider, match.blackDelta, match.pattern );
+                        const std::string record = batch_resume::recordOfMergedClip( "levels", DISO_20BIT, match.evSlider, match.blackDelta,
+                                                                                     match.pattern, true, 0, 0, 1 );
                         const bool one = decoderOf.emplace( record, decoder ).first->second == decoder;
                         matches.insert( decoder );
                         if( !equal || !one )
                         {
                             ++wrong;
-                            std::printf( "    check %d corrected %d EV %d black %d pattern %d: decoder %.3f/%d/%d seed %.3f/%d/%d record%s\n",
+                            std::printf( "    check %d corrected %d EV %d black %d pattern %d: decoder %.3f/%d/%d seed %.3f/%d/%d record %s\n",
                                          check, corrected, ev, black, pattern, raw->diso_ev_correction, raw->diso_black_delta, raw->diso_pattern,
                                          seed.diso_ev_correction, seed.diso_black_delta, seed.diso_pattern, record.c_str() );
                         }

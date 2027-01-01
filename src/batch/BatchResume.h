@@ -121,19 +121,29 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
          + " la=" + ( lookAssistApplied ? "1" : "0" );
 }
 
-/* AUTO-DISO-PIXEL-RESCUE-1: the match that the frames of a forced clip are merged with (dualisopixels::forcedMatchOf), so frames of another
- * match are not continued. mergedMode is the Dual ISO mode of a forced clip that the writer merges, and 0 for every other clip. An earlier build
- * wrote no match, and its record cannot tell with which one its frames were merged, so an export of a merged forced clip starts again once.
+/* AUTO-DISO-PIXEL-RESCUE-1: the record of a forced clip that the writer merges: the whole record of any other clip, and after it what its frames
+ * are merged with, so frames of another merge are not continued. mergedMode is the Dual ISO mode of such a clip, and 0 for every other clip,
+ * whose record stays as it is. An earlier build wrote no match, or no reconstruction, so an export of a merged forced clip starts again once.
  * Preview (2) uses only the row pattern (diso_get_preview): 1 to 4 is used as it is, anything else is found in the first frame and then kept,
- * whatever MLVAPP_DISO_PER_FRAME_PHASE says. On (1) uses all three values, and rowsFoundPerFrame false (MLVAPP_DISO_PER_FRAME_PHASE=0) keeps
- * the row pattern that the first frame found. That is another match only when the pattern is automatic (0). */
-inline std::string forcedMatchRecord( int mergedMode, int evSlider, int blackDelta, int pattern, bool rowsFoundPerFrame = true )
+ * whatever MLVAPP_DISO_PER_FRAME_PHASE says. On (1) uses EV, black delta and pattern (dualisopixels::forcedMatchOf) and the three settings of
+ * the reconstruction (diso_get_full20bit). With an automatic pattern (0) the rows are found in each frame, or held from the first one
+ * (rowsFoundPerFrame false, MLVAPP_DISO_PER_FRAME_PHASE=0); both have a word of their own.
+ * A record that was cut short is no record: this one alone begins with "merged" and ends with "end", and "end" stands nowhere else in it. So a
+ * shorter piece of it is neither the record of another merge nor the record of a clip that is not merged. */
+inline std::string recordOfMergedClip( const std::string &record, int mergedMode, int evSlider, int blackDelta, int pattern,
+                                       bool rowsFoundPerFrame, int interpolation, int aliasMap, int fullResBlending )
 {
-    if( mergedMode == 2 ) return " match=preview/" + std::to_string( pattern >= 1 && pattern <= 4 ? pattern : 0 );
-    if( mergedMode != 1 ) return "";
-    std::string record = " match=" + std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
-    if( pattern == 0 && !rowsFoundPerFrame ) record += "/held";
-    return record;
+    std::string match;
+    if( mergedMode == 2 ) match = "preview/" + std::to_string( pattern >= 1 && pattern <= 4 ? pattern : 0 );
+    else if( mergedMode == 1 )
+    {
+        match = std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
+        if( pattern == 0 ) match += rowsFoundPerFrame ? "/each" : "/held";
+        match += " interpolation=" + std::to_string( interpolation ) + " aliasmap=" + ( aliasMap ? "1" : "0" )
+               + " fullres=" + ( fullResBlending ? "1" : "0" );
+    }
+    else return record;
+    return "merged " + record + " match=" + match + " end";
 }
 
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
