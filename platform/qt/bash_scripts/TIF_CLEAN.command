@@ -132,15 +132,18 @@ else
 ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} >/dev/null 2>&1 > /tmp/TIFCLEAN
 fi
 
-#Terminal opens the generated script later and without the variables of the app, so it carries what it needs
+#Terminal opens the generated script later and without the variables of the app, so it carries the kind and the output folder.
+#The list stays in /tmp. A second start of TIF_CLEAN replaces it, and a first one that still works then goes on in the folders
+#of the second export, also in another output folder (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1)
 {
 echo '#!/bin/bash'
 echo "kind=$MLVAPP_EXPORT_KIND"
 printf 'out=%q\n' "$(pwd -P)"
 } > /tmp/TIF_CLEAN.command
 cat <<'EOF' >> /tmp/TIF_CLEAN.command
-#the folders with a result, one per line
-finished=
+#the folders with a result. An array, because the name of the output folder can hold a line break
+finished=()
+seen=
 
 #goes into the folder of the first item in the list $1. When that fails, the item must be left alone
 enter_item() {
@@ -500,8 +503,11 @@ done
 #send the folder to a ffmpeg output list
 if [ -n "$(find . -maxdepth 1 -name '*.tiff')" ]
 then
-finished="$finished$PWD
-"
+#two movies with one base name share a folder, which is encoded once. No path holds the separator //
+case "$seen" in
+*"//$PWD//"*) ;;
+*) finished+=("$PWD") ; seen="$seen//$PWD//" ;;
+esac
 fi
 #let´s go back
 cd -
@@ -510,10 +516,10 @@ echo "$(tail -n +2 /tmp/TIFCLEAN)" > /tmp/TIFCLEAN
 done
 
 
-#only the folders that this script has worked on. The list is not standard input, which ffmpeg reads
-while IFS= read -r folder <&3
+#only the folders that this script has worked on
+for folder in "${finished[@]}"
 do
-if [ -z "$folder" ] || ! cd "$folder"
+if ! cd "$folder"
 then
 continue
 fi
@@ -556,7 +562,7 @@ mv -n *.{mov,MOV} ../
 fi
 #get back out into parent folder again
 cd "$out"
-done 3<<< "$finished"
+done
 #all done!
 rm /tmp/TIFCLEAN
 rm /tmp/TIF_CLEAN.command

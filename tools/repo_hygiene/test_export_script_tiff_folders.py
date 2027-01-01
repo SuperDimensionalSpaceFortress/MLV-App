@@ -1,4 +1,7 @@
-"""The bundled post-export scripts work only on the files of the export that started them.
+"""Three bundled post-export scripts work only on the TIFF folders of the export that started them.
+
+No row starts a script a second time while its first run still works. The second start replaces the shared lists in /tmp, and the
+first run then goes on in the folders of the second export (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1).
 
 EXPORT-SCRIPT-TIFF-MARKER-LIFETIME-1 and EXPORT-SCRIPT-DELETES-OLDER-TIFF-FOLDERS-1.
 
@@ -347,6 +350,19 @@ class BranchRows:
         self.assert_unchanged(before, another)
         self.assert_worked_on(new)
 
+    # Read line by line, the path of this output folder is the neighbour and a folder "2" that does not exist.
+    def test_a_movie_export_into_a_folder_with_a_line_break_in_its_name_works_there(self):
+        neighbour = self.root / "Take"
+        write(neighbour / "OLD.MOV", "movie of another export")
+        self.set_output(self.root / "Take\n2")
+        write(self.out / "CLIP1.MOV", "movie")
+        before = tree(neighbour)
+        self.run_all(self.export_ends("plain", ["CLIP1"]))
+        with self.subTest("the neighbour"):
+            self.assert_unchanged(before, neighbour)
+        with self.subTest("the own movie"):
+            self.assert_worked_on(self.out / "CLIP1")
+
     # Started by hand, a script has only the shared file. Another export replaces it right after the script has read it.
     def test_a_script_started_by_hand_works_in_the_output_folder_that_it_has_checked(self):
         new = self.frames("NEW")
@@ -679,6 +695,15 @@ class TifCleanRows(BranchRows, RefusalRow, ScriptCase):
     leftover = "TIFCLEAN"
     asks = "TIF_CLEAN.command"
     programs = ("stubs/brew", HUGIN, "stubs/exiftool")
+
+    # Two movies with one base name share a folder. ffmpeg would ask before it replaces the result of the first pass.
+    def test_a_folder_with_two_movies_is_encoded_once(self):
+        for ending in ("avi", "mp4"):
+            write(self.out / f"CLIP1.{ending}", f"movie {ending}")
+        self.program(self.app / "ffmpeg", FFMPEG.replace('*) echo "made', '*) echo "$last" >> "@T@/encoded" ; echo "made'))
+        self.run_all(self.export_ends("plain", ["CLIP1"]))
+        self.assert_worked_on(self.out / "CLIP1")
+        self.assert_holds(self.root / "encoded", "../CLIP1.mov\n")
 
     # The list of clips is the one of the later export. The movie was not put into the folder by this script.
     def test_an_older_movie_in_a_tiff_folder_stays_there(self):

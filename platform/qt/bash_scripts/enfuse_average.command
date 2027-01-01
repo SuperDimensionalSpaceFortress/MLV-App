@@ -52,7 +52,8 @@ echo "nothing was done, this file is in the way: /tmp/enfuse_average.command"
 exit 1
 fi
 
-#Terminal opens the generated script later and without the variables of the app, so it carries what it needs
+#Terminal opens the generated script later and without the variables of the app, so it carries what it needs. A second start of
+#enfuse_average before that replaces it, and the first export is then not averaged (EXPORT-SCRIPT-MARKER-PER-LAUNCH-1)
 {
 echo '#!/bin/bash'
 echo "kind=$MLVAPP_EXPORT_KIND"
