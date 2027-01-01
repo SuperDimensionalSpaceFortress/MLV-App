@@ -19,6 +19,7 @@
 #include "../../src/processing/playback_downsample.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -787,13 +788,14 @@ TEST(DualIsoRowPattern, ReaderStartsAGbrgFrameInTheSameRowsAsTheProbe)
 
 namespace {
 
-// Map mode reads its pixels from a file named after the camera and the raw size, in the working directory. The camera number is one
-// that no clip has, so no other file is read or overwritten.
+// Map mode reads its pixels from a file named after the camera and the raw size, in the working directory. The camera number is made
+// from the process number, so that two runs in one folder do not take each other's file away, and it is not one of a Canon camera
+// (0x80000000 and up).
 struct BadPixelMapFile
 {
     BadPixelMapFile(mlvObject_t * object, const char * pixels) : video(object), old(object->IDNT.cameraModel)
     {
-        const uint32_t camera = 0x7E57C0DE;
+        const uint32_t camera = 0x40000000u | (static_cast<uint32_t>(QCoreApplication::applicationPid()) & 0x3FFFFFFFu);
         std::snprintf(name, sizeof(name), "%x_%ix%i.bpm", camera, kSize, kSize);
         FILE * const file = std::fopen(name, "w");
         ASSERT_TRUE(file != nullptr);
