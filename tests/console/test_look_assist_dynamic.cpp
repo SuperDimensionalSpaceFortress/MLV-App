@@ -1582,6 +1582,7 @@ TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOn
     const int match = body.indexOf(QStringLiteral("const bool activeCurveMatchesReceipt ="));
     const int keys = body.indexOf(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt("));
     ASSERT_TRUE(drop > capture && match > drop && keys > match);
+    ASSERT_TRUE(body.contains(QStringLiteral("curveOfAnotherDarkFrame( *receipt, savedDarkUse, savedDarkName, savedDarkDigest )")));
 }
 
 /* Dynamic switched off and on again after a refused open can sample with the dark frame on screen. When a render had the lock at every save
