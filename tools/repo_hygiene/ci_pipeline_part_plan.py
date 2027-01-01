@@ -178,6 +178,8 @@ UPLOAD_STEP = "Upload pipeline crash forensics"
 # ONE structural YAML position (adversary pass 3 A2: a copy in an unused env block scalar satisfied a
 # match anywhere while the real names lost the part). (where, exact line with its indentation):
 #   "job"      - the line right under the job id (the check name);
+#   "runner"   - the job's own `runs-on:` key (CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: the part number decides which
+#                machine a part runs on, not which work it does; test_repo_hygiene evaluates it for every part);
 #   "strategy" - the `strategy:` key and its `matrix:` key (strategy_block pins their contents);
 #   "pipeline" - a top-level statement of the pipeline step's run block: the raw part text and the
 #                dispatch guard (adversary pass 3 A3: '04' or 4.4 cast to [int] 4, so the raw text is
@@ -186,6 +188,11 @@ UPLOAD_STEP = "Upload pipeline crash forensics"
 #   "upload"   - a direct key of the upload step's `with:` mapping (the artifact name).
 OTHER_PART_REFERENCE_LINES: tuple[tuple[str, str], ...] = (
     ("job", "    name: Windows Product Oracles part ${{ matrix.part }}/{count}"),
+    (
+        "runner",
+        "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && "
+        "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}",
+    ),
     ("strategy", "    strategy:"),
     ("strategy", "      matrix:"),
     ("pipeline", "          $partText = '${{ matrix.part }}'"),
@@ -314,6 +321,8 @@ def _fixed_line_positions(part_job: str) -> dict[str, list[int]]:
     """Line indices (into _job_lines) at each structural position OTHER_PART_REFERENCE_LINES names."""
     lines = _job_lines(part_job)
     positions: dict[str, list[int]] = {"job": [1] if len(lines) > 1 else [], "strategy": [], "pipeline": [], "upload": []}
+    # A line at job-key depth is a key of the job: no block scalar or step of the job reaches that depth.
+    positions["runner"] = [i for i, line in enumerate(lines) if line.startswith("    runs-on:")]
     strategy = [i for i, line in enumerate(lines) if line == "    strategy:"]
     if len(strategy) == 1:
         positions["strategy"].append(strategy[0])
