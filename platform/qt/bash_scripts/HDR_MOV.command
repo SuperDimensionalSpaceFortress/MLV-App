@@ -46,15 +46,15 @@ echo "HDR_MOV.command: this folder is not one of the $MLVAPP_EXPORT_KIND export 
 exit 1
 done <<< "$MLVAPP_TIFF_FOLDERS"
 
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)" || exit 1
+cd "$output" || exit 1
 #log
-rm "$(cat /tmp/mlvapp_path/output_folder.txt)"/HDRMOV_LOG.txt
+rm HDRMOV_LOG.txt
 echo "$(date)" >> HDRMOV_LOG.txt
 echo "##################HDR_MOV.command#####################" >> HDRMOV_LOG.txt
 echo "More logs to be found in here /tmp/HDRMOV_LOGS" >> HDRMOV_LOG.txt
 echo "" >> HDRMOV_LOG.txt
 echo "###Checking for paths###" >> HDRMOV_LOG.txt
-echo outputpath: "$(cat /tmp/mlvapp_path/output_folder.txt)" >> HDRMOV_LOG.txt
+echo outputpath: "$output" >> HDRMOV_LOG.txt
 echo applicationpath: "$(cat /tmp/mlvapp_path/app_path.txt)" >> HDRMOV_LOG.txt
 echo "" >> HDRMOV_LOG.txt
 echo "###Checking for dependencies###" >> HDRMOV_LOG.txt

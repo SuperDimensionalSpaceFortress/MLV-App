@@ -994,7 +994,8 @@ script that starts late can already find the files of a later export.
 Two environment variables belong to the export that started the script:
 
 - `MLVAPP_EXPORT_KIND` is `sequence` for the three sequence exports above
-  and `plain` for every other export.
+  and `plain` for every other export. It is also `sequence`, without a
+  `tif_creation` file, when a sequence export skipped every clip.
 - `MLVAPP_TIFF_FOLDERS` holds the absolute folders of a TIFF sequence
   export, one per line, and is empty otherwise. A clip that was not
   exported completely is not listed. A line that does not start with `/` is

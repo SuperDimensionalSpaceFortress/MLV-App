@@ -207,7 +207,9 @@ class ScriptCase(unittest.TestCase):
         for worker in workers:
             code, message = self.bash(["-n", shell_path(worker)], {}, self.root / "home")
             self.assertEqual((0, ""), (code, message), worker.name)
-            output += self.bash([shell_path(worker)], variables or {}, self.root / "home")[1]
+            code, message = self.bash([shell_path(worker)], variables or {}, self.root / "home")
+            self.assertEqual(0, code, f"{worker.name}: {message[-2000:]}")
+            output += message
         return output
 
     def launch(self, variables):
@@ -316,6 +318,24 @@ class BranchRows:
         self.export_ends("plain", ["NEW"])
         self.run_workers()
         self.assert_unchanged(before, foreign)
+        self.assert_worked_on(new)
+
+    # Another export writes its output folder right after the script has read the one that it checks the list against.
+    def test_a_script_works_in_the_output_folder_that_it_has_checked(self):
+        new = self.frames("NEW")
+        another = self.root / "another"
+        write(another / self.log, "log of another export")
+        self.program(self.root / "stubs" / "cat", """#!/bin/bash
+/bin/cat "$@"
+case "$1" in */output_folder.txt) printf %s "@T@/another" > "$1" ;; esac
+""")
+        before = tree(another)
+        self.launch(self.export_ends("sequence", ["NEW"], [new]))
+        self.assert_holds(self.handoff / "output_folder.txt", shell_path(another))
+        self.assert_unchanged(before, another)
+        self.assertIn(f"outputpath: {shell_path(self.out)}", self.read_log().splitlines())
+        self.run_workers()
+        self.assert_unchanged(before, another)
         self.assert_worked_on(new)
 
     # A1 of PR 1254. The first script starts to run only after the second export has ended.

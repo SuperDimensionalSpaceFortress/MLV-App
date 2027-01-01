@@ -49,14 +49,14 @@ done <<< "$MLVAPP_TIFF_FOLDERS"
 [ -f /tmp/TIF_CLEAN.command ] && rm /tmp/TIF_CLEAN.command
 
 #!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)" || exit 1
+cd "$output" || exit 1
 #log
-[ -f "$(cat /tmp/mlvapp_path/output_folder.txt)"/TIFCLEAN_LOG.txt ] && rm "$(cat /tmp/mlvapp_path/output_folder.txt)"/TIFCLEAN_LOG.txt
+[ -f TIFCLEAN_LOG.txt ] && rm TIFCLEAN_LOG.txt
 echo "$(date)" >> TIFCLEAN_LOG.txt
 echo "##################TIF_CLEAN.command#####################" >> TIFCLEAN_LOG.txt
 echo "" >> TIFCLEAN_LOG.txt
 echo "###Checking for paths###" >> TIFCLEAN_LOG.txt
-echo outputpath: "$(cat /tmp/mlvapp_path/output_folder.txt)" >> TIFCLEAN_LOG.txt
+echo outputpath: "$output" >> TIFCLEAN_LOG.txt
 echo applicationpath: "$(cat /tmp/mlvapp_path/app_path.txt)" >> TIFCLEAN_LOG.txt
 echo "" >> TIFCLEAN_LOG.txt
 echo "###Checking for dependencies###" >> TIFCLEAN_LOG.txt
