@@ -1412,5 +1412,139 @@ class PauseTests(unittest.TestCase):
         self.assertEqual(code, 20)
 
 
+class ThirdPassTests(ReceiverCase):
+    """The findings of the adversary pass on 4eb94178."""
+
+    A, B, C = 100000001, 100000002, 100000003
+
+    def test_next_page_without_a_row_the_page_before_ended_with_is_unknown(self):
+        for k in range(150):
+            self.hub.write(10 + k, 200000000 + k, NOTE % k)
+        self.hub.spoil[2] = lambda raw: answer([self.hub.comments(1000)[200000098]], at(1000))
+        self.assertIn("status=unknown reason=page-missing", self.report(now=1000)[1])
+        self.assertEqual(self.place(), ar.iso(at(109)))
+
+    def test_second_full_second_is_read_once_it_has_shrunk(self):
+        for k in range(100):
+            self.hub.write(10, 100000000 + k, NOTE % k)
+            self.hub.write(11, 200000000 + k, NOTE % k)
+        self.hub.write(11, 400000000, ASK % "last of its second")
+        self.report(now=1000)
+        for k in range(100):
+            self.hub.write(1100, 200000000 + k, None)
+        for now in (1200, 1400, 1600):
+            self.report(now=now)
+        self.assertEqual(self.asks(), [400000000])
+
+    def test_answered_ask_in_a_full_second_is_not_forgotten_and_found_anew(self):
+        self.hub.write(10, self.A, ASK % "A")
+        for k in range(99):
+            self.hub.write(10, 200000000 + k, NOTE % k)
+        self.hub.write(11, self.B, ANSWER % self.A, author=HUB)
+        for now in (1000, 91 * 86400, 91 * 86400 + 20):
+            line = self.report(now=now)[1]
+        self.assertEqual((self.open_asks(), "new=0 " in line), ([], True), line)
+
+    def test_comment_edited_before_the_reading_got_to_it_was_not_read_before(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, self.B, ASK % "B")
+        self.hub.write(50, self.C, ANSWER % "the question above", author=HUB)
+        for k in range(98):
+            self.hub.write(51 + k, 200000000 + k, NOTE % k)
+        self.hub.write(300, self.B, NOTE % "formerly B")
+        self.hub.spoil[2] = lambda raw: b""
+        self.report(now=1000)
+        self.assertIn("status=complete reason=- new=0 open=1 ", self.report(now=1020)[1])
+
+    def test_link_cites_only_the_comment_it_leads_to(self):
+        for tail in ("actions/runs/42?example=issuecomment-%d", "pull/99#issuecomment-%d", "pull/1#issuecomment-%dgarbage"):
+            with self.subTest(tail):
+                self.hub = FakeGitHub()
+                self.hub.write(10, self.A, ASK % "A")
+                self.hub.write(11, self.B, ASK % "B")
+                self.hub.write(20, self.C, f"ACK: I will inspect https://github.com/{REPO}/{tail % self.A} by noon.", author=HUB)
+                conn = ar.open_state(Path(":memory:"), REPO, T0)
+                self.hub.now = 1000
+                ar.read_pass(conn, REPO, self.hub.fetch, {HUB}, self.hub.clock)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM asks WHERE answer_comment_id IS NULL").fetchone()[0], 2)
+                conn.close()
+
+    def test_wording(self):
+        for body in ("ACK: received. This is only a delivery receipt.", "ACK: taken note, only a delivery receipt."):
+            with self.subTest(body):
+                self.assertIsNone(ar.answer_kind(body))
+        self.assertEqual(ar.advisor_asking("## [Grok](https://example.invalid/) CoS ask"), "grok")
+        self.assertIsNone(ar.advisor_asking("<!--\n## Grok CoS ask\n-->\nOrdinary note."))
+        self.assertEqual(ar.advisor_asking("> # Handled\nDot: ACK required."), "dot")
+        self.assertEqual(ar.answer_kind("ACK:\n> # Earlier\nRepair by noon."), "ACK")
+        self.assertEqual(ar.cited_ids("ACK: by noon.\n\n> # Earlier\n#issuecomment-100000001", set(), REPO), {100000001})
+
+    def test_text_left_from_after_a_rewind_does_not_outrank_the_new_one(self):
+        self.hub.write(100, self.A, ASK % "A")
+        self.report(now=200)
+        self.hub.write(1100, self.A, NOTE % "withdrawn")
+        self.report(now=1200)
+        self.assertIn("reason=place-in-future", self.report(now=900)[1])
+        self.hub.events = [e for e in self.hub.events if e[0] == 100]
+        self.hub.write(920, self.A, ASK % "reopened")
+        self.assertIn("open=1 ", self.report(now=1000)[1])
+
+    def test_host_clock_does_not_decide_what_is_forgotten(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.hub.write(20, self.B, ANSWER % self.A, author=HUB)
+        self.hub.skew_sec = -95 * 86400
+        self.report(now=100 * 86400)
+        self.hub.skew_sec = 0
+        self.report(now=100 * 86400 + 20)
+        self.assertEqual(self.asks(), [self.A])
+
+    def test_row_from_after_the_answer_itself_is_unknown(self):
+        self.hub.write(10, self.A, ASK % "A")
+        self.report(now=100)
+        self.hub.spoil[2] = lambda raw: raw.replace(b'"updated_at": "2026-12-31T00:00:10Z"', b'"updated_at": "2026-12-31T01:23:20Z"')
+        self.assertIn("status=unknown reason=answer-from-the-future", self.report(now=1000)[1])
+
+    def test_status_line_headers_and_host_are_read_strictly(self):
+        empty = answer([], at(1000))
+        for raw in (empty.replace(b"HTTP/2.0", b"HTTP/nonsense"), empty.replace(b"200 OK\r\n", b"200 OK\x85")):
+            with self.subTest(raw[:30]), self.assertRaises(ar.Unknown):
+                ar.parse_page(raw, REPO, T0, 100)
+        row = FakeGitHub()
+        row.write(10, self.A, ASK % "A")
+        raw = answer(list(row.comments(10).values()), at(100)).replace(b"https://github.com/", b"https://g\\u0131thub.com/")
+        with self.assertRaises(ar.Unknown):
+            ar.parse_page(raw, REPO, T0, 100)
+
+
+class ForeignLayoutTests(BoundaryTests):
+    def test_database_with_the_names_but_another_layout_is_not_taken_over(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db)
+        for statement in ("CREATE TABLE asks (x)", "CREATE TABLE texts (x)", "CREATE TABLE versions (x)",
+                          "CREATE TABLE places (repo TEXT PRIMARY KEY, start_at TEXT, read_through TEXT)", f"PRAGMA user_version = {ar.STATE_VERSION}"):
+            conn.execute(statement)
+        conn.commit()
+        conn.close()
+        before = self.db.read_bytes()
+        self.assertEqual(self.run_main(), (3, "ADVISOR_RECEIVER_REFUSED reason=foreign-state\n"))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_stop_while_the_line_is_printed_does_not_leave_complete_stored(self):
+        hub = FakeGitHub()
+        hub.now = 1000
+        real = print
+
+        def stopped(*args, **kwargs):
+            if "status=complete" in str(args[0]):
+                raise KeyboardInterrupt
+            real(*args, **kwargs)
+
+        with mock.patch.object(ar, "gh_fetch", lambda repo: hub.fetch), mock.patch("builtins.print", stopped):
+            code, _ = self.run_main()
+        conn = ar.sqlite3.connect(self.db)
+        self.addCleanup(conn.close)
+        self.assertEqual((code, conn.execute("SELECT last_status FROM places").fetchone()), (20, ("unknown",)))
+
+
 if __name__ == "__main__":
     unittest.main()
