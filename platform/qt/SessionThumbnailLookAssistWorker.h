@@ -39,6 +39,7 @@
 #endif
 #include <vector>
 
+#include "LookAssistLifecyclePolicy.h"
 #include "ReceiptSettings.h"
 #include "../src/batch/LookAssistAnalysis.h"
 #include "../src/batch/RawAspectStretchPolicy.h"
@@ -375,7 +376,8 @@ private:
                         if (receiverGuard.isNull() || !receiverAlive->load(std::memory_order_acquire)) return;
                         if (stoppedPtr->load(std::memory_order_acquire)) return;
                         if (genPtr->load(std::memory_order_acquire) != expectedGen) return;
-                        onComplete(result);
+                        // The catch of this thread is over by now. The clip keeps the picture that it has.
+                        look_assist_lifecycle::deliver([&]() { onComplete(result); });
                     },
                     Qt::QueuedConnection);
             }

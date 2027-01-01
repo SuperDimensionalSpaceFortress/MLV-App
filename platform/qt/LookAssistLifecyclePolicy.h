@@ -10,6 +10,23 @@
 namespace look_assist_lifecycle
 {
 
+// The body of a queued delivery. Whoever posted it is gone, so an exception that leaves it goes up through Qt's event loop and ends the
+// app. True: it ran to its end.
+template<class Body> inline bool deliver( Body &&body ) noexcept
+{
+    try { body(); return true; }
+    catch( ... ) { return false; }
+}
+
+// What a failed measurement leaves for the window when no undo comes behind it. Putting the settings back takes memory, which can be
+// what ran out, so there are two tries, and the progress goes first: nothing that follows can keep it on the screen.
+template<class ClearProgress, class PutBack>
+inline void endAfterAnalysisException( ClearProgress clearProgress, PutBack putBack ) noexcept
+{
+    deliver( clearProgress );
+    if( !deliver( putBack ) ) deliver( putBack );
+}
+
 inline bool shouldClearLookAssistStatusMessage( const QString &currentMessage,
                                                 const QString &ownedMessage )
 {

@@ -22366,6 +22366,53 @@ void MainWindow::undoLookAssistAfterAnalysisException( ReceiptSettings *receipt 
     logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
 }
 
+// The analysis on its own thread has ended with nothing to land: its time ran out, or its decoder threw. The thread has queued this, and
+// it counts itself out after that.
+void MainWindow::endAsyncLookAssistWithoutResult( int generation, ReceiptSettings *receipt, bool threw )
+{
+    // An edit or another clip since then has another generation.
+    const auto current = [this, generation, receipt]()
+    {
+        return m_lookAssistAsyncGeneration.load() == generation && m_lookAssistAsyncTarget == receipt;
+    };
+    m_lookAssistPump.runWhenIdle( this,
+        // The same condition as for the undo of an apply: putting the settings back drains the threads, and that has no limit.
+        [this, current, threw]()
+        {
+            return threw && current() && m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;
+        },
+        [this, current, receipt, threw]()
+        {
+            if( !current() ) return;
+            m_lookAssistAsyncTarget = nullptr;
+            if( !threw ) m_lookAssistApplied.clearIf( receipt );
+            else if( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT
+                     && !receipt->lookAssistGradeLanded() )
+            {
+                // As the undo of an apply that threw: what it moved before the dispatch goes back, and the marker stays,
+                // so there is no automatic retry.
+                m_lastLookAssistDiagnosticsValid = false;
+                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, [this, receipt]()
+                {
+                    restoreLookAssistBaseline( receipt );
+                    if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
+                } );
+                logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
+                return;
+            }
+            clearLookAssistProgress();
+        },
+        // No memory to come back with. The settings stay as the apply left them, and the clip is not in progress any more.
+        [this, current, receipt, threw]()
+        {
+            if( !current() ) return;
+            m_lookAssistAsyncTarget = nullptr;
+            m_lastLookAssistDiagnosticsValid = false;
+            if( !threw ) m_lookAssistApplied.clearIf( receipt );
+            clearLookAssistProgress();
+        } );
+}
+
 void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                            int analysisFrame )
 {
@@ -23325,23 +23372,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 const bool threw = decoder.threw();
                 if( !threw && std::chrono::steady_clock::now() < workDeadline ) return;
                 QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt, threw]() {
-                    m_lookAssistPump.runOrHold( [this, dispatchGeneration, receipt, threw]() {
-                        if( m_lookAssistAsyncGeneration.load() != dispatchGeneration
-                            || m_lookAssistAsyncTarget != receipt ) return;
-                        m_lookAssistAsyncTarget = nullptr;
-                        if( !threw ) m_lookAssistApplied.clearIf( receipt );
-                        else if( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT
-                                 && !receipt->lookAssistGradeLanded() )
-                        {
-                            // As the undo of an apply that threw: what it moved before the dispatch goes back, and the marker stays,
-                            // so there is no automatic retry. An edit or another clip since then has another generation.
-                            m_lastLookAssistDiagnosticsValid = false;
-                            restoreLookAssistBaseline( receipt );
-                            if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
-                            logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
-                        }
-                        clearLookAssistProgress();
-                    } );
+                    endAsyncLookAssistWithoutResult( dispatchGeneration, receipt, threw );
                 }, Qt::QueuedConnection );
             } };
 
@@ -33921,15 +33952,12 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                 // The probe threw. True for every caller, so nothing lands as a grade. The two queued landings do not come past the
                 // undo, so its work is done here, with its record. The undo behind the direct caller then finds nothing left to do.
                 m_lastLookAssistDiagnosticsValid = false;
-                const auto putBack = [&]()
+                // The queued callers catch nothing, and none of the three clears the progress after this answer.
+                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, [this, receipt]()
                 {
                     restoreLookAssistBaseline( receipt );
                     if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
-                    clearLookAssistProgress();
-                };
-                // The queued callers catch nothing. So no memory on the way back is a second try, and then the app goes on as it is.
-                try { putBack(); }
-                catch( ... ) { try { putBack(); } catch( ... ) {} }
+                } );
                 m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();
                 try { logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") ); }
                 catch( ... ) {}
@@ -35905,6 +35933,7 @@ void MainWindow::exportHandler( void )
                 lookassist::LookAssistKeyframeCurve exportCurve;
                 // No question for the time: an export has no deadline, and it needs the whole analysis.
                 // After an apply that threw there is no other measurement in its place.
+                const ReceiptApplier::DecoderThrow decoder;
                 const bool sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore
                                        && ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
                                                                                      m_pProcessingObject,
@@ -35918,6 +35947,7 @@ void MainWindow::exportHandler( void )
                                                                                      &exportCurve, nullptr, nullptr, {},
                                                                                      nullptr, nullptr, nullptr, m_exportQueue.first() )
                                        && !exportCurve.isEmpty();
+                if( decoder.threw() ) m_lookAssistPump.noteFailedCall();
                 export_receipt::DynamicPendingTrimDelta pendingTrim;
                 const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );
                 if( pendingTrimIt != m_exportPendingDynamicTrims.end() )
@@ -35956,6 +35986,22 @@ void MainWindow::exportHandler( void )
                     --m_lookAssistProgrammaticSliderUpdateDepth;
                 }
             }
+        }
+        // A measurement of this job threw, so its file would have another look than the one that was asked for. The job ends as failed
+        // before anything of it is written, and the rest of the queue goes on.
+        if( m_lookAssistPump.failedCalls() != failedCallsBefore )
+        {
+            m_exportRenderFailed = true;   // first: the end of the batch runs no script then and does not say that it is ready
+            look_assist_lifecycle::deliver( [&]()
+            {
+                logInteractionEvent( QStringLiteral("export.job_failed"),
+                                     QStringLiteral("reason=analysis_exception job=%1 jobs=%2").arg( jobNumber ).arg( numberOfJobs ) );
+                QMessageBox::warning( this, tr( "Export" ),
+                                      tr( "%1 was not exported: the Look Assist analysis of the clip failed." )
+                                      .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() ) );
+            } );
+            emit exportReady();
+            return;
         }
         //Fill label in StatusDialog
         m_pStatusDialog->ui->label->setText( tr( "%1/%2 - %3" )

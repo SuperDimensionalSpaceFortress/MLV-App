@@ -2586,6 +2586,8 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
         if( !headlessSafetyFallback ) result->warning.clear();
     }
 
+    // Both lines are made before the first of them is written, so that no memory for the second leaves no record of the first.
+    QString controlsLine;
     if( !result && !evidenceId.isEmpty() )
     {
 #ifdef Q_OS_UNIX
@@ -2608,13 +2610,13 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
             { "scene", lookAssistSceneName( scene ) }, { "curve", receipt->lookAssistKeyframes() },
             { "fallback", headlessSafetyFallback }
         };
-        BatchLogger::out( QStringLiteral("[BATCH] LOOK_ASSIST controls ")
-            + QString::fromUtf8( QJsonDocument( controls ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n') );
+        controlsLine = QStringLiteral("[BATCH] LOOK_ASSIST controls ")
+            + QString::fromUtf8( QJsonDocument( controls ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n');
     }
 
     const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =
         ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;
-    BatchLogger::out( QStringLiteral(
+    const QString appliedLine = QStringLiteral(
         "[BATCH] LOOK_ASSIST applied frame=%1 scene=%2 median=%3 p95=%4 p99=%5 exposure=%6 temperature=%7 tint=%8 autoWbValid=%9 autoWbSource=%10 autoWbDecision=%11 autoWbDamping=%12 autoWbCandidateTemp=%13 autoWbCandidateTint=%14 chromaSmoothAuto=%15 rawBlack=%16 rawWhite=%17 p05=%18 clipHigh=%19 balanceRGB=%20/%21/%22 balanceSamples=%23 patchValid=%24 patchLuma=%25 patchChroma=%26 patchBlueAmber=%27 patchGreenAxis=%28 refineRenders=%29 refineStartScore=%30 refineScore=%31 refineBlueAmber=%32 refineGreen=%33 masterScenePass=%34 initialPatchChecked=%35 initialPatchRefused=%36 initialPatchBaseChroma=%37 initialPatchFinalChroma=%38 %39 flavor=%40\n" )
         .replace( QLatin1Char('\n'), filmGradeLogTail + QLatin1Char('\n') )
         .arg( frameIndex )
@@ -2656,7 +2658,9 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( wb.initialPatchBaseChroma, 0, 'f', 1 )
         .arg( wb.initialPatchFinalChroma, 0, 'f', 1 )
         .arg( lookAssistDecisionLogFields( stats, decisionTrace ) )
-        .arg( lookAssistFlavorName( flavor ) ) );
+        .arg( lookAssistFlavorName( flavor ) );
+    if( !controlsLine.isEmpty() ) BatchLogger::out( controlsLine );
+    BatchLogger::out( appliedLine );
 
     return true;
 }
