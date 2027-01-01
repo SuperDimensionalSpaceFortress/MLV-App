@@ -2015,8 +2015,8 @@ TEST(LookAssistSamplerProcess, AnOwedCurveStartsWithoutAWaitForARenderAndWithout
             darkFrame = Sampler::darkFrameId(clip);
         }
         Sampler::useCurveInputs(job, deferred.inputs());
-        Sampler::useSolversDarkFrame(job);
         job.rawStateMatches = known;
+        Sampler::fillDarkFrame(job, clip, QString(), true);
         QObject window;
         Sampler sampler;
         int deliveries = 0;

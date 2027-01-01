@@ -28717,22 +28717,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
-    // A solver's curve for editing is sampled with the dark frame of that solver. Another one on screen, or one that is not known now,
-    // takes the credit only.
-    if( solverEdit ) DynamicLookAssistSampler::useSolversDarkFrame( job );
-    else job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
-    if( job.requireDarkFrame )
-    {
-        const QByteArray darkFrameOnScreen = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
-        if( !solverEdit )
-        {
-            job.expectedDarkFrame = darkFrameOnScreen;
-            if( !job.receipt.darkFrameDigest().isEmpty()
-                && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
-                job.expectedDarkFrame.clear();
-        }
-        else if( darkFrameOnScreen != job.expectedDarkFrame ) job.rawStateMatches = false;
-    }
+    DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text(), solverEdit );
     const auto sampledDarkFrame = job.expectedDarkFrame;
     const bool requireDarkFrame = job.requireDarkFrame;
     const auto sampledSourceStamp = job.expectedSourceStamp;

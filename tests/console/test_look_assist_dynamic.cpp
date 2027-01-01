@@ -1376,7 +1376,7 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );",
         "job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );",
         "launchRead.reset();",
-        "if( solverEdit ) DynamicLookAssistSampler::useSolversDarkFrame( job ); else job.requireDarkFrame =",
+        "DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text(), solverEdit );",
         // The files are asked again when the curve lands (blocker 3 of that review).
         "if( curveInputs ) job.stampAtDelivery = [this]() { "
         "return m_pMlvObject ? DynamicLookAssistSampler::openStamp( m_pMlvObject ) : QByteArray(); };",
