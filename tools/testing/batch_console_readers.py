@@ -400,10 +400,11 @@ class Rows:
             self.row(f"rotating log is {name}", run, problems)
 
     def refused_start(self) -> None:
-        """POSIX: a batch start that asks for playback on the hub host is refused before anything else, and says so."""
-        hub = {"COMPUTERNAME": "VIRTUAL-TEN", "MLVAPP_AUTOPLAY_SECONDS": "1"}
+        """POSIX: a batch start with a word of the GUI modes is refused on the hub host before anything else, and says so. The words
+        are the feature probe, which the app answers without playing anything, also where nothing refuses it."""
         for kind, reason in (("read", ""), ("gone", "broken_pipe"), ("full", "backpressure")):
-            run, _, _ = self.start(f"refused start, stderr {kind}", ["--batch", "--help"], err=kind, environment=hub)
+            run, _, _ = self.start(f"refused start, stderr {kind}", "--batch --gui-smoke-playback --help".split(), err=kind,
+                                   environment={"COMPUTERNAME": "VIRTUAL-TEN"})
             problems = [] if run.code == 17 and not run.timed_out else ["did not end with 17"]
             if kind == "read" and run.err.count("HUB_VM_LOCAL_PLAYBACK_REFUSED") != 1:
                 problems.append("the reader did not get the refusal")
