@@ -38,6 +38,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -2452,7 +2454,161 @@ TEST(LookAssistSamplerProcess, ARefusedAllocationOfAWorkersShareGivesTheFlagBack
     std::printf("%d allocations, %d of them end the sampling\n", nth - 2, ended);
     ASSERT_TRUE(ended > 10);
 }
+
+// Adversary A3 on 78b7499e: with a worker, which is the usual case, the same failure left the worker's thread and ended the process. The
+// refusal is made on that thread, by its first question for the time, which comes before its work. Each of the first six allocations is
+// refused once, and then each fifth one. The last run is refused nothing, and it gives the curve.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfTheWorkerLeavesAFileWithoutKeys)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = dir.filePath(clipName(QStringLiteral("own"))), aside = path + QStringLiteral(".aside");
+    ASSERT_TRUE(QFile::copy(tinyClip(), path));
+    const ReceiptSettings row = owedOn(path);
+    const std::thread::id here = std::this_thread::get_id();
+    int refusals = 0, unfinished = 0;
+    bool refused = true;
+    for (int nth = 1; refused; nth += nth < 6 ? 1 : 5)
+    {
+        std::optional<curve_engine_faults::MemoryRefusal> refusal;
+        const std::function<bool()> noLimit = [&] {
+            if (!refusal && std::this_thread::get_id() != here) refusal.emplace(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            return false;
+        };
+        ReceiptSettings file = row;
+        bool finished = false, escaped = false;
+        try { finished = Sampler::finishForFile(file, path, noLimit); }   // it has joined the worker when it returns
+        catch (const std::exception &) { escaped = true; }
+        ASSERT_TRUE(refusal.has_value());
+        refused = refusal->refused();
+        refusal.reset();
+        const bool closed = QFile::rename(path, aside) && QFile::rename(aside, path);
+        if (escaped || !closed) std::printf("allocation %d: escaped=%d closed=%d\n", nth, int(escaped), int(closed));
+        ASSERT_FALSE(escaped);
+        ASSERT_TRUE(closed);
+        ASSERT_EQ(finished, !file.lookAssistKeyframes().isEmpty());
+        if (!refused) ASSERT_TRUE(finished);
+        refusals += refused;
+        unfinished += !finished;
+    }
+    std::printf("%d refused allocations, %d of them end the work\n", refusals, unfinished);
+    ASSERT_TRUE(unfinished > 6);
+}
+
+// The same for the threads that sample beside each other. Each allocation of the first of two is refused once, beginning with its buffer
+// for a picture. The other one stops too, and there is no curve.
+TEST(LookAssistSamplerProcess, ARefusedAllocationOfASamplingThreadGivesNoCurve)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const Sampler::Job job = clipJob(largeClip(), 4, 1);
+    ReceiptSettings grade = job.receipt;
+    const PlayerClip first(largeClip()), second(largeClip());
+    for (const PlayerClip *open : {&first, &second})
+    {
+        ASSERT_TRUE(open->clip != nullptr);
+        ReceiptApplier::applyToMlv(&grade, open->clip, open->proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    }
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    int nth = 1, made = 0;
+    bool refused = true;
+    ReceiptApplier::setWorkerThreadMakerForTests([&](std::function<void()> work) {
+        return std::thread([&refused, nth, refuses = made++ == 0, work = std::move(work)] {
+            if (!refuses) return work();
+            const curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, nth);
+            work();
+            refused = refusal.refused();
+        });
+    });
+    for (; refused; ++nth)
+    {
+        LookAssistKeyframeCurve curve;
+        bool sampled = false, threw = false;
+        int workers = 0;
+        const std::vector<mlvObject_t *> others{second.clip};
+        made = 0;
+        try
+        {
+            sampled = ReceiptApplier::sampleDynamicLookAssistCurve(
+                first.clip, first.proc, 0, 4, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &curve, nullptr,
+                nullptr, others, &workers, nullptr, nullptr, &grade);
+        }
+        catch (const std::exception &) { threw = true; }
+        if (threw || sampled == refused) std::printf("allocation %d: threw=%d sampled=%d\n", nth, int(threw), int(sampled));
+        ASSERT_FALSE(threw);
+        ASSERT_EQ(0, llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(0));
+        ASSERT_TRUE(made == 2 && workers == 2);
+        ASSERT_EQ(!refused, sampled);
+        ASSERT_EQ(!refused, !curve.isEmpty());
+    }
+    std::printf("%d refused allocations\n", nth - 2);
+    ASSERT_TRUE(nth - 2 >= 3);
+}
 #endif
+
+// What the window gets then: a failed sample through its event queue, as any other. The answer needs memory too. Without it there is none,
+// and the request is no longer in flight. The worker takes the next request either way.
+TEST(LookAssistSamplerProcess, AnExceptionInTheWorkerIsAnsweredAsAFailedSample)
+{
+    // A delivery copies the callback on the thread of the worker. There is no memory for that while refuse is set.
+    struct Keep
+    {
+        const std::thread::id here = std::this_thread::get_id();
+        const std::atomic<bool> &refuse;
+        int &deliveries;
+        Sampler::Result &answer;
+        Keep(const std::atomic<bool> &refuse, int &deliveries, Sampler::Result &answer)
+            : refuse(refuse), deliveries(deliveries), answer(answer) {}
+        Keep(const Keep &other) : here(other.here), refuse(other.refuse), deliveries(other.deliveries), answer(other.answer)
+        {
+            if (refuse && std::this_thread::get_id() != here) throw std::bad_alloc();
+        }
+        void operator()(const Sampler::Result &result) const { ++deliveries; answer = result; }
+    };
+    const QString gone = tinyClip() + QStringLiteral(".gone");
+    QObject window;
+    for (QObject *receiver : {static_cast<QObject *>(nullptr), &window})
+    {
+        for (const bool answered : {true, false})
+        {
+            std::atomic<bool> refuse{!answered};
+            int deliveries = 0;
+            Sampler::Result answer;
+            const Keep keep(refuse, deliveries, answer);
+            Sampler sampler;   // joins its worker before what that worker uses goes away
+            const uint64_t failed = sampler.start(
+                clipJob(gone, 1, 1), receiver, keep, nullptr,
+                [](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) -> Sampler::IsolatedOutcome {
+                    throw std::bad_alloc();
+                });
+            ASSERT_TRUE(sampler.waitForIdle(60000));
+            ASSERT_EQ(uint64_t(2), sampler.activity());   // one task began, and it ended
+            if (receiver)
+            {
+                ASSERT_EQ(0, deliveries);
+                ASSERT_EQ(answered, sampler.isSamplingInFlight());
+                QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+            }
+            ASSERT_EQ(int(answered), deliveries);
+            ASSERT_FALSE(sampler.isSamplingInFlight());
+            if (answered)
+            {
+                ASSERT_TRUE(answer.generation == failed && !answer.success && !answer.cancelled && answer.curve.isEmpty());
+                ASSERT_EQ(std::string("no_memory"), answer.fallback.toStdString());
+            }
+
+            refuse = false;
+            deliveries = 0;
+            sampler.start(clipJob(gone, 1, 1), receiver, keep, nullptr,
+                          [](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+                              return Sampler::IsolatedOutcome{LookAssistKeyframeCurve{}, QStringLiteral("test")};
+                          });
+            ASSERT_TRUE(sampler.waitForIdle(60000));
+            if (receiver) QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+            ASSERT_EQ(1, deliveries);
+            ASSERT_EQ(std::string("test"), answer.fallback.toStdString());
+        }
+    }
+}
 
 // Adversary A3 on 5426ff99: a frame too dark to meter leaves the export with a curve of one key. The background keeps that key too,
 // and still calls it unmeasured. A child gives no such curve, so the player samples it.

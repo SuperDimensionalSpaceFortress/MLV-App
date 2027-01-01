@@ -1403,16 +1403,18 @@ class DynamicCompletionTests(unittest.TestCase):
         retried = self.trace(self.start, here, landed, self.refresh, self.play)
         self.assertEqual("identical", compare.run(good, retried, require_dynamic=True)["verdict"])
 
-    def test_a_worker_without_a_thread_has_measured_nothing(self):
+    def test_a_worker_without_a_thread_or_memory_has_measured_nothing(self):
         # Adversary A4 on b718561c (LOOK-ASSIST-APPLY-79S-ON-MASTER-1), its literal input first: a failed sample that says it has a curve.
         record, landed = self.done.split("\n")
-        refused = record.replace("mode=child fallback=none", "mode=inprocess fallback=no_thread")
-        self.assertTrue(self._failures(self.start, refused, landed, self.refresh, self.play))
-        # What the player does write then. It lands nothing, and the next request can still give the curve.
-        failed = refused.replace(digest(self.four_keys), "none")
-        self.assertTrue(self._failures(self.start, failed, landed, self.refresh, self.play))
-        self.assertEqual([], self._failures(self.start, failed, self.start, self.done, self.refresh, self.play))
-        self.assertTrue(self._failures(self.start, refused, self.start, self.done, self.refresh, self.play))
+        for reason in ("no_thread", "no_memory"):
+            with self.subTest(reason=reason):
+                refused = record.replace("mode=child fallback=none", "mode=inprocess fallback=" + reason)
+                self.assertTrue(self._failures(self.start, refused, landed, self.refresh, self.play))
+                # What the player does write then. It lands nothing, and the next request can still give the curve.
+                failed = refused.replace(digest(self.four_keys), "none")
+                self.assertTrue(self._failures(self.start, failed, landed, self.refresh, self.play))
+                self.assertEqual([], self._failures(self.start, failed, self.start, self.done, self.refresh, self.play))
+                self.assertTrue(self._failures(self.start, refused, self.start, self.done, self.refresh, self.play))
 
     def test_a_sampler_record_names_a_reason_that_the_player_writes(self):
         # Adversary A4 on 8f1d9f9e, its literal inputs first: another spelling of no_thread was taken for another reason, one with a curve.
@@ -1438,7 +1440,7 @@ class DynamicCompletionTests(unittest.TestCase):
             with self.subTest(reason=ascii(reason)):
                 self.assertFalse(accepted(reason))
         exits = {"child_exit_1", "child_exit_70", "child_exit_-1", "child_exit_-1073741819", "child_exit_2147483647"}
-        good = written - {"no_thread"} | exits
+        good = written - {"no_thread", "no_memory"} | exits
         for reason in sorted(written | exits):
             others = {reason.upper(), reason.title(), reason.replace("_", "-"), reason.replace("_", "", 1), reason + "\u200b", "\ufeff" + reason}
             others |= {reason[:i] + c + reason[i:] for i in (0, len(reason) // 2, len(reason)) for c in "xX_-0."}

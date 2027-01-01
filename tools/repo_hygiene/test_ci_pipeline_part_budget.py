@@ -1158,6 +1158,7 @@ SAMPLER_PROCESS_SOLOS = (
     "LookAssistSamplerProcess.AnExportFinishesThePendingCurveUnderTheGradeOfTheUser",
     "LookAssistSamplerProcess.AFileAsksForItsSourceOnlyWhileThereIsTimeLeft",
     "LookAssistSamplerProcess.ARefusedAllocationOfAFileGivesEverythingBack",
+    "LookAssistSamplerProcess.ARefusedAllocationOfTheWorkerLeavesAFileWithoutKeys",
 )
 # The slowest of 960 green part jobs (2026-12-22..25) against the median job.
 SLOWEST_SAMPLER_WEEK_JOB = 1.93

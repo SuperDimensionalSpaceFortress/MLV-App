@@ -473,7 +473,8 @@ public:
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
         QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
         bool sampledInChild = false;
-        // Why the isolated sampler gave no curve. From this process: clip_changed, or no_thread when there was none for the worker.
+        // Why the isolated sampler gave no curve. From this process: clip_changed, no_thread when there was none for the worker, or
+        // no_memory when that ran out while the worker was at it.
         QString fallback = QStringLiteral( "none" );
         qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
 
@@ -617,7 +618,7 @@ public:
             std::lock_guard<std::mutex> lock( m_mutex );
             m_stop = true;
             m_hasPending = false;
-            m_pending = PendingTask{};
+            m_pending.reset();
         }
         m_cv.notify_all();
         if( m_thread )
@@ -682,7 +683,7 @@ public:
             }
         }
 
-        PendingTask task{
+        std::unique_ptr<PendingTask> task( new PendingTask{
             std::move( job ),
             receiver,
             QPointer<QObject>( receiver ),
@@ -691,7 +692,7 @@ public:
             std::move( onProgress ),
             std::move( isolated ),
             std::chrono::steady_clock::now()
-        };
+        } );
         bool running = true;
         {
             std::lock_guard<std::mutex> lock( m_mutex );
@@ -721,9 +722,9 @@ public:
             // start() asks for a thread again.
             Result failed;
             failed.generation = gen;
-            failed.receiptIdentity = task.job.receiptIdentity;
+            failed.receiptIdentity = task->job.receiptIdentity;
             failed.fallback = QStringLiteral( "no_thread" );
-            deliver( task, std::move( failed ) );
+            deliver( *task, std::move( failed ) );
             return gen;
         }
         m_cv.notify_one();
@@ -1342,6 +1343,25 @@ private:
             Qt::QueuedConnection );
     }
 
+    // For a task that an exception ended, which here means that memory ran out: it is answered as any other sample that failed. The
+    // delivery needs memory too. Without it there is no answer, and the request is not in flight any more.
+    void answerWithoutMemory( const PendingTask &task ) noexcept
+    {
+        try
+        {
+            Result failed;
+            failed.generation = task.job.generation;
+            failed.receiptIdentity = task.job.receiptIdentity;
+            failed.fallback = QStringLiteral( "no_memory" );
+            deliver( task, std::move( failed ) );
+        }
+        catch( ... )
+        {
+            uint64_t current = task.job.generation;
+            m_inFlightGeneration->compare_exchange_strong( current, 0, std::memory_order_acq_rel );
+        }
+    }
+
     void runLoop()
     {
         std::unique_lock<std::mutex> lock( m_mutex );
@@ -1354,14 +1374,15 @@ private:
                 m_idleCv.notify_all();
                 return;
             }
-            PendingTask task = std::move( m_pending );
-            m_pending = PendingTask{};
+            const std::unique_ptr<PendingTask> task = std::move( m_pending );
             m_hasPending = false;
             m_busy = true;
             lock.unlock();
-            task.startedAt = std::chrono::steady_clock::now();
+            task->startedAt = std::chrono::steady_clock::now();
             ++m_activity;
-            executeTask( task );
+            // An exception that leaves the thread ends the process.
+            try { executeTask( *task ); }
+            catch( ... ) { answerWithoutMemory( *task ); }
             ++m_activity;
             lock.lock();
             m_busy = false;
@@ -1384,7 +1405,7 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::condition_variable m_idleCv;
-    PendingTask m_pending;
+    std::unique_ptr<PendingTask> m_pending;   // by pointer: the worker takes it without an allocation
     bool m_hasPending = false;
     bool m_busy = false;
     bool m_stop = false;

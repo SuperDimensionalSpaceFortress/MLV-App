@@ -395,8 +395,8 @@ _COMPLETE_FIELDS = ("keyframes", "dynamic", "curve_source", "measured_keyframes"
                     "keys", "measured_keys", "curve_sha256", "measured", "binding_sha256", "open_generation", "inputs_sha256",
                     "raw_black", "raw_white", "chroma_smooth", "trim_ranges")
 # Every reason that the player writes as the fallback of look_assist.dynamic.sampler, next to child_exit_<code>. Any other text is a damaged
-# record, which can be a damaged no_thread.
-_SAMPLER_REASONS = ("none", "no_thread", "no_curve", "incomplete_child_measurement", "clip_changed", "wrong_thread", "unsupported_clip",
+# record, which can be a damaged no_thread or no_memory.
+_SAMPLER_REASONS = ("none", "no_thread", "no_memory", "no_curve", "incomplete_child_measurement", "clip_changed", "wrong_thread", "unsupported_clip",
                     "no_open_stamp", "clip_in_use", "external_dark_frame", "pixel_map_file", "request_rejected", "temp_not_local",
                     "no_settings_dir", "launch_failed", "request_not_sent", "bad_reply", "child_crashed", "first_sample_timeout",
                     "no_progress_timeout")
@@ -521,9 +521,9 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: a sampler record without its own request at line {number}"
             sampler_digest = fields.get("curve_sha256")
             mode, fallback = fields.get("mode"), fields.get("fallback")
-            # A worker that got no thread has sampled nothing. After any other failure of the child, this process gives the curve.
+            # Without a thread or without memory there is no curve. After any other failure of the child, this process gives the curve.
             if (mode not in ("child", "inprocess") or not _is_sampler_reason(fallback) or (mode == "child" and fallback != "none")
-                    or (fallback == "no_thread" and sampler_digest != "none")
+                    or (fallback in ("no_thread", "no_memory") and sampler_digest != "none")
                     or not re.fullmatch(r"0|[1-9][0-9]{0,18}", fields.get("elapsed_ms") or "")
                     or int(fields["elapsed_ms"]) >= 2**63
                     or not re.fullmatch(r"none|[a-f0-9]{64}", sampler_digest or "")):

@@ -3062,7 +3062,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             // The remaining workers drain the same atomic queue.
             if( !extraClones[w] ) continue;
             const size_t first = workers++;
-            const auto one = [&work, w, first]() { work( w, first ); };
+            // An exception that leaves a thread ends the process. Here it stops the other workers too, and there is no curve.
+            const auto one = [&work, &cancelled, w, first]() {
+                try { work( w, first ); }
+                catch( ... ) { cancelled.store( true, std::memory_order_release ); }
+            };
             try
             {
                 team.threads.push_back( s_workerThreadMaker ? s_workerThreadMaker( one ) : std::thread( one ) );
