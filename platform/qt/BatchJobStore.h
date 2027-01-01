@@ -120,6 +120,10 @@ public:
      * job's totals follow. Settled clips keep their counts. */
     static void settleUncommitted( QueuedJob *job );
 
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the text of a job's Message cell in the panel, and its tooltip. */
+    static QString rowText( const QueuedJob &job );
+    static QString rowToolTip( const QueuedJob &job );
+
     /* The cumulative bar: frames done over frames total across every job that is not Cancelled, so a long
      * clip weighs more than a short one. Done jobs count as complete. 0..1; r8 A3: -1 (no percent) when a job
      * still to finish has an unknown total. */

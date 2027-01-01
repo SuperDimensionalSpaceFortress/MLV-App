@@ -344,8 +344,8 @@ void BatchPanel::updateRow( const QString &id )
                                                            : QString::number( q->framesDone ) );
     item->setText( ColFps, q->state == QueuedJobState::Running && q->fps > 0.0 ? QString::number( q->fps, 'f', 1 ) : QString() );
     item->setText( ColEta, q->state == QueuedJobState::Running ? formatDuration( q->etaMs ) : QString() );
-    item->setText( ColMessage, q->message );
-    item->setToolTip( ColMessage, q->message );
+    item->setText( ColMessage, BatchJobStore::rowText( *q ) );
+    item->setToolTip( ColMessage, BatchJobStore::rowToolTip( *q ) );
     if( QProgressBar *bar = qobject_cast<QProgressBar *>( m_tree->itemWidget( item, ColProgress ) ) )
     {
         const int value = fraction < 0.0 ? 0 : static_cast<int>( 1000.0 * fraction );

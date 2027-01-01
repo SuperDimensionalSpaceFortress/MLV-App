@@ -533,6 +533,16 @@ void BatchJobStore::settleUncommitted( QueuedJob *job )
     if( changed || !job->clipDone.isEmpty() ) refreshTotals( job );
 }
 
+QString BatchJobStore::rowText( const QueuedJob &job )
+{
+    return job.message;
+}
+
+QString BatchJobStore::rowToolTip( const QueuedJob &job )
+{
+    return job.message;
+}
+
 qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )
 {
     qint64 total = 0;
