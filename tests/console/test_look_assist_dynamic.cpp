@@ -1404,11 +1404,12 @@ ReceiptSettings refusedReceipt()
 }
 
 // A model of setReceipt() with Look Assist and Dynamic on: the keys it leaves in the active receipt with this dark frame on screen.
-QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int mode = 1, const QString &name = kDarkFrame)
+QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int mode = 1, const QString &name = kDarkFrame, bool rawFixes = true)
 {
     const int savedMode = receipt.darkFrameEnabled();
     const QString savedName = receipt.darkFrameFileName();
     const QString savedDigest = receipt.darkFrameDigest();
+    receipt.setRawFixesEnabled(rawFixes);
     receipt.setDarkFrameDigest(loadedDigest);
     receipt.setDarkFrameFileName(name);
     receipt.setDarkFrameEnabled(mode);
@@ -1507,6 +1508,21 @@ TEST(LookAssistDynamic, SavedKeysStayWhenTheReceiptDidNotUseItsExternalDarkFrame
         receipt.setDarkFrameEnabled(mode);
         ASSERT_EQ(kDynamicKeys.toStdString(), keysAfterSave(receipt, kDigestB).toStdString());
     }
+}
+
+// With raw fixes off the clip uses no dark frame, whatever the receipt names. Pasting only the dark frame onto such a clip leaves it a digest
+// that its keys were not measured with.
+TEST(LookAssistDynamic, SavedKeysStayWhenRawFixesWereOffBeforeTheSave)
+{
+    ReceiptSettings receipt = refusedReceipt();
+    receipt.setRawFixesEnabled(false);
+    ASSERT_EQ(kDynamicKeys.toStdString(), keysAfterSave(receipt, kDigestB).toStdString());
+}
+
+// A capture with raw fixes off clears the digest. The decision does not rely on that.
+TEST(LookAssistDynamic, SavedKeysStayWhenRawFixesAreOffAfterTheSave)
+{
+    ASSERT_EQ(kDynamicKeys.toStdString(), keysAfterSave(refusedReceipt(), kDigestB, 1, kDarkFrame, false).toStdString());
 }
 
 // Every place of one digest, with the changes named below. What each change means is known from how it was made.
