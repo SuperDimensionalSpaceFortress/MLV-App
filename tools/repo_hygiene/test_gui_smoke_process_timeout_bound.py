@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "tools" / "profiling" / "gui-smoke-process-boundary.psm1"
@@ -42,27 +43,45 @@ function New-Stub([string]$Command) {
 
 
 def run_ps(body: str, scripted_steps: int = 0, **extra_env: str) -> dict:
-    # each scripted step may use its whole 30 s bound; a row that declares fewer steps than it runs is refused by Step-Watch
-    limit_s = 180 + 30 * scripted_steps
+    # The limit bounds SILENCE, not the total: the script is ended after a 180 s window in which it started no scripted step, so a hang is cut
+    # within 360 s however many steps the row declares, and a row whose steps keep starting (each within its 30 s bound) is never cut.
+    # A row that declares fewer steps than it runs is refused by Step-Watch.
     assert PWSH, "pwsh is required"
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "probe.ps1"
         script.write_text(_PRELUDE + body, encoding="utf-8")
-        env = dict(os.environ, GS_MODULE=str(MODULE), GS_PWSH=PWSH, GS_TMP=tmp, GS_SCRIPTED_STEPS=str(scripted_steps), **extra_env)
-        proc = subprocess.run(
+        beat = Path(tmp) / "beat"
+        env = dict(os.environ, GS_MODULE=str(MODULE), GS_PWSH=PWSH, GS_TMP=tmp, GS_SCRIPTED_STEPS=str(scripted_steps), GS_BEAT=str(beat),
+                   **extra_env)
+        with subprocess.Popen(
             [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)],
-            capture_output=True, text=True, timeout=limit_s, env=env, creationflags=_NO_WINDOW,
-        )
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, creationflags=_NO_WINDOW,
+        ) as proc:
+            seen = 0
+            try:
+                while True:
+                    try:
+                        stdout, stderr = proc.communicate(timeout=180)
+                        break
+                    except subprocess.TimeoutExpired:
+                        beats = beat.stat().st_size if beat.exists() else 0
+                        if beats == seen:
+                            raise
+                        seen = beats
+            except BaseException:
+                proc.kill()
+                raise
     if proc.returncode != 0:
-        raise AssertionError(f"probe failed rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}")
-    line = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")][-1]
+        raise AssertionError(f"probe failed rc={proc.returncode}\nstdout={stdout}\nstderr={stderr}")
+    line = [ln for ln in stdout.splitlines() if ln.startswith("{")][-1]
     return json.loads(line)
 
 
 # The watch's clock as a value the row sets (the seam of TheDeadlineIsReachedWithUnderOneMsOfItLeft._scripted), and a step that ends only when the
 # probe it started has been collected. A row then reads what the watch decides at the times IT chose, however slow the host is: on a real clock a
 # fixed count of polls, or a fixed end, can pass before the probe has answered. Step-Watch is true when any of its polls returned a stall verdict.
-# A step fails unless its probe is collected within 30 s of the step's start, the module's own wait inside a poll included.
+# A step fails unless its probe is collected within 30 s of the step's start. The module's own wait inside a poll is cut to what is left of those
+# 30 s, so that wait cannot carry a step past its bound; a caller held by the host between two statements is the one thing it cannot cut short.
 _SCRIPTED_WATCH_CLOCK = r"""
 $global:WatchNowMs = [double]0
 $global:StepsRun = 0
@@ -73,19 +92,56 @@ function Get-StepClockMs { [double][Diagnostics.Stopwatch]::GetTimestamp() * 100
 function Step-Watch($Watch, [double]$AtMs, [long]$DeadlineMs = 0) {
     $global:StepsRun++
     if ($global:StepsRun -gt [int]$env:GS_SCRIPTED_STEPS) { throw 'the row ran more scripted steps than it declared' }
+    [IO.File]::AppendAllText($env:GS_BEAT, '.')   # run_ps reads this: a script that keeps starting steps is not hung
     $global:WatchNowMs = $AtMs
     $stalled = $false
     $giveUpAt = (Get-StepClockMs) + 30000
+    $moduleWaitMs = [int]$Watch.ProbeWaitMs
     do {
+        $Watch.ProbeWaitMs = [int][Math]::Min([double]$moduleWaitMs, [Math]::Max([double]0, [Math]::Floor($giveUpAt - (Get-StepClockMs))))
         if (Test-GuiSmokeLogProgressStalled -Watch $Watch -DeadlineMs $DeadlineMs) { $stalled = $true }
         $unfinished = $null -ne $Watch.Pending -and -not $Watch.Pending.Finished.WaitOne([int][Math]::Max([double]0, [Math]::Floor($giveUpAt - (Get-StepClockMs))))
         if ($unfinished -or (Get-StepClockMs) -gt $giveUpAt) {
             throw 'the log probe did not finish within 30 s of the step start'
         }
     } while ($null -ne $Watch.Pending)
+    $Watch.ProbeWaitMs = $moduleWaitMs
     $stalled
 }
 """
+
+
+class _FakeChild:
+    """A stand-in for the subprocess module as run_ps uses it: the child starts a step at each second of `beats` and ends at `end` (fake clock)."""
+
+    PIPE = subprocess.PIPE
+    TimeoutExpired = subprocess.TimeoutExpired
+
+    def __init__(self, beats: list, end: float) -> None:
+        self.beats, self.end, self.now, self.killed, self.returncode = beats, end, 0, False, None
+
+    def Popen(self, args: list, env: dict, **_: object) -> "_FakeChild":
+        self.beat = Path(env["GS_BEAT"])
+        return self
+
+    def __enter__(self) -> "_FakeChild":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def communicate(self, timeout: float) -> tuple:
+        until = min(self.end, self.now + timeout)
+        with self.beat.open("a") as handle:
+            handle.write("." * sum(1 for b in self.beats if self.now < b <= until))
+        self.now = until
+        if until < self.end:
+            raise self.TimeoutExpired("pwsh", timeout)
+        self.returncode = 0
+        return "{}", ""
+
+    def kill(self) -> None:
+        self.killed = True
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
@@ -555,6 +611,7 @@ Set-Content -LiteralPath (Join-Path $dir 'mlvapp-b.log') -Value ('y' * 100) -NoN
 # several polls. The verdict judged is the one of the poll that received the announcement.
 $sw = [Diagnostics.Stopwatch]::StartNew()
 do {
+    $w.ProbeWaitMs = [int][Math]::Min(300, [Math]::Max(0, 30000 - $sw.ElapsedMilliseconds))   # the module's wait stays inside the 30 s
     $stalledAtAnnouncement = [bool](Test-GuiSmokeLogProgressStalled -Watch $w)
     $known = @($w.Files.Keys) -contains 'mlvapp-b.log'
     if ($sw.ElapsedMilliseconds -gt 30000) { throw 'b was not announced within 30 s' }
@@ -1777,16 +1834,25 @@ $rows = foreach ($delay in %s) {
 
     def test_a_scripted_step_fails_unless_its_probe_is_collected_within_30_s_of_its_start(self) -> None:
         # the step helper's own bound, on a fake clock (no sleeps): every probe duration around 30 s against every module wait in its 50..5000 range,
-        # with the caller held before the poll (0, almost the whole bound, past it), and a wait with under 1 ms left. Times are ms from the step start.
+        # with the caller held (0, almost the whole bound, past it) either after the step start or inside the poll once the module's wait is chosen,
+        # and a wait with under 1 ms left. Times are ms from the step start.
         waits = (50, 300, 2000, 5000)
         holds = (0, 29900, 35000)
         durations = (0, 50, 150, 300, 2000, 5000, 15000, 25000, 29999, 30000, 30001, 31000, 35000, 60000)
-        cases = [(w, h, d) for w in waits for h in holds for d in durations] + [(w, 29999.25 - w, 30000.25) for w in waits]
+        cases = [(w, h, d, at) for at in ("start", "poll") for w, h, d in
+                 [(w, h, d) for w in waits for h in holds for d in durations] + [(w, 29999.25 - w, 30000.25) for w in waits]]
         out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $global:FakeNow = [double]0
 $global:FakeDone = [double]0
 $global:FakeHold = [double]0
-function Get-StepClockMs { $global:FakeNow }
+$global:StartHold = [double]0
+$global:ClockReads = 0
+# the second reading of a step is the first after its start: a caller held there is held before the poll
+function Get-StepClockMs {
+    $global:ClockReads++
+    if ($global:ClockReads -eq 2) { $global:FakeNow += $global:StartHold }
+    $global:FakeNow
+}
 function Wait-FakeProbe([double]$Ms) {
     $global:FakeNow += [Math]::Max([double]0, [Math]::Min($Ms, $global:FakeDone - $global:FakeNow))
     $global:FakeNow -ge $global:FakeDone
@@ -1798,26 +1864,62 @@ function Test-GuiSmokeLogProgressStalled { param($Watch, $DeadlineMs)
     $false
 }
 $rows = foreach ($case in ($env:GS_CASES | ConvertFrom-Json)) {
-    $wait, $hold, $duration = $case
-    $global:FakeNow = [double]1000; $global:FakeDone = [double](1000 + $duration); $global:FakeHold = [double]$hold
+    $wait, $hold, $duration, $at = $case
+    $global:FakeNow = [double]1000; $global:FakeDone = [double](1000 + $duration); $global:ClockReads = 0
+    $global:StartHold = [double]$(if ($at -eq 'start') { $hold } else { 0 })
+    $global:FakeHold = [double]$(if ($at -eq 'poll') { $hold } else { 0 })
     $finished = [pscustomobject]@{}
     $finished | Add-Member -MemberType ScriptMethod -Name WaitOne -Value { param($ms) Wait-FakeProbe $ms }
     $w = [pscustomobject]@{ Pending = [pscustomobject]@{ Finished = $finished }; Hung = $false; ProbeWaitMs = $wait }
     $gaveUp = $false
     try { [void](Step-Watch $w 0) } catch { if ("$_" -notlike 'the log probe did not finish within 30 s*') { throw }; $gaveUp = $true }
-    [pscustomobject]@{ wait = $wait; hold = $hold; duration = $duration; gaveUp = $gaveUp; elapsed = $global:FakeNow - 1000 }
+    [pscustomobject]@{ wait = $wait; hold = $hold; duration = $duration; at = $at; gaveUp = $gaveUp; elapsed = $global:FakeNow - 1000 }
 }
 [pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
 """, scripted_steps=len(cases), GS_CASES=json.dumps(cases))
-        self.assertEqual(cases, [(row["wait"], row["hold"], row["duration"]) for row in out["rows"]])
+        self.assertEqual(cases, [(row["wait"], row["hold"], row["duration"], row["at"]) for row in out["rows"]])
         for row in out["rows"]:
-            wait, hold, duration = row["wait"], row["hold"], row["duration"]
-            with self.subTest(module_wait_ms=wait, held_ms=hold, probe_ms=duration):
+            wait, hold, duration, at = row["wait"], row["hold"], row["duration"], row["at"]
+            with self.subTest(module_wait_ms=wait, held_ms=hold, probe_ms=duration, held_at=at):
                 gave_up = max(hold, duration) > 30000
                 self.assertEqual(gave_up, row["gaveUp"])
-                # the step cannot cut short the hold or the module's own wait; a wait rounds down, so it may give up under 1 ms early
-                expected = max(30000, hold + min(wait, max(0, duration - hold))) if gave_up else max(hold, duration)
+                # held after the start, the step ends at its bound or when the host releases the caller: the module's wait is cut to what is left.
+                # Held once that wait is chosen, the wait still follows the hold. A wait rounds down, so a step may give up under 1 ms early.
+                overrun = max(30000, hold) if at == "start" else max(30000, hold + min(wait, max(0, duration - hold)))
+                expected = overrun if gave_up else max(hold, duration)
                 self.assertAlmostEqual(expected, row["elapsed"], delta=1, msg="the time the step held its caller")
+
+    def test_the_hang_limit_ends_a_silent_script_whatever_number_of_steps_it_declares(self) -> None:
+        # run_ps's own limit, on a fake child and a fake clock (no sleeps): the child starts step i at i * gap seconds, then ends one gap later or
+        # never. Oracle: it is ended at the first 180 s window edge whose window started no step while the child was still running.
+        def ended_at(beats: list, end: float):
+            edge = 180
+            while end > edge:
+                if not any(edge - 180 < b <= edge for b in beats):
+                    return edge
+                edge += 180
+            return None
+
+        for steps in (0, 1, 42, 340):
+            for gap in (1, 30, 179, 180, 181, 359, 360, 361, 3100):
+                for hangs in (False, True):
+                    beats = [gap * (i + 1) for i in range(steps)]
+                    end = float("inf") if hangs else gap * (steps + 1)
+                    child = _FakeChild(beats, end)
+                    with self.subTest(declared_steps=steps, seconds_between_steps=gap, hangs=hangs), mock.patch.dict(globals(), subprocess=child):
+                        expected = ended_at(beats, end)
+                        if expected is None:
+                            self.assertEqual({}, run_ps("", scripted_steps=steps))
+                        else:
+                            with self.assertRaises(child.TimeoutExpired):
+                                run_ps("", scripted_steps=steps)
+                        self.assertEqual(expected is not None, child.killed)
+                        self.assertEqual(end if expected is None else expected, child.now)
+                        if not hangs and gap <= 180:
+                            self.assertFalse(child.killed, "a script that starts a step at least every 180 s is never ended")
+                        silent_from = 0 if not beats or gap > 360 else beats[-1]
+                        if child.killed and (gap <= 180 or gap > 360):
+                            self.assertLessEqual(child.now - silent_from, 360, "a silence is cut within 360 s, however many steps were declared")
 
     def test_the_gui_smoke_marker_switches_the_watch_to_loaded_and_the_leg_window(self) -> None:
         out = run_ps(r"""
