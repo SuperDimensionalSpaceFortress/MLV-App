@@ -29,6 +29,7 @@
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/VisualCaptureSourceGuard.h"
+#include "look_assist_flavor_grid.h"
 
 #include <QFile>
 #include <QRegularExpression>
@@ -15414,4 +15415,509 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     // Keeping changes no control and starts nothing.
     for( const char *never : { "setValue(", "setToolButton", "requestFrameRefresh(", "applyLookAssist", "QTimer", "startDynamic", "drain" } )
         ASSERT_FALSE( keep.contains( QString::fromLatin1( never ) ) );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// LOOK-ASSIST-ETTR-SKY-1: the recovery of a frame that was underexposed on purpose to protect a bright sky.
+// ---------------------------------------------------------------------------------------------------------------
+namespace
+{
+
+LookAssistStats ettrLuma( double median, double p95, double p99 )
+{
+    LookAssistStats s;
+    s.median = median; s.p05 = median * 0.5; s.p95 = p95; s.p99 = p99;
+    s.dynamicRange = s.p95 - s.p05;
+    return s;
+}
+
+// A flat RAW floor with a daylight exposure (recorded, or the bound of a lens without an aperture) and, if asked, the
+// picture evidence.
+LookAssistStats ettrRaw( bool recorded, double ev100, bool picture )
+{
+    LookAssistStats s = fixtureRawStats();
+    ( recorded ? s.hasSceneEv100 : s.hasSceneEv100Bound ) = true;
+    ( recorded ? s.sceneEv100 : s.sceneEv100Bound ) = ev100;
+    s.daylightPictureEvidence = picture;
+    return s;
+}
+
+// The decision with the three flags presetForLookAssistScene hands over.
+bool ettrOpens( LookAssistScene scene, const LookAssistStats &raw, const LookAssistStats *display = nullptr )
+{
+    return lookAssistComputeEttrSkyRecovery( scene, raw, display, lookAssistIsFloorLiftedNightThumbnail( scene, raw ),
+                                             lookAssistIsFlatNoiseFloorThumbnail( scene, raw ),
+                                             lookAssistIsHighKeyScene( raw, nullptr, display ) ).applied;
+}
+
+// The same frame without the recovery: 0.3 % of the RAW thumbnail above video white closes it, and no other rule of the
+// preset reads that share below 35 %.
+LookAssistPreset presetWithoutEttr( LookAssistScene scene, LookAssistStats raw, const LookAssistStats *display )
+{
+    raw.aboveVideoWhite = 0.003;
+    return presetForLookAssistScene( scene, raw, nullptr, display );
+}
+
+} // namespace
+
+TEST(LookAssistScene, EttrSkyBoundDoesNotOpenTheSharedDaylightGate)
+{
+    // Bounds 11.07 (the row that r2 to r5 of this card were written for: ISO 100, 1/2150 s, no aperture) and 13.3. A bound
+    // is not a recorded exposure: the picture is not asked for and the verdict stays the legacy one, however lit it is.
+    for( double shutterUs : { 465.0, 100.0 } )
+    {
+        LookAssistStats raw = withBound( fixtureRawStats(), 100, shutterUs );
+        ASSERT_TRUE( raw.sceneEv100Bound >= 11.0 );
+        ASSERT_FALSE( lookAssistExposureIsDaylightBright( raw ) );
+        ASSERT_TRUE( lookAssistDaylightGate( raw, LookAssistScene::Night ) == LookAssistDaylightGate::Exposure );
+        int renders = 0;
+        ASSERT_TRUE( resolveLookAssistScene( &raw, [&]( double, LookAssistStats *out ) {
+            ++renders; *out = renderedPicture( 8, 8, []( int, int ) { return 110; } ); return true; } ) == LookAssistScene::Night );
+        ASSERT_EQ( 0, renders );
+        ASSERT_FALSE( raw.daylightPictureEvidence );
+    }
+}
+
+TEST(LookAssistScene, EttrSkyRecoveryNeverReachesANightFrame)
+{
+    // The displays of the r2 to r5 rows, a black sky with a moon, a night street, and a sky that would open by day.
+    const LookAssistStats displays[] = { ettrLuma( 17, 60, 105 ), ettrLuma( 8, 49, 67 ), ettrLuma( 4, 27, 54 ),
+                                         ettrLuma( 4, 9, 230 ), ettrLuma( 30, 150, 220 ), ettrLuma( 30, 120, 200 ) };
+    // A true night frame at bound 10.5, a night moon at bound 13, and every exposure and picture evidence around them.
+    for( double ev : { -1.0, 5.0, 10.0, 10.5, 10.99, 11.0, 11.07, 13.0, 16.0 } )
+        for( bool recorded : { false, true } )
+            for( bool picture : { false, true } )
+                for( const LookAssistStats &display : displays )
+                {
+                    const LookAssistStats floor = ettrRaw( recorded, ev, picture );
+                    LookAssistStats frame = display;   // the same picture as its own RAW thumbnail
+                    frame.hasSceneEv100 = floor.hasSceneEv100; frame.sceneEv100 = floor.sceneEv100;
+                    frame.hasSceneEv100Bound = floor.hasSceneEv100Bound; frame.sceneEv100Bound = floor.sceneEv100Bound;
+                    frame.daylightPictureEvidence = picture;
+                    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, floor, &display ) );
+                    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, frame ) );
+                    ASSERT_TRUE( samePreset( presetForLookAssistScene( LookAssistScene::Night, floor, nullptr, &display ),
+                                             presetWithoutEttr( LookAssistScene::Night, floor, &display ) ) );
+                }
+}
+
+TEST(LookAssistScene, EttrSkySmallSkyNeedsDaylightExposureAndPicture)
+{
+    const LookAssistStats sky = ettrLuma( 20, 110, 200 );   // a small sky: p95 is below the broad-sky limit
+    const LookAssistScene day = LookAssistScene::Shade;
+    for( bool recorded : { true, false } )
+    {
+        ASSERT_TRUE( ettrOpens( day, ettrRaw( recorded, 11.0, true ), &sky ) );
+        ASSERT_TRUE( ettrOpens( day, ettrRaw( recorded, 16.0, true ), &sky ) );
+        ASSERT_FALSE( ettrOpens( day, ettrRaw( recorded, 11.0, false ), &sky ) );
+        ASSERT_FALSE( ettrOpens( day, ettrRaw( recorded, 10.99, true ), &sky ) );
+        ASSERT_FALSE( ettrOpens( day, ettrRaw( recorded, 10.99, false ), &sky ) );
+        ASSERT_FALSE( ettrOpens( day, ettrRaw( recorded, 10.0, true ), &sky ) );
+    }
+    LookAssistStats unknown = fixtureRawStats();
+    unknown.daylightPictureEvidence = true;
+    ASSERT_FALSE( ettrOpens( day, unknown, &sky ) );
+
+    // Every luma limit from both sides, with daylight proven.
+    const LookAssistStats raw = ettrRaw( true, 16.0, true );
+    struct Limit { LookAssistStats inside; LookAssistStats outside; };
+    const Limit limits[] = {
+        { ettrLuma( 16.01, 110, 200 ), ettrLuma( 16, 110, 200 ) },
+        { ettrLuma( 40, 130, 200 ), ettrLuma( 40.01, 130, 200 ) },
+        { ettrLuma( 20, 110, 190 ), ettrLuma( 20, 110, 189.99 ) },
+        { ettrLuma( 20, 110, 245 ), ettrLuma( 20, 110, 245.01 ) },
+        { ettrLuma( 20, 100, 200 ), ettrLuma( 20, 99.99, 200 ) } };
+    for( const Limit &l : limits )
+    {
+        ASSERT_TRUE( ettrOpens( day, raw, &l.inside ) );
+        ASSERT_FALSE( ettrOpens( day, raw, &l.outside ) );
+    }
+
+    // Through the preset: full strength at a median of 20, the exposure and every other slider as without it.
+    const LookAssistPreset p = presetForLookAssistScene( day, raw, nullptr, &sky );
+    LookAssistPreset expected = presetWithoutEttr( day, raw, &sky );
+    expected.highlights = -50;
+    expected.shadows = 30;
+    ASSERT_TRUE( samePreset( expected, p ) );
+}
+
+TEST(LookAssistScene, EttrSkyBroadSkyLimitsFromBothSides)
+{
+    const LookAssistStats sky = ettrLuma( 42, 178, 224 );
+    ASSERT_TRUE( ettrOpens( LookAssistScene::Shade, sky ) );
+    ASSERT_TRUE( ettrOpens( LookAssistScene::BrightSun, sky ) );
+    struct Limit { LookAssistStats inside; LookAssistStats outside; };
+    const Limit limits[] = {
+        { ettrLuma( 16.01, 178, 224 ), ettrLuma( 16, 178, 224 ) },
+        { ettrLuma( 72, 178, 224 ), ettrLuma( 72.01, 178, 224 ) },
+        { ettrLuma( 42, 140, 224 ), ettrLuma( 42, 139.99, 224 ) },
+        { ettrLuma( 42, 178, 190 ), ettrLuma( 42, 178, 189.99 ) },
+        { ettrLuma( 42, 178, 245 ), ettrLuma( 42, 178, 245.01 ) },
+        { ettrLuma( 62, 142, 224 ), ettrLuma( 62, 141.99, 224 ) } };
+    for( const Limit &l : limits )
+    {
+        ASSERT_TRUE( ettrOpens( LookAssistScene::Shade, l.inside ) );
+        ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, l.outside ) );
+    }
+    // The clip limits, on the RAW thumbnail and on the display meter.
+    struct Clip { double LookAssistStats::*field; double inside; double outside; };
+    const Clip clips[] = { { &LookAssistStats::clipHigh, 0.002, 0.00201 },
+                           { &LookAssistStats::aboveVideoWhite, 0.002, 0.00201 },
+                           { &LookAssistStats::channelClipHigh, 0.005, 0.00501 } };
+    for( const Clip &c : clips )
+    {
+        LookAssistStats raw = sky, display = sky;
+        raw.*c.field = c.inside; display.*c.field = c.inside;
+        ASSERT_TRUE( ettrOpens( LookAssistScene::Shade, raw, &display ) );
+        raw.*c.field = c.outside;
+        ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, raw, &display ) );
+        raw.*c.field = 0.0; display.*c.field = c.outside;
+        ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, raw, &display ) );
+    }
+    // Lamp light, a window-lit room, and a recorded exposure that is not daylight are no underexposed sky.
+    ASSERT_FALSE( ettrOpens( LookAssistScene::ArtificialLights, sky ) );
+    LookAssistStats window = sky;
+    window.windowLitInteriorEvidence = true;
+    ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, window ) );
+    LookAssistStats recorded = sky;
+    recorded.hasSceneEv100 = true;
+    recorded.sceneEv100 = 10.99;
+    ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, recorded ) );
+    recorded.sceneEv100 = 11.0;
+    ASSERT_TRUE( ettrOpens( LookAssistScene::Shade, recorded ) );
+    // The three flags of the preset.
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, sky, nullptr, true, false, false ) );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, sky, nullptr, false, true, false ) );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, sky, nullptr, false, false, true ) );
+}
+
+TEST(LookAssistScene, EttrSkyLeavesTheOtherSceneRowsOfThisFileAlone)
+{
+    // The two rows of this file that r5 changed, both rooms under lamps, with master's tone sliders.
+    LookAssistStats tungsten = ettrLuma( 52, 195, 238 );   // IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
+    tungsten.p05 = 12; tungsten.dynamicRange = 0;
+    LookAssistStats fluorescent = ettrLuma( 62, 165, 195 );   // FluorescentPostSolveRenderHandoffSetsFlagWithoutRenderer...
+    fluorescent.p05 = 0; fluorescent.dynamicRange = 0;
+    fluorescent.hasSceneEv100 = true; fluorescent.sceneEv100 = 7.5;
+    const LookAssistPreset t = presetForLookAssistScene( LookAssistScene::ArtificialLights, tungsten );
+    const LookAssistPreset f = presetForLookAssistScene( LookAssistScene::ArtificialLights, fluorescent );
+    ASSERT_EQ( 18, t.shadows );
+    ASSERT_EQ( -32, t.highlights );
+    ASSERT_EQ( 24, f.shadows );
+    ASSERT_EQ( -32, f.highlights );
+    ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, fluorescent ) );   // EV100 7.5 is no daylight in any scene class
+
+    // One row of every other kind, each with a display that would open the recovery on an underexposed day.
+    const LookAssistStats sky = ettrLuma( 30, 150, 220 );
+    LookAssistStats noise = ettrLuma( 32, 33, 33 );
+    noise.p05 = 32;
+    const WindowLitRun window = runWindowLit( m16Raw(), m16Room(), 9930, -33 );
+    ASSERT_TRUE( window.stats.windowLitInteriorEvidence );
+    struct Row { LookAssistScene scene; LookAssistStats raw; };
+    const Row rows[] = { { LookAssistScene::Night, fixtureRawStats() },                                  // floor-lifted night
+                         { LookAssistScene::Night, noise },                                              // flat noise
+                         { LookAssistScene::Night, withEv( fixtureRawStats(), 200, 2000, 710 ) },        // night moon
+                         { LookAssistScene::Shade, withEv( fixtureRawStats(), 3200, 20000, 280 ) },      // dim interior
+                         { window.scene, window.stats } };                                               // window-lit room
+    for( const Row &row : rows )
+    {
+        ASSERT_FALSE( ettrOpens( row.scene, row.raw, &sky ) );
+        ASSERT_TRUE( samePreset( presetForLookAssistScene( row.scene, row.raw, nullptr, &sky ),
+                                 presetWithoutEttr( row.scene, row.raw, &sky ) ) );
+    }
+}
+
+TEST(LookAssistScene, EttrSkyRefusesValuesThatAreNotFinite)
+{
+    const double bad[] = { std::nan( "" ), HUGE_VAL, -HUGE_VAL };
+    const LookAssistStats sky = ettrLuma( 30, 150, 220 );
+    double LookAssistStats::*const lumaFields[] = { &LookAssistStats::median, &LookAssistStats::p95, &LookAssistStats::p99 };
+    double LookAssistStats::*const clipFields[] = { &LookAssistStats::clipHigh, &LookAssistStats::aboveVideoWhite,
+                                                    &LookAssistStats::channelClipHigh };
+    for( double value : bad )
+    {
+        for( auto field : lumaFields )
+        {
+            LookAssistStats s = sky;
+            s.*field = value;
+            ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, s ) );
+            ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, sky, &s ) );
+        }
+        for( auto field : clipFields )
+        {
+            LookAssistStats s = sky;
+            s.*field = value;
+            ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, s ) );
+            ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, s, &sky ) );
+            ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, sky, &s ) );
+        }
+        const LookAssistStats smallSky = ettrLuma( 20, 110, 200 );
+        ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, ettrRaw( true, value, true ), &smallSky ) );
+        ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, ettrRaw( true, value, true ), &sky ) );
+        ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, ettrRaw( false, value, true ), &smallSky ) );
+    }
+    // The display meter: absent, or a median of zero (a black reading), leaves the decision to the RAW thumbnail.
+    const LookAssistStats black = ettrLuma( 0, 150, 220 ), day = ettrLuma( 118, 195, 232 );
+    ASSERT_TRUE( ettrOpens( LookAssistScene::Shade, sky ) );
+    ASSERT_TRUE( ettrOpens( LookAssistScene::Shade, sky, &black ) );
+    ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, day ) );
+    ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, day, &black ) );
+    // Present and read: it decides, whatever the RAW thumbnail shows.
+    ASSERT_TRUE( ettrOpens( LookAssistScene::Shade, day, &sky ) );
+    ASSERT_FALSE( ettrOpens( LookAssistScene::Shade, sky, &day ) );
+}
+
+TEST(LookAssistScene, EttrSkyMovesOnlyTwoSlidersAndStaysInItsRange)
+{
+    int opened[4] = { 0, 0, 0, 0 };
+    for( int sceneIndex = 0; sceneIndex < 4; ++sceneIndex )
+        for( double median : { 10.0, 17.0, 30.0, 41.0, 60.0, 72.0, 73.0, 118.0 } )
+            for( double p95 : { 100.0, 125.0, 145.0, 185.0, 225.0 } )
+                for( double p99 : { 150.0, 190.0, 235.0, 245.0 } )
+                    for( double p05 : { 2.0, 14.0, 30.0 } )
+                        for( double ev : { 0.0, 9.0, 16.0 } )   // 0: no exposure recorded
+                            for( int display = 0; display < 2; ++display )
+                            {
+                                const LookAssistScene scene = static_cast<LookAssistScene>( sceneIndex );
+                                LookAssistStats raw = ettrLuma( median, p95, p99 );
+                                raw.p05 = p05;
+                                raw.dynamicRange = p95 - p05;
+                                raw.hasSceneEv100 = ev > 0.0;
+                                raw.sceneEv100 = ev;
+                                raw.daylightPictureEvidence = ev == 16.0;
+                                const LookAssistStats meter = raw;
+                                const LookAssistStats *shown = display ? &meter : nullptr;
+                                const LookAssistPreset p = presetForLookAssistScene( scene, raw, nullptr, shown );
+                                LookAssistPreset expected = presetWithoutEttr( scene, raw, shown );
+                                const LookAssistEttrSkyRecovery r = lookAssistComputeEttrSkyRecovery( scene, raw, shown );
+                                if( r.applied )
+                                {
+                                    ++opened[sceneIndex];
+                                    ASSERT_TRUE( r.targetHighlights >= -50 && r.targetHighlights <= -35 );
+                                    ASSERT_TRUE( r.targetShadows >= 16 && r.targetShadows <= 30 );
+                                    expected.highlights = qMin( expected.highlights, r.targetHighlights );
+                                    expected.shadows = qMax( expected.shadows, r.targetShadows );
+                                    if( scene == LookAssistScene::BrightSun ) expected.shadows = 6;   // that scene's own cap
+                                }
+                                ASSERT_TRUE( samePreset( expected, p ) );
+                            }
+    ASSERT_EQ( 0, opened[(int)LookAssistScene::Night] );
+    ASSERT_EQ( 0, opened[(int)LookAssistScene::ArtificialLights] );
+    ASSERT_TRUE( opened[(int)LookAssistScene::Shade] > 0 && opened[(int)LookAssistScene::BrightSun] > 0 );
+}
+
+TEST(LookAssistScene, EttrSkyRecoveryAppliesAfterFlavorDeltas)
+{
+    LookAssistStats s = ettrLuma( 20.0, 110.0, 200.0 );
+    s.p05 = 10.0;
+    s.dynamicRange = 100.0;
+    s.hasSceneEv100 = true;
+    s.sceneEv100 = 16.0;
+    s.daylightPictureEvidence = true;
+
+    const LookAssistEttrSkyRecovery r = lookAssistComputeEttrSkyRecovery( LookAssistScene::Shade, s, nullptr );
+    ASSERT_TRUE( r.applied );
+    ASSERT_EQ( -50, r.targetHighlights );
+    ASSERT_EQ( 30, r.targetShadows );
+
+    for( const LookAssistFlavor flavor : { LookAssistFlavor::Classic,
+                                           LookAssistFlavor::Cinematic,
+                                           LookAssistFlavor::Film,
+                                           LookAssistFlavor::Vision50d,
+                                           LookAssistFlavor::Alexa } )
+    {
+        const LookAssistPreset p = presetForLookAssistScene( LookAssistScene::Shade, s, nullptr, nullptr, flavor );
+        ASSERT_TRUE( p.highlights <= r.targetHighlights );
+        ASSERT_TRUE( p.shadows >= r.targetShadows );
+    }
+}
+
+namespace
+{
+
+struct EttrFlavorRow { LookAssistFlavor flavor; int shutShadows; int shutHighlights; int shadows; int highlights; };
+
+// The preset of one flavor with the recovery kept shut by the RAW share above video white (see presetWithoutEttr).
+LookAssistPreset flavorWithoutEttr( LookAssistScene scene, LookAssistStats raw, const LookAssistStats *display, LookAssistFlavor flavor )
+{
+    raw.aboveVideoWhite = 0.003;
+    return presetForLookAssistScene( scene, raw, nullptr, display, flavor );
+}
+
+// The window's order: a finished Classic preset, and the flavor laid over it afterwards.
+LookAssistPreset ettrOverlaid( LookAssistScene scene, const LookAssistStats &raw, const LookAssistStats *display, LookAssistFlavor flavor )
+{
+    LookAssistPreset p = presetForLookAssistScene( scene, raw, nullptr, display );
+    lookAssistApplyFlavorDeltas( &p, scene, flavor );
+    return p;
+}
+
+// One frame that opens the recovery, in every flavor: the literal sliders with the recovery shut and open, nothing else moved,
+// shadows never lower and highlights never higher than shut, and the same preset in the window's order.
+void checkEttrFlavorRows( LookAssistScene scene, const LookAssistStats &raw, const EttrFlavorRow ( &rows )[5] )
+{
+    ASSERT_TRUE( ettrOpens( scene, raw ) );
+    LookAssistStats otherLimit = raw;
+    otherLimit.channelClipHigh = 0.006;   // a second limit that shuts the recovery by itself
+    ASSERT_FALSE( ettrOpens( scene, otherLimit ) );
+    std::string cutShadows, raisedHighlights, undoneByOverlay;   // the flavors that break the rule, all of them
+    for( const EttrFlavorRow &row : rows )
+    {
+        const std::string name = " " + lookAssistFlavorName( row.flavor ).toStdString();
+        const LookAssistPreset shut = flavorWithoutEttr( scene, raw, nullptr, row.flavor );
+        const LookAssistPreset open = presetForLookAssistScene( scene, raw, nullptr, nullptr, row.flavor );
+        if( open.shadows < shut.shadows ) cutShadows += name;
+        if( open.highlights > shut.highlights ) raisedHighlights += name;
+        if( !samePreset( open, ettrOverlaid( scene, raw, nullptr, row.flavor ) ) ) undoneByOverlay += name;
+    }
+    ASSERT_EQ( std::string(), cutShadows );
+    ASSERT_EQ( std::string(), raisedHighlights );
+    for( const EttrFlavorRow &row : rows )
+    {
+        const LookAssistPreset shut = flavorWithoutEttr( scene, raw, nullptr, row.flavor );
+        // The share that shuts it changes nothing else: another limit gives the same preset, with the share and without it.
+        ASSERT_TRUE( samePreset( shut, presetForLookAssistScene( scene, otherLimit, nullptr, nullptr, row.flavor ) ) );
+        ASSERT_TRUE( samePreset( shut, flavorWithoutEttr( scene, otherLimit, nullptr, row.flavor ) ) );
+        ASSERT_EQ( row.shutShadows, shut.shadows );
+        ASSERT_EQ( row.shutHighlights, shut.highlights );
+
+        LookAssistPreset expected = shut;
+        expected.shadows = row.shadows;
+        expected.highlights = row.highlights;
+        ASSERT_TRUE( samePreset( expected, presetForLookAssistScene( scene, raw, nullptr, nullptr, row.flavor ) ) );
+    }
+    ASSERT_EQ( std::string(), undoneByOverlay );
+}
+
+} // namespace
+
+TEST(LookAssistScene, EttrSkyInBrightSunNeverCutsTheShadowsOfAFlavor)
+{
+    // A broad sky, targets 6 (25 capped) and -44. Film and Vision50d lift the shadows past 6 by themselves and keep them.
+    const EttrFlavorRow rows[5] = { { LookAssistFlavor::Classic, 4, -38, 6, -44 },
+                                    { LookAssistFlavor::Cinematic, -51, -53, 6, -53 },
+                                    { LookAssistFlavor::Film, 66, -48, 66, -48 },
+                                    { LookAssistFlavor::Vision50d, 20, -20, 20, -44 },
+                                    { LookAssistFlavor::Alexa, -20, -100, 6, -100 } };
+    const LookAssistStats sun = ettrLuma( 41, 225, 240 );
+    ASSERT_TRUE( classifyLookAssistScene( sun ) == LookAssistScene::BrightSun );
+    checkEttrFlavorRows( LookAssistScene::BrightSun, sun, rows );
+}
+
+TEST(LookAssistScene, EttrSkyInShadeStandsInEveryFlavor)
+{
+    // Case A, a small sky with a recorded exposure and picture evidence: targets 30 and -50.
+    LookAssistStats small = ettrLuma( 20, 110, 200 );
+    small.hasSceneEv100 = true;
+    small.sceneEv100 = 16.0;
+    small.daylightPictureEvidence = true;
+    const EttrFlavorRow smallRows[5] = { { LookAssistFlavor::Classic, 26, -20, 30, -50 },
+                                         { LookAssistFlavor::Cinematic, -29, -35, 30, -50 },
+                                         { LookAssistFlavor::Film, 88, -30, 88, -50 },
+                                         { LookAssistFlavor::Vision50d, 34, 4, 34, -50 },
+                                         { LookAssistFlavor::Alexa, 2, -100, 30, -100 } };
+    checkEttrFlavorRows( LookAssistScene::Shade, small, smallRows );
+
+    // Case B, a broad sky without any exposure: targets 20 and -39.
+    const LookAssistStats broad = ettrLuma( 62, 165, 215 );
+    ASSERT_FALSE( broad.hasSceneEv100 || broad.hasSceneEv100Bound );
+    ASSERT_TRUE( classifyLookAssistScene( broad ) == LookAssistScene::Shade );
+    const EttrFlavorRow broadRows[5] = { { LookAssistFlavor::Classic, 12, -20, 20, -39 },
+                                         { LookAssistFlavor::Cinematic, -43, -35, 20, -39 },
+                                         { LookAssistFlavor::Film, 74, -30, 74, -39 },
+                                         { LookAssistFlavor::Vision50d, 20, 4, 20, -39 },
+                                         { LookAssistFlavor::Alexa, -12, -100, 20, -100 } };
+    checkEttrFlavorRows( LookAssistScene::Shade, broad, broadRows );
+}
+
+TEST(LookAssistScene, EttrSkyStandsWhenAFlavorIsLaidOverTheManualLensDaylightPreset)
+{
+    // That check hands back a finished Classic preset, and the window and the batch lay the flavor over it.
+    LookAssistStats lit;
+    lit.median = 95.0; lit.p05 = 42.0; lit.p95 = 178.0; lit.p99 = 205.0; lit.midtoneFraction = 0.82; lit.clipLow = 0.02;
+    lit.balanceR = 94.0; lit.balanceG = 96.0; lit.balanceB = 100.0; lit.balanceSamples = 4000;
+    const LookAssistStats meter = ettrLuma( 30, 150, 220 );
+    for( const LookAssistFlavor flavor : lookAssistFlavors() )
+    {
+        LookAssistStats stats = withBound( fixtureRawStats(), 100, 15608.0 );
+        LookAssistScene scene = LookAssistScene::Night;
+        LookAssistPreset preset = presetForLookAssistScene( scene, stats, &lit, &meter );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &stats; req.scene = scene; req.baseTemperature = 6000; req.baseTint = 0;
+        LookAssistWhiteBalanceResolution wb;
+        wb.autoValid = true; wb.candidateTemperature = 6400; wb.candidateTint = -8; wb.temperature = 6400; wb.tint = -8;
+        preset.temperatureDelta = 400; preset.tintDelta = -8;
+        const LookAssistManualLensDaylightCheck check =
+            resolveLookAssistManualLensDaylight( req, wb, &stats, &scene, &preset, &lit, &meter );
+        ASSERT_TRUE( check.applies );
+        ASSERT_TRUE( scene == LookAssistScene::Shade );
+        ASSERT_TRUE( ettrOpens( scene, stats, &meter ) );
+        const LookAssistEttrSkyRecovery r = lookAssistComputeEttrSkyRecovery( scene, stats, &meter );
+        lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+        ASSERT_TRUE( preset.shadows >= r.targetShadows );
+        ASSERT_TRUE( preset.highlights <= r.targetHighlights );
+        LookAssistPreset direct = presetForLookAssistScene( scene, stats, &lit, &meter, flavor );
+        direct.temperatureDelta = preset.temperatureDelta;   // the check's own verified balance
+        direct.tintDelta = preset.tintDelta;
+        ASSERT_TRUE( samePreset( direct, preset ) );
+    }
+}
+
+TEST(LookAssistScene, EttrSkyMovesOnlyShadowsUpAndHighlightsDownInEveryFlavor)
+{
+    // The flavor grid, a grid around the recovery's limits, and the rows of this file that r5 changed.
+    std::vector<LookAssistStats> frames = look_assist_flavor_grid::statsGrid();
+    for( double median : { 10.0, 17.0, 41.0, 62.0, 72.0, 118.0 } )
+        for( double p95 : { 100.0, 145.0, 185.0, 225.0 } )
+            for( double p99 : { 190.0, 235.0, 250.0 } )
+                for( double p05 : { 2.0, 14.0, 30.0 } )
+                    for( double ev : { 0.0, 9.0, 16.0 } )   // 0: no exposure recorded
+                    {
+                        LookAssistStats s = ettrLuma( median, p95, p99 );
+                        s.p05 = p05;
+                        s.dynamicRange = p95 - p05;
+                        s.hasSceneEv100 = ev > 0.0;
+                        s.sceneEv100 = ev;
+                        s.daylightPictureEvidence = ev == 16.0;
+                        frames.push_back( s );
+                    }
+    for( const LookAssistStats &s : { fixtureRawStats(), ettrRaw( true, 16.0, true ), ettrRaw( false, 13.0, true ),
+                                      ettrLuma( 52, 195, 238 ), ettrLuma( 62, 165, 195 ), ettrLuma( 32, 33, 33 ) } )
+        frames.push_back( s );
+    const LookAssistStats sky = ettrLuma( 30, 150, 220 ), dim = ettrLuma( 50, 100, 120 );
+    const LookAssistStats *const displays[] = { nullptr, &sky, &dim };
+
+    int opened[4] = { 0, 0, 0, 0 }, shutCount = 0;
+    for( const LookAssistStats &raw : frames )
+        for( int sceneIndex = 0; sceneIndex < 4; ++sceneIndex )
+            for( const LookAssistStats *display : displays )
+            {
+                const LookAssistScene scene = static_cast<LookAssistScene>( sceneIndex );
+                const LookAssistPreset classic = presetWithoutEttr( scene, raw, display );
+                const bool opens = ettrOpens( scene, raw, display );
+                const LookAssistEttrSkyRecovery r = lookAssistComputeEttrSkyRecovery( scene, raw, display );
+                ++( opens ? opened[sceneIndex] : shutCount );
+                for( const LookAssistFlavor flavor : lookAssistFlavors() )
+                {
+                    // Classic without the recovery, plus the flavor's own row: what a frame without the recovery must get.
+                    const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+                    LookAssistPreset expected = classic;
+                    expected.contrast = qBound( -100, classic.contrast + d.contrast, 100 );
+                    expected.pivot = qBound( 0, classic.pivot + d.pivot, 100 );
+                    expected.shadows = qBound( -100, classic.shadows + d.shadows, 100 );
+                    expected.highlights = qBound( -100, classic.highlights + d.highlights, 100 );
+                    expected.vibrance = qBound( -100, classic.vibrance + d.vibrance, 100 );
+                    if( opens )
+                    {
+                        const int shadowTarget = scene == LookAssistScene::BrightSun ? 6 : r.targetShadows;
+                        expected.shadows = qMax( expected.shadows, shadowTarget );
+                        expected.highlights = qMin( expected.highlights, r.targetHighlights );
+                    }
+                    ASSERT_TRUE( samePreset( expected, presetForLookAssistScene( scene, raw, nullptr, display, flavor ) ) );
+                    ASSERT_TRUE( samePreset( expected, ettrOverlaid( scene, raw, display, flavor ) ) );
+                }
+            }
+    ASSERT_EQ( 0, opened[(int)LookAssistScene::Night] );
+    ASSERT_EQ( 0, opened[(int)LookAssistScene::ArtificialLights] );
+    ASSERT_TRUE( opened[(int)LookAssistScene::Shade] > 0 && opened[(int)LookAssistScene::BrightSun] > 0 && shutCount > 0 );
 }
