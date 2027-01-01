@@ -482,8 +482,9 @@ void findExit(const QString & source, const QString & exit, int * from, int * to
     }
 }
 
-// The compiler sees the whole exit in every build, and a run that gets this far tests its condition: no #if stands open where it starts
-// and none starts inside it, and it is a statement of the function's own level that no return stands before.
+// No #if stands open where the exit starts and none starts inside it, and it is a statement of the function's own level that no
+// unconditional return stands before. This reads text: a macro that changes the exit's condition, or a conditional return in front of it,
+// is not seen (r4, sol r3 2).
 bool exitIsAlwaysCompiled(const QString & source, const QString & exit)
 {
     int from = 0, to = 0;
@@ -505,17 +506,17 @@ bool exitIsAlwaysCompiled(const QString & source, const QString & exit)
 
 // The removal asks for the time before each look and each try but the first, and looks nowhere else (sol r1 3, adversary A4 on
 // 4f75bca8: a look whose answer nobody uses changes nothing that a row can see). The text is the whole function, the lambda that reads the
-// clock with it (r3, sol r2 4).
+// clock with it (r3, sol r2 4). It does not read the functions that this one calls: a look put into warnPartialKept is not seen (r4, sol r3 3).
 bool removalIsAsPinned(const QString & source)
 {
     const QString signature = QStringLiteral("QString removeRenderedPartial(");
     return collapseSpaces(functionBody(source, signature, QStringLiteral("\n}")) + QStringLiteral("\n}")) == QStringLiteral(
         "QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved=false,bool*kept=nullptr){"
-        "if(partialPath.isEmpty())returnQString();constqint64start=s_partialRemovalClock->nowMs();"
+        "if(partialPath.isEmpty())returnQString();try{constqint64start=s_partialRemovalClock->nowMs();"
         "constautotimeLeft=[start](){returnkPartialRemovalBoundMs-(s_partialRemovalClock->nowMs()-start);};"
         "for(;;){if(QFile::remove(partialPath))returnpartialPath;if(timeLeft()<=0)break;"
         "if(!QFileInfo::exists(partialPath))returnstalePartialRemoved?partialPath:QString();constqint64left=timeLeft();if(left<=0)break;"
-        "s_partialRemovalClock->sleepMs(static_cast<int>(qBound(qint64(1),left-1,kPartialRemovalStepMs)));if(timeLeft()<=0)break;}"
+        "s_partialRemovalClock->sleepMs(static_cast<int>(qBound(qint64(1),left-1,kPartialRemovalStepMs)));if(timeLeft()<=0)break;}}catch(...){}"
         "if(kept)*kept=true;elsewarnPartialKept(partialPath);returnQString();}");
 }
 

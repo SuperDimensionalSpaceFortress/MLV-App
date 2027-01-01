@@ -174,14 +174,14 @@ const BatchRunner::PartialRemovalClock *s_partialRemovalClock = &kPartialRemoval
 const qint64 kPartialRemovalBoundMs = 2000;
 const qint64 kPartialRemovalStepMs = 50;
 
-/* The line of a partial that removeRenderedPartial did not get rid of. It says "may" because no look at the file follows a reading
- * that shows the bound: its holder can have removed it since. Every exit that gets here has its result already, so a line that cannot
- * be made is lost and the exit goes on to its code (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r2 1). */
+/* The line of a partial whose removal removeRenderedPartial cannot confirm. It says "may" because no look at the file follows a reading
+ * that shows the bound, and none follows a removal that threw: the file can be gone. Every exit that gets here has its result already, so
+ * a line that cannot be made is lost and the exit goes on to its code (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r2 1). */
 void warnPartialKept( const QString &partialPath )
 {
     try
     {
-        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed; may still be there)\n")
+        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (removal not confirmed; may still be there)\n")
             .arg(partialPath));
     }
     catch( ... ) {}
@@ -207,22 +207,27 @@ void warnPartialKept( const QString &partialPath )
  * step before the bound can stay behind, and is then named in the RENDER_PARTIAL_KEPT line; so is one that its holder removes
  * after the last look. The 2 s do not bound the whole time: a removal or a look that is already running cannot be interrupted, and
  * the caller waits for it. Accepted limit: a file that another program puts at this path between two tries, after it moved this
- * run's own partial away, is removed like the partial. */
+ * run's own partial away, is removed like the partial. A step that throws (no memory for a file name) ends the removal, and the file is
+ * treated as one that stayed: nobody knows whether it is gone (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1, sol r3 1). */
 QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false, bool *kept = nullptr)
 {
     if( partialPath.isEmpty() ) return QString();
-    const qint64 start = s_partialRemovalClock->nowMs();
-    const auto timeLeft = [start]() { return kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start ); };
-    for( ;; )
+    try
     {
-        if( QFile::remove( partialPath ) ) return partialPath;
-        if( timeLeft() <= 0 ) break;
-        if( !QFileInfo::exists( partialPath ) ) return stalePartialRemoved ? partialPath : QString();
-        const qint64 left = timeLeft();
-        if( left <= 0 ) break;
-        s_partialRemovalClock->sleepMs( static_cast<int>( qBound( qint64( 1 ), left - 1, kPartialRemovalStepMs ) ) );
-        if( timeLeft() <= 0 ) break;
+        const qint64 start = s_partialRemovalClock->nowMs();
+        const auto timeLeft = [start]() { return kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start ); };
+        for( ;; )
+        {
+            if( QFile::remove( partialPath ) ) return partialPath;
+            if( timeLeft() <= 0 ) break;
+            if( !QFileInfo::exists( partialPath ) ) return stalePartialRemoved ? partialPath : QString();
+            const qint64 left = timeLeft();
+            if( left <= 0 ) break;
+            s_partialRemovalClock->sleepMs( static_cast<int>( qBound( qint64( 1 ), left - 1, kPartialRemovalStepMs ) ) );
+            if( timeLeft() <= 0 ) break;
+        }
     }
+    catch( ... ) {}
     if( kept ) *kept = true;
     else warnPartialKept( partialPath );
     return QString();

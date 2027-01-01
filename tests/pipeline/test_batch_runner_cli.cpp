@@ -3513,7 +3513,7 @@ void holdAtTheFirstFrame(const QString &line)
 }
 
 const QString kKeptLine = QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=");
-const QString kKeptNote = QStringLiteral(" (could not be removed; may still be there)");
+const QString kKeptNote = QStringLiteral(" (removal not confirmed; may still be there)");
 
 /* The path in a kept-file record: all that stands between its start and the note at its end. Null when it has not that form. */
 QString keptPathIn(const QString &record, const QString &start)
