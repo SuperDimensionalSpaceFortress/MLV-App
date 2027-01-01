@@ -18,6 +18,7 @@ Scripting::Scripting(QObject *parent) :
     scanScripts();
     m_postExportScriptIndex = 0;
     m_isTiff = false;
+    m_isSequence = false;
 }
 
 //Scan all installed scripts in application folder
@@ -106,7 +107,7 @@ QString Scripting::nextScriptTiffFolders() const
 QProcessEnvironment Scripting::nextScriptEnvironment() const
 {
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    environment.insert( "MLVAPP_EXPORT_KIND", m_isTiff ? "sequence" : "plain" );
+    environment.insert( "MLVAPP_EXPORT_KIND", m_isSequence ? "sequence" : "plain" );
     environment.insert( "MLVAPP_TIFF_FOLDERS", nextScriptTiffFolders() );
     return environment;
 }

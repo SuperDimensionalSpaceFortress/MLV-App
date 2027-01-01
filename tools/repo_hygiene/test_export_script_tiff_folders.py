@@ -297,13 +297,70 @@ class BranchRows:
         self.sequence_then_plain("png")
 
     def test_a_movie_export_works_on_its_movie(self):
+        self.movie_export()
+
+    def movie_export(self, worker_variables=None):
         folder = self.finished_movie("CLIP1")
         (folder / "CLIP1.MOV").unlink()
         write(self.out / "CLIP1.MOV", "movie")
-        self.run_all(self.export_ends("plain", ["CLIP1"]))
+        self.run_script(self.export_ends("plain", ["CLIP1"]))
+        self.run_workers(worker_variables)
         self.assert_holds(folder / "CLIP1.MOV", "movie")
         self.assertNotEqual(b"finished frame 1", (folder / "000001.tiff").read_bytes())
         self.assert_worked_on(folder)
+
+    def test_a_worker_of_a_movie_export_ignores_the_variables_it_is_started_with(self):
+        older = self.frames("OLD1")
+        before = tree(older)
+        self.movie_export({"MLVAPP_EXPORT_KIND": "sequence", "MLVAPP_TIFF_FOLDERS": shell_path(older)})
+        self.assert_unchanged(before, older)
+
+    def test_a_worker_of_a_tiff_export_ignores_the_variables_it_is_started_with(self):
+        new = self.frames("NEW")
+        write(self.out / "CLIP1.MOV", "movie")
+        before = tree(self.out / "CLIP1.MOV")
+        self.run_script(self.export_ends("sequence", ["NEW"], [new]))
+        self.run_workers({"MLVAPP_EXPORT_KIND": "plain", "MLVAPP_TIFF_FOLDERS": ""})
+        self.assert_unchanged(before, self.out / "CLIP1.MOV")
+        self.assert_worked_on(new)
+
+    def test_a_folder_that_is_gone_does_not_send_a_worker_into_the_output_folder(self):
+        new = self.frames("NEW")
+        write(self.out / "loose.tif", "loose")
+        before = tree(self.out / "loose.tif")
+        self.run_script(self.export_ends("sequence", ["NEW"], [new]))
+        new.rename(self.root / "moved away")
+        self.run_workers()
+        self.assert_unchanged(before, self.out / "loose.tif")
+        self.assertNotIn(shell_path(self.out), self.folders_of_ffmpeg())
+
+    def test_a_movie_name_with_a_space_is_refused_and_logged(self):
+        write(self.out / "MY CLIP.MOV", "movie")
+        write(self.out / "loose.tif", "loose")
+        kept = [self.out / "MY CLIP.MOV", self.out / "loose.tif"]
+        before = tree(*kept)
+        self.run_all(self.export_ends("plain", ["MY CLIP"]))
+        self.assert_unchanged(before, *kept)
+        self.assertIn("kept: MY CLIP.MOV", (self.out / self.log).read_text(encoding="utf-8", errors="replace"))
+
+    def test_the_marker_of_a_later_export_stays(self):
+        first = self.export_ends("sequence", ["NEW"], [self.frames("NEW")])
+        before = tree(self.handoff)
+        self.run_all(first)
+        self.assert_unchanged(before, self.handoff)
+
+    # A guard without a proof on the old scripts: with a space in the name their loop never ends.
+    def test_a_folder_name_that_the_commands_cannot_handle_is_refused_and_logged(self):
+        new = self.frames("MY CLIP")
+        before = tree(new)
+        variables = self.export_ends("sequence", ["MY CLIP"], [new])
+        others = ["/none/A.B", "/none/A*B", "/none/A?B", "/none/A[B", "/none/A\\B", "/none/A\tB"]
+        variables["MLVAPP_TIFF_FOLDERS"] = "\n".join([variables["MLVAPP_TIFF_FOLDERS"], *others])
+        self.run_all(variables)
+        self.assert_unchanged(before, new)
+        logged = (self.out / self.log).read_text(encoding="utf-8", errors="replace").splitlines()
+        for name in [shell_path(new), *others]:
+            self.assertEqual(1, sum(line.endswith("its files are kept: " + name) for line in logged), name)
 
     def test_a_parent_path_with_a_space_and_a_quote_works(self):
         self.set_output(self.root / "my client's out")
@@ -313,7 +370,19 @@ class BranchRows:
 
 
 class RefusalRow:
-    """Without a known kind of export a script cannot know which files are its own."""
+    """Without a known kind of export, or with a work file of another user, a script cannot know which files are its own."""
+
+    leftover = ""
+
+    # A folder stands for a file of another user: rm cannot remove either.
+    def test_a_work_file_that_cannot_be_removed_stops_the_script(self):
+        new = self.frames("NEW")
+        variables = self.export_ends("sequence", ["NEW"], [new])
+        write(self.tmp / self.leftover / "of another user", "")
+        before = tree(new, self.tmp)
+        code, output = self.run_script(variables)
+        self.assertEqual(1, code, output)
+        self.assert_unchanged(before, new, self.tmp)
 
     def test_without_a_known_kind_nothing_changes(self):
         self.frames("NEW")
@@ -339,6 +408,7 @@ class HdrMovRows(BranchRows, RefusalRow, ScriptCase):
     script = "HDR_MOV.command"
     workers = "HDR_script*.command"
     log = "HDRMOV_LOG.txt"
+    leftover = "HDRMOVaa"
     prefix = "HDR_"
 
 
@@ -347,6 +417,19 @@ class TifCleanRows(BranchRows, RefusalRow, ScriptCase):
     script = "TIF_CLEAN.command"
     workers = "TIF_CLEAN.command"
     log = "TIFCLEAN_LOG.txt"
+    leftover = "TIFCLEAN"
+
+    # The list of clips is the one of the later export, so the script puts back the movie that it finds in its folder.
+    def test_an_older_movie_in_the_folder_does_not_replace_a_newer_one(self):
+        new = self.frames("NEW")
+        write(new / "CLIP9.MOV", "older movie")
+        first = self.export_ends("sequence", ["NEW"], [new])
+        write(self.out / "CLIP9.MOV", "newer movie")
+        self.export_ends("plain", ["CLIP9"])
+        self.run_all(first)
+        self.assert_holds(self.out / "CLIP9.MOV", "newer movie")
+        self.assert_holds(new / "CLIP9.MOV", "older movie")
+        self.assert_worked_on(new)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "runs the macOS scripts with GNU tools and stubs, on Linux only")
@@ -354,6 +437,16 @@ class EnfuseAverageRows(RefusalRow, ScriptCase):
     script = "enfuse_average.command"
     workers = "enfuse_average.command"
     log = "none.txt"
+    leftover = "enfuse_average.command"
+
+    def test_a_worker_ignores_the_variables_it_is_started_with(self):
+        older = self.frames("OLD1")
+        new = self.frames("MY CLIP.1")
+        before = tree(older)
+        self.run_script(self.export_ends("sequence", ["MY CLIP.1"], [new]))
+        self.run_workers({"MLVAPP_EXPORT_KIND": "plain", "MLVAPP_TIFF_FOLDERS": shell_path(older)})
+        self.assert_unchanged(before, older)
+        self.assert_holds(self.out / "MY CLIP.1.tiff", "enfused\n")
 
     def setUp(self):
         super().setUp()

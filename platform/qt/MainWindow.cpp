@@ -30850,6 +30850,10 @@ void MainWindow::on_actionExport_triggered()
 
     //Scripting class wants to know the export folder
     m_pScripting->setExportDir( QFileInfo( m_exportQueue.first()->exportFileName() ).absolutePath() );
+    //and the kind of this export: a sequence is what calls setNextScriptInputTiff, so CinemaDNG is not one here
+    m_pScripting->setNextScriptExportKind( m_codecProfile == CODEC_PNG
+                                        || ( m_codecProfile == CODEC_TIFF && m_codecOption == CODEC_TIFF_SEQ )
+                                        || ( m_codecProfile == CODEC_JPG2K && m_codecOption == CODEC_JPG2K_SEQ ) );
     QStringList fileNames;
     for( int i = 0; i < m_exportQueue.size(); i++ )
     {

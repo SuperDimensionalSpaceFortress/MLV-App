@@ -1002,6 +1002,17 @@ TEST(ExportScriptWiring, OnlyATiffSequenceNamesItsFolder)
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral("addNextScriptTiffFolder(")));
 }
 
+// The kind comes from the chosen codec. Clips cannot say it: a batch that skips every clip still starts the script.
+TEST(ExportScriptWiring, TheCodecOfTheBatchSaysWhetherItIsASequence)
+{
+    const QString source = stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("setNextScriptExportKind(")));
+    ASSERT_EQ(1, countOccurrences(collapseSpaces(source), QStringLiteral(
+        "m_pScripting->setNextScriptExportKind(m_codecProfile==CODEC_PNG"
+        "||(m_codecProfile==CODEC_TIFF&&m_codecOption==CODEC_TIFF_SEQ)"
+        "||(m_codecProfile==CODEC_JPG2K&&m_codecOption==CODEC_JPG2K_SEQ));")));
+}
+
 // The console rows cannot see the variables of a started script: on Windows there is no /bin/bash.
 TEST(ExportScriptWiring, TheScriptStartsWithTheVariablesOfItsOwnExport)
 {

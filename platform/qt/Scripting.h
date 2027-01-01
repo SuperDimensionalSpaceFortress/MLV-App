@@ -25,6 +25,7 @@ public:
     void setMlvFileNames( QStringList mlvFileNames );
     void setNextScriptInputTiff(float fps , QString folderName);
     void resetNextScriptInputTiff( void ) { m_isTiff = false; } //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: for a batch that ran no script
+    void setNextScriptExportKind( bool isSequence ) { m_isSequence = isSequence; } //from the chosen codec: a batch can skip every clip
     void addNextScriptTiffFolder( QString folderName );
     QString nextScriptTiffFolders( void ) const;
     QProcessEnvironment nextScriptEnvironment( void ) const;
@@ -39,6 +40,7 @@ private:
     QStringList m_tiffFolders;
     QString m_exportDir;
     bool m_isTiff;
+    bool m_isSequence;
     float m_fps;
     uint16_t m_postExportScriptIndex;
 };

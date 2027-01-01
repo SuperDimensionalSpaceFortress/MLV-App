@@ -265,10 +265,15 @@ TEST(ScriptingHandOff, TheVariablesSayWhatThisExportWrote)
     Scripting scripting;
     scripting.setPostExportScript(uint16_t(1));
     const std::string plain = nextVariables(scripting);
-    scripting.setNextScriptInputTiff(24.0f, folder.path());
+    // Also the variables of a batch that skipped every clip: no clip has said that it was a sequence.
+    scripting.setNextScriptExportKind(true);
     const std::string sequenceWithoutTiff = nextVariables(scripting);
+    scripting.setNextScriptInputTiff(24.0f, folder.path());
     scripting.addNextScriptTiffFolder(QStringLiteral("/out/B"));
     const std::string tiffSequence = nextVariables(scripting);
+    scripting.setExportDir(QStringLiteral("/out"));
+    scripting.setNextScriptExportKind(false);
+    const std::string laterPlain = nextVariables(scripting);
     const bool otherVariableKept =
         scripting.nextScriptEnvironment().value(QStringLiteral("MLVAPP_TEST_OTHER")) == QLatin1String("kept");
     qunsetenv("MLVAPP_EXPORT_KIND");
@@ -279,6 +284,7 @@ TEST(ScriptingHandOff, TheVariablesSayWhatThisExportWrote)
     ASSERT_EQ(std::string("plain|"), plain);
     ASSERT_EQ(std::string("sequence|"), sequenceWithoutTiff);
     ASSERT_EQ(std::string("sequence|/out/B"), tiffSequence);
+    ASSERT_EQ(std::string("plain|"), laterPlain);
     ASSERT_TRUE(otherVariableKept);
 }
 

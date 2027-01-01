@@ -20,12 +20,21 @@
 #the script uses 5 files to average/enfuse into one file then moves forward to the consecutive frame. Surrounded tifs are used. E.g tif1,tif2,tifinput,tif3,tif4
 #final output is a high quality prores file
 
+#the app says what it exported. The files in /tmp/mlvapp_path can already belong to a later export
+case "$MLVAPP_EXPORT_KIND" in
+sequence|plain) ;;
+*)
+echo "TIF_CLEAN.command: MLVAPP_EXPORT_KIND is not set to sequence or plain, nothing was done"
+exit 1
+;;
+esac
+
 #start clean
 [ -f /tmp/TIFCLEAN ] && rm /tmp/TIFCLEAN
 [ -f /tmp/TIF_CLEAN.command ] && rm /tmp/TIF_CLEAN.command
 
 #!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+cd "$(cat /tmp/mlvapp_path/output_folder.txt)" || exit 1
 #log
 [ -f "$(cat /tmp/mlvapp_path/output_folder.txt)"/TIFCLEAN_LOG.txt ] && rm "$(cat /tmp/mlvapp_path/output_folder.txt)"/TIFCLEAN_LOG.txt
 echo "$(date)" >> TIFCLEAN_LOG.txt
@@ -58,18 +67,80 @@ echo ""  >> TIFCLEAN_LOG.txt
 echo "take note that if you run the script for the first time
 dependencies will naturally be missing in this log file"  >> TIFCLEAN_LOG.txt
 
+#work files of another user cannot be removed. Their list does not belong to this export
+for leftover in /tmp/TIFCLEAN /tmp/TIF_CLEAN.command
+do
+if [ -e "$leftover" ] || [ -L "$leftover" ]
+then
+echo "nothing was done, this file is in the way: $leftover" >> TIFCLEAN_LOG.txt
+exit 1
+fi
+done
 
 #list files for multiprocessing
 #first check for tif creation
-if [ -f /tmp/mlvapp_path/tif_creation ]
+if [ "$MLVAPP_EXPORT_KIND" = sequence ]
 then
-rm /tmp/mlvapp_path/tif_creation
-find -s . -maxdepth 2 -name '*.tif' -print0 | xargs -0 -n1 dirname | sort --unique > /tmp/TIFCLEAN
+#only the tif folders of this export, never all folders with tif files. The commands below cannot handle the refused names
+printf '%s\n' "$MLVAPP_TIFF_FOLDERS" | while IFS= read -r folder
+do
+case "$folder" in
+/*) ;;
+*) continue ;;
+esac
+case "${folder##*/}" in
+*[[:space:].\*\?\[\\]*)
+echo "not processed because of its name, its files are kept: $folder" >> TIFCLEAN_LOG.txt
+continue
+;;
+esac
+if [ -n "$(find "$folder/" -maxdepth 1 -name '*.tif')" ]
+then
+printf '%s\n' "$folder"
+fi
+done | sort -u > /tmp/TIFCLEAN
+if ! [ -s /tmp/TIFCLEAN ]
+then
+echo "this export wrote no tif folder that can be processed, nothing was done" >> TIFCLEAN_LOG.txt
+fi
 else
 ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} >/dev/null 2>&1 > /tmp/TIFCLEAN
 fi
 
-cat <<'EOF' > /tmp/TIF_CLEAN.command
+#Terminal opens the generated script later and without the variables of the app, so it carries what it needs
+{
+echo '#!/bin/bash'
+echo "kind=$MLVAPP_EXPORT_KIND"
+printf 'out=%q\n' "$PWD"
+} > /tmp/TIF_CLEAN.command
+cat <<'EOF' >> /tmp/TIF_CLEAN.command
+#the folders with a result, one per line
+finished=
+
+#goes into the folder of the first item in the list $1. When that fails, the item must be left alone
+enter_item() {
+item="$(head -1 "$1")"
+if [ $kind = sequence ]
+then
+case "$item" in
+/*) cd "$item" && return 0 ;;
+esac
+else
+folder="${item%%.*}"
+case "$item" in
+''|*[/[:space:]\*\?\[\\]*) ;;
+*)
+if cd "$out" && [ -z "$(find "$folder/" -maxdepth 1 -iname '*.tif' 2>/dev/null)" ]
+then
+mkdir -p "$folder" && mv "$item" "$folder" && cd "$folder" && return 0
+fi
+;;
+esac
+fi
+echo "not processed, its files are kept: $item"
+return 1
+}
+
 ###########dependencies############
 #homebrew
 if ! which brew >/dev/null; 
@@ -100,7 +171,8 @@ sleep 2
   * ) 
 echo "invalid selection, let´s start again"
 sleep 1
-. "$(cat /tmp/mlvapp_path/app_path.txt | tr -d '"' )"/TIF_CLEAN.command
+. /tmp/TIF_CLEAN.command
+exit
 ;;
 esac
 fi
@@ -138,7 +210,8 @@ clear
   * ) 
 echo "invalid selection, let´s start again"
 sleep 1
-. "$(cat /tmp/mlvapp_path/app_path.txt | tr -d '"' )"/TIF_CLEAN.command
+. /tmp/TIF_CLEAN.command
+exit
 ;;
 esac
 fi
@@ -176,7 +249,8 @@ clear
   * ) 
 echo "invalid selection, let´s start again"
 sleep 1
-. "$(cat /tmp/mlvapp_path/app_path.txt | tr -d '"' )"/TIF_CLEAN.command
+. /tmp/TIF_CLEAN.command
+exit
 ;;
 esac
 fi
@@ -185,19 +259,17 @@ while grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/TIFCLEAN; do
 #enter output folder
 #LOG
 #log file
-exec &> >(tee -a "$(cat /tmp/mlvapp_path/output_folder.txt)"/TIFCLEAN_LOG.txt >&2 )
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+exec &> >(tee -a "$out"/TIFCLEAN_LOG.txt >&2 )
 #build a temp folder only if it´s not a folder
-if ! grep './' /tmp/TIFCLEAN
+if ! enter_item /tmp/TIFCLEAN
 then
-mkdir -p $(cat /tmp/TIFCLEAN | head -1 | cut -d "." -f1)
-mv $(cat /tmp/TIFCLEAN | head -1) $(cat /tmp/TIFCLEAN | head -1 | cut -d "." -f1)
-cd "$(cat /tmp/TIFCLEAN | head -1 | cut -d "." -f1)"
+echo "$(tail -n +2 /tmp/TIFCLEAN)" > /tmp/TIFCLEAN
+continue
+fi
+if [ $kind = plain ]
+then
 #spit out tif files
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg -i $(cat /tmp/TIFCLEAN | head -1) -pix_fmt rgb24 %06d.tif
-else
-#seems we have tif folders
-cd "$(cat /tmp/TIFCLEAN | head -1 | cut -d '/' -f2)"
 fi
 
 #TIF_CLEAN.command starts here
@@ -398,20 +470,26 @@ rm aligned*.tif
 fi
 
 done
-#let´s go back 
+#send the folder to a ffmpeg output list
+if [ -n "$(find . -maxdepth 1 -name '*.tiff')" ]
+then
+finished="$finished$PWD
+"
+fi
+#let´s go back
 cd -
 #enter the next file on the list
 echo "$(tail -n +2 /tmp/TIFCLEAN)" > /tmp/TIFCLEAN
 done
 
 
-#send the folder to a ffmpeg output list
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
-find -s . -maxdepth 2 -name '*.tiff' -print0 | xargs -0 -n1 dirname | sort --unique > /tmp/TIFCLEAN
-#check for tif folders
-while grep './' /tmp/TIFCLEAN
+#only the folders that this script has worked on. The list is not standard input, which ffmpeg reads
+while IFS= read -r folder <&3
 do
-cd "$(cat /tmp/TIFCLEAN | head -1 | cut -d '/' -f2)"
+if [ -z "$folder" ] || ! cd "$folder"
+then
+continue
+fi
 #check for audio
 wav=
 acodec=
@@ -427,12 +505,14 @@ then
 wav=$(printf "%s\n" -i $(ls *.wav | awk 'FNR == 1'))
 acodec=$(printf "%s\n" -c:v copy -c:a aac)
 fi
-if ! [ x"$(ls *.mov)" = x ] || ! [ x"$(ls *.MOV)" = x ]
+if [ $kind = plain ]
 then
-"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(exiftool $(ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} | head -1) | grep 'Video Frame Rate' | cut -d ":" -f2) -i %06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le "$(cat /tmp/mlvapp_path/output_folder.txt)"/$(cat /tmp/TIFCLEAN | head -1 | cut -d '/' -f2 | cut -d "." -f1).mov
+"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(exiftool $(ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} | head -1) | grep 'Video Frame Rate' | cut -d ":" -f2) -i %06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../"${PWD##*/}".mov
 else
-"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "$(cat /tmp/TIFCLEAN | head -1 | cut -d '/' -f2 | cut -d "." -f1)"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le "$(cat /tmp/mlvapp_path/output_folder.txt)"/$(cat /tmp/TIFCLEAN | head -1 | cut -d '/' -f2 | cut -d "." -f1).mov 
+"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "${PWD##*/}"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../"${PWD##*/}".mov
 fi
+#the next check reads the name of the folder from this file
+echo "./${PWD##*/}" > /tmp/TIFCLEAN
 #check for matching MLV or else do not remove
 check="$(cat /tmp/TIFCLEAN | head -1 | cut -d '/' -f2 | cut -d "." -f1)".MLV
 if grep "$check" <<< $(cat /tmp/mlvapp_path/file_names.txt)
@@ -443,14 +523,14 @@ then
 echo "excluded due to unknown issue"
 fi
 else
-mv *.{mov,MOV} "$(cat /tmp/mlvapp_path/output_folder.txt)"/
+#a later export can have written a movie with this name
+mv -n *.{mov,MOV} ../
 fi
-#enter the next file on the list
-echo "$(tail -n +2 /tmp/TIFCLEAN)" > /tmp/TIFCLEAN
 #get back out into parent folder again
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
-done
+cd "$out"
+done 3<<< "$finished"
 #all done!
+rm /tmp/TIFCLEAN
 rm /tmp/TIF_CLEAN.command
 EOF
 

@@ -21,7 +21,16 @@
 #Drop HDR MOV files into a folder and run the script i terminal from within the folder with MOV files. Hit enter when prompted
 
 #!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+#the app says what it exported. The files in /tmp/mlvapp_path can already belong to a later export
+case "$MLVAPP_EXPORT_KIND" in
+sequence|plain) ;;
+*)
+echo "HDR_MOV.command: MLVAPP_EXPORT_KIND is not set to sequence or plain, nothing was done"
+exit 1
+;;
+esac
+
+cd "$(cat /tmp/mlvapp_path/output_folder.txt)" || exit 1
 #log
 rm "$(cat /tmp/mlvapp_path/output_folder.txt)"/HDRMOV_LOG.txt
 echo "$(date)" >> HDRMOV_LOG.txt
@@ -59,13 +68,43 @@ rm /tmp/HDRMOV*
 rm /tmp/HDR_script*.command
 rm /tmp/KILLMOV
 rm /tmp/progress_bar.command
- 
+
+#work files of another user cannot be removed. Their lists do not belong to this export
+for leftover in /tmp/HDRMOV /tmp/HDRMOVa? /tmp/HDR_script*.command /tmp/KILLMOV
+do
+if [ -e "$leftover" ] || [ -L "$leftover" ]
+then
+echo "nothing was done, this file is in the way: $leftover" >> HDRMOV_LOG.txt
+exit 1
+fi
+done
+
 #list files for multiprocessing
 #first check for tif creation
-if [ -f /tmp/mlvapp_path/tif_creation ]
+if [ "$MLVAPP_EXPORT_KIND" = sequence ]
 then
-rm /tmp/mlvapp_path/tif_creation
-find . -maxdepth 2 -name '*.tif' -print0 | xargs -0 -n1 dirname | sort --unique | grep -v HDR_ORIGINALS > /tmp/HDRMOV
+#only the tif folders of this export, never all folders with tif files. The commands below cannot handle the refused names
+printf '%s\n' "$MLVAPP_TIFF_FOLDERS" | while IFS= read -r folder
+do
+case "$folder" in
+/*) ;;
+*) continue ;;
+esac
+case "${folder##*/}" in
+*[[:space:].\*\?\[\\]*)
+echo "not processed because of its name, its files are kept: $folder" >> HDRMOV_LOG.txt
+continue
+;;
+esac
+if [ -n "$(find "$folder/" -maxdepth 1 -name '*.tif')" ]
+then
+printf '%s\n' "$folder"
+fi
+done | sort -u > /tmp/HDRMOV
+if ! [ -s /tmp/HDRMOV ]
+then
+echo "this export wrote no tif folder that can be processed, nothing was done" >> HDRMOV_LOG.txt
+fi
 split -l $(( $( wc -l < /tmp/HDRMOV ) / 4 + 1 )) /tmp/HDRMOV /tmp/HDRMOV
 rm /tmp/HDRMOV
 else
@@ -74,12 +113,46 @@ split -l $(( $( wc -l < /tmp/HDRMOV ) / 4 + 1 )) /tmp/HDRMOV /tmp/HDRMOV
 rm /tmp/HDRMOV
 fi
 
+#start of each generated script. Terminal opens it later and without the variables of the app, so it carries what it needs
+script_start() {
+echo '#!/bin/bash'
+echo "kind=$MLVAPP_EXPORT_KIND"
+printf 'out=%q\n' "$PWD"
+cat <<'EOF'
+
+#goes into the folder of the first item in the list $1. When that fails, the item must be left alone
+enter_item() {
+item="$(head -1 "$1")"
+if [ $kind = sequence ]
+then
+case "$item" in
+/*) cd "$item" && return 0 ;;
+esac
+else
+folder="${item%%.*}"
+case "$item" in
+''|*[/[:space:]\*\?\[\\]*) ;;
+*)
+if cd "$out" && [ -z "$(find "$folder/" -maxdepth 1 -iname '*.tif' 2>/dev/null)" ]
+then
+mkdir -p "$folder" && mv "$item" "$folder" && cd "$folder" && return 0
+fi
+;;
+esac
+fi
+echo "not processed, its files are kept: $item" >> "$out"/HDRMOV_LOG.txt
+return 1
+}
+
+EOF
+}
+
 
 if grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVaa
 then
-cat <<'EOF' > /tmp/HDR_script.command
-#!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+script_start > /tmp/HDR_script.command
+cat <<'EOF' >> /tmp/HDR_script.command
+cd "$out"
 
 #progress_bar
 open /tmp/progress_bar.command &
@@ -91,21 +164,20 @@ echo "##################HDR_script.command#####################" >> HDRMOV_LOG.t
 
 while grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVaa; do
 #build a temp folder only if it´s not a folder
-if ! grep './' /tmp/HDRMOVaa
+if ! enter_item /tmp/HDRMOVaa
 then
-mkdir -p $(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1)
-mv $(cat /tmp/HDRMOVaa | head -1) $(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1)
-cd "$(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1)"
+echo "$(tail -n +2 /tmp/HDRMOVaa)" > /tmp/HDRMOVaa
+continue
+fi
+if [ $kind = plain ]
+then
 #spit out tif files
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg -i $(cat /tmp/HDRMOVaa | head -1) -pix_fmt rgb24 %06d.tif
-else
-#seems we have tif folders
-cd "$(cat /tmp/HDRMOVaa | head -1 | cut -d '/' -f2)"
 fi
 
 #crop and rescale is needed after aligning. Will take place in #output cropped and aligned images section
 #check for tif folders
-if ! grep './' /tmp/HDRMOVaa
+if [ $kind = plain ]
 then
 cr_W=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVaa | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f1 ))
 cr_H=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVaa | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f2 ))
@@ -244,12 +316,12 @@ acodec=$(printf "%s\n" -c:v copy -c:a aac)
 fi
 
 #output to prores
-echo "" >> HDRMOV_LOG.txt
-echo "##################ffmpeg output script#####################" >> HDRMOV_LOG.txt
+echo "" >> ../HDRMOV_LOG.txt
+echo "##################ffmpeg output script#####################" >> ../HDRMOV_LOG.txt
 #check for tif folders
-if ! grep './' /tmp/HDRMOVaa
+if [ $kind = plain ]
 then
-"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(/usr/local/bin/exiftool $(ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} | grep -v 'HDR_' | head -1) | grep 'Video Frame Rate' | cut -d ":" -f2) -i %06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1).mov 2>> "$(cat /tmp/mlvapp_path/output_folder.txt)"/HDRMOV_LOG.txt
+"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(/usr/local/bin/exiftool $(ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} | grep -v 'HDR_' | head -1) | grep 'Video Frame Rate' | cut -d ":" -f2) -i %06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1).mov 2>> ../HDRMOV_LOG.txt
 #remove tiff files and HDR mov when done
 #check for matching MLV or else do not remove
 check="$(cat /tmp/HDRMOVaa | head -1 | cut -d "." -f1)".MLV
@@ -263,7 +335,7 @@ mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 echo "excluded due to unknown issue"
 fi
 else
-"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "$(cat /tmp/HDRMOVaa | head -1 | cut -d '/' -f2 | cut -d "." -f1)"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVaa | head -1 | cut -d '/' -f2 | cut -d "." -f1).mov 2>> "$(cat /tmp/mlvapp_path/output_folder.txt)"/HDRMOV_LOG.txt
+"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "${PWD##*/}"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_"${PWD##*/}".mov 2>> ../HDRMOV_LOG.txt
 #remove tiff files when done
 #check for matching MLV or else do not remove
 check="$(cat /tmp/HDRMOVaa | head -1 | cut -d '/' -f2 | cut -d "." -f1)".MLV
@@ -289,9 +361,9 @@ fi
 
 if grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVab
 then
-cat <<'EOF' > /tmp/HDR_script1.command
-#!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+script_start > /tmp/HDR_script1.command
+cat <<'EOF' >> /tmp/HDR_script1.command
+cd "$out"
 
 #log
 echo "##################HDR_script1.command#####################" >> /tmp/HDRMOV_LOGS/HDR_script1_LOG.txt
@@ -299,21 +371,20 @@ echo "##################HDR_script1.command#####################" >> /tmp/HDRMOV
 
 while grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVab; do
 #build a temp folder only if it´s not a folder
-if ! grep './' /tmp/HDRMOVab
+if ! enter_item /tmp/HDRMOVab
 then
-mkdir -p $(cat /tmp/HDRMOVab | head -1 | cut -d "." -f1)
-mv $(cat /tmp/HDRMOVab | head -1) $(cat /tmp/HDRMOVab | head -1 | cut -d "." -f1)
-cd "$(cat /tmp/HDRMOVab | head -1 | cut -d "." -f1)"
+echo "$(tail -n +2 /tmp/HDRMOVab)" > /tmp/HDRMOVab
+continue
+fi
+if [ $kind = plain ]
+then
 #spit out tif files
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg -i $(cat /tmp/HDRMOVab | head -1) -pix_fmt rgb24 %06d.tif
-else
-#seems we have tif folders
-cd "$(cat /tmp/HDRMOVab | head -1 | cut -d '/' -f2)"
 fi
 
 #crop and rescale is needed after aligning. Will take place in #output cropped and aligned images section
 #check for tif folders
-if ! grep './' /tmp/HDRMOVab
+if [ $kind = plain ]
 then
 cr_W=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVab | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f1 ))
 cr_H=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVab | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f2 ))
@@ -456,7 +527,7 @@ fi
 echo "" >> /tmp/HDRMOV_LOGS/HDR_script1_LOG.txt
 echo "##################ffmpeg output script1#####################" >> /tmp/HDRMOV_LOGS/HDR_script1_LOG.txt
 #check for tif folders
-if ! grep './' /tmp/HDRMOVab
+if [ $kind = plain ]
 then
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(/usr/local/bin/exiftool $(ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} | grep -v 'HDR_' | head -1) | grep 'Video Frame Rate' | cut -d ":" -f2) -i %06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVab | head -1 | cut -d "." -f1).mov 2>> /tmp/HDRMOV_LOGS/HDR_script1_LOG.txt
 #remove tiff files and HDR mov when done
@@ -472,7 +543,7 @@ mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 echo "excluded due to unknown issue"
 fi
 else
-"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "$(cat /tmp/HDRMOVab | head -1 | cut -d '/' -f2 | cut -d "." -f1)"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVab | head -1 | cut -d '/' -f2 | cut -d "." -f1).mov 2>> /tmp/HDRMOV_LOGS/HDR_script1_LOG.txt
+"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "${PWD##*/}"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_"${PWD##*/}".mov 2>> /tmp/HDRMOV_LOGS/HDR_script1_LOG.txt
 #remove tiff files when done
 #check for matching MLV or else do not remove
 check="$(cat /tmp/HDRMOVab | head -1 | cut -d '/' -f2 | cut -d "." -f1)".MLV
@@ -498,9 +569,9 @@ fi
 
 if grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVac
 then
-cat <<'EOF' > /tmp/HDR_script2.command
-#!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+script_start > /tmp/HDR_script2.command
+cat <<'EOF' >> /tmp/HDR_script2.command
+cd "$out"
 
 #log
 echo "##################HDR_script2.command#####################" >> /tmp/HDRMOV_LOGS/HDR_script2_LOG.txt
@@ -508,21 +579,20 @@ echo "##################HDR_script2.command#####################" >> /tmp/HDRMOV
 
 while grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVac; do
 #build a temp folder only if it´s not a folder
-if ! grep './' /tmp/HDRMOVac
+if ! enter_item /tmp/HDRMOVac
 then
-mkdir -p $(cat /tmp/HDRMOVac | head -1 | cut -d "." -f1)
-mv $(cat /tmp/HDRMOVac | head -1) $(cat /tmp/HDRMOVac | head -1 | cut -d "." -f1)
-cd "$(cat /tmp/HDRMOVac | head -1 | cut -d "." -f1)"
+echo "$(tail -n +2 /tmp/HDRMOVac)" > /tmp/HDRMOVac
+continue
+fi
+if [ $kind = plain ]
+then
 #spit out tif files
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg -i $(cat /tmp/HDRMOVac | head -1) -pix_fmt rgb24 %06d.tif
-else
-#seems we have tif folders
-cd "$(cat /tmp/HDRMOVac | head -1 | cut -d '/' -f2)"
 fi
 
 #crop and rescale is needed after aligning. Will take place in #output cropped and aligned images section
 #check for tif folders
-if ! grep './' /tmp/HDRMOVac
+if [ $kind = plain ]
 then
 cr_W=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVac | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f1 ))
 cr_H=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVac | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f2 ))
@@ -666,7 +736,7 @@ fi
 echo "" >> /tmp/HDRMOV_LOGS/HDR_script2_LOG.txt
 echo "##################ffmpeg output script2#####################" >> /tmp/HDRMOV_LOGS/HDR_script2_LOG.txt
 #check for tif folders
-if ! grep './' /tmp/HDRMOVac
+if [ $kind = plain ]
 then
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(/usr/local/bin/exiftool $(ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} | grep -v 'HDR_' | head -1) | grep 'Video Frame Rate' | cut -d ":" -f2) -i %06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVac | head -1 | cut -d "." -f1).mov 2>> /tmp/HDRMOV_LOGS/HDR_script2_LOG.txt
 #remove tiff files and HDR mov when done
@@ -682,7 +752,7 @@ mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 echo "excluded due to unknown issue"
 fi
 else
-"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "$(cat /tmp/HDRMOVac | head -1 | cut -d '/' -f2 | cut -d "." -f1)"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVac | head -1 | cut -d '/' -f2 | cut -d "." -f1).mov 2>> /tmp/HDRMOV_LOGS/HDR_script2_LOG.txt
+"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "${PWD##*/}"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_"${PWD##*/}".mov 2>> /tmp/HDRMOV_LOGS/HDR_script2_LOG.txt
 #remove tiff files when done
 #check for matching MLV or else do not remove
 check="$(cat /tmp/HDRMOVac | head -1 | cut -d '/' -f2 | cut -d "." -f1)".MLV
@@ -708,9 +778,9 @@ fi
 
 if grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVad
 then
-cat <<'EOF' > /tmp/HDR_script3.command
-#!/bin/bash
-cd "$(cat /tmp/mlvapp_path/output_folder.txt)"
+script_start > /tmp/HDR_script3.command
+cat <<'EOF' >> /tmp/HDR_script3.command
+cd "$out"
 
 #log
 echo "##################HDR_script3.command#####################" >> /tmp/HDRMOV_LOGS/HDR_script3_LOG.txt
@@ -718,21 +788,20 @@ echo "##################HDR_script3.command#####################" >> /tmp/HDRMOV
 
 while grep 'MOV\|mov\|mp4\|MP4\|mkv\|MKV\|avi\|AVI\|./' /tmp/HDRMOVad; do
 #build a temp folder only if it´s not a folder
-if ! grep './' /tmp/HDRMOVad
+if ! enter_item /tmp/HDRMOVad
 then
-mkdir -p $(cat /tmp/HDRMOVad | head -1 | cut -d "." -f1)
-mv $(cat /tmp/HDRMOVad | head -1) $(cat /tmp/HDRMOVad | head -1 | cut -d "." -f1)
-cd "$(cat /tmp/HDRMOVad | head -1 | cut -d "." -f1)"
+echo "$(tail -n +2 /tmp/HDRMOVad)" > /tmp/HDRMOVad
+continue
+fi
+if [ $kind = plain ]
+then
 #spit out tif files
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg -i $(cat /tmp/HDRMOVad | head -1) -pix_fmt rgb24 %06d.tif
-else
-#seems we have tif folders
-cd "$(cat /tmp/HDRMOVad | head -1 | cut -d '/' -f2)"
 fi
 
 #crop and rescale is needed after aligning. Will take place in #output cropped and aligned images section
 #check for tif folders
-if ! grep './' /tmp/HDRMOVad
+if [ $kind = plain ]
 then
 cr_W=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVad | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f1 ))
 cr_H=$(echo $(/usr/local/bin/exiftool $(cat /tmp/HDRMOVad | head -1) | awk '/Image Size/ { print $4,$5; exit }' | cut -d ":" -f2 | cut -d "x" -f2 ))
@@ -877,7 +946,7 @@ fi
 echo "" >> /tmp/HDRMOV_LOGS/HDR_script3_LOG.txt
 echo "##################ffmpeg output script3#####################" >> /tmp/HDRMOV_LOGS/HDR_script3_LOG.txt
 #check for tif folders
-if ! grep './' /tmp/HDRMOVad
+if [ $kind = plain ]
 then
 "$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(/usr/local/bin/exiftool $(ls *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} | grep -v 'HDR_' | head -1) | grep 'Video Frame Rate' | cut -d ":" -f2) -i %06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVad | head -1 | cut -d "." -f1).mov 2>> /tmp/HDRMOV_LOGS/HDR_script3_LOG.txt
 #remove tiff files and HDR mov when done
@@ -893,7 +962,7 @@ mv *.{MOV,mov,mp4,MP4,mkv,MKV,avi,AVI} ../
 echo "excluded due to unknown issue"
 fi
 else
-"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "$(cat /tmp/HDRMOVad | head -1 | cut -d '/' -f2 | cut -d "." -f1)"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_$(cat /tmp/HDRMOVad | head -1 | cut -d '/' -f2 | cut -d "." -f1).mov 2>> /tmp/HDRMOV_LOGS/HDR_script3_LOG.txt
+"$(cat /tmp/mlvapp_path/app_path.txt)"/ffmpeg $wav -r $(cat fps) -i "${PWD##*/}"_%06d.tiff $acodec -vcodec prores -pix_fmt yuv422p10le ../HDR_"${PWD##*/}".mov 2>> /tmp/HDRMOV_LOGS/HDR_script3_LOG.txt
 #remove tiff files when done
 #check for matching MLV or else do not remove
 check="$(cat /tmp/HDRMOVad | head -1 | cut -d '/' -f2 | cut -d "." -f1)".MLV

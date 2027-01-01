@@ -20,7 +20,30 @@
 #alternative to tmix filter. Will enfuse/average the full content of a MLV file
 
 #!/bin/bash
-cat <<'EOF' > /tmp/enfuse_average.command
+#the app says what it exported. The files in /tmp/mlvapp_path can already belong to a later export
+case "$MLVAPP_EXPORT_KIND" in
+sequence|plain) ;;
+*)
+echo "enfuse_average.command: MLVAPP_EXPORT_KIND is not set to sequence or plain, nothing was done"
+exit 1
+;;
+esac
+
+#the script of another user cannot be removed. Its folders do not belong to this export
+rm -f /tmp/enfuse_average.command
+if [ -e /tmp/enfuse_average.command ] || [ -L /tmp/enfuse_average.command ]
+then
+echo "nothing was done, this file is in the way: /tmp/enfuse_average.command"
+exit 1
+fi
+
+#Terminal opens the generated script later and without the variables of the app, so it carries what it needs
+{
+echo '#!/bin/bash'
+echo "kind=$MLVAPP_EXPORT_KIND"
+printf 'folders=%q\n' "$MLVAPP_TIFF_FOLDERS"
+} > /tmp/enfuse_average.command
+cat <<'EOF' >> /tmp/enfuse_average.command
 
 open -a terminal
 
@@ -55,6 +78,7 @@ sleep 2
 echo "invalid selection, let´s start again"
 sleep 1
 . /tmp/enfuse_average.command
+exit
 ;;
 esac
 fi
@@ -100,12 +124,13 @@ clear
 echo "invalid selection, let´s start again"
 sleep 1
 . /tmp/enfuse_average.command
+exit
 ;;
 esac
 fi
 
 #only works with tif files
-if ! ls /tmp/mlvapp_path/tif_creation >/dev/null 2>&1; then
+if [ $kind = plain ] || [ -z "$folders" ]; then
 clear
 echo "This script only works with sequenced tif exports"
 exit 0
@@ -116,19 +141,20 @@ echo "Enfused files will be placed outside the tif folder"
 sleep 2
 
 #actual script engine
-while grep 'MLV\|mlv' /tmp/mlvapp_path/file_names.txt; do
-#folder path
-  cd "$(cat /tmp/mlvapp_path/output_folder.txt | head -1)"
-#file name
-  cd "$(cat /tmp/mlvapp_path/file_names.txt | head -1 | cut -d "." -f1 | rev | cut -d "/" -f1 | rev)"
+#only the tif folders of this export. The list is not standard input, which the programs could read
+while IFS= read -r folder <&3; do
+  case "$folder" in
+  /*) ;;
+  *) continue ;;
+  esac
+  cd "$folder" || continue
 #align images and rename
   rm fps
   /Applications/Hugin/Hugin.app/Contents/MacOS/align_image_stack -a aligned.tif *.tif
-  /Applications/Hugin/tools_mac/enfuse -o ${PWD##*/}.tiff aligned.*
-  mv ${PWD##*/}.tiff ../
-  echo "$(tail -n +2 /tmp/mlvapp_path/file_names.txt)" > /tmp/mlvapp_path/file_names.txt
+  /Applications/Hugin/tools_mac/enfuse -o "${PWD##*/}".tiff aligned.*
+  mv "${PWD##*/}".tiff ../
 
-done
+done 3<<< "$folders"
 EOF
 
 chmod u=rwx /tmp/enfuse_average.command
