@@ -92,8 +92,9 @@ suite. The `perf_tests` workflow specifically is documented separately in
   narrowed child with no test left (6), another number of selected tests than
   `<n>` (8).
 - Of several filters the last one counts, and each has to select a test.
-- A name that does not exist adds nothing beside one that does. Give
-  `--expect-selected` to notice it.
+- A name that does not exist adds nothing beside one that does.
+  `--expect-selected` notices a count that differs from `<n>`. It does not notice
+  a misspelled name when another selector covers the same test.
 - `--expect-selected=<n>` ends the run with exit 8 when another number of tests
   is selected, or when `<n>` is not a whole number above 0 written with at most
   nine digits. The form without `=` is refused with exit 8 too. A selected test
@@ -102,10 +103,11 @@ suite. The `perf_tests` workflow specifically is documented separately in
 - Both options are read after the Qt application took its own options out of the
   command line.
 - Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
-- In the `[SUMMARY]` line, `tests=` is the size of the registry (a filter with a
-  list or an exclusion shrinks it, a single name or prefix does not), `selected=`
-  is the number of tests the filter selected, and `executed=` leaves the skipped
-  ones out.
+- In the `[SUMMARY]` line, `tests=` is the size of the registry after filtering.
+  A list or an exclusion keeps in the registry the tests it selects, which can be
+  all of them, so `tests=` can stay the same. A single name or prefix leaves the
+  registry as it is. `selected=` is the number of tests the filter selected, and
+  `executed=` leaves the skipped ones out.
 
 ### `pipeline_tests`
 

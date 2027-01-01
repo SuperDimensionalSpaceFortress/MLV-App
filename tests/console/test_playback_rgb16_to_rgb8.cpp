@@ -302,8 +302,9 @@ TEST(PlaybackRgb16ToRgb8, TheHelperModeIsReadBeforeQtEditsTheArguments)
 
 // Class pin: a relaunch with a test selection runs main() past the snapshot unless the selection is refused, so every source of the
 // console tests and of tests/common that can make one is named here: it spells an option of the selection, or includes the rows that
-// do. minitest.h only reads the options. The one relaunch is WrongTestSelection.EndsTheRunWithItsOwnCode: each of its children is
-// refused before the snapshot, which WrongTestSelection.IsRefusedBeforeThePlaybackSettingsSnapshot pins.
+// do. minitest.h only reads the options. The relaunches are the rows of WrongTestSelection.EndsTheRunWithItsOwnCode and of
+// SelectionWithAnOptionOfQt.IsReadAfterQtTookIt: each of their children is refused before the snapshot, which
+// WrongTestSelection.IsRefusedBeforeThePlaybackSettingsSnapshot pins.
 TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
 {
     const QString dashes = QStringLiteral("--");

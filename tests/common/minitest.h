@@ -202,7 +202,8 @@ inline void keep_in_registry(const ParsedTestFilter & filter)
     registry() = tests_selected_by(filter);
 }
 
-// A list or an exclusion shrinks the registry; a single name or prefix does not, so that tests= stays the size of the program.
+// A list or an exclusion keeps in the registry the tests it selects, which can be all of them; a single name or prefix leaves the
+// registry as it is. tests= in the summary is the size of the registry after this.
 // A filter that names nothing changes nothing here: an empty value stands for a run without a filter, and check_selection refuses
 // every such filter that the caller gave.
 inline void apply_filter(const std::string & value)
