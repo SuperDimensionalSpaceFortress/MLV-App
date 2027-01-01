@@ -14,8 +14,9 @@ The reading place, `read_through`: every comment last changed before it has been
   seconds are read again in every pass. A comment that GitHub shows later than that is not found.
 - An answer that cannot be read, is cut or misses a page is UNKNOWN: the place does not move past it, and the number
   of open asks is printed as UNKNOWN, never as 0.
-- So is a second in which more comments changed than fit on one page (reason crowded-second). Numbered pages could
-  shift unseen while they are read, so they are not used. Later comments are still found, but the place stays there.
+- So is a second whose changed comments fill a whole page (reason crowded-second). Numbered pages could shift unseen
+  while they are read, so they are not used. Later comments are still found, but the place stays there.
+- A comment of another repository is UNKNOWN too. After a rename --repo has to name the new one.
 
 One line per pass on stdout. Exit codes: 0 complete, 20 unknown, 3 refused (no record was changed), 2 bad arguments.
 
@@ -27,12 +28,14 @@ Table `asks`, one row per comment; `seq` only grows, so a consumer can read on f
   answer_written_at, answer_seen_at   the answer's own times, NULL while there is none
 Of two texts with the same time the one read last counts; the place passes them only when all copies agree.
 Not seen here: deleted comments (their rows stay), and the texts of pull-request reviews.
+
+Table `texts` holds every text read of a comment that ever asked or answered, so that an answer is judged by what stood
+when it was written. A thread without an open ask leaves the state KEEP_DAYS after its last stored change.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
-import email.utils
 import json
 import os
 import re
@@ -40,7 +43,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, NamedTuple
@@ -48,9 +51,10 @@ from typing import BinaryIO, NamedTuple
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 PER_PAGE = 100
-MAX_CALLS = 20          # per pass; the next pass goes on from the last stored page
+MAX_CALLS = 20          # per pass; the next pass begins at the stored place, which passes a page once it has settled
 CALL_TIMEOUT_SEC = 45
 SETTLE_SEC = 120
+KEEP_DAYS = 90
 STATE_VERSION = 1
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 SECOND = dt.timedelta(seconds=1)
@@ -58,18 +62,23 @@ FIRST_START = dt.datetime(2008, 1, 1, tzinfo=dt.timezone.utc)   # there was no G
 
 ADVISOR_RE = re.compile(r"\b(dot|grok|muse)\b", re.IGNORECASE)
 ASK_RE = re.compile(
-    r"(ack\s+or\s+distinguish|please\s+ack|ack/distinguish|ack\s+(?:required|requested|request)\b|"
-    r"ack\s*:\s*(?:<\s*[a-z]|plan)|starting\s+with\s+\W{0,4}ack\b|^\s{0,3}#{2,3}\s+grok\s+cos\s+asks?\b|"
+    r"(\b(?:ack\s+or\s+distinguish|please\s+ack|ack/distinguish|ack\s+(?:required|requested|request)\b|"
+    r"ack\s*:\s*(?:<\s*[a-z]|plan)|starting\s+with\s+\W{0,4}ack\b|"
     r"within\s+(?:5|five)\s+minutes|incident\s+observation|durable\s+repair\s+proposal|"
-    r"material\s+follow-up|real\s+coordination\s+follow-up|remedy\s+contract)",
+    r"material\s+follow-up|real\s+coordination\s+follow-up|remedy\s+contract)|^\s{0,3}#{2,3}\s+grok\s+cos\s+asks?\b)",
     re.IGNORECASE | re.MULTILINE,
 )
+QUOTED_RE = re.compile(r"^ {0,3}>.*$", re.MULTILINE)
 NO_ASK_HEADS = ("**Evidence packet", "**Review leg:", "## Adversary verdict:", "RED/GREEN ")
 # `ACK / ...` is how some replies start: no ask, and no answer, which starts `ACK:`. `ACK/DISTINGUISH ...` asks.
 REPLY_RE = re.compile(r"[\ufeff\s]*(?:ACK|DISTINGUISH)\s*(?::|/(?!\s*DISTINGUISH\b))")
 ANSWER_RE = re.compile(r"[\ufeff\s]*(ACK|DISTINGUISH):\s*\S")
-CITED_LINK_RE = re.compile(r"issuecomment-(\d+)")
-NUMBER_RE = re.compile(r"\b\d+\b")
+# an answer that opens as a delivery receipt, or calls itself only one; the same words later in a plan are no receipt
+RECEIPT_RE = re.compile(
+    r"[\ufeff\s]*\w+:\W*(?:(?:this|it)\s+is\s+)?(?:(?:only|just)\s+)?(?:(?:a|the)\s+)?(?:bare\s+)?delivery\s+receipt\b"
+    r"|.*\bdelivery\s+receipt\s+only\b", re.IGNORECASE | re.DOTALL)
+CITED_LINK_RE = re.compile(r"(?<![\w-])issuecomment-([0-9]{1,18})(?!\w)")
+NUMBER_RE = re.compile(r"(?<!\w)[0-9]{1,18}(?!\w)")
 
 SCHEMA = (
     """CREATE TABLE asks (
@@ -81,18 +90,19 @@ SCHEMA = (
         answer_comment_id INTEGER, answer_kind TEXT, answer_written_at TEXT, answer_seen_at TEXT,
         UNIQUE (repo, comment_id))""",
     "CREATE INDEX asks_thread ON asks (repo, thread)",
-    """CREATE TABLE answers (
-        repo TEXT NOT NULL, comment_id INTEGER NOT NULL, thread INTEGER NOT NULL, author TEXT NOT NULL,
-        kind TEXT NOT NULL, body TEXT NOT NULL,
-        answered_at TEXT NOT NULL, seen_at TEXT NOT NULL,
-        PRIMARY KEY (repo, comment_id))""",
-    "CREATE INDEX answers_thread ON answers (repo, thread)",
-    # the newest version read of every comment, whatever it says, so that an older copy cannot bring an old text back
+    # asks: 1 when the text asks; kind: ACK or DISTINGUISH when it answers; original: 1 for the text of the writing time
+    """CREATE TABLE texts (
+        repo TEXT NOT NULL, comment_id INTEGER NOT NULL, from_at TEXT NOT NULL, thread INTEGER NOT NULL, author TEXT NOT NULL,
+        original INTEGER NOT NULL, asks INTEGER NOT NULL, kind TEXT, body TEXT NOT NULL, seen_at TEXT NOT NULL,
+        PRIMARY KEY (repo, comment_id, from_at))""",
+    "CREATE INDEX texts_thread ON texts (repo, thread)",
+    # the newest version read of every comment, whatever it says, so that an older copy cannot bring an old text back;
+    # a row that the place has passed goes, because no answer of GitHub reaches back there
     """CREATE TABLE versions (
         repo TEXT NOT NULL, comment_id INTEGER NOT NULL, edited_at TEXT NOT NULL,
         PRIMARY KEY (repo, comment_id)) WITHOUT ROWID""",
     """CREATE TABLE places (
-        repo TEXT PRIMARY KEY, read_through TEXT NOT NULL,
+        repo TEXT PRIMARY KEY, start_at TEXT NOT NULL, read_through TEXT NOT NULL,
         last_pass_at TEXT, last_status TEXT, last_reason TEXT)""",
 )
 
@@ -143,16 +153,17 @@ def parse_time(text: str) -> dt.datetime:
 
 def advisor_asking(body: str) -> str | None:
     """The adviser a comment speaks for when it asks for an answer, else None."""
-    if REPLY_RE.match(body) or body.lstrip().startswith(NO_ASK_HEADS) or not ASK_RE.search(body):
+    own = QUOTED_RE.sub("", body)
+    if REPLY_RE.match(own) or own.lstrip().startswith(NO_ASK_HEADS) or not ASK_RE.search(own):
         return None
-    name = ADVISOR_RE.search(body)
+    name = ADVISOR_RE.search(own)
     return name.group(1).lower() if name else None
 
 
 def answer_kind(body: str) -> str | None:
     """ACK or DISTINGUISH when a comment is an answer with content; a delivery receipt answers nothing."""
     match = ANSWER_RE.match(body)
-    return match.group(1) if match and "delivery receipt" not in body.lower() else None
+    return match.group(1) if match and not RECEIPT_RE.match(body) else None
 
 
 def gh_fetch(repo: str) -> Fetch:
@@ -173,38 +184,48 @@ def gh_fetch(repo: str) -> Fetch:
     return fetch
 
 
-def parse_comment(row: dict) -> Comment:
-    number = int(re.search(r"/issues/([1-9][0-9]{0,17})\Z", row["issue_url"]).group(1))
-    if type(row["id"]) is not int or not 0 < row["id"] < 2**63 or not isinstance(row["html_url"], str):
-        raise ValueError("id or url")
-    body = row["body"] if row["body"] is not None else ""
+def parse_comment(row: dict, repo: str) -> Comment:
+    there = re.fullmatch(r"https://api\.github\.com/repos/([^/]+/[^/]+)/issues/([1-9][0-9]{0,17})", row["issue_url"])
+    if there.group(1).lower() != repo.lower():
+        raise Unknown("answer-from-another-repository", there.group(1))
+    number, body, user = int(there.group(2)), row["body"], row["user"]
+    if type(row["id"]) is not int or not 0 < row["id"] < 2**63:
+        raise ValueError("id")
+    if not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/(?:issues|pull)/{number}#issuecomment-{row['id']}", row["html_url"], re.IGNORECASE):
+        raise ValueError("address")
+    author = "(deleted account)" if user is None else user["login"]   # no account can have that name
+    if not isinstance(author, str) or not author:
+        raise ValueError("author")
     # an unpaired surrogate is legal JSON that SQLite cannot store
     return Comment(
-        row["id"], number, row["html_url"], str((row["user"] or {}).get("login") or "unknown"),
-        body.encode("utf-8", "replace").decode("utf-8"), parse_time(row["created_at"]), parse_time(row["updated_at"]),
+        row["id"], number, row["html_url"], author,
+        ("" if body is None else body).encode("utf-8", "replace").decode("utf-8"), parse_time(row["created_at"]), parse_time(row["updated_at"]),
     )
 
 
-def parse_page(raw: bytes, since: dt.datetime, size: int) -> Page:
+def parse_page(raw: bytes, repo: str, since: dt.datetime, size: int) -> Page:
     split = re.search(rb"\r?\n\r?\n", raw)
     if not split or not re.match(rb"HTTP/\S+ 200[ \r\n]", raw):
         raise Unknown("answer-not-200", raw[:40])
-    headers = {}
+    headers: dict[str, str] = {}
     for line in raw[:split.start()].decode("latin-1").splitlines()[1:]:
         name, _, value = line.partition(":")
-        headers[name.strip().lower()] = value.strip()
+        key = name.strip().lower()
+        headers[key] = f"{headers[key]}, {value.strip()}" if key in headers else value.strip()
     try:
-        served = email.utils.parsedate_to_datetime(headers["date"]).astimezone(dt.timezone.utc)
+        # only the one form that names GMT: any other could be read as this host's time
+        served = dt.datetime.strptime(headers["date"], "%a, %d %b %Y %H:%M:%S GMT").replace(tzinfo=dt.timezone.utc)
         rows = json.loads(raw[split.end():].decode("utf-8"))
         if not isinstance(rows, list):
             raise ValueError("not a list")
-        comments = [parse_comment(row) for row in rows]
+        comments = [parse_comment(row, repo) for row in rows]
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError) as exc:
         raise Unknown("answer-unreadable", f"{type(exc).__name__}: {exc}") from exc
     times = [since, *(c.edited for c in comments)]
     if times != sorted(times) or len({c.id for c in comments}) != len(comments):
         raise Unknown("answer-not-in-order")
-    more = len(comments) >= size or 'rel="next"' in headers.get("link", "")
+    next_named = re.search(r';\s*rel\s*=\s*(?:"[^"]*\bnext\b|next\b)', headers.get("link", ""), re.IGNORECASE)
+    more = len(comments) >= size or next_named is not None
     if more and not comments:
         raise Unknown("page-missing")
     return Page(served, comments, more)
@@ -222,33 +243,35 @@ def transaction(conn: sqlite3.Connection) -> Iterator[None]:
         raise
 
 
-def store_comment(conn: sqlite3.Connection, repo: str, c: Comment, seen: str) -> None:
+def store_comment(conn: sqlite3.Connection, repo: str, c: Comment, seen: str, read_from: str, read_through: str) -> None:
     """Store what the comment says now, unless a newer version of it has been read already."""
     key = (repo, c.id)
     written, edited = iso(c.written), iso(c.edited)
-    read_before = conn.execute("SELECT edited_at FROM versions WHERE repo = ? AND comment_id = ?", key).fetchone()
-    if read_before and edited < read_before[0]:
+    newest = conn.execute(
+        """SELECT MAX(at) FROM (SELECT edited_at AS at FROM versions WHERE repo = ? AND comment_id = ?
+           UNION ALL SELECT from_at FROM texts WHERE repo = ? AND comment_id = ?)""", key * 2).fetchone()[0]
+    if newest and edited < newest:
         return
     conn.execute("INSERT OR REPLACE INTO versions VALUES (?, ?, ?)", (*key, edited))
-    became = edited if read_before else written   # since when it is an ask or an answer, when it was not one before
 
-    kind = answer_kind(c.body)
-    if kind:
-        conn.execute(
-            """INSERT INTO answers VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (repo, comment_id) DO UPDATE SET kind = excluded.kind, body = excluded.body""",
-            (*key, c.thread, c.author.lower(), kind, c.body, became, seen))
-    else:
-        conn.execute("DELETE FROM answers WHERE repo = ? AND comment_id = ?", key)
+    advisor, kind = advisor_asking(c.body), answer_kind(c.body)
+    followed = conn.execute("SELECT 1 FROM texts WHERE repo = ? AND comment_id = ?", key).fetchone()
+    # It asks or answers since it was written, or since the edit when it was read before and did neither.
+    read_before = newest is not None or read_from <= written < read_through
+    times = [edited] if read_before else sorted({written, edited})
+    if advisor or kind or followed:
+        conn.executemany(
+            """INSERT INTO texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (repo, comment_id, from_at) DO UPDATE SET asks = excluded.asks, kind = excluded.kind, body = excluded.body""",
+            [(*key, at, c.thread, c.author.lower(), at == written, advisor is not None, kind, c.body, seen) for at in times])
 
-    advisor = advisor_asking(c.body)
     known = conn.execute("SELECT edited_at, body, withdrawn_at FROM asks WHERE repo = ? AND comment_id = ?", key).fetchone()
     if known is None:
         if advisor:
             conn.execute(
                 """INSERT INTO asks (repo, comment_id, thread, url, author, advisor, body, written_at, asked_at, edited_at, seen_at, change_seen_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (*key, c.thread, c.url, c.author, advisor, c.body, written, became, edited, seen, seen))
+                (*key, c.thread, c.url, c.author, advisor, c.body, written, times[0], edited, seen, seen))
     elif (edited, c.body) != known[:2]:
         conn.execute(
             """UPDATE asks SET advisor = COALESCE(?, advisor), body = ?, edited_at = ?, change_seen_at = ?, withdrawn_at = ?
@@ -256,48 +279,70 @@ def store_comment(conn: sqlite3.Connection, repo: str, c: Comment, seen: str) ->
             (advisor, c.body, edited, seen, None if advisor else known[2] or edited, *key))
 
 
-def cited_ids(body: str, asks: set[int]) -> set[int]:
+def cited_ids(body: str, asks: Container[int]) -> set[int]:
     """The comments an answer names: every linked one, every known ask, and a bare number that looks like an id."""
     return {int(n) for n in CITED_LINK_RE.findall(body)} | {
-        int(n) for n in NUMBER_RE.findall(body) if 9 <= len(n) <= 11 or (len(n) < 19 and int(n) in asks)}
+        int(n) for n in NUMBER_RE.findall(body) if 9 <= len(n) <= 11 or int(n) in asks}
 
 
 def assign_answers(conn: sqlite3.Connection, repo: str, thread: int, answer_logins: set[str]) -> None:
-    """Give each ask of the thread its first answer that is newer than the ask's present text.
+    """Give each ask of the thread the first answer to its present text, by going through the stored texts in their order.
 
     An answer that names comments belongs to those asks only, also when none of them is known here. One that names
     none belongs to the ask that stood when it was written; if several stood it is nobody's, and they stay open.
+    A new text of an ask is unanswered. A new text of an answer gives up the asks it no longer names, keeps its time
+    for the others, and answers from then on those it did not name before.
     """
-    asks = conn.execute(
-        "SELECT comment_id, written_at, asked_at, edited_at, withdrawn_at FROM asks WHERE repo = ? AND thread = ?", (repo, thread)).fetchall()
-    if not asks:
+    written = dict(conn.execute("SELECT comment_id, written_at FROM asks WHERE repo = ? AND thread = ?", (repo, thread)))
+    if not written:
         return
-    answers = conn.execute(
-        "SELECT comment_id, author, kind, body, answered_at, seen_at FROM answers WHERE repo = ? AND thread = ? ORDER BY answered_at, comment_id",
-        (repo, thread)).fetchall()
-    last_answer: dict[int, str] = {}
-    result: dict[int, tuple] = {}
-    for answer_id, author, kind, body, answered, seen in answers:
-        if author not in answer_logins:
+    # Within one second only the originals have an order, their ids; an edited answer comes before and an edited ask after them.
+    texts = conn.execute(
+        """SELECT comment_id, from_at, author, asks, kind, body, seen_at FROM texts WHERE repo = ? AND thread = ?
+           ORDER BY from_at, CASE WHEN original THEN 1 WHEN kind IS NOT NULL THEN 0 ELSE 2 END, comment_id""", (repo, thread)).fetchall()
+    asking: dict[int, dict[int, tuple[str, str]]] = {}   # ask -> its answers, first one first: id -> (time, seen)
+    said: dict[int, tuple[str, str, set[int]]] = {}      # answer -> (kind, time of its last text, the comments named there)
+    for number, at, author, asks, kind, body, seen in texts:
+        if asks:
+            asking[number] = {}
             continue
-        standing = []
-        for ask, written, asked, edited, withdrawn in asks:
-            # Within one second only two comments that were never edited have an order: their ids.
-            after_ask = asked < answered or (asked == answered == written and ask < answer_id)
-            reopened = ask not in last_answer or (edited != written and last_answer[ask] <= edited < answered)
-            if after_ask and reopened and (withdrawn is None or answered < withdrawn):
-                standing.append(ask)
-        cited = cited_ids(body, {ask for ask, *_ in asks})
-        mine = [ask for ask in standing if ask in cited] if cited else standing if len(standing) == 1 else []
-        for ask, written, _, edited, withdrawn in asks:
-            if ask in mine:
-                last_answer[ask] = answered
-                if (edited < answered or edited == written) and not withdrawn:
-                    result[ask] = (answer_id, kind, answered, seen)
-    for ask, *_ in asks:
+        asking.pop(number, None)
+        before = said.pop(number, None)
+        named = cited_ids(body, written) if kind and author in answer_logins else None
+        if named is None or named or (before and before[2]):
+            for ask, answers in asking.items():
+                if not named or ask not in named:
+                    answers.pop(number, None)
+        if named is None:
+            continue
+        said[number] = (kind, at, named)
+        if named:
+            # An ask written after the last text cannot have been meant there, whatever that text says.
+            mine = [ask for ask in asking if ask in named and (before is None or ask not in before[2] or before[1] < written[ask])]
+        elif before is None or before[2]:
+            standing = [ask for ask, answers in asking.items() if not answers]
+            mine = standing if len(standing) == 1 else []
+        else:
+            mine = []
+        for ask in mine:
+            asking[ask].setdefault(number, (at, seen))
+    for ask in written:
+        answer = next(iter(asking.get(ask, {}).items()), None)
+        found = (answer[0], said[answer[0]][0], *answer[1]) if answer else (None,) * 4
         conn.execute(
             """UPDATE asks SET answer_comment_id = ?, answer_kind = ?, answer_written_at = ?, answer_seen_at = ?
-               WHERE repo = ? AND comment_id = ?""", (*result.get(ask, (None,) * 4), repo, ask))
+               WHERE repo = ? AND comment_id = ?""", (*found, repo, ask))
+
+
+def forget_old(conn: sqlite3.Connection, repo: str, place: dt.datetime) -> None:
+    """Keep the state bounded. An open ask is never forgotten, nor is anything in its thread."""
+    conn.execute("DELETE FROM versions WHERE repo = ? AND edited_at < ?", (repo, iso(place - SECOND)))
+    old = conn.execute(
+        """SELECT thread FROM texts WHERE repo = ?1 GROUP BY thread HAVING MAX(from_at) < ?2 AND NOT EXISTS (
+               SELECT 1 FROM asks WHERE asks.repo = ?1 AND asks.thread = texts.thread AND withdrawn_at IS NULL AND answer_comment_id IS NULL)""",
+        (repo, iso(place - dt.timedelta(days=KEEP_DAYS)))).fetchall()
+    for table in ("asks", "texts"):
+        conn.executemany(f"DELETE FROM {table} WHERE repo = ? AND thread = ?", [(repo, thread) for (thread,) in old])
 
 
 def assign_all(conn: sqlite3.Connection, repo: str, answer_logins: set[str]) -> None:
@@ -317,26 +362,34 @@ def read_pass(
     would shift the rest over the edge of a numbered page.
     """
     settle = dt.timedelta(seconds=settle_sec)
-    place = at = parse_time(conn.execute("SELECT read_through FROM places WHERE repo = ?", (repo,)).fetchone()[0])
+    read_from, read_through = conn.execute("SELECT start_at, read_through FROM places WHERE repo = ?", (repo,)).fetchone()
+    start, place = parse_time(read_from), parse_time(read_through)
+    at = place
     crowded: dt.datetime | None = None
     for _ in range(max_calls):
         since = at - SECOND   # so that it does not matter whether GitHub takes `since` as inclusive
-        page = parse_page(fetch(since, per_page), since, per_page)
+        page = parse_page(fetch(since, per_page), repo, since, per_page)
         if place > page.served:
             raise Unknown("place-in-future", iso(place))
         now = clock()
-        next_at = page.comments[-1].edited if page.more else None
-        if next_at is not None and next_at <= at:
-            crowded = crowded or next_at
-            next_at = at + 2 * SECOND
+        last = next_at = page.comments[-1].edited if page.more else None
+        if last is not None and last <= at:
+            # The page ends where it began. With rows of two seconds it began one second early, and the next one holds
+            # the later second whole; with rows of one second nobody can tell how many more that second has.
+            if page.comments[0].edited == last:
+                crowded = crowded or last
+            next_at = at + SECOND   # its request begins at `at`, so no later second is passed over
         if crowded is None:
-            # forward as far as both clocks allow; back when GitHub's clock went back
-            place = min(max(place, min(next_at or now, now - settle)), page.served - settle)
+            # forward as far as both clocks allow; back when GitHub's clock went back, but never before the start
+            place = max(start, min(max(place, min(last or now, now - settle)), page.served - settle))
         with transaction(conn):
             for comment in page.comments:
-                store_comment(conn, repo, comment, iso(now))
+                if comment.edited >= start:
+                    store_comment(conn, repo, comment, iso(now), read_from, read_through)
             for thread in {c.thread for c in page.comments}:
                 assign_answers(conn, repo, thread, answer_logins)
+            if next_at is None:
+                forget_old(conn, repo, place)
             conn.execute("UPDATE places SET read_through = ? WHERE repo = ?", (iso(place), repo))
         if next_at is None:
             if crowded is not None:
@@ -348,10 +401,11 @@ def read_pass(
 
 def report_pass(conn: sqlite3.Connection, repo: str, fetch: Fetch, answer_logins: set[str], clock: Clock = utc_now) -> int:
     """One pass and its line. Whatever goes wrong is UNKNOWN, so that a loop goes on and nobody reads it as no asks."""
+    last_seq = "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'asks'), 0)"   # rows can have been forgotten since
     before = after = open_asks = place = "UNKNOWN"
     status, reason, detail = "complete", "-", ""
     try:
-        before = conn.execute("SELECT COUNT(*) FROM asks WHERE repo = ?", (repo,)).fetchone()[0]
+        before = conn.execute(last_seq).fetchone()[0]
         read_pass(conn, repo, fetch, answer_logins, clock)
     except Unknown as exc:
         status, reason, detail = "unknown", exc.reason, exc.detail
@@ -359,8 +413,9 @@ def report_pass(conn: sqlite3.Connection, repo: str, fetch: Fetch, answer_logins
         status, reason, detail = "unknown", "state-failed" if isinstance(exc, sqlite3.Error) else "internal-error", f"{type(exc).__name__}: {exc}"
     try:
         with transaction(conn):
-            after, still_open = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(withdrawn_at IS NULL AND answer_comment_id IS NULL), 0) FROM asks WHERE repo = ?", (repo,)).fetchone()
+            after = conn.execute(last_seq).fetchone()[0]
+            still_open = conn.execute(
+                "SELECT COUNT(*) FROM asks WHERE repo = ? AND withdrawn_at IS NULL AND answer_comment_id IS NULL", (repo,)).fetchone()[0]
             place = conn.execute("SELECT read_through FROM places WHERE repo = ?", (repo,)).fetchone()[0]
             conn.execute("UPDATE places SET last_pass_at = ?, last_status = ?, last_reason = ? WHERE repo = ?", (iso(clock()), status, reason, repo))
         open_asks = still_open if status == "complete" else "UNKNOWN"
@@ -395,7 +450,7 @@ def open_state(path: Path, repo: str, start_at: dt.datetime | None) -> sqlite3.C
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         fresh = version == 0 and not tables
-        if not fresh and (version != STATE_VERSION or not {"asks", "answers", "versions", "places"} <= tables):
+        if not fresh and (version != STATE_VERSION or not {"asks", "texts", "versions", "places"} <= tables):
             raise Refused("foreign-state")
         known = not fresh and conn.execute("SELECT 1 FROM places WHERE repo = ?", (repo,)).fetchone()
         if not known and start_at is None:
@@ -408,7 +463,7 @@ def open_state(path: Path, repo: str, start_at: dt.datetime | None) -> sqlite3.C
                     conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {STATE_VERSION}")
             if not known:
-                conn.execute("INSERT INTO places (repo, read_through) VALUES (?, ?)", (repo, iso(start_at)))
+                conn.execute("INSERT INTO places (repo, start_at, read_through) VALUES (?, ?, ?)", (repo, iso(start_at), iso(start_at)))
         return conn
     except BaseException:
         conn.close()
@@ -431,9 +486,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             raise argparse.ArgumentTypeError("before there was GitHub")
         return parse_time(text)
 
-    parser = argparse.ArgumentParser(description="Find and record adviser comments that ask for an answer. Posts nothing.")
+    def file(text: str) -> Path:
+        if not Path(text).name:
+            raise argparse.ArgumentTypeError("expected a file")
+        return Path(text)
+
+    parser = argparse.ArgumentParser(description="Find and record adviser comments that ask for an answer. Posts nothing.", allow_abbrev=False)
     parser.add_argument("--repo", required=True, type=repo_name, help="owner/name")
-    parser.add_argument("--state-db", required=True, type=Path, help="the SQLite file; its own, not shared with another tool")
+    parser.add_argument("--state-db", required=True, type=file, help="the SQLite file; its own, not shared with another tool")
     parser.add_argument("--answer-login", required=True, action="append", help="account whose ACK:/DISTINGUISH: counts as an answer; may be repeated")
     parser.add_argument("--start-at", type=start, help="YYYY-MM-DDTHH:MM:SSZ: where to begin while the state has no place for this repository")
     parser.add_argument("--until-stopped", action="store_true", help="pass after pass until stopped; without it, one pass")
@@ -443,19 +503,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None, sleep: Callable[[float], None] = time.sleep) -> int:
     args = parse_args(argv)
-    lock = conn = None
+    lock = conn = code = None
     try:
-        lock_path = args.state_db.with_name(args.state_db.name + ".lock")
-        if args.state_db.is_symlink() or lock_path.is_symlink():
+        if args.state_db.is_symlink():
             raise Refused("state-is-a-link")
-        args.state_db.parent.mkdir(parents=True, exist_ok=True)
+        state_db = args.state_db.resolve()   # one name for one file, so that two instances meet at one lock
+        lock_path = state_db.with_name(state_db.name + ".lock")
+        if lock_path.is_symlink() or any(p.exists() and p.stat().st_nlink > 1 for p in (state_db, lock_path)):
+            raise Refused("state-is-a-link")
+        state_db.parent.mkdir(parents=True, exist_ok=True)
         lock = take_lock(lock_path)
         if lock is None:
             raise Refused("already-running")
-        conn = open_state(args.state_db, args.repo, args.start_at)
+        conn = open_state(state_db, args.repo, args.start_at)
         logins = {login.lower() for login in args.answer_login}
         assign_all(conn, args.repo, logins)
         while True:
+            code = None
             code = report_pass(conn, args.repo, gh_fetch(args.repo), logins)
             if not args.until_stopped:
                 return code
@@ -467,7 +531,10 @@ def main(argv: list[str] | None = None, sleep: Callable[[float], None] = time.sl
         print(f"ADVISOR_RECEIVER status=unknown reason=state-failed new=UNKNOWN open=UNKNOWN detail={ascii(str(exc)[:200])}", flush=True)
         return 20
     except KeyboardInterrupt:
-        return 0
+        if code is not None:   # stopped in the pause after a pass
+            return 0
+        print("ADVISOR_RECEIVER status=unknown reason=interrupted new=UNKNOWN open=UNKNOWN", flush=True)
+        return 20
     finally:
         if conn is not None:
             conn.close()
