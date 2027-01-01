@@ -104,10 +104,11 @@ suite. The `perf_tests` workflow specifically is documented separately in
   command line.
 - Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
 - In the `[SUMMARY]` line, `tests=` is the size of the registry after filtering.
-  A list or an exclusion keeps in the registry the tests it selects, which can be
-  all of them, so `tests=` can stay the same. A single name or prefix leaves the
-  registry as it is. `selected=` is the number of tests the filter selected, and
-  `executed=` leaves the skipped ones out.
+  A filter that leaves something out, or holds two names or more, keeps in the
+  registry the tests it selects. These can be all of them, so `tests=` can stay
+  the same. A filter of one name or prefix that leaves nothing out, also with a
+  stray colon or dash, leaves the registry as it is. `selected=` is the number of
+  tests the filter selected, and `executed=` leaves the skipped ones out.
 
 ### `pipeline_tests`
 
