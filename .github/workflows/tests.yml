@@ -144,19 +144,19 @@ jobs:
           PREFETCH_STALL_SECONDS: "120"
           PREFETCH_POLL_SECONDS: "5"
           PREFETCH_PAUSE_SECONDS: "15"
-          PREFETCH_RUN_SECONDS: "600"
+          PREFETCH_SILENT_SECONDS: "180"
         run: |
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
           # the tree of the fetch, and that stays so up to the next look after its evidence was read. A fetch
-          # that still moves is cut only together with its whole run: all of this runs in a child process with
-          # a limit of PREFETCH_RUN_SECONDS. A run over it is stopped, .git is emptied and one second run
-          # starts; a second one over it fails the step. A run that ends by itself is never repeated. Three
-          # tries that stall at their start end inside one run. Job 161314054012 stood in this step for 25
+          # that still moves is ended by the step limit alone. All of this runs in a child process, the run,
+          # which gives a sign of life at each look. A run without one for PREFETCH_SILENT_SECONDS no longer
+          # answers: the parent stops it, empties .git and starts one second run; a second silent one fails
+          # the step. A run that ends by itself is never repeated. Job 161314054012 stood in this step for 25
           # minutes without a line, and why is not known: this bounds it and does not repair it. The step
-          # limit of 25 minutes, inside the job limit, holds two such runs. A fetch that ends
-          # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
+          # limit of 25 minutes, inside the job limit, holds two runs that are silent from their start. A fetch
+          # that ends well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
           # credential is used: the repository is fetched anonymously. Why a fetch hangs is not known: job
@@ -175,6 +175,14 @@ jobs:
           $objects = Join-Path $ws '.git/objects'
           $tree = @{}
           $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          # The sign of life: the run makes this file one byte longer and the parent asks for its size. It is
+          # outside .git, needs no git and no process list, and works the same on Windows, Linux and macOS.
+          $sign = Join-Path $tmp 'checkout-prefetch-sign.txt'
+          function Write-PrefetchSign {
+            # One that cannot be written is only missing; the next one counts.
+            try { [System.IO.File]::AppendAllText($sign, '.') } catch { Write-Host "checkout prefetch: sign of life not written: $($_.Exception.Message)" }
+          }
+          function Read-PrefetchSign { $file = [System.IO.FileInfo]::new($sign); if ($file.Exists) { $file.Length } else { 0 } }
           if ($args[0] -eq 'clear') {
             # Ends the run $args[1] with all it started and empties .git for the next one.
             $old = Get-Process -Id $args[1] -ErrorAction Ignore
@@ -187,9 +195,12 @@ jobs:
             return
           }
           if ($args[0] -ne 'run') {
-            # The parent. It calls no git, reads no file and no process list: all that is in the children.
-            $most = 600
-            if ($env:PREFETCH_RUN_SECONDS) { $most = [int]$env:PREFETCH_RUN_SECONDS }
+            # The parent. It calls no git and no process list and opens no file: all that is in the children.
+            # With looks of up to 1 s and evidence of up to 30 s a run that fetches gives a sign at least each
+            # 30 s: the evidence itself. In 88 hosted jobs the start of the run took at most 1 s, `git init` 5 s,
+            # the first look 0.2 s and the last checkout 6.7 s.
+            $silent = 180
+            if ($env:PREFETCH_SILENT_SECONDS) { $silent = [int]$env:PREFETCH_SILENT_SECONDS }
             function Start-PrefetchChild([string]$Part) {
               $line = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$true; . '$($PSCommandPath.Replace("'", "''"))' $Part"
               $child = Start-Process -FilePath pwsh -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$line`"" -NoNewWindow -PassThru
@@ -197,29 +208,35 @@ jobs:
               return $child
             }
             foreach ($number in 1, 2) {
-              Write-Host "checkout prefetch: run $number starts, for at most $most s"
+              Write-Host "checkout prefetch: run $number starts; it may be without a sign of life for $silent s"
               $clock.Restart()
+              $seen = Read-PrefetchSign; $quiet = 0; $told = 0
               $run = Start-PrefetchChild 'run'
-              while ($true) {
-                $left = $most - $clock.Elapsed.TotalSeconds
-                # Never 0 or less: -1 would wait for ever.
-                if ($left -le 0 -or $run.WaitForExit([int][Math]::Ceiling(1000 * [Math]::Min($left, 60)))) { break }
-                Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old"
+              while (-not $run.WaitForExit($poll * 1000)) {
+                # Counted in whole waits of this parent: a machine that stood still as a whole cuts nothing.
+                $now = Read-PrefetchSign
+                if ($now -ne $seen) { $seen = $now; $quiet = 0 } else { $quiet += $poll }
+                if ($quiet -ge $silent) { break }
+                if ([Math]::Floor($clock.Elapsed.TotalSeconds / 60) -gt $told) {
+                  $told = [Math]::Floor($clock.Elapsed.TotalSeconds / 60)
+                  Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old, without a sign of life for $quiet s"
+                }
               }
               if ($run.HasExited) {
                 # It ended by itself: its own exit code decides, and it is never repeated.
                 if ($run.ExitCode -ne 0) { throw "checkout prefetch: run $number ended with code $($run.ExitCode)" }
                 return
               }
-              Write-Host "checkout prefetch: run $number is over its limit of $most s and is stopped"
+              Write-Host "checkout prefetch: run $number gave no sign of life for $quiet s; now trying to stop it"
               $clear = Start-PrefetchChild "clear $($run.Id)"
               if (-not $clear.WaitForExit(60000) -or $clear.ExitCode -ne 0 -or -not $run.WaitForExit(10000)) {
                 # No next run beside a process that may be alive.
                 foreach ($p in $clear, $run) { try { $p.Kill() } catch { Write-Host "checkout prefetch: pid $($p.Id) not stopped: $($_.Exception.Message)" } }
-                throw "checkout prefetch: run $number was not stopped and cleared"
+                throw "checkout prefetch: stopping run $number or emptying .git failed; no other run starts"
               }
+              Write-Host "checkout prefetch: run $number is stopped and .git is emptied"
             }
-            throw "checkout prefetch: both runs went over their limit of $most s"
+            throw "checkout prefetch: both runs gave no sign of life for $silent s"
           }
           # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
           # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
@@ -227,8 +244,10 @@ jobs:
             Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
             return
           }
+          Write-PrefetchSign
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
+          Write-PrefetchSign
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
           Write-Host "checkout prefetch: git init is done"
           function Get-PrefetchTree {
@@ -281,6 +300,7 @@ jobs:
           }
           function Write-PrefetchEvidence([int]$Try, [string]$ErrFile) {
             Write-Host "::group::checkout prefetch try $Try evidence"
+            Write-PrefetchSign
             $ids = @()
             try {
               $running = @(Get-PrefetchTree)
@@ -324,12 +344,14 @@ jobs:
             } catch { Write-Host "evidence: stderr incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE2_PERF -Tail 40)) { Write-Host "trace2: $line" } } catch { Write-Host "evidence: trace2 incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE_CURL -Tail 40)) { Write-Host "curl: $line" } } catch { Write-Host "evidence: curl trace incomplete: $($_.Exception.Message)" }
+            Write-PrefetchSign
             Write-Host "::endgroup::"
           }
           function Stop-PrefetchTree {
             # A process that cannot be stopped fails the step: a next try beside it would prove nothing.
             # The fetch itself goes first: a child stopped before it would make it fail by itself.
             for ($round = 1; $round -le 20; $round++) {
+              Write-PrefetchSign
               $left = @(Get-PrefetchTree)
               if ($left.Count -eq 0) { return }
               foreach ($p in ($left | Sort-Object { $_.Id -ne $git.Id })) {
@@ -351,6 +373,7 @@ jobs:
             $fetch = @('-C', "`"$ws`"", '-c', 'protocol.version=2', 'fetch', '--prune', '--no-recurse-submodules', '--progress', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*', $env:GITHUB_SHA)
             $tree.Clear()
             $clock.Restart()
+            Write-PrefetchSign
             Write-Host "checkout prefetch: try $try starts"
             $git = Start-Process -FilePath git -ArgumentList $fetch -RedirectStandardError $err -RedirectStandardOutput $out -NoNewWindow -PassThru
             $null = $git.Handle
@@ -360,6 +383,7 @@ jobs:
             $told = 0  # the last full minute of this try that has its state line
             Write-Host "checkout prefetch: try $try runs as pid $($git.Id), the first look is done"
             while (-not $git.WaitForExit($poll * 1000)) {
+              Write-PrefetchSign
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
@@ -369,7 +393,7 @@ jobs:
               }
               if ($git.HasExited) { break }
               if ($quiet -lt $stall) {
-                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it goes on" }
                 $stood = $false
                 continue
               }
@@ -386,7 +410,7 @@ jobs:
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
               Stop-PrefetchTree
-              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after it was stopped: $($git.Id)" }
+              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after the attempt to stop it: $($git.Id)" }
             }
             $seconds = [int]$clock.Elapsed.TotalSeconds
             $code = $git.ExitCode
@@ -411,6 +435,8 @@ jobs:
             if ($try -lt $tries) { Start-Sleep -Seconds $pause }
           }
           if ($done) {
+            # One step without a sign inside it: it took at most 6.7 s in 88 hosted jobs, and the limit is 180 s.
+            Write-PrefetchSign
             git -C $ws -c advice.detachedHead=false checkout --quiet --force --detach $env:GITHUB_SHA
           } elseif ($cuts -gt 0) {
             throw "checkout prefetch: no try of $tries fetched the history, $cuts cut"
@@ -535,19 +561,19 @@ jobs:
           PREFETCH_STALL_SECONDS: "120"
           PREFETCH_POLL_SECONDS: "5"
           PREFETCH_PAUSE_SECONDS: "15"
-          PREFETCH_RUN_SECONDS: "600"
+          PREFETCH_SILENT_SECONDS: "180"
         run: |
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
           # the tree of the fetch, and that stays so up to the next look after its evidence was read. A fetch
-          # that still moves is cut only together with its whole run: all of this runs in a child process with
-          # a limit of PREFETCH_RUN_SECONDS. A run over it is stopped, .git is emptied and one second run
-          # starts; a second one over it fails the step. A run that ends by itself is never repeated. Three
-          # tries that stall at their start end inside one run. Job 161314054012 stood in this step for 25
+          # that still moves is ended by the step limit alone. All of this runs in a child process, the run,
+          # which gives a sign of life at each look. A run without one for PREFETCH_SILENT_SECONDS no longer
+          # answers: the parent stops it, empties .git and starts one second run; a second silent one fails
+          # the step. A run that ends by itself is never repeated. Job 161314054012 stood in this step for 25
           # minutes without a line, and why is not known: this bounds it and does not repair it. The step
-          # limit of 25 minutes, inside the job limit, holds two such runs. A fetch that ends
-          # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
+          # limit of 25 minutes, inside the job limit, holds two runs that are silent from their start. A fetch
+          # that ends well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
           # credential is used: the repository is fetched anonymously. Why a fetch hangs is not known: job
@@ -566,6 +592,14 @@ jobs:
           $objects = Join-Path $ws '.git/objects'
           $tree = @{}
           $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          # The sign of life: the run makes this file one byte longer and the parent asks for its size. It is
+          # outside .git, needs no git and no process list, and works the same on Windows, Linux and macOS.
+          $sign = Join-Path $tmp 'checkout-prefetch-sign.txt'
+          function Write-PrefetchSign {
+            # One that cannot be written is only missing; the next one counts.
+            try { [System.IO.File]::AppendAllText($sign, '.') } catch { Write-Host "checkout prefetch: sign of life not written: $($_.Exception.Message)" }
+          }
+          function Read-PrefetchSign { $file = [System.IO.FileInfo]::new($sign); if ($file.Exists) { $file.Length } else { 0 } }
           if ($args[0] -eq 'clear') {
             # Ends the run $args[1] with all it started and empties .git for the next one.
             $old = Get-Process -Id $args[1] -ErrorAction Ignore
@@ -578,9 +612,12 @@ jobs:
             return
           }
           if ($args[0] -ne 'run') {
-            # The parent. It calls no git, reads no file and no process list: all that is in the children.
-            $most = 600
-            if ($env:PREFETCH_RUN_SECONDS) { $most = [int]$env:PREFETCH_RUN_SECONDS }
+            # The parent. It calls no git and no process list and opens no file: all that is in the children.
+            # With looks of up to 1 s and evidence of up to 30 s a run that fetches gives a sign at least each
+            # 30 s: the evidence itself. In 88 hosted jobs the start of the run took at most 1 s, `git init` 5 s,
+            # the first look 0.2 s and the last checkout 6.7 s.
+            $silent = 180
+            if ($env:PREFETCH_SILENT_SECONDS) { $silent = [int]$env:PREFETCH_SILENT_SECONDS }
             function Start-PrefetchChild([string]$Part) {
               $line = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$true; . '$($PSCommandPath.Replace("'", "''"))' $Part"
               $child = Start-Process -FilePath pwsh -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$line`"" -NoNewWindow -PassThru
@@ -588,29 +625,35 @@ jobs:
               return $child
             }
             foreach ($number in 1, 2) {
-              Write-Host "checkout prefetch: run $number starts, for at most $most s"
+              Write-Host "checkout prefetch: run $number starts; it may be without a sign of life for $silent s"
               $clock.Restart()
+              $seen = Read-PrefetchSign; $quiet = 0; $told = 0
               $run = Start-PrefetchChild 'run'
-              while ($true) {
-                $left = $most - $clock.Elapsed.TotalSeconds
-                # Never 0 or less: -1 would wait for ever.
-                if ($left -le 0 -or $run.WaitForExit([int][Math]::Ceiling(1000 * [Math]::Min($left, 60)))) { break }
-                Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old"
+              while (-not $run.WaitForExit($poll * 1000)) {
+                # Counted in whole waits of this parent: a machine that stood still as a whole cuts nothing.
+                $now = Read-PrefetchSign
+                if ($now -ne $seen) { $seen = $now; $quiet = 0 } else { $quiet += $poll }
+                if ($quiet -ge $silent) { break }
+                if ([Math]::Floor($clock.Elapsed.TotalSeconds / 60) -gt $told) {
+                  $told = [Math]::Floor($clock.Elapsed.TotalSeconds / 60)
+                  Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old, without a sign of life for $quiet s"
+                }
               }
               if ($run.HasExited) {
                 # It ended by itself: its own exit code decides, and it is never repeated.
                 if ($run.ExitCode -ne 0) { throw "checkout prefetch: run $number ended with code $($run.ExitCode)" }
                 return
               }
-              Write-Host "checkout prefetch: run $number is over its limit of $most s and is stopped"
+              Write-Host "checkout prefetch: run $number gave no sign of life for $quiet s; now trying to stop it"
               $clear = Start-PrefetchChild "clear $($run.Id)"
               if (-not $clear.WaitForExit(60000) -or $clear.ExitCode -ne 0 -or -not $run.WaitForExit(10000)) {
                 # No next run beside a process that may be alive.
                 foreach ($p in $clear, $run) { try { $p.Kill() } catch { Write-Host "checkout prefetch: pid $($p.Id) not stopped: $($_.Exception.Message)" } }
-                throw "checkout prefetch: run $number was not stopped and cleared"
+                throw "checkout prefetch: stopping run $number or emptying .git failed; no other run starts"
               }
+              Write-Host "checkout prefetch: run $number is stopped and .git is emptied"
             }
-            throw "checkout prefetch: both runs went over their limit of $most s"
+            throw "checkout prefetch: both runs gave no sign of life for $silent s"
           }
           # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
           # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
@@ -618,8 +661,10 @@ jobs:
             Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
             return
           }
+          Write-PrefetchSign
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
+          Write-PrefetchSign
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
           Write-Host "checkout prefetch: git init is done"
           function Get-PrefetchTree {
@@ -672,6 +717,7 @@ jobs:
           }
           function Write-PrefetchEvidence([int]$Try, [string]$ErrFile) {
             Write-Host "::group::checkout prefetch try $Try evidence"
+            Write-PrefetchSign
             $ids = @()
             try {
               $running = @(Get-PrefetchTree)
@@ -715,12 +761,14 @@ jobs:
             } catch { Write-Host "evidence: stderr incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE2_PERF -Tail 40)) { Write-Host "trace2: $line" } } catch { Write-Host "evidence: trace2 incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE_CURL -Tail 40)) { Write-Host "curl: $line" } } catch { Write-Host "evidence: curl trace incomplete: $($_.Exception.Message)" }
+            Write-PrefetchSign
             Write-Host "::endgroup::"
           }
           function Stop-PrefetchTree {
             # A process that cannot be stopped fails the step: a next try beside it would prove nothing.
             # The fetch itself goes first: a child stopped before it would make it fail by itself.
             for ($round = 1; $round -le 20; $round++) {
+              Write-PrefetchSign
               $left = @(Get-PrefetchTree)
               if ($left.Count -eq 0) { return }
               foreach ($p in ($left | Sort-Object { $_.Id -ne $git.Id })) {
@@ -742,6 +790,7 @@ jobs:
             $fetch = @('-C', "`"$ws`"", '-c', 'protocol.version=2', 'fetch', '--prune', '--no-recurse-submodules', '--progress', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*', $env:GITHUB_SHA)
             $tree.Clear()
             $clock.Restart()
+            Write-PrefetchSign
             Write-Host "checkout prefetch: try $try starts"
             $git = Start-Process -FilePath git -ArgumentList $fetch -RedirectStandardError $err -RedirectStandardOutput $out -NoNewWindow -PassThru
             $null = $git.Handle
@@ -751,6 +800,7 @@ jobs:
             $told = 0  # the last full minute of this try that has its state line
             Write-Host "checkout prefetch: try $try runs as pid $($git.Id), the first look is done"
             while (-not $git.WaitForExit($poll * 1000)) {
+              Write-PrefetchSign
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
@@ -760,7 +810,7 @@ jobs:
               }
               if ($git.HasExited) { break }
               if ($quiet -lt $stall) {
-                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it goes on" }
                 $stood = $false
                 continue
               }
@@ -777,7 +827,7 @@ jobs:
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
               Stop-PrefetchTree
-              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after it was stopped: $($git.Id)" }
+              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after the attempt to stop it: $($git.Id)" }
             }
             $seconds = [int]$clock.Elapsed.TotalSeconds
             $code = $git.ExitCode
@@ -802,6 +852,8 @@ jobs:
             if ($try -lt $tries) { Start-Sleep -Seconds $pause }
           }
           if ($done) {
+            # One step without a sign inside it: it took at most 6.7 s in 88 hosted jobs, and the limit is 180 s.
+            Write-PrefetchSign
             git -C $ws -c advice.detachedHead=false checkout --quiet --force --detach $env:GITHUB_SHA
           } elseif ($cuts -gt 0) {
             throw "checkout prefetch: no try of $tries fetched the history, $cuts cut"
@@ -932,19 +984,19 @@ jobs:
           PREFETCH_STALL_SECONDS: "120"
           PREFETCH_POLL_SECONDS: "5"
           PREFETCH_PAUSE_SECONDS: "15"
-          PREFETCH_RUN_SECONDS: "600"
+          PREFETCH_SILENT_SECONDS: "180"
         run: |
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
           # the tree of the fetch, and that stays so up to the next look after its evidence was read. A fetch
-          # that still moves is cut only together with its whole run: all of this runs in a child process with
-          # a limit of PREFETCH_RUN_SECONDS. A run over it is stopped, .git is emptied and one second run
-          # starts; a second one over it fails the step. A run that ends by itself is never repeated. Three
-          # tries that stall at their start end inside one run. Job 161314054012 stood in this step for 25
+          # that still moves is ended by the step limit alone. All of this runs in a child process, the run,
+          # which gives a sign of life at each look. A run without one for PREFETCH_SILENT_SECONDS no longer
+          # answers: the parent stops it, empties .git and starts one second run; a second silent one fails
+          # the step. A run that ends by itself is never repeated. Job 161314054012 stood in this step for 25
           # minutes without a line, and why is not known: this bounds it and does not repair it. The step
-          # limit of 25 minutes, inside the job limit, holds two such runs. A fetch that ends
-          # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
+          # limit of 25 minutes, inside the job limit, holds two runs that are silent from their start. A fetch
+          # that ends well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
           # credential is used: the repository is fetched anonymously. Why a fetch hangs is not known: job
@@ -963,6 +1015,14 @@ jobs:
           $objects = Join-Path $ws '.git/objects'
           $tree = @{}
           $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          # The sign of life: the run makes this file one byte longer and the parent asks for its size. It is
+          # outside .git, needs no git and no process list, and works the same on Windows, Linux and macOS.
+          $sign = Join-Path $tmp 'checkout-prefetch-sign.txt'
+          function Write-PrefetchSign {
+            # One that cannot be written is only missing; the next one counts.
+            try { [System.IO.File]::AppendAllText($sign, '.') } catch { Write-Host "checkout prefetch: sign of life not written: $($_.Exception.Message)" }
+          }
+          function Read-PrefetchSign { $file = [System.IO.FileInfo]::new($sign); if ($file.Exists) { $file.Length } else { 0 } }
           if ($args[0] -eq 'clear') {
             # Ends the run $args[1] with all it started and empties .git for the next one.
             $old = Get-Process -Id $args[1] -ErrorAction Ignore
@@ -975,9 +1035,12 @@ jobs:
             return
           }
           if ($args[0] -ne 'run') {
-            # The parent. It calls no git, reads no file and no process list: all that is in the children.
-            $most = 600
-            if ($env:PREFETCH_RUN_SECONDS) { $most = [int]$env:PREFETCH_RUN_SECONDS }
+            # The parent. It calls no git and no process list and opens no file: all that is in the children.
+            # With looks of up to 1 s and evidence of up to 30 s a run that fetches gives a sign at least each
+            # 30 s: the evidence itself. In 88 hosted jobs the start of the run took at most 1 s, `git init` 5 s,
+            # the first look 0.2 s and the last checkout 6.7 s.
+            $silent = 180
+            if ($env:PREFETCH_SILENT_SECONDS) { $silent = [int]$env:PREFETCH_SILENT_SECONDS }
             function Start-PrefetchChild([string]$Part) {
               $line = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$true; . '$($PSCommandPath.Replace("'", "''"))' $Part"
               $child = Start-Process -FilePath pwsh -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$line`"" -NoNewWindow -PassThru
@@ -985,29 +1048,35 @@ jobs:
               return $child
             }
             foreach ($number in 1, 2) {
-              Write-Host "checkout prefetch: run $number starts, for at most $most s"
+              Write-Host "checkout prefetch: run $number starts; it may be without a sign of life for $silent s"
               $clock.Restart()
+              $seen = Read-PrefetchSign; $quiet = 0; $told = 0
               $run = Start-PrefetchChild 'run'
-              while ($true) {
-                $left = $most - $clock.Elapsed.TotalSeconds
-                # Never 0 or less: -1 would wait for ever.
-                if ($left -le 0 -or $run.WaitForExit([int][Math]::Ceiling(1000 * [Math]::Min($left, 60)))) { break }
-                Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old"
+              while (-not $run.WaitForExit($poll * 1000)) {
+                # Counted in whole waits of this parent: a machine that stood still as a whole cuts nothing.
+                $now = Read-PrefetchSign
+                if ($now -ne $seen) { $seen = $now; $quiet = 0 } else { $quiet += $poll }
+                if ($quiet -ge $silent) { break }
+                if ([Math]::Floor($clock.Elapsed.TotalSeconds / 60) -gt $told) {
+                  $told = [Math]::Floor($clock.Elapsed.TotalSeconds / 60)
+                  Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old, without a sign of life for $quiet s"
+                }
               }
               if ($run.HasExited) {
                 # It ended by itself: its own exit code decides, and it is never repeated.
                 if ($run.ExitCode -ne 0) { throw "checkout prefetch: run $number ended with code $($run.ExitCode)" }
                 return
               }
-              Write-Host "checkout prefetch: run $number is over its limit of $most s and is stopped"
+              Write-Host "checkout prefetch: run $number gave no sign of life for $quiet s; now trying to stop it"
               $clear = Start-PrefetchChild "clear $($run.Id)"
               if (-not $clear.WaitForExit(60000) -or $clear.ExitCode -ne 0 -or -not $run.WaitForExit(10000)) {
                 # No next run beside a process that may be alive.
                 foreach ($p in $clear, $run) { try { $p.Kill() } catch { Write-Host "checkout prefetch: pid $($p.Id) not stopped: $($_.Exception.Message)" } }
-                throw "checkout prefetch: run $number was not stopped and cleared"
+                throw "checkout prefetch: stopping run $number or emptying .git failed; no other run starts"
               }
+              Write-Host "checkout prefetch: run $number is stopped and .git is emptied"
             }
-            throw "checkout prefetch: both runs went over their limit of $most s"
+            throw "checkout prefetch: both runs gave no sign of life for $silent s"
           }
           # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
           # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
@@ -1015,8 +1084,10 @@ jobs:
             Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
             return
           }
+          Write-PrefetchSign
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
+          Write-PrefetchSign
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
           Write-Host "checkout prefetch: git init is done"
           function Get-PrefetchTree {
@@ -1069,6 +1140,7 @@ jobs:
           }
           function Write-PrefetchEvidence([int]$Try, [string]$ErrFile) {
             Write-Host "::group::checkout prefetch try $Try evidence"
+            Write-PrefetchSign
             $ids = @()
             try {
               $running = @(Get-PrefetchTree)
@@ -1112,12 +1184,14 @@ jobs:
             } catch { Write-Host "evidence: stderr incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE2_PERF -Tail 40)) { Write-Host "trace2: $line" } } catch { Write-Host "evidence: trace2 incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE_CURL -Tail 40)) { Write-Host "curl: $line" } } catch { Write-Host "evidence: curl trace incomplete: $($_.Exception.Message)" }
+            Write-PrefetchSign
             Write-Host "::endgroup::"
           }
           function Stop-PrefetchTree {
             # A process that cannot be stopped fails the step: a next try beside it would prove nothing.
             # The fetch itself goes first: a child stopped before it would make it fail by itself.
             for ($round = 1; $round -le 20; $round++) {
+              Write-PrefetchSign
               $left = @(Get-PrefetchTree)
               if ($left.Count -eq 0) { return }
               foreach ($p in ($left | Sort-Object { $_.Id -ne $git.Id })) {
@@ -1139,6 +1213,7 @@ jobs:
             $fetch = @('-C', "`"$ws`"", '-c', 'protocol.version=2', 'fetch', '--prune', '--no-recurse-submodules', '--progress', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*', $env:GITHUB_SHA)
             $tree.Clear()
             $clock.Restart()
+            Write-PrefetchSign
             Write-Host "checkout prefetch: try $try starts"
             $git = Start-Process -FilePath git -ArgumentList $fetch -RedirectStandardError $err -RedirectStandardOutput $out -NoNewWindow -PassThru
             $null = $git.Handle
@@ -1148,6 +1223,7 @@ jobs:
             $told = 0  # the last full minute of this try that has its state line
             Write-Host "checkout prefetch: try $try runs as pid $($git.Id), the first look is done"
             while (-not $git.WaitForExit($poll * 1000)) {
+              Write-PrefetchSign
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
@@ -1157,7 +1233,7 @@ jobs:
               }
               if ($git.HasExited) { break }
               if ($quiet -lt $stall) {
-                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it goes on" }
                 $stood = $false
                 continue
               }
@@ -1174,7 +1250,7 @@ jobs:
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
               Stop-PrefetchTree
-              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after it was stopped: $($git.Id)" }
+              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after the attempt to stop it: $($git.Id)" }
             }
             $seconds = [int]$clock.Elapsed.TotalSeconds
             $code = $git.ExitCode
@@ -1199,6 +1275,8 @@ jobs:
             if ($try -lt $tries) { Start-Sleep -Seconds $pause }
           }
           if ($done) {
+            # One step without a sign inside it: it took at most 6.7 s in 88 hosted jobs, and the limit is 180 s.
+            Write-PrefetchSign
             git -C $ws -c advice.detachedHead=false checkout --quiet --force --detach $env:GITHUB_SHA
           } elseif ($cuts -gt 0) {
             throw "checkout prefetch: no try of $tries fetched the history, $cuts cut"
@@ -1275,19 +1353,19 @@ jobs:
           PREFETCH_STALL_SECONDS: "120"
           PREFETCH_POLL_SECONDS: "5"
           PREFETCH_PAUSE_SECONDS: "15"
-          PREFETCH_RUN_SECONDS: "600"
+          PREFETCH_SILENT_SECONDS: "180"
         run: |
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
           # the tree of the fetch, and that stays so up to the next look after its evidence was read. A fetch
-          # that still moves is cut only together with its whole run: all of this runs in a child process with
-          # a limit of PREFETCH_RUN_SECONDS. A run over it is stopped, .git is emptied and one second run
-          # starts; a second one over it fails the step. A run that ends by itself is never repeated. Three
-          # tries that stall at their start end inside one run. Job 161314054012 stood in this step for 25
+          # that still moves is ended by the step limit alone. All of this runs in a child process, the run,
+          # which gives a sign of life at each look. A run without one for PREFETCH_SILENT_SECONDS no longer
+          # answers: the parent stops it, empties .git and starts one second run; a second silent one fails
+          # the step. A run that ends by itself is never repeated. Job 161314054012 stood in this step for 25
           # minutes without a line, and why is not known: this bounds it and does not repair it. The step
-          # limit of 25 minutes, inside the job limit, holds two such runs. A fetch that ends
-          # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
+          # limit of 25 minutes, inside the job limit, holds two runs that are silent from their start. A fetch
+          # that ends well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
           # credential is used: the repository is fetched anonymously. Why a fetch hangs is not known: job
@@ -1306,6 +1384,14 @@ jobs:
           $objects = Join-Path $ws '.git/objects'
           $tree = @{}
           $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          # The sign of life: the run makes this file one byte longer and the parent asks for its size. It is
+          # outside .git, needs no git and no process list, and works the same on Windows, Linux and macOS.
+          $sign = Join-Path $tmp 'checkout-prefetch-sign.txt'
+          function Write-PrefetchSign {
+            # One that cannot be written is only missing; the next one counts.
+            try { [System.IO.File]::AppendAllText($sign, '.') } catch { Write-Host "checkout prefetch: sign of life not written: $($_.Exception.Message)" }
+          }
+          function Read-PrefetchSign { $file = [System.IO.FileInfo]::new($sign); if ($file.Exists) { $file.Length } else { 0 } }
           if ($args[0] -eq 'clear') {
             # Ends the run $args[1] with all it started and empties .git for the next one.
             $old = Get-Process -Id $args[1] -ErrorAction Ignore
@@ -1318,9 +1404,12 @@ jobs:
             return
           }
           if ($args[0] -ne 'run') {
-            # The parent. It calls no git, reads no file and no process list: all that is in the children.
-            $most = 600
-            if ($env:PREFETCH_RUN_SECONDS) { $most = [int]$env:PREFETCH_RUN_SECONDS }
+            # The parent. It calls no git and no process list and opens no file: all that is in the children.
+            # With looks of up to 1 s and evidence of up to 30 s a run that fetches gives a sign at least each
+            # 30 s: the evidence itself. In 88 hosted jobs the start of the run took at most 1 s, `git init` 5 s,
+            # the first look 0.2 s and the last checkout 6.7 s.
+            $silent = 180
+            if ($env:PREFETCH_SILENT_SECONDS) { $silent = [int]$env:PREFETCH_SILENT_SECONDS }
             function Start-PrefetchChild([string]$Part) {
               $line = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$true; . '$($PSCommandPath.Replace("'", "''"))' $Part"
               $child = Start-Process -FilePath pwsh -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$line`"" -NoNewWindow -PassThru
@@ -1328,29 +1417,35 @@ jobs:
               return $child
             }
             foreach ($number in 1, 2) {
-              Write-Host "checkout prefetch: run $number starts, for at most $most s"
+              Write-Host "checkout prefetch: run $number starts; it may be without a sign of life for $silent s"
               $clock.Restart()
+              $seen = Read-PrefetchSign; $quiet = 0; $told = 0
               $run = Start-PrefetchChild 'run'
-              while ($true) {
-                $left = $most - $clock.Elapsed.TotalSeconds
-                # Never 0 or less: -1 would wait for ever.
-                if ($left -le 0 -or $run.WaitForExit([int][Math]::Ceiling(1000 * [Math]::Min($left, 60)))) { break }
-                Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old"
+              while (-not $run.WaitForExit($poll * 1000)) {
+                # Counted in whole waits of this parent: a machine that stood still as a whole cuts nothing.
+                $now = Read-PrefetchSign
+                if ($now -ne $seen) { $seen = $now; $quiet = 0 } else { $quiet += $poll }
+                if ($quiet -ge $silent) { break }
+                if ([Math]::Floor($clock.Elapsed.TotalSeconds / 60) -gt $told) {
+                  $told = [Math]::Floor($clock.Elapsed.TotalSeconds / 60)
+                  Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old, without a sign of life for $quiet s"
+                }
               }
               if ($run.HasExited) {
                 # It ended by itself: its own exit code decides, and it is never repeated.
                 if ($run.ExitCode -ne 0) { throw "checkout prefetch: run $number ended with code $($run.ExitCode)" }
                 return
               }
-              Write-Host "checkout prefetch: run $number is over its limit of $most s and is stopped"
+              Write-Host "checkout prefetch: run $number gave no sign of life for $quiet s; now trying to stop it"
               $clear = Start-PrefetchChild "clear $($run.Id)"
               if (-not $clear.WaitForExit(60000) -or $clear.ExitCode -ne 0 -or -not $run.WaitForExit(10000)) {
                 # No next run beside a process that may be alive.
                 foreach ($p in $clear, $run) { try { $p.Kill() } catch { Write-Host "checkout prefetch: pid $($p.Id) not stopped: $($_.Exception.Message)" } }
-                throw "checkout prefetch: run $number was not stopped and cleared"
+                throw "checkout prefetch: stopping run $number or emptying .git failed; no other run starts"
               }
+              Write-Host "checkout prefetch: run $number is stopped and .git is emptied"
             }
-            throw "checkout prefetch: both runs went over their limit of $most s"
+            throw "checkout prefetch: both runs gave no sign of life for $silent s"
           }
           # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
           # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
@@ -1358,8 +1453,10 @@ jobs:
             Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
             return
           }
+          Write-PrefetchSign
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
+          Write-PrefetchSign
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
           Write-Host "checkout prefetch: git init is done"
           function Get-PrefetchTree {
@@ -1412,6 +1509,7 @@ jobs:
           }
           function Write-PrefetchEvidence([int]$Try, [string]$ErrFile) {
             Write-Host "::group::checkout prefetch try $Try evidence"
+            Write-PrefetchSign
             $ids = @()
             try {
               $running = @(Get-PrefetchTree)
@@ -1455,12 +1553,14 @@ jobs:
             } catch { Write-Host "evidence: stderr incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE2_PERF -Tail 40)) { Write-Host "trace2: $line" } } catch { Write-Host "evidence: trace2 incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE_CURL -Tail 40)) { Write-Host "curl: $line" } } catch { Write-Host "evidence: curl trace incomplete: $($_.Exception.Message)" }
+            Write-PrefetchSign
             Write-Host "::endgroup::"
           }
           function Stop-PrefetchTree {
             # A process that cannot be stopped fails the step: a next try beside it would prove nothing.
             # The fetch itself goes first: a child stopped before it would make it fail by itself.
             for ($round = 1; $round -le 20; $round++) {
+              Write-PrefetchSign
               $left = @(Get-PrefetchTree)
               if ($left.Count -eq 0) { return }
               foreach ($p in ($left | Sort-Object { $_.Id -ne $git.Id })) {
@@ -1482,6 +1582,7 @@ jobs:
             $fetch = @('-C', "`"$ws`"", '-c', 'protocol.version=2', 'fetch', '--prune', '--no-recurse-submodules', '--progress', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*', $env:GITHUB_SHA)
             $tree.Clear()
             $clock.Restart()
+            Write-PrefetchSign
             Write-Host "checkout prefetch: try $try starts"
             $git = Start-Process -FilePath git -ArgumentList $fetch -RedirectStandardError $err -RedirectStandardOutput $out -NoNewWindow -PassThru
             $null = $git.Handle
@@ -1491,6 +1592,7 @@ jobs:
             $told = 0  # the last full minute of this try that has its state line
             Write-Host "checkout prefetch: try $try runs as pid $($git.Id), the first look is done"
             while (-not $git.WaitForExit($poll * 1000)) {
+              Write-PrefetchSign
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
@@ -1500,7 +1602,7 @@ jobs:
               }
               if ($git.HasExited) { break }
               if ($quiet -lt $stall) {
-                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it goes on" }
                 $stood = $false
                 continue
               }
@@ -1517,7 +1619,7 @@ jobs:
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
               Stop-PrefetchTree
-              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after it was stopped: $($git.Id)" }
+              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after the attempt to stop it: $($git.Id)" }
             }
             $seconds = [int]$clock.Elapsed.TotalSeconds
             $code = $git.ExitCode
@@ -1542,6 +1644,8 @@ jobs:
             if ($try -lt $tries) { Start-Sleep -Seconds $pause }
           }
           if ($done) {
+            # One step without a sign inside it: it took at most 6.7 s in 88 hosted jobs, and the limit is 180 s.
+            Write-PrefetchSign
             git -C $ws -c advice.detachedHead=false checkout --quiet --force --detach $env:GITHUB_SHA
           } elseif ($cuts -gt 0) {
             throw "checkout prefetch: no try of $tries fetched the history, $cuts cut"
@@ -1629,19 +1733,19 @@ jobs:
           PREFETCH_STALL_SECONDS: "120"
           PREFETCH_POLL_SECONDS: "5"
           PREFETCH_PAUSE_SECONDS: "15"
-          PREFETCH_RUN_SECONDS: "600"
+          PREFETCH_SILENT_SECONDS: "180"
         run: |
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
           # the tree of the fetch, and that stays so up to the next look after its evidence was read. A fetch
-          # that still moves is cut only together with its whole run: all of this runs in a child process with
-          # a limit of PREFETCH_RUN_SECONDS. A run over it is stopped, .git is emptied and one second run
-          # starts; a second one over it fails the step. A run that ends by itself is never repeated. Three
-          # tries that stall at their start end inside one run. Job 161314054012 stood in this step for 25
+          # that still moves is ended by the step limit alone. All of this runs in a child process, the run,
+          # which gives a sign of life at each look. A run without one for PREFETCH_SILENT_SECONDS no longer
+          # answers: the parent stops it, empties .git and starts one second run; a second silent one fails
+          # the step. A run that ends by itself is never repeated. Job 161314054012 stood in this step for 25
           # minutes without a line, and why is not known: this bounds it and does not repair it. The step
-          # limit of 25 minutes, inside the job limit, holds two such runs. A fetch that ends
-          # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
+          # limit of 25 minutes, inside the job limit, holds two runs that are silent from their start. A fetch
+          # that ends well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
           # credential is used: the repository is fetched anonymously. Why a fetch hangs is not known: job
@@ -1660,6 +1764,14 @@ jobs:
           $objects = Join-Path $ws '.git/objects'
           $tree = @{}
           $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          # The sign of life: the run makes this file one byte longer and the parent asks for its size. It is
+          # outside .git, needs no git and no process list, and works the same on Windows, Linux and macOS.
+          $sign = Join-Path $tmp 'checkout-prefetch-sign.txt'
+          function Write-PrefetchSign {
+            # One that cannot be written is only missing; the next one counts.
+            try { [System.IO.File]::AppendAllText($sign, '.') } catch { Write-Host "checkout prefetch: sign of life not written: $($_.Exception.Message)" }
+          }
+          function Read-PrefetchSign { $file = [System.IO.FileInfo]::new($sign); if ($file.Exists) { $file.Length } else { 0 } }
           if ($args[0] -eq 'clear') {
             # Ends the run $args[1] with all it started and empties .git for the next one.
             $old = Get-Process -Id $args[1] -ErrorAction Ignore
@@ -1672,9 +1784,12 @@ jobs:
             return
           }
           if ($args[0] -ne 'run') {
-            # The parent. It calls no git, reads no file and no process list: all that is in the children.
-            $most = 600
-            if ($env:PREFETCH_RUN_SECONDS) { $most = [int]$env:PREFETCH_RUN_SECONDS }
+            # The parent. It calls no git and no process list and opens no file: all that is in the children.
+            # With looks of up to 1 s and evidence of up to 30 s a run that fetches gives a sign at least each
+            # 30 s: the evidence itself. In 88 hosted jobs the start of the run took at most 1 s, `git init` 5 s,
+            # the first look 0.2 s and the last checkout 6.7 s.
+            $silent = 180
+            if ($env:PREFETCH_SILENT_SECONDS) { $silent = [int]$env:PREFETCH_SILENT_SECONDS }
             function Start-PrefetchChild([string]$Part) {
               $line = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$true; . '$($PSCommandPath.Replace("'", "''"))' $Part"
               $child = Start-Process -FilePath pwsh -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$line`"" -NoNewWindow -PassThru
@@ -1682,29 +1797,35 @@ jobs:
               return $child
             }
             foreach ($number in 1, 2) {
-              Write-Host "checkout prefetch: run $number starts, for at most $most s"
+              Write-Host "checkout prefetch: run $number starts; it may be without a sign of life for $silent s"
               $clock.Restart()
+              $seen = Read-PrefetchSign; $quiet = 0; $told = 0
               $run = Start-PrefetchChild 'run'
-              while ($true) {
-                $left = $most - $clock.Elapsed.TotalSeconds
-                # Never 0 or less: -1 would wait for ever.
-                if ($left -le 0 -or $run.WaitForExit([int][Math]::Ceiling(1000 * [Math]::Min($left, 60)))) { break }
-                Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old"
+              while (-not $run.WaitForExit($poll * 1000)) {
+                # Counted in whole waits of this parent: a machine that stood still as a whole cuts nothing.
+                $now = Read-PrefetchSign
+                if ($now -ne $seen) { $seen = $now; $quiet = 0 } else { $quiet += $poll }
+                if ($quiet -ge $silent) { break }
+                if ([Math]::Floor($clock.Elapsed.TotalSeconds / 60) -gt $told) {
+                  $told = [Math]::Floor($clock.Elapsed.TotalSeconds / 60)
+                  Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old, without a sign of life for $quiet s"
+                }
               }
               if ($run.HasExited) {
                 # It ended by itself: its own exit code decides, and it is never repeated.
                 if ($run.ExitCode -ne 0) { throw "checkout prefetch: run $number ended with code $($run.ExitCode)" }
                 return
               }
-              Write-Host "checkout prefetch: run $number is over its limit of $most s and is stopped"
+              Write-Host "checkout prefetch: run $number gave no sign of life for $quiet s; now trying to stop it"
               $clear = Start-PrefetchChild "clear $($run.Id)"
               if (-not $clear.WaitForExit(60000) -or $clear.ExitCode -ne 0 -or -not $run.WaitForExit(10000)) {
                 # No next run beside a process that may be alive.
                 foreach ($p in $clear, $run) { try { $p.Kill() } catch { Write-Host "checkout prefetch: pid $($p.Id) not stopped: $($_.Exception.Message)" } }
-                throw "checkout prefetch: run $number was not stopped and cleared"
+                throw "checkout prefetch: stopping run $number or emptying .git failed; no other run starts"
               }
+              Write-Host "checkout prefetch: run $number is stopped and .git is emptied"
             }
-            throw "checkout prefetch: both runs went over their limit of $most s"
+            throw "checkout prefetch: both runs gave no sign of life for $silent s"
           }
           # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
           # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
@@ -1712,8 +1833,10 @@ jobs:
             Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
             return
           }
+          Write-PrefetchSign
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
+          Write-PrefetchSign
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
           Write-Host "checkout prefetch: git init is done"
           function Get-PrefetchTree {
@@ -1766,6 +1889,7 @@ jobs:
           }
           function Write-PrefetchEvidence([int]$Try, [string]$ErrFile) {
             Write-Host "::group::checkout prefetch try $Try evidence"
+            Write-PrefetchSign
             $ids = @()
             try {
               $running = @(Get-PrefetchTree)
@@ -1809,12 +1933,14 @@ jobs:
             } catch { Write-Host "evidence: stderr incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE2_PERF -Tail 40)) { Write-Host "trace2: $line" } } catch { Write-Host "evidence: trace2 incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE_CURL -Tail 40)) { Write-Host "curl: $line" } } catch { Write-Host "evidence: curl trace incomplete: $($_.Exception.Message)" }
+            Write-PrefetchSign
             Write-Host "::endgroup::"
           }
           function Stop-PrefetchTree {
             # A process that cannot be stopped fails the step: a next try beside it would prove nothing.
             # The fetch itself goes first: a child stopped before it would make it fail by itself.
             for ($round = 1; $round -le 20; $round++) {
+              Write-PrefetchSign
               $left = @(Get-PrefetchTree)
               if ($left.Count -eq 0) { return }
               foreach ($p in ($left | Sort-Object { $_.Id -ne $git.Id })) {
@@ -1836,6 +1962,7 @@ jobs:
             $fetch = @('-C', "`"$ws`"", '-c', 'protocol.version=2', 'fetch', '--prune', '--no-recurse-submodules', '--progress', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*', $env:GITHUB_SHA)
             $tree.Clear()
             $clock.Restart()
+            Write-PrefetchSign
             Write-Host "checkout prefetch: try $try starts"
             $git = Start-Process -FilePath git -ArgumentList $fetch -RedirectStandardError $err -RedirectStandardOutput $out -NoNewWindow -PassThru
             $null = $git.Handle
@@ -1845,6 +1972,7 @@ jobs:
             $told = 0  # the last full minute of this try that has its state line
             Write-Host "checkout prefetch: try $try runs as pid $($git.Id), the first look is done"
             while (-not $git.WaitForExit($poll * 1000)) {
+              Write-PrefetchSign
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
@@ -1854,7 +1982,7 @@ jobs:
               }
               if ($git.HasExited) { break }
               if ($quiet -lt $stall) {
-                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it goes on" }
                 $stood = $false
                 continue
               }
@@ -1871,7 +1999,7 @@ jobs:
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
               Stop-PrefetchTree
-              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after it was stopped: $($git.Id)" }
+              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after the attempt to stop it: $($git.Id)" }
             }
             $seconds = [int]$clock.Elapsed.TotalSeconds
             $code = $git.ExitCode
@@ -1896,6 +2024,8 @@ jobs:
             if ($try -lt $tries) { Start-Sleep -Seconds $pause }
           }
           if ($done) {
+            # One step without a sign inside it: it took at most 6.7 s in 88 hosted jobs, and the limit is 180 s.
+            Write-PrefetchSign
             git -C $ws -c advice.detachedHead=false checkout --quiet --force --detach $env:GITHUB_SHA
           } elseif ($cuts -gt 0) {
             throw "checkout prefetch: no try of $tries fetched the history, $cuts cut"
@@ -1978,19 +2108,19 @@ jobs:
           PREFETCH_STALL_SECONDS: "120"
           PREFETCH_POLL_SECONDS: "5"
           PREFETCH_PAUSE_SECONDS: "15"
-          PREFETCH_RUN_SECONDS: "600"
+          PREFETCH_SILENT_SECONDS: "180"
         run: |
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
           # the tree of the fetch, and that stays so up to the next look after its evidence was read. A fetch
-          # that still moves is cut only together with its whole run: all of this runs in a child process with
-          # a limit of PREFETCH_RUN_SECONDS. A run over it is stopped, .git is emptied and one second run
-          # starts; a second one over it fails the step. A run that ends by itself is never repeated. Three
-          # tries that stall at their start end inside one run. Job 161314054012 stood in this step for 25
+          # that still moves is ended by the step limit alone. All of this runs in a child process, the run,
+          # which gives a sign of life at each look. A run without one for PREFETCH_SILENT_SECONDS no longer
+          # answers: the parent stops it, empties .git and starts one second run; a second silent one fails
+          # the step. A run that ends by itself is never repeated. Job 161314054012 stood in this step for 25
           # minutes without a line, and why is not known: this bounds it and does not repair it. The step
-          # limit of 25 minutes, inside the job limit, holds two such runs. A fetch that ends
-          # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
+          # limit of 25 minutes, inside the job limit, holds two runs that are silent from their start. A fetch
+          # that ends well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
           # credential is used: the repository is fetched anonymously. Why a fetch hangs is not known: job
@@ -2009,6 +2139,14 @@ jobs:
           $objects = Join-Path $ws '.git/objects'
           $tree = @{}
           $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          # The sign of life: the run makes this file one byte longer and the parent asks for its size. It is
+          # outside .git, needs no git and no process list, and works the same on Windows, Linux and macOS.
+          $sign = Join-Path $tmp 'checkout-prefetch-sign.txt'
+          function Write-PrefetchSign {
+            # One that cannot be written is only missing; the next one counts.
+            try { [System.IO.File]::AppendAllText($sign, '.') } catch { Write-Host "checkout prefetch: sign of life not written: $($_.Exception.Message)" }
+          }
+          function Read-PrefetchSign { $file = [System.IO.FileInfo]::new($sign); if ($file.Exists) { $file.Length } else { 0 } }
           if ($args[0] -eq 'clear') {
             # Ends the run $args[1] with all it started and empties .git for the next one.
             $old = Get-Process -Id $args[1] -ErrorAction Ignore
@@ -2021,9 +2159,12 @@ jobs:
             return
           }
           if ($args[0] -ne 'run') {
-            # The parent. It calls no git, reads no file and no process list: all that is in the children.
-            $most = 600
-            if ($env:PREFETCH_RUN_SECONDS) { $most = [int]$env:PREFETCH_RUN_SECONDS }
+            # The parent. It calls no git and no process list and opens no file: all that is in the children.
+            # With looks of up to 1 s and evidence of up to 30 s a run that fetches gives a sign at least each
+            # 30 s: the evidence itself. In 88 hosted jobs the start of the run took at most 1 s, `git init` 5 s,
+            # the first look 0.2 s and the last checkout 6.7 s.
+            $silent = 180
+            if ($env:PREFETCH_SILENT_SECONDS) { $silent = [int]$env:PREFETCH_SILENT_SECONDS }
             function Start-PrefetchChild([string]$Part) {
               $line = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$true; . '$($PSCommandPath.Replace("'", "''"))' $Part"
               $child = Start-Process -FilePath pwsh -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$line`"" -NoNewWindow -PassThru
@@ -2031,29 +2172,35 @@ jobs:
               return $child
             }
             foreach ($number in 1, 2) {
-              Write-Host "checkout prefetch: run $number starts, for at most $most s"
+              Write-Host "checkout prefetch: run $number starts; it may be without a sign of life for $silent s"
               $clock.Restart()
+              $seen = Read-PrefetchSign; $quiet = 0; $told = 0
               $run = Start-PrefetchChild 'run'
-              while ($true) {
-                $left = $most - $clock.Elapsed.TotalSeconds
-                # Never 0 or less: -1 would wait for ever.
-                if ($left -le 0 -or $run.WaitForExit([int][Math]::Ceiling(1000 * [Math]::Min($left, 60)))) { break }
-                Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old"
+              while (-not $run.WaitForExit($poll * 1000)) {
+                # Counted in whole waits of this parent: a machine that stood still as a whole cuts nothing.
+                $now = Read-PrefetchSign
+                if ($now -ne $seen) { $seen = $now; $quiet = 0 } else { $quiet += $poll }
+                if ($quiet -ge $silent) { break }
+                if ([Math]::Floor($clock.Elapsed.TotalSeconds / 60) -gt $told) {
+                  $told = [Math]::Floor($clock.Elapsed.TotalSeconds / 60)
+                  Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old, without a sign of life for $quiet s"
+                }
               }
               if ($run.HasExited) {
                 # It ended by itself: its own exit code decides, and it is never repeated.
                 if ($run.ExitCode -ne 0) { throw "checkout prefetch: run $number ended with code $($run.ExitCode)" }
                 return
               }
-              Write-Host "checkout prefetch: run $number is over its limit of $most s and is stopped"
+              Write-Host "checkout prefetch: run $number gave no sign of life for $quiet s; now trying to stop it"
               $clear = Start-PrefetchChild "clear $($run.Id)"
               if (-not $clear.WaitForExit(60000) -or $clear.ExitCode -ne 0 -or -not $run.WaitForExit(10000)) {
                 # No next run beside a process that may be alive.
                 foreach ($p in $clear, $run) { try { $p.Kill() } catch { Write-Host "checkout prefetch: pid $($p.Id) not stopped: $($_.Exception.Message)" } }
-                throw "checkout prefetch: run $number was not stopped and cleared"
+                throw "checkout prefetch: stopping run $number or emptying .git failed; no other run starts"
               }
+              Write-Host "checkout prefetch: run $number is stopped and .git is emptied"
             }
-            throw "checkout prefetch: both runs went over their limit of $most s"
+            throw "checkout prefetch: both runs gave no sign of life for $silent s"
           }
           # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
           # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
@@ -2061,8 +2208,10 @@ jobs:
             Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
             return
           }
+          Write-PrefetchSign
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
+          Write-PrefetchSign
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
           Write-Host "checkout prefetch: git init is done"
           function Get-PrefetchTree {
@@ -2115,6 +2264,7 @@ jobs:
           }
           function Write-PrefetchEvidence([int]$Try, [string]$ErrFile) {
             Write-Host "::group::checkout prefetch try $Try evidence"
+            Write-PrefetchSign
             $ids = @()
             try {
               $running = @(Get-PrefetchTree)
@@ -2158,12 +2308,14 @@ jobs:
             } catch { Write-Host "evidence: stderr incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE2_PERF -Tail 40)) { Write-Host "trace2: $line" } } catch { Write-Host "evidence: trace2 incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE_CURL -Tail 40)) { Write-Host "curl: $line" } } catch { Write-Host "evidence: curl trace incomplete: $($_.Exception.Message)" }
+            Write-PrefetchSign
             Write-Host "::endgroup::"
           }
           function Stop-PrefetchTree {
             # A process that cannot be stopped fails the step: a next try beside it would prove nothing.
             # The fetch itself goes first: a child stopped before it would make it fail by itself.
             for ($round = 1; $round -le 20; $round++) {
+              Write-PrefetchSign
               $left = @(Get-PrefetchTree)
               if ($left.Count -eq 0) { return }
               foreach ($p in ($left | Sort-Object { $_.Id -ne $git.Id })) {
@@ -2185,6 +2337,7 @@ jobs:
             $fetch = @('-C', "`"$ws`"", '-c', 'protocol.version=2', 'fetch', '--prune', '--no-recurse-submodules', '--progress', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*', $env:GITHUB_SHA)
             $tree.Clear()
             $clock.Restart()
+            Write-PrefetchSign
             Write-Host "checkout prefetch: try $try starts"
             $git = Start-Process -FilePath git -ArgumentList $fetch -RedirectStandardError $err -RedirectStandardOutput $out -NoNewWindow -PassThru
             $null = $git.Handle
@@ -2194,6 +2347,7 @@ jobs:
             $told = 0  # the last full minute of this try that has its state line
             Write-Host "checkout prefetch: try $try runs as pid $($git.Id), the first look is done"
             while (-not $git.WaitForExit($poll * 1000)) {
+              Write-PrefetchSign
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
@@ -2203,7 +2357,7 @@ jobs:
               }
               if ($git.HasExited) { break }
               if ($quiet -lt $stall) {
-                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it goes on" }
                 $stood = $false
                 continue
               }
@@ -2220,7 +2374,7 @@ jobs:
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
               Stop-PrefetchTree
-              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after it was stopped: $($git.Id)" }
+              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after the attempt to stop it: $($git.Id)" }
             }
             $seconds = [int]$clock.Elapsed.TotalSeconds
             $code = $git.ExitCode
@@ -2245,6 +2399,8 @@ jobs:
             if ($try -lt $tries) { Start-Sleep -Seconds $pause }
           }
           if ($done) {
+            # One step without a sign inside it: it took at most 6.7 s in 88 hosted jobs, and the limit is 180 s.
+            Write-PrefetchSign
             git -C $ws -c advice.detachedHead=false checkout --quiet --force --detach $env:GITHUB_SHA
           } elseif ($cuts -gt 0) {
             throw "checkout prefetch: no try of $tries fetched the history, $cuts cut"
@@ -2347,19 +2503,19 @@ jobs:
           PREFETCH_STALL_SECONDS: "120"
           PREFETCH_POLL_SECONDS: "5"
           PREFETCH_PAUSE_SECONDS: "15"
-          PREFETCH_RUN_SECONDS: "600"
+          PREFETCH_SILENT_SECONDS: "180"
         run: |
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
           # the tree of the fetch, and that stays so up to the next look after its evidence was read. A fetch
-          # that still moves is cut only together with its whole run: all of this runs in a child process with
-          # a limit of PREFETCH_RUN_SECONDS. A run over it is stopped, .git is emptied and one second run
-          # starts; a second one over it fails the step. A run that ends by itself is never repeated. Three
-          # tries that stall at their start end inside one run. Job 161314054012 stood in this step for 25
+          # that still moves is ended by the step limit alone. All of this runs in a child process, the run,
+          # which gives a sign of life at each look. A run without one for PREFETCH_SILENT_SECONDS no longer
+          # answers: the parent stops it, empties .git and starts one second run; a second silent one fails
+          # the step. A run that ends by itself is never repeated. Job 161314054012 stood in this step for 25
           # minutes without a line, and why is not known: this bounds it and does not repair it. The step
-          # limit of 25 minutes, inside the job limit, holds two such runs. A fetch that ends
-          # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
+          # limit of 25 minutes, inside the job limit, holds two runs that are silent from their start. A fetch
+          # that ends well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
           # credential is used: the repository is fetched anonymously. Why a fetch hangs is not known: job
@@ -2378,6 +2534,14 @@ jobs:
           $objects = Join-Path $ws '.git/objects'
           $tree = @{}
           $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          # The sign of life: the run makes this file one byte longer and the parent asks for its size. It is
+          # outside .git, needs no git and no process list, and works the same on Windows, Linux and macOS.
+          $sign = Join-Path $tmp 'checkout-prefetch-sign.txt'
+          function Write-PrefetchSign {
+            # One that cannot be written is only missing; the next one counts.
+            try { [System.IO.File]::AppendAllText($sign, '.') } catch { Write-Host "checkout prefetch: sign of life not written: $($_.Exception.Message)" }
+          }
+          function Read-PrefetchSign { $file = [System.IO.FileInfo]::new($sign); if ($file.Exists) { $file.Length } else { 0 } }
           if ($args[0] -eq 'clear') {
             # Ends the run $args[1] with all it started and empties .git for the next one.
             $old = Get-Process -Id $args[1] -ErrorAction Ignore
@@ -2390,9 +2554,12 @@ jobs:
             return
           }
           if ($args[0] -ne 'run') {
-            # The parent. It calls no git, reads no file and no process list: all that is in the children.
-            $most = 600
-            if ($env:PREFETCH_RUN_SECONDS) { $most = [int]$env:PREFETCH_RUN_SECONDS }
+            # The parent. It calls no git and no process list and opens no file: all that is in the children.
+            # With looks of up to 1 s and evidence of up to 30 s a run that fetches gives a sign at least each
+            # 30 s: the evidence itself. In 88 hosted jobs the start of the run took at most 1 s, `git init` 5 s,
+            # the first look 0.2 s and the last checkout 6.7 s.
+            $silent = 180
+            if ($env:PREFETCH_SILENT_SECONDS) { $silent = [int]$env:PREFETCH_SILENT_SECONDS }
             function Start-PrefetchChild([string]$Part) {
               $line = "`$ErrorActionPreference = 'Stop'; `$PSNativeCommandUseErrorActionPreference = `$true; . '$($PSCommandPath.Replace("'", "''"))' $Part"
               $child = Start-Process -FilePath pwsh -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$line`"" -NoNewWindow -PassThru
@@ -2400,29 +2567,35 @@ jobs:
               return $child
             }
             foreach ($number in 1, 2) {
-              Write-Host "checkout prefetch: run $number starts, for at most $most s"
+              Write-Host "checkout prefetch: run $number starts; it may be without a sign of life for $silent s"
               $clock.Restart()
+              $seen = Read-PrefetchSign; $quiet = 0; $told = 0
               $run = Start-PrefetchChild 'run'
-              while ($true) {
-                $left = $most - $clock.Elapsed.TotalSeconds
-                # Never 0 or less: -1 would wait for ever.
-                if ($left -le 0 -or $run.WaitForExit([int][Math]::Ceiling(1000 * [Math]::Min($left, 60)))) { break }
-                Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old"
+              while (-not $run.WaitForExit($poll * 1000)) {
+                # Counted in whole waits of this parent: a machine that stood still as a whole cuts nothing.
+                $now = Read-PrefetchSign
+                if ($now -ne $seen) { $seen = $now; $quiet = 0 } else { $quiet += $poll }
+                if ($quiet -ge $silent) { break }
+                if ([Math]::Floor($clock.Elapsed.TotalSeconds / 60) -gt $told) {
+                  $told = [Math]::Floor($clock.Elapsed.TotalSeconds / 60)
+                  Write-Host "checkout prefetch: run $number is $([int]$clock.Elapsed.TotalSeconds) s old, without a sign of life for $quiet s"
+                }
               }
               if ($run.HasExited) {
                 # It ended by itself: its own exit code decides, and it is never repeated.
                 if ($run.ExitCode -ne 0) { throw "checkout prefetch: run $number ended with code $($run.ExitCode)" }
                 return
               }
-              Write-Host "checkout prefetch: run $number is over its limit of $most s and is stopped"
+              Write-Host "checkout prefetch: run $number gave no sign of life for $quiet s; now trying to stop it"
               $clear = Start-PrefetchChild "clear $($run.Id)"
               if (-not $clear.WaitForExit(60000) -or $clear.ExitCode -ne 0 -or -not $run.WaitForExit(10000)) {
                 # No next run beside a process that may be alive.
                 foreach ($p in $clear, $run) { try { $p.Kill() } catch { Write-Host "checkout prefetch: pid $($p.Id) not stopped: $($_.Exception.Message)" } }
-                throw "checkout prefetch: run $number was not stopped and cleared"
+                throw "checkout prefetch: stopping run $number or emptying .git failed; no other run starts"
               }
+              Write-Host "checkout prefetch: run $number is stopped and .git is emptied"
             }
-            throw "checkout prefetch: both runs went over their limit of $most s"
+            throw "checkout prefetch: both runs gave no sign of life for $silent s"
           }
           # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
           # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
@@ -2430,8 +2603,10 @@ jobs:
             Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
             return
           }
+          Write-PrefetchSign
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
+          Write-PrefetchSign
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
           Write-Host "checkout prefetch: git init is done"
           function Get-PrefetchTree {
@@ -2484,6 +2659,7 @@ jobs:
           }
           function Write-PrefetchEvidence([int]$Try, [string]$ErrFile) {
             Write-Host "::group::checkout prefetch try $Try evidence"
+            Write-PrefetchSign
             $ids = @()
             try {
               $running = @(Get-PrefetchTree)
@@ -2527,12 +2703,14 @@ jobs:
             } catch { Write-Host "evidence: stderr incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE2_PERF -Tail 40)) { Write-Host "trace2: $line" } } catch { Write-Host "evidence: trace2 incomplete: $($_.Exception.Message)" }
             try { foreach ($line in (Get-Content -LiteralPath $env:GIT_TRACE_CURL -Tail 40)) { Write-Host "curl: $line" } } catch { Write-Host "evidence: curl trace incomplete: $($_.Exception.Message)" }
+            Write-PrefetchSign
             Write-Host "::endgroup::"
           }
           function Stop-PrefetchTree {
             # A process that cannot be stopped fails the step: a next try beside it would prove nothing.
             # The fetch itself goes first: a child stopped before it would make it fail by itself.
             for ($round = 1; $round -le 20; $round++) {
+              Write-PrefetchSign
               $left = @(Get-PrefetchTree)
               if ($left.Count -eq 0) { return }
               foreach ($p in ($left | Sort-Object { $_.Id -ne $git.Id })) {
@@ -2554,6 +2732,7 @@ jobs:
             $fetch = @('-C', "`"$ws`"", '-c', 'protocol.version=2', 'fetch', '--prune', '--no-recurse-submodules', '--progress', 'origin', '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*', $env:GITHUB_SHA)
             $tree.Clear()
             $clock.Restart()
+            Write-PrefetchSign
             Write-Host "checkout prefetch: try $try starts"
             $git = Start-Process -FilePath git -ArgumentList $fetch -RedirectStandardError $err -RedirectStandardOutput $out -NoNewWindow -PassThru
             $null = $git.Handle
@@ -2563,6 +2742,7 @@ jobs:
             $told = 0  # the last full minute of this try that has its state line
             Write-Host "checkout prefetch: try $try runs as pid $($git.Id), the first look is done"
             while (-not $git.WaitForExit($poll * 1000)) {
+              Write-PrefetchSign
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
@@ -2572,7 +2752,7 @@ jobs:
               }
               if ($git.HasExited) { break }
               if ($quiet -lt $stall) {
-                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it goes on" }
                 $stood = $false
                 continue
               }
@@ -2589,7 +2769,7 @@ jobs:
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
               Stop-PrefetchTree
-              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after it was stopped: $($git.Id)" }
+              if (-not $git.WaitForExit(10000)) { throw "checkout prefetch: still running 10 s after the attempt to stop it: $($git.Id)" }
             }
             $seconds = [int]$clock.Elapsed.TotalSeconds
             $code = $git.ExitCode
@@ -2614,6 +2794,8 @@ jobs:
             if ($try -lt $tries) { Start-Sleep -Seconds $pause }
           }
           if ($done) {
+            # One step without a sign inside it: it took at most 6.7 s in 88 hosted jobs, and the limit is 180 s.
+            Write-PrefetchSign
             git -C $ws -c advice.detachedHead=false checkout --quiet --force --detach $env:GITHUB_SHA
           } elseif ($cuts -gt 0) {
             throw "checkout prefetch: no try of $tries fetched the history, $cuts cut"
