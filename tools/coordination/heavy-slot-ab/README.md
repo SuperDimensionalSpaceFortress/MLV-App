@@ -96,11 +96,9 @@ Verdict (every threshold is printed in the json):
   driver with another `-MutexName` but the same switch is refused. A refusal leaves at most that empty lock file.
 * **Read-only means read-only.** The switch, its lock and the window dir may not be, or lie under, the HeavySlot dir or any input the driver only reads (`path-overlap`);
   the evaluator refuses a window dir under the HeavySlot dir (`AB_EVAL_REFUSED`).
-* **The attempts file (`-SwitchAttemptsFile`, a test seam) is new and local.** A share or network drive is `attempts-file-not-local`, a path through a symlink or junction is
-  `attempts-file-through-link`, a name that is no path is `attempts-file-unusable`, a window's or evaluator's own file name or a stream
-  is `attempts-file-reserved-name`, a name that does not end in `.jsonl` is `attempts-file-not-jsonl`, a name that is taken is `attempts-file-exists`. It is written once, after the mutex and the locks are released.
-  Every line carries the writing driver's `driverPid`: a file that appeared after the preflight stops the write, so a reader takes a line only
-  when its `driverPid` is the one in this window's receipt.
+* **The attempt report (`-ReportSwitchAttempts`, a test seam) is stdout only.** Every run keeps one record per switch rewrite attempt in memory;
+  the switch prints them as `AB_ATTEMPT <json>` lines once, as the driver ends, after the mutex and the locks are released. It changes nothing
+  the window does. A refusal and a failed revert print none.
 * **Preflight failures are refusals.** A locked or unreadable input is `preflight-failed` (exit 2), never an abort; a refusal whose revert cannot be proven exits 4.
 * **No gap at the edges.** The ledger and receipt baselines are taken before the window clock starts, and one last sweep runs after the final poll.
 * **The blocks log is what was applied.** Each tick applies the block due NOW by the clock (a slow poll skips blocks); a row's `startUtc` is the moment the state was applied
