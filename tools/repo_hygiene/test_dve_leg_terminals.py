@@ -690,6 +690,7 @@ class CpuLegSkippedRatioIsMeasuredNotGatedTests(unittest.TestCase):
         root = Path(tmp.name)
         for sub in ("tools/profiling", "tools/gates"):
             shutil.copytree(ROOT / sub, root / sub)
+        shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", root / "tools" / "Resolve-RepoPython.ps1")  # how the generator picks its Python
         path = root / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-job.ps1"
         text = lf(path.read_text(encoding="utf-8"))
         self.assertEqual(text.count(mutation[0]), 1, f"mutation anchor must occur exactly once: {mutation[0]!r}")

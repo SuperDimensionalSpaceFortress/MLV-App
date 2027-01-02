@@ -219,7 +219,9 @@ function Resolve-ReferenceFrameClipParts([string]$Id) {
     $resolverPath = Join-Path $PSScriptRoot '..\..\gates\resolve_consented_clip.py'
     if (-not (Test-Path -LiteralPath $resolverPath -PathType Leaf)) { Stop-Refused 'REFERENCE_FRAME_CLIP_RESOLVER_MISSING' }
     $resolverPath = (Resolve-Path -LiteralPath $resolverPath).Path
-    $python = Get-Command python.exe -ErrorAction SilentlyContinue
+    . (Join-Path $PSScriptRoot '..\..\Resolve-RepoPython.ps1')
+    $rp = Resolve-RepoPython
+    $python = if ($rp.Fallback) { Get-Command python.exe -ErrorAction SilentlyContinue } else { $null }
     $pyArgs = @()
     $pyExe = $null
     if ($null -ne $python) {
@@ -227,9 +229,8 @@ function Resolve-ReferenceFrameClipParts([string]$Id) {
         if ($LASTEXITCODE -eq 0 -and $major.Count -eq 1 -and $major[0] -eq '3') { $pyExe = $python.Source }
     }
     if ($null -eq $pyExe) {
-        $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
-        if ($null -eq $launcher) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
-        $pyExe = $launcher.Source; $pyArgs = @('-3')
+        if (-not $rp.Path) { Stop-Refused 'REFERENCE_FRAME_NO_PYTHON' }
+        $pyExe = $rp.Path; $pyArgs = @($rp.Lead)
     }
     $emitPath = Join-Path ([IO.Path]::GetTempPath()) "refframe-clip-$([Guid]::NewGuid().ToString('N')).json"
     try {

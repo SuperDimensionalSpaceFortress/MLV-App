@@ -414,6 +414,7 @@ class CpuPaceGeneratedJobs(unittest.TestCase):
         mutant_root = self.tmp / "mutant"
         shutil.copytree(ROOT / "tools" / "profiling", mutant_root / "tools" / "profiling")
         shutil.copytree(ROOT / "tools" / "gates", mutant_root / "tools" / "gates")
+        shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", mutant_root / "tools" / "Resolve-RepoPython.ps1")  # how the generator picks its Python
         mutant = mutant_root / "tools" / "profiling" / "bachelor" / GENERATOR.name
         text = mutant.read_bytes().decode("utf-8")
         old = "$cpuPlayPaceInformational = ($Backend -eq 'cpu') -and $runnerAcceptsCpuPlayPaceInformational"

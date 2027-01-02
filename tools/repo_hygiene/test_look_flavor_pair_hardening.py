@@ -220,6 +220,7 @@ class DriverStagingAndMarkerTests(unittest.TestCase):
         shutil.copytree(DV, self.dv, ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("look-flavor-diff.py", "make-contact-sheet.py"):
             shutil.copyfile(ROOT / "tools" / "profiling" / name, tree / "tools" / "profiling" / name)
+        shutil.copyfile(ROOT / "tools" / "Resolve-RepoPython.ps1", tree / "tools" / "Resolve-RepoPython.ps1")
         with (self.dv / "DualVenueRunner.psm1").open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(STUB_READERS)
         self.parent = self.tmp / "work" / ".claude-state"

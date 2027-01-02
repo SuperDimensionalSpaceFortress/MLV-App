@@ -467,9 +467,10 @@ function Invoke-PinnedPayloadInstall {
         $result.reason = "RepoRoot holds no tools\repo_hygiene\extract_vendored_native_payload.py: $RepoRoot"
         return [pscustomobject]$result
     }
-    $launcher = Get-Command -Name 'py.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $launcher) {
-        $result.reason = 'the Python launcher py.exe is not on PATH'
+    . (Join-Path $PSScriptRoot 'Resolve-RepoPython.ps1')
+    $python = Resolve-RepoPython
+    if (-not $python.Path) {
+        $result.reason = 'no installed Python 3 runtime, and the Python launcher py.exe is not on PATH'
         return [pscustomobject]$result
     }
 
@@ -495,7 +496,7 @@ function Invoke-PinnedPayloadInstall {
     $result.outputPinned = $true
     $result.outputDir = $pinnedOutputDir
     try {
-    $psi = [System.Diagnostics.ProcessStartInfo]::new($launcher.Source)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($python.Path)
     # ArgumentList quotes each element itself, so a path with spaces stays one argument. No -I: it would
     # drop the working directory from sys.path and with it the tools package.
     # --record-only (adversary ae560106-A2): validate the named record alone. The full manifest validation walks every
@@ -507,7 +508,7 @@ function Invoke-PinnedPayloadInstall {
     # ahead of the extractor's JSON report after the install has committed. PYTHONNOUSERSITE below only covers the user site. The extractor
     # and everything it imports (tools.repo_hygiene.*) use the standard library alone, so nothing needs site-packages; -S keeps the working
     # directory on sys.path for -m, which is why -I stays out.
-    foreach ($argument in @('-3', '-S', '-m', 'tools.repo_hygiene.extract_vendored_native_payload', '--repo-root', $RepoRoot, '--payload-id', $PayloadId, '--archive-reference', $ArchiveReference, '--output-dir', $pinnedOutputDir, '--transaction-id', $transactionId, '--record-only', '--verify-installed')) {
+    foreach ($argument in @($python.Lead) + @('-S', '-m', 'tools.repo_hygiene.extract_vendored_native_payload', '--repo-root', $RepoRoot, '--payload-id', $PayloadId, '--archive-reference', $ArchiveReference, '--output-dir', $pinnedOutputDir, '--transaction-id', $transactionId, '--record-only', '--verify-installed')) {
         [void]$psi.ArgumentList.Add([string]$argument)
     }
     $psi.WorkingDirectory = $RepoRoot

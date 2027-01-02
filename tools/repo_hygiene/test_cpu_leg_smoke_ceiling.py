@@ -352,6 +352,7 @@ class NoFixtureJobOfAnyBackendClamps(unittest.TestCase):
             return gen
         shutil.copytree(ROOT / "tools" / "profiling", root / "tools" / "profiling")
         shutil.copytree(ROOT / "tools" / "gates", root / "tools" / "gates")
+        shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", root / "tools" / "Resolve-RepoPython.ps1")  # how the generator picks its Python
         gen = root / "tools" / "profiling" / "bachelor" / GENERATOR.name
         mod = root / "tools" / "profiling" / "bachelor" / MODULE.name
         gen_text, mod_text = edit(gen.read_bytes().decode("utf-8"), mod.read_bytes().decode("utf-8"))

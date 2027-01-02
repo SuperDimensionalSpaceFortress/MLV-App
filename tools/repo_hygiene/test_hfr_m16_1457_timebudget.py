@@ -160,6 +160,7 @@ class M161457Generator(unittest.TestCase):
         root = self.tmp / f"mutant-{name}"
         for sub in ("profiling", "gates", "hooks"):
             shutil.copytree(ROOT / "tools" / sub, root / "tools" / sub)
+        shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", root / "tools" / "Resolve-RepoPython.ps1")  # how the generator picks its Python
         gen = root / "tools" / "profiling" / "bachelor" / GENERATOR.name
         gen.write_bytes(edit(gen.read_bytes().decode("utf-8")).encode("utf-8"))
         return gen

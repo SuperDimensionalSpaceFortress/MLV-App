@@ -3,7 +3,7 @@
 # NOTHING and writes nothing to the bus: it returns one verdict object (and, with -OutputPath, writes the same JSON), and the
 # caller turns DueFold into a card-queue row.
 #   1. Reads the acked bus commit from the last-seen.json at -LastSeenPath (key lastSeen, time lastSeenAt).
-#   2. Runs `py -3 tools/doctrine/doctrine_recall.py --fold-debt --since <sha>` under a hard deadline (-DeadlineSec, default 60;
+#   2. Runs tools/doctrine/doctrine_recall.py --fold-debt --since <sha> (Python from Resolve-RepoPython.ps1) under a hard deadline (-DeadlineSec, default 60;
 #      the child tree is killed at the deadline). The debt scope (TRAPS / RECEIPTS / RULINGS and other projects' cards) is the
 #      recall tool's; this script binds it and does not rescan the bus.
 #   3. Decides with Get-FoldCadenceDecision (pure, callable by dot-sourcing this file):
@@ -43,7 +43,7 @@ param(
     [string]$LastFoldUtc,
     [string]$Bus,
     [string]$RecallScript,
-    [string]$PythonCommand = 'py',
+    [string]$PythonCommand,   # default: Resolve-RepoPython; a named launcher is started with -3
     [string]$NowUtc,
     [string]$StatePath,
     [string]$LogPath,
@@ -145,23 +145,48 @@ function Format-StderrTail([string]$Text, [int]$Max = 600) {
     $t
 }
 
+function New-FoldStopwatch { [Diagnostics.Stopwatch]::StartNew() }   # the clock of one attempt; a test replaces it
+
 function Invoke-RecallAttempt {
-    # One run of `doctrine_recall.py --fold-debt` under a hard deadline; the child tree is killed at the deadline.
+    # One run of `doctrine_recall.py --fold-debt` under a hard deadline; the child tree is killed at the deadline. The clock starts before
+    # Python is looked for: the child gets the time that is left, and with none left no child is started and the outcome is timeout.
+    # The lookup and the process start themselves cannot be interrupted: when one of them is slow, the timeout is returned late. A pause of
+    # this process between the last look at the clock and the start can let a child start late; it is then killed, and the outcome is timeout.
     # outcome: ok (exit 0) | timeout (our deadline) | unknown-sha (exit 3) | git-failure (exit 4) | failed (any other exit).
     # A launcher that cannot start throws (the caller types that as 'error').
     param([string]$PythonCommand, [string]$Script, [string]$Sha, [string]$Bus, [int]$DeadlineSec, [double]$GitSec, [double]$FetchSec)
+    $sw = New-FoldStopwatch
     $inv = [Globalization.CultureInfo]::InvariantCulture
-    $argList = @('-3', "`"$Script`"", '--fold-debt', '--since', $Sha, '--git-timeout', [string]::Format($inv, '{0}', $GitSec), '--fetch-timeout', [string]::Format($inv, '{0}', $FetchSec))
+    $lead = @('-3')
+    if (-not $PythonCommand) {
+        . (Join-Path $PSScriptRoot '..\..\Resolve-RepoPython.ps1')
+        $rp = Resolve-RepoPython
+        $PythonCommand = $rp.Exe
+        $lead = @($rp.Lead)
+    }
+    $argList = $lead + @("`"$Script`"", '--fold-debt', '--since', $Sha, '--git-timeout', [string]::Format($inv, '{0}', $GitSec), '--fetch-timeout', [string]::Format($inv, '{0}', $FetchSec))
     if ($Bus) { $argList += @('--bus', "`"$Bus`"") }
     $stem = Join-Path ([IO.Path]::GetTempPath()) ('fold-cadence-' + [guid]::NewGuid().ToString('N'))
     $tmpOut = "$stem.out"; $tmpErr = "$stem.err"
-    $sw = [Diagnostics.Stopwatch]::StartNew()
     $r = [ordered]@{ outcome = 'ok'; exitCode = $null; elapsedSec = 0; gitTimeoutSec = $GitSec; stdout = ''; stderr = $null }
+    $p = $null
     try {
-        $p = Start-Process -FilePath $PythonCommand -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
-        $null = $p.Handle
-        if (-not $p.WaitForExit($DeadlineSec * 1000)) {
-            try { $p.Kill($true) } catch {}
+        if ($sw.Elapsed.TotalSeconds -lt $DeadlineSec) {
+            $p = Start-Process -FilePath $PythonCommand -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+            $null = $p.Handle
+        }
+        $limit = $DeadlineSec * 1000.0
+        $exited = $false
+        # The wait is taken in slices, each from a new look at the clock: when this process is paused between a look and its wait, only that
+        # slice ends late. A slice is rounded down. An exit seen after the deadline is a timeout, whatever the child did.
+        while ($null -ne $p -and -not $exited) {
+            $left = $limit - $sw.Elapsed.TotalMilliseconds
+            if ($left -le 0) { break }
+            $exited = $p.WaitForExit([int][math]::Floor([math]::Min($left, 250)))
+            if ($left -lt 1) { break }
+        }
+        if (-not $exited -or $sw.Elapsed.TotalMilliseconds -gt $limit) {
+            try { if ($null -ne $p) { $p.Kill($true) } } catch {}
             $r.outcome = 'timeout'
         } else {
             $r.exitCode = $p.ExitCode

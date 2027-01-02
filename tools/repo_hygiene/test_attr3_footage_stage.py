@@ -2156,6 +2156,7 @@ class NoPathInAnyBranchTests(unittest.TestCase):
             "$DebugPreference = 'Continue'\n"
             "$InformationPreference = 'Continue'\n"
             "$WarningPreference = 'Continue'\n"
+            "$env:LOCALAPPDATA = ''\n"  # no installed runtime for Resolve-RepoPython to find
             "function Get-Command {\n"
             "    $nameArg = $null\n"
             "    foreach ($a in $args) {\n"
@@ -2238,6 +2239,7 @@ class Attr3FootageStageCliEndToEndTests(unittest.TestCase):
         for name in ("Attr3FootagePresenceJob.psm1", "Attr3FootageStageJob.psm1", "AttrCudaArtifacts.psm1", "AttrCudaOwnerFootage.psm1"):
             shutil.copy2(ROOT / "tools" / "profiling" / "bachelor" / name, fixture_bachelor / name)
         shutil.copy2(UM_RUN, fixture_profiling / "um-run.ps1")
+        shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", fixture_profiling.parent / "Resolve-RepoPython.ps1")
         shutil.copy2(ROOT / "tools" / "profiling" / "UmRunDrop.psm1", fixture_profiling / "UmRunDrop.psm1")
         # MINI3-CUTOVER-STATE-GAPS-1: um-run.ps1 probes the share root through ShareRootAccess.psm1 before it reads the heartbeat
         shutil.copy2(ROOT / "tools" / "profiling" / "ShareRootAccess.psm1", fixture_profiling / "ShareRootAccess.psm1")

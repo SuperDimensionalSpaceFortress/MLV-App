@@ -31,10 +31,18 @@ if (-not (Test-Path -LiteralPath $py)) {
     exit 2
 }
 
+. (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+$rp = Resolve-RepoPython
 $python = $null
-foreach ($cand in @('python', 'python3', 'py')) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($cmd) { $python = $cmd.Source; break }
+$pythonLead = @()
+if (-not $rp.Fallback) {
+    $python = $rp.Path
+} else {
+    foreach ($cand in @('python', 'python3')) {
+        $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($cmd) { $python = $cmd.Source; break }
+    }
+    if (-not $python -and $rp.Path) { $python = $rp.Path; $pythonLead = @($rp.Lead) }
 }
 if (-not $python) {
     Write-Output 'REFUSED: python-not-found-for-doctrine-brief'
@@ -55,5 +63,5 @@ if ($OutFile) {
     [void]$argList.Add('-o'); [void]$argList.Add($OutFile)
 }
 
-& $python @argList
+& $python @pythonLead @argList
 exit $LASTEXITCODE

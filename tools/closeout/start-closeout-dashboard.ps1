@@ -60,14 +60,16 @@ if ($existing) {
     throw "Port $Port already serves a closeout dashboard for '$existingRoot', not '$resolvedRepo'."
 }
 
+. (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+$pythonExe = Get-RepoPythonPath
+if (-not $pythonExe) { throw 'no Python 3 interpreter is available for the closeout dashboard' }
+
 if ($Foreground) {
     Set-Location -LiteralPath $resolvedRepo
-    $pythonExe = (& py -3 -c "import sys; print(sys.executable)").Trim()
     & $pythonExe -m tools.repo_hygiene.closeout_dashboard --repo-root $resolvedRepo --host $HostName --port $Port
     exit $LASTEXITCODE
 }
 
-$pythonExe = (& py -3 -c "import sys; print(sys.executable)").Trim()
 $argsList = @(
     "-m",
     "tools.repo_hygiene.closeout_dashboard",
