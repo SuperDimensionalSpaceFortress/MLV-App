@@ -262,6 +262,11 @@ def windows_matrix(workflow_text: str) -> list[tuple[str, dict[str, int]]]:
             raise AssertionError(f"{job}: its strategy is not one plain list of numbers")
         if split_pair and (axis[1] != "part" or sorted(n.strip() for n in axis[2].split(",")) != ["1", "2"]):
             raise AssertionError(f"{job}: expected parts 1 and 2 exactly once each")
+        if split_pair:
+            steps = [s for s in block.split("\n      - ")[1:] if "python -m pytest" in s]
+            conditions = [re.findall(r"(?m)^        if: (.*)$", step) for step in steps]
+            if conditions != [["matrix.part == 1"], ["matrix.part == 2"]]:
+                raise AssertionError(f"{job}: each part must run its own pytest step")
         started += [(job, {axis[1]: int(n)}) for n in axis[2].split(",")]
     return started
 
@@ -648,6 +653,8 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
             for axis in ("part: [1, 1]", "part: [1, 3]", "part: [2]", "other: [1, 2]"):
                 with self.subTest(job=job, axis=axis), self.assertRaisesRegex(AssertionError, job):
                     windows_matrix(self.workflow[:start] + self.workflow[start:].replace("part: [1, 2]", axis, 1))
+            with self.subTest(job=job, skipped=2), self.assertRaisesRegex(AssertionError, job):
+                windows_matrix(self.workflow[:start] + self.workflow[start:].replace("if: matrix.part == 2", "if: matrix.part == 3", 1))
 
     def test_dispatch_only_opens_the_mini_window_before_the_last_wave(self) -> None:
         route, dispatch = self.workflow.split("\n  windows-dispatch-order:\n")
@@ -656,33 +663,71 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
         self.assertIn("        if: github.event_name == 'merge_group'\n        id: clock\n"
                       '        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"\n', route)
         self.assertIn("      mini_window: ${{ steps.dispatch.outputs.mini_window }}\n", dispatch)
-        self.assertIn("        id: dispatch\n        env:\n"
+        self.assertIn("      - name: Release the Windows hygiene jobs after the oracle parts are queued\n"
+                      "        id: dispatch\n        env:\n"
                       "          ROUTE_RESULT: ${{ needs.protected-check-route.result }}\n"
-                      "          ROUTE_EPOCH: ${{ needs.protected-check-route.outputs.route_epoch }}\n", dispatch)
+                      "          ROUTE_EPOCH: ${{ needs.protected-check-route.outputs.route_epoch }}\n"
+                      "          PROBE_MINIS: ${{ github.event_name == 'merge_group' && github.run_attempt == '1' }}\n", dispatch)
         body = textwrap.dedent(dispatch.split("        run: |\n", 1)[1])
         bash = shutil.which("bash")
         if os.name == "nt":
             git = shutil.which("git")
             self.assertIsNotNone(git)
-            bash = str(Path(git).resolve().parents[1] / "bin/bash.exe")
+            git_bash = Path(git).resolve().parents[1] / "bin/bash.exe"
+            if git_bash.is_file():
+                bash = str(git_bash)
         self.assertIsNotNone(bash)
-        # Run the gate with a fixed clock. Wrong, missing and future stamps cannot enable the pool.
+        # Exercise the real gate, with a fixed clock and a local stand-in for the public jobs API.
+        jobs = [
+            dict(name=f"Windows Product Oracles part {part}/8", runner_name=f"PC-MINI{pc}-mlvapp",
+                 runner_id=pc, status="in_progress", conclusion=None, run_id=42, run_attempt=1,
+                 head_sha="a" * 40, labels=SELF_HOSTED_LABELS)
+            for part, pc in enumerate((1, 2, 4), start=2)
+        ]
+        stubs = """
+date() { echo 1800000000; }
+curl() {
+    [[ "$*" == "--disable --fail --silent --show-error --max-time 6 --max-filesize 1048576 https://api.github.com/repos/test/repo/actions/runs/42/attempts/1/jobs?per_page=100" ]] || return 22
+    cat jobs.json
+    return "$CURL_EXIT"
+}
+python3() { "$TEST_PYTHON" "$@"; }
+"""
         with tempfile.TemporaryDirectory() as td:
-            for result, stamp, expected in (
-                ("success", "1800000000", True), ("success", "1799998800", True),
-                ("success", "1799998799", False), ("success", "1799997497", False),
-                ("success", "1800000001", False), ("success", "", False),
-                ("success", "invalid", False), ("failure", "1800000000", False),
-            ):
-                with self.subTest(result=result, stamp=stamp):
+            def probe(expected, rows=jobs, *, stamp="1800000000", result="success", error=0, enabled="true"):
+                with self.subTest(rows=rows, result=result, stamp=stamp, error=error, enabled=enabled):
+                    data = rows if isinstance(rows, str) else json.dumps({"total_count": len(rows), "jobs": rows})
+                    (Path(td) / "jobs.json").write_text(data, encoding="utf-8")
                     output = Path(td) / "output"
                     output.write_text("", encoding="utf-8")
                     subprocess.run(
-                        [bash, "--noprofile", "--norc", "-e", "-c", "date() { echo 1800000000; }\n" + body],
-                        env={**os.environ, "ROUTE_RESULT": result, "ROUTE_EPOCH": stamp, "GITHUB_OUTPUT": output.name},
+                        [bash, "--noprofile", "--norc", "-e", "-c", stubs + body],
+                        env={**os.environ, "ROUTE_RESULT": result, "ROUTE_EPOCH": stamp, "GITHUB_OUTPUT": output.name,
+                             "TEST_PYTHON": Path(sys.executable).as_posix(), "CURL_EXIT": str(error),
+                             "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "42", "GITHUB_REPOSITORY": "test/repo",
+                             "PROBE_MINIS": enabled},
                         cwd=td, check=True, capture_output=True, timeout=30,
                     )
                     self.assertEqual(output.read_text(encoding="utf-8"), "mini_window=open\n" if expected else "")
+
+            probe(True)
+            probe(True, stamp="1799998800")
+            for stamp in ("1799998799", "1799997497", "1800000001", "", "invalid"):
+                probe(False, stamp=stamp)
+            probe(False, result="failure")
+            probe(False, enabled="false")
+            probe(False, error=28)  # timeout despite a complete body
+            probe(False, "invalid")
+            probe(False, json.dumps({"total_count": 4, "jobs": jobs}))
+            for count in range(3):
+                probe(False, jobs[:count])
+            for change in (
+                dict(status="queued"), dict(status="completed", conclusion="success"), dict(runner_id=1),
+                dict(runner_name=jobs[0]["runner_name"]), dict(labels=["windows-latest"]),
+                dict(name="Windows Product Oracles part 1/8"), dict(name=jobs[0]["name"]),
+                dict(run_id=43), dict(head_sha="b" * 40), dict(run_attempt=2),
+            ):
+                probe(False, jobs[:2] + [jobs[2] | change])
 
     def test_the_listed_jobs_fit_on_three_runners_in_45_minutes_in_any_order(self) -> None:
         seconds = SELF_HOSTED_SECONDS.values()

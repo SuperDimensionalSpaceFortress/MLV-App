@@ -106,13 +106,41 @@ jobs:
         env:
           ROUTE_RESULT: ${{ needs.protected-check-route.result }}
           ROUTE_EPOCH: ${{ needs.protected-check-route.outputs.route_epoch }}
+          PROBE_MINIS: ${{ github.event_name == 'merge_group' && github.run_attempt == '1' }}
         run: |
           echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
-          # A queued dispatch job can start late. Allow the two short jobs only within 20 minutes,
-          # before even two waves of the shortest measured oracle can finish. Otherwise stay hosted.
-          if [[ "$ROUTE_RESULT" == success && "$ROUTE_EPOCH" =~ ^[1-9][0-9]{9}$ ]] &&
+          # Confirm three distinct minis actually running this group's oracles. One bounded
+          # public read, no token or checkout. Unavailable or incomplete evidence keeps the
+          # pair hosted. This observes current supply and cannot reserve future capacity.
+          set -o pipefail
+          three_minis_active() {
+            curl --disable --fail --silent --show-error --max-time 6 --max-filesize 1048576 \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100" |
+            python3 -I -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          jobs = data["jobs"]
+          names = {f"Windows Product Oracles part {n}/8" for n in range(2, 9)}
+          pool = {"PC-MINI1-mlvapp", "PC-MINI2-mlvapp", "PC-MINI4-mlvapp"}
+          labels = {"self-hosted", "Windows", "X64", "mlv-win-fast"}
+          active = [j for j in jobs if j["name"] in names and j["status"] == "in_progress"
+                    and j["conclusion"] is None and j["run_id"] == int(os.environ["GITHUB_RUN_ID"])
+                    and j["run_attempt"] == 1 and j["head_sha"] == os.environ["GITHUB_SHA"]
+                    and set(j["labels"]) == labels and type(j["runner_id"]) is int and j["runner_id"] > 0]
+          ready = (len(jobs) == data["total_count"] and len(active) == 3
+                   and {j["runner_name"] for j in active} == pool
+                   and len({j["runner_id"] for j in active}) == len({j["name"] for j in active}) == 3)
+          print("Three active mini PCs on this merge group:", ready)
+          sys.exit(0 if ready else 1)
+          '
+          }
+          # Sample the age after the probe. An old or missing route stamp keeps both jobs hosted.
+          if [[ "$PROBE_MINIS" == true && "$ROUTE_RESULT" == success && "$ROUTE_EPOCH" =~ ^[1-9][0-9]{9}$ ]] &&
+             three_minis_active &&
              now=$(date +%s) && (( now >= ROUTE_EPOCH && now - ROUTE_EPOCH <= 1200 )); then
             echo "mini_window=open" >> "$GITHUB_OUTPUT"
+          else
+            echo "Batch Compile and coordination part 1 stay on GitHub-hosted runners"
           fi
 
   repo-hygiene-python-ubuntu-shard:
@@ -697,7 +725,8 @@ jobs:
     # The repository variable CI_MQ_SELF_HOSTED (CI-MQ-SELF-HOSTED-RUNNERS-1) is a
     # switch, not a label list. The value `on`, in any letter case (GitHub compares strings without case, so `ON` too),
     # sends merge_group runs of parts 2-8 to the fixed labels. Batch Compile and coordination heavy 1/2
-    # join them only on attempt 1 when windows-dispatch-order opens the 20-minute window.
+    # join them only on attempt 1 when dispatch observes all three minis active on this run
+    # and a route age of at most 1,200 whole seconds.
     # A partial rerun can reuse the original dispatch output, so retries of those two stay hosted.
     # Every other value, event and Windows job stays hosted, including oracle part 1.
     # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
