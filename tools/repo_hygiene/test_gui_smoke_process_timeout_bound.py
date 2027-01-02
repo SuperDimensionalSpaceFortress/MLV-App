@@ -26,11 +26,14 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 
 PWSH = shutil.which("pwsh")
 # a stand-in that never ends by itself (_PRELUDE sets GS_CALLER_PID to the script that starts it; run_ps hands it _WAIT_CALLER)
 _UNTIL_CALLER_EXITS = "& ([scriptblock]::Create($env:GS_WAIT_CALLER))"
-# A process found by the caller's pid that started after the stand-in did is not its caller: the pid has been taken over. The handle is taken
-# before the start time is read, so the process judged is the process waited on.
-_WAIT_CALLER = ("$caller = Get-Process -Id $env:GS_CALLER_PID -ErrorAction SilentlyContinue; if (-not $caller) { return }; "
-                "$null = $caller.SafeHandle; if ($caller.StartTime -gt [Diagnostics.Process]::GetCurrentProcess().StartTime) { return }; "
-                "[void]$caller.WaitForExit(-1)")
+# A process found by the caller's pid that did not start before the stand-in is not its caller: the pid has been taken over. An equal start time
+# counts as that too: Linux gives start times in 10 ms ticks, so a process started just after the stand-in can read the same one. The caller is a
+# script that ran for longer than a tick before it started the stand-in; one that had not is not waited for, and the stand-in then ends at once.
+# The caller is looked up once and its handle taken before the start time is read: on Windows a process object without one finds its process by
+# pid again at every wait, and a pid taken over after the caller ended would be mistaken for it.
+_FIND_CALLER = ("$caller = Get-Process -Id $env:GS_CALLER_PID -ErrorAction SilentlyContinue; if (-not $caller) { return }; "
+                "$null = $caller.SafeHandle; if ($caller.StartTime -ge [Diagnostics.Process]::GetCurrentProcess().StartTime) { return }; ")
+_WAIT_CALLER = _FIND_CALLER + "[void]$caller.WaitForExit(-1)"
 
 _PRELUDE = r"""
 $ErrorActionPreference = 'Stop'
@@ -790,11 +793,7 @@ if ($alive) { $process.Kill($true) }
 """
 
 _NEVER_EXITS_NO_LOG = _UNTIL_CALLER_EXITS
-# the caller is looked up once and its handle taken: on Windows a process object without one finds its process by pid again at every wait, and
-# a pid taken over after the caller ended would be mistaken for it
-_NEVER_EXITS_GROWING_LOG = ("$caller = Get-Process -Id $env:GS_CALLER_PID -ErrorAction SilentlyContinue; if (-not $caller) { return }; "
-                            "$null = $caller.SafeHandle; if ($caller.StartTime -gt [Diagnostics.Process]::GetCurrentProcess().StartTime) { return }; "
-                            "do { Add-Content -LiteralPath $env:GS_LOG -Value 'tick' } while (-not $caller.WaitForExit(500))")
+_NEVER_EXITS_GROWING_LOG = _FIND_CALLER + "do { Add-Content -LiteralPath $env:GS_LOG -Value 'tick' } while (-not $caller.WaitForExit(500))"
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
@@ -877,10 +876,12 @@ class LegDerivedHardDeadline(unittest.TestCase):
         # the pid has been reused, as a stand-in can meet it: from lookup number GS_REPLACED_FROM on, a lookup answers another process, one started
         # after the stand-in (0: reused before its first look; 1: after it), and so does a wait on a process object whose handle was never taken
         # (.NET on Windows opens one by pid at each such wait). It must never follow that process, and it must still end when its caller does.
+        # r6: same_tick gives the process found the stand-in's own start time, which Linux does by itself when both start within one 10 ms tick.
         for name, stub in (("writer", _NEVER_EXITS_GROWING_LOG), ("waiter", _UNTIL_CALLER_EXITS)):
-            for replaced_from in (0, 1):
-                with self.subTest(stand_in=name, replaced_from_lookup=replaced_from):
+            for replaced_from, same_tick in ((0, ""), (0, "1"), (1, "")):
+                with self.subTest(stand_in=name, replaced_from_lookup=replaced_from, same_tick=bool(same_tick)):
                     out = run_ps(r"""
+$env:GS_TRACE = Join-Path $env:GS_TMP 'trace'
 $env:GS_LOG = Join-Path $env:GS_TMP 'writer.log'
 $env:GS_GATE = Join-Path $env:GS_TMP 'other.pid'
 $env:GS_LOOKED = Join-Path $env:GS_TMP 'looked'
@@ -895,16 +896,21 @@ function Get-Process { param($Id)
     $real = Microsoft.PowerShell.Management\Get-Process -Id $Id -ErrorAction SilentlyContinue
     Set-Content -LiteralPath $env:GS_LOOKED -Value 'looked'
     if (-not $real) { return }
-    $seen = [pscustomobject]@{ Real = $real; Taken = $false }
-    $seen | Add-Member -MemberType ScriptProperty -Name StartTime -Value { $this.Real.StartTime }
+    $seen = [pscustomobject]@{ Real = $real; Taken = $false; Waited = $false }
+    $seen | Add-Member -MemberType ScriptProperty -Name StartTime -Value {
+        $own = [Diagnostics.Process]::GetCurrentProcess().StartTime; $real = $this.Real.StartTime
+        Add-Content -LiteralPath $env:GS_TRACE -Value "found $($this.Real.Id) started $($real.ToString('o')), stand-in $PID started $($own.ToString('o'))"
+        if ($env:GS_SAME_TICK) { $own } else { $real } }
     $seen | Add-Member -MemberType ScriptProperty -Name SafeHandle -Value { $this.Taken = $true; $this.Real.SafeHandle }
     $seen | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms)
+        if (-not $this.Waited) { $this.Waited = $true; Add-Content -LiteralPath $env:GS_TRACE -Value "waits for $($this.Real.Id)" }
         if ($this.Taken) { return $this.Real.WaitForExit($ms) }
         [void](Microsoft.PowerShell.Management\Get-Process -Id ([int](Get-Content -LiteralPath $env:GS_GATE))).WaitForExit($ms); $false }
     $seen
 }
 '@
 $env:GS_CALLER_PID = [string]$caller.p.Id
+Start-Sleep -Milliseconds 50   # a caller is older than its stand-in by more than a Linux start tick (10 ms); a held host only makes it older
 $standIn = New-Stub ($shim + "`n" + $env:GS_STUB)
 $env:GS_CALLER_PID = [string]$PID
 $other = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'   # started after the stand-in, as a process that takes over a pid is
@@ -919,10 +925,32 @@ if ($env:GS_REPLACED_FROM -eq '1') {
 $ended = $standIn.p.WaitForExit(30000)
 $wrote = Test-Path -LiteralPath $env:GS_LOG
 foreach ($s in $standIn, $other, $caller) { if (-not $s.p.HasExited) { $s.p.Kill($true) } }
-[pscustomobject]@{ wrote = $wrote; ended = $ended } | ConvertTo-Json -Compress
-""", GS_STUB=stub, GS_REPLACED_FROM=str(replaced_from), GS_WRITES="1" if name == "writer" else "")
-                    self.assertTrue(out["ended"], "the stand-in followed the pid to another process")
-                    self.assertEqual(name == "writer" and replaced_from == 1, out["wrote"], "it writes only while its own caller is the one it found")
+$trace = "caller $($caller.p.Id), other $($other.p.Id): " + ((Get-Content -LiteralPath $env:GS_TRACE -ErrorAction SilentlyContinue) -join '; ')
+[pscustomobject]@{ wrote = $wrote; ended = $ended; trace = $trace } | ConvertTo-Json -Compress
+""", GS_STUB=stub, GS_REPLACED_FROM=str(replaced_from), GS_SAME_TICK=same_tick, GS_WRITES="1" if name == "writer" else "")
+                    self.assertTrue(out["ended"], "the stand-in followed the pid to another process: " + out["trace"])
+                    self.assertEqual(name == "writer" and replaced_from == 1, out["wrote"],
+                                     "it writes only while its own caller is the one it found: " + out["trace"])
+
+    def test_a_stand_in_waits_only_for_a_process_that_started_before_it(self) -> None:
+        # the start time of the process found, from 1 s before to 1 s after the stand-in's own, in 100 ns (100000 is one Linux tick). A caller always
+        # started before its stand-in; a process that took the pid over started after it, and a coarse clock can give that one an equal time.
+        offsets = (-10_000_000, -100_000, -1, 0, 1, 100_000, 10_000_000)
+        for name, stub in (("writer", _NEVER_EXITS_GROWING_LOG), ("waiter", _UNTIL_CALLER_EXITS)):
+            with self.subTest(stand_in=name):
+                out = run_ps(r"""
+$env:GS_LOG = Join-Path $env:GS_TMP 'writer.log'
+function Get-Process { $global:Found }
+$waitedFor = foreach ($offset in $env:GS_OFFSETS -split ',') {
+    $global:Waited = $false
+    $global:Found = [pscustomobject]@{ StartTime = [Diagnostics.Process]::GetCurrentProcess().StartTime.AddTicks([long]$offset); SafeHandle = 0 }
+    $global:Found | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $global:Waited = $true; $true }
+    & ([scriptblock]::Create($env:GS_STUB))
+    if ($global:Waited) { [long]$offset }
+}
+[pscustomobject]@{ waitedFor = @($waitedFor) } | ConvertTo-Json -Compress
+""", GS_STUB=stub, GS_OFFSETS=",".join(map(str, offsets)))
+                self.assertEqual([offset for offset in offsets if offset < 0], out["waitedFor"])
 
     def test_a_region_that_never_records_a_sample_fails_the_growing_log_row(self) -> None:
         # r5 (adversary A2): the row read "no sample was due" from the times alone, which a budget spent before the wait region gives too
