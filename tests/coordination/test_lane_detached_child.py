@@ -483,6 +483,8 @@ JOB_CALL_SITES = {
     "claude-host": re.compile(_JOB_STATEMENT + _THEN_START + r"[ \t]*\$hostStarted = \$true"),
     # the Codex image host: the last statement of the branch that only a lane with image holds enters; the Start after it is shared with a no-image lane
     "codex-image-host": re.compile(_JOB_STATEMENT + r"[ \t]*\}\r?\n" + _THEN_START + r"\}"),
+    # the AGY job host: deadline guard then Start follows CreateKillOnClose, then AssignOrThrow
+    "agy-job-host": re.compile(_JOB_STATEMENT + r"[ \t]*if \(\(Get-AgyRemainingMs \$deadlineQpc\) -le 0\) \{ throw \[TimeoutException\]::new\('launch-budget-exhausted'\) \}\r?\n[ \t]*\$proc = \[System\.Diagnostics\.Process\]::Start\(\$psi\)\r?\n"),
 }
 SITE_NAMES = sorted(JOB_CALL_SITES)
 
@@ -499,6 +501,7 @@ JOB_HANDLE_KNOWN_SHAPES = (
     re.compile(r"if \(\$jobHandle -ne \[IntPtr\]::Zero\)"),
     re.compile(r"\[void\]\[MlvLaneJob\]::CloseHandle\(\$jobHandle\)"),
     re.compile(r"Stop-CodexImageReaderTree -Job \$jobHandle\b"),             # r13: the image readers are stopped through the job, by this function only
+    re.compile(r"Stop-AgyJobTree -Job \$jobHandle\b"),                       # AGY job tree is stopped/verified through the job, by this function only
 )
 JOB_HANDLE_MENTION_RE = re.compile(r"jobHandle", re.I)
 
@@ -695,13 +698,13 @@ def test_the_census_names_exactly_the_sites_the_lane_has():
 def test_a_third_job_call_site_fails_the_census(site, tmp_path):
     src = INVOKE_LANE.read_text(encoding="utf-8")
     third = after_site(src, site, "\n" + JOB_CALL_SITE)
-    with pytest.raises(AssertionError, match="the census found 3"):
+    with pytest.raises(AssertionError, match=f"the census found {len(JOB_CALL_SITES) + 1}"):
         assert_kill_on_close_only(third)
     lane_copy = tmp_path / "Invoke-Lane.mutated.ps1"
     lane_copy.write_text(third, encoding="utf-8")
     probe_dir = tmp_path / "probe"
     probe_dir.mkdir()
-    with pytest.raises(AssertionError, match="job-call-site-census-3-expected-2"):
+    with pytest.raises(AssertionError, match=f"job-call-site-census-{len(JOB_CALL_SITES) + 1}-expected-{len(JOB_CALL_SITES)}"):
         probe_job_flags(stage(probe_dir), site, lane_copy)
 
 
@@ -709,7 +712,7 @@ def test_a_third_job_call_site_fails_the_census(site, tmp_path):
 def test_a_missing_job_call_site_fails_the_census(site):
     src = INVOKE_LANE.read_text(encoding="utf-8")
     start, end = JOB_CALL_SITES[site].search(src).span(1)
-    with pytest.raises(AssertionError, match="the census found 1"):
+    with pytest.raises(AssertionError, match=f"the census found {len(JOB_CALL_SITES) - 1}"):
         assert_kill_on_close_only(src[:start] + "$null = 0" + src[end:])
 
 

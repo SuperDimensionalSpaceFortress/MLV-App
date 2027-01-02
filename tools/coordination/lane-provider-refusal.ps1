@@ -231,21 +231,22 @@ function Get-CodexLaneAnswer {
 $script:CODEX_ANSWER_FLOOR_CHARS = 120
 $script:CODEX_PROBE_PROMPT_CHARS = 400
 
-# Characters that count toward the floor: whitespace and Unicode category Cf (U+200B zero-width space,
-# U+FEFF, U+2060, and the supplementary-plane tag characters U+E0001..U+E007F) are removed first, because
-# .NET IsNullOrWhiteSpace does not treat Cf as blank. Counted by code point (a surrogate pair is one
-# character, and a Cf pair is none) and capped: callers only need "0", "under the floor" or "enough".
+# Characters that count toward the floor: whitespace, Unicode category Cf (U+200B zero-width space,
+# U+FEFF, U+2060, and the supplementary-plane tag characters U+E0001..U+E007F), and Unicode category Cc
+# (control characters such as U+0000 NUL) are removed first, because .NET IsNullOrWhiteSpace does not
+# treat Cf or NUL as blank. Counted by code point (a surrogate pair is one character, and a Cf/Cc pair
+# is none) and capped: callers only need "0", "under the floor" or "enough".
 function Get-LaneAnswerSubstanceLength {
     param([AllowEmptyString()][AllowNull()][string]$Answer, [int]$Cap = 2147483647)
     if ([string]::IsNullOrEmpty($Answer)) { return 0 }
     if ($Cap -lt 1) { $Cap = 1 }
-    $rest = [regex]::Replace($Answer, '[\s\p{Cf}]', '')
+    $rest = [regex]::Replace($Answer, '[\s\p{Cf}\p{Cc}]', '')
     if ($rest.Length -eq 0) { return 0 }
     if (-not [regex]::IsMatch($rest, '[\uD800-\uDFFF]')) { return [Math]::Min($rest.Length, $Cap) }
     $n = 0
     foreach ($r in $rest.EnumerateRunes()) {
         $cat = [System.Text.Rune]::GetUnicodeCategory($r)
-        if ($cat -eq [System.Globalization.UnicodeCategory]::Format -or [System.Text.Rune]::IsWhiteSpace($r)) { continue }
+        if ($cat -eq [System.Globalization.UnicodeCategory]::Format -or $cat -eq [System.Globalization.UnicodeCategory]::Control -or [System.Text.Rune]::IsWhiteSpace($r)) { continue }
         $n++
         if ($n -ge $Cap) { break }
     }
@@ -830,10 +831,10 @@ function Get-LaneWorkEvidence {
     # to a prompt that demands no verdict is still booked complete; telling that apart is the consumer's
     # parse. The floor and the verdict shape are evidence-bound (sample above), not a relevance judgement.
     # The state this yields is 'ended-incomplete', the same one a claude 'no-result-envelope' gets.
-    if ($Engine -eq 'codex') {
+    if ($Engine -eq 'codex' -or $Engine -eq 'agy') {
         $substance = Get-LaneAnswerSubstanceLength -Answer $Answer -Cap $script:CODEX_ANSWER_FLOOR_CHARS
         if ($substance -eq 0) { $rec.reason = 'codex-empty-answer'; return $rec }
-        if ($substance -lt $script:CODEX_ANSWER_FLOOR_CHARS -and ($PromptChars -lt 0 -or $PromptChars -ge $script:CODEX_PROBE_PROMPT_CHARS)) {
+        if ($Engine -eq 'codex' -and $substance -lt $script:CODEX_ANSWER_FLOOR_CHARS -and ($PromptChars -lt 0 -or $PromptChars -ge $script:CODEX_PROBE_PROMPT_CHARS)) {
             $rec.reason = 'codex-answer-too-short'; return $rec
         }
         if ($RequireVerdict) {
@@ -935,7 +936,7 @@ function Get-ProviderRefusal {
     }
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     $scan = $Text
-    if (-not [string]::IsNullOrEmpty($Prompt)) {
+    if ($Engine -ne 'agy' -and -not [string]::IsNullOrEmpty($Prompt)) {
         $needle = $Prompt -replace "`r`n", "`n"
         $hay    = $scan   -replace "`r`n", "`n"
         $i = $hay.IndexOf($needle, [System.StringComparison]::Ordinal)

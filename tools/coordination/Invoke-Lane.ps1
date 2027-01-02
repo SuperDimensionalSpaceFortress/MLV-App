@@ -48,7 +48,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra')]
+    [ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra', 'helium', 'neon', 'carbon')]
     [string]$Lane,
 
     [string]$Prompt,
@@ -251,12 +251,16 @@ $LANES = @{
     # strips (-ImagePaths) and answers a JSON verdict. Read-only like every codex row (codex-lane-never-edits),
     # high effort, tier resolved at launch to the highest listed gpt-<ver>-terra slug.
     terra  = @{ engine = 'codex';  tier = 'terra';   effort = 'high'; role = 'visual-judge' }
+    helium   = @{ engine = 'agy';    model = 'gemini-helium-high';     effort = 'high'; role = 'adversarial-diversity-helium' }
+    neon     = @{ engine = 'agy';    model = 'gemini-4-neon-high';     effort = 'high'; role = 'adversarial-diversity-neon' }
+    carbon   = @{ engine = 'agy';    model = 'gemini-4-carbon-high';   effort = 'high'; role = 'adversarial-diversity-carbon' }
 }
 
 # Absolute launcher paths. NEITHER is on the Git Bash PATH on this host, and a
 # bare name resolves differently per shell - measured 2026-08-29.
 $CLAUDE_EXE = Join-Path $env:APPDATA 'npm\claude.cmd'
 $CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
+$AGY_EXE    = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
 
 # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 1): the REAL absolute launcher paths, named and
 # computed separately from $CLAUDE_EXE/$CODEX_EXE above so the effort-must-be-high enforcement
@@ -269,6 +273,7 @@ $CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
 # its own $REAL_* twin is thereby proven incapable of ever reaching the real CLI.
 $REAL_CLAUDE_EXE = Join-Path $env:APPDATA 'npm\claude.cmd'
 $REAL_CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
+$REAL_AGY_EXE    = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
 
 # LANE-NO-BACKGROUND-END-TURN-1 round 13 (hub ruling): rounds 8-12 each closed one hole in
 # proving that whichever bash.exe/powershell.exe this launcher self-tested was the SAME
@@ -865,20 +870,34 @@ function Complete-BoundedOutputDrain {
         [Parameter(Mandatory = $true)]$OutTask, [Parameter(Mandatory = $true)]$ErrTask,
         [Parameter(Mandatory = $true)]$OutBuf, [Parameter(Mandatory = $true)]$ErrBuf,
         [Parameter(Mandatory = $true)]$OutStream, [Parameter(Mandatory = $true)]$ErrStream,
-        [Parameter(Mandatory = $true)][int]$GraceMs
+        [Parameter(Mandatory = $true)][int]$GraceMs,
+        [long]$DeadlineQpc = 0,
+        [bool]$UseDeadline = $false
     )
     $both = [System.Threading.Tasks.Task[]]@($OutTask, $ErrTask)
-    try { [void][System.Threading.Tasks.Task]::WaitAll($both, $GraceMs) } catch { }
+    $firstWait = if ($UseDeadline) { [int][math]::Min([double]$GraceMs, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { $GraceMs }
+    try { [void][System.Threading.Tasks.Task]::WaitAll($both, $firstWait) } catch { }
     $outOpen = -not $OutTask.IsCompleted
     $errOpen = -not $ErrTask.IsCompleted
     if ($outOpen -or $errOpen) {
         foreach ($s in @($OutStream, $ErrStream)) { try { $s.Dispose() } catch { } }
-        try { [void][System.Threading.Tasks.Task]::WaitAll($both, 2000) } catch { }
+        $cancelWait = if ($UseDeadline) { [int][math]::Min(2000.0, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { 2000 }
+        if ($cancelWait -gt 0) {
+            try { [void][System.Threading.Tasks.Task]::WaitAll($both, $cancelWait) } catch { }
+        }
     }
+    # PR1145 r30 (sol r29 B3): a completed CopyToAsync task whose status is not RanToCompletion
+    # (Faulted/Canceled) must be reported as a capture fault, never a clean EOF.
+    $outFaulted = (-not $outOpen) -and ($OutTask.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion)
+    $errFaulted = (-not $errOpen) -and ($ErrTask.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion)
+    $captureFault = ($outFaulted -or $errFaulted)
     $enc = [System.Text.UTF8Encoding]::new($false)
-    $outText = try { $enc.GetString($OutBuf.ToArray()) } catch { '' }
+    $outBytes = $OutBuf.ToArray()
+    $outText = try { $enc.GetString($outBytes) } catch { '' }
     $errText = try { $enc.GetString($ErrBuf.ToArray()) } catch { '' }
-    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen }
+    $outTrunc = [bool]($OutBuf.PSObject.Properties['Truncated'] -and $OutBuf.Truncated)
+    $errTrunc = [bool]($ErrBuf.PSObject.Properties['Truncated'] -and $ErrBuf.Truncated)
+    return [ordered]@{ stdout = $outText; stdoutBytes = $outBytes; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; stdoutTruncated = $outTrunc; stderrTruncated = $errTrunc; stdoutFaulted = $outFaulted; stderrFaulted = $errFaulted; captureFault = $captureFault }
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -886,29 +905,815 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
-function Add-DispatchLedgerRow([string]$Path, $Row) {
+function Clear-FailedLastPath([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return $null }
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            [System.IO.File]::Delete($Path)
+        }
+        if (Test-Path -LiteralPath $Path) { return $null }
+        return $Path
+    } catch {
+        return $null
+    }
+}
+
+if (-not ('MlvLedgerIo' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+public sealed class MlvBoundedMemoryStream : MemoryStream {
+    private readonly int _maxBytes;
+    public bool Truncated { get; private set; }
+    public MlvBoundedMemoryStream(int maxBytes) : base() { _maxBytes = maxBytes; }
+    public override void Write(byte[] buffer, int offset, int count) {
+        if (count <= 0) return;
+        int remain = _maxBytes - (int)Math.Min((long)_maxBytes, this.Length);
+        if (remain <= 0) { Truncated = true; return; }
+        int take = Math.Min(count, remain);
+        if (take < count) Truncated = true;
+        base.Write(buffer, offset, take);
+    }
+    public override void WriteByte(byte value) {
+        if (this.Length >= _maxBytes) { Truncated = true; return; }
+        base.WriteByte(value);
+    }
+    public override System.Threading.Tasks.Task WriteAsync(byte[] buffer, int offset, int count, System.Threading.CancellationToken cancellationToken) {
+        Write(buffer, offset, count);
+        return System.Threading.Tasks.Task.CompletedTask;
+    }
+    public override System.Threading.Tasks.ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default) {
+        if (buffer.Length > 0) {
+            int remain = _maxBytes - (int)Math.Min((long)_maxBytes, this.Length);
+            if (remain <= 0) { Truncated = true; }
+            else {
+                int take = Math.Min(buffer.Length, remain);
+                if (take < buffer.Length) Truncated = true;
+                base.Write(buffer.Slice(0, take).Span);
+            }
+        }
+        return default;
+    }
+}
+
+public sealed class MlvAgyParseResult {
+    public bool TimedOut;
+    public string InitModel;
+    public string Status = "";
+    public string Reason = "";
+    public string Response = "";
+    public bool InitSeen;
+    public bool ResultSeen;
+    public bool OrderValid = true;
+    public bool DuplicateKey;
+    public bool ReasonInvalid;
+    public bool MalformedJson;
+    public long? NumTurns;
+    public long? CacheReadTokens;
+    public long? OutputTokens;
+}
+
+public static class MlvAgyParser {
+    private static bool DeadlineExpired(long deadlineQpc) {
+        return System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineQpc;
+    }
+
+    private static string DecodeUtf8SliceBounded(byte[] utf8, int start, int length, bool isEscaped, long deadlineQpc, out bool timedOut) {
+        timedOut = false;
+        var enc = new System.Text.UTF8Encoding(false, true);
+        var dec = enc.GetDecoder();
+        var sb = new System.Text.StringBuilder(length);
+        char[] cBuf = new char[enc.GetMaxCharCount(4096)];
+        int offset = 0;
+        while (offset < length) {
+            if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
+            int chunk = Math.Min(4096, length - offset);
+            bool flush = (offset + chunk >= length);
+            int chars = dec.GetChars(utf8, start + offset, chunk, cBuf, 0, flush);
+            sb.Append(cBuf, 0, chars);
+            offset += chunk;
+        }
+        if (!isEscaped) return sb.ToString();
+        var raw = sb.ToString();
+        var unescaped = new System.Text.StringBuilder(raw.Length);
+        int uSteps = 0;
+        for (int i = 0; i < raw.Length; i++) {
+            if ((++uSteps & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
+            char ch = raw[i];
+            if (ch != '\\' || i + 1 >= raw.Length) { unescaped.Append(ch); continue; }
+            char esc = raw[++i];
+            switch (esc) {
+                case '"': unescaped.Append('"'); break;
+                case '\\': unescaped.Append('\\'); break;
+                case '/': unescaped.Append('/'); break;
+                case 'b': unescaped.Append('\b'); break;
+                case 'f': unescaped.Append('\f'); break;
+                case 'n': unescaped.Append('\n'); break;
+                case 'r': unescaped.Append('\r'); break;
+                case 't': unescaped.Append('\t'); break;
+                case 'u':
+                    if (i + 4 < raw.Length) {
+                        int code = Convert.ToInt32(raw.Substring(i + 1, 4), 16);
+                        i += 4;
+                        if (code >= 0xD800 && code <= 0xDBFF) {
+                            if (i + 6 >= raw.Length || raw[i + 1] != '\\' || raw[i + 2] != 'u') {
+                                throw new FormatException("unpaired high UTF-16 surrogate in JSON escape");
+                            }
+                            int low = Convert.ToInt32(raw.Substring(i + 3, 4), 16);
+                            if (low < 0xDC00 || low > 0xDFFF) {
+                                throw new FormatException("invalid low UTF-16 surrogate in JSON escape");
+                            }
+                            unescaped.Append((char)code);
+                            unescaped.Append((char)low);
+                            i += 6;
+                        } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                            throw new FormatException("unpaired low UTF-16 surrogate in JSON escape");
+                        } else {
+                            unescaped.Append((char)code);
+                        }
+                    } else {
+                        throw new FormatException("truncated unicode JSON escape");
+                    }
+                    break;
+                default: unescaped.Append(esc); break;
+            }
+        }
+        return unescaped.ToString();
+    }
+
+    private static bool IsHexByte(byte b) {
+        return (b >= (byte)'0' && b <= (byte)'9') || (b >= (byte)'a' && b <= (byte)'f') || (b >= (byte)'A' && b <= (byte)'F');
+    }
+
+    private static int SkipJsonWs(byte[] utf8, int pos, int len, long deadlineQpc, out bool timedOut) {
+        timedOut = false;
+        while (pos < len) {
+            if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return pos; }
+            byte b = utf8[pos];
+            if (b == (byte)' ' || b == (byte)'\t' || b == (byte)'\r' || b == (byte)'\n') pos++;
+            else break;
+        }
+        return pos;
+    }
+
+    private static bool ValidateUtf8Char(byte[] utf8, ref int pos, int len) {
+        byte b0 = utf8[pos];
+        if (b0 < 0x80) { pos++; return true; }
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (pos + 1 >= len) return false;
+            if ((utf8[pos + 1] & 0xC0) != 0x80) return false;
+            pos += 2; return true;
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (pos + 2 >= len) return false;
+            byte b1 = utf8[pos + 1], b2 = utf8[pos + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false;
+            if (b0 == 0xED && b1 > 0x9F) return false;
+            pos += 3; return true;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (pos + 3 >= len) return false;
+            byte b1 = utf8[pos + 1], b2 = utf8[pos + 2], b3 = utf8[pos + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false;
+            if (b0 == 0xF4 && b1 > 0x8F) return false;
+            pos += 4; return true;
+        }
+        return false;
+    }
+
+    private static int HexVal(byte b) {
+        if (b >= (byte)'0' && b <= (byte)'9') return b - (byte)'0';
+        if (b >= (byte)'a' && b <= (byte)'f') return 10 + (b - (byte)'a');
+        if (b >= (byte)'A' && b <= (byte)'F') return 10 + (b - (byte)'A');
+        return -1;
+    }
+
+    private static bool ScanJsonString(byte[] utf8, ref int pos, int len, long deadlineQpc, out int strStart, out int strLen, out bool hasEscapes, out bool timedOut) {
+        strStart = 0; strLen = 0; hasEscapes = false; timedOut = false;
+        if (pos >= len || utf8[pos] != (byte)'"') return false;
+        pos++;
+        strStart = pos;
+        int sSteps = 0;
+        while (pos < len) {
+            if ((++sSteps & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+            byte b = utf8[pos];
+            if (b == (byte)'"') {
+                strLen = pos - strStart;
+                pos++;
+                return true;
+            }
+            if (b < 0x20) return false;
+            if (b == (byte)'\\') {
+                hasEscapes = true;
+                pos++;
+                if (pos >= len) return false;
+                byte esc = utf8[pos++];
+                if (esc == (byte)'u') {
+                    if (pos + 4 > len) return false;
+                    int code = 0;
+                    for (int k = 0; k < 4; k++) {
+                        int hv = HexVal(utf8[pos++]);
+                        if (hv < 0) return false;
+                        code = (code << 4) | hv;
+                    }
+                    // PR1145 r34 (luna r87 A1): reject unpaired UTF-16 surrogates in ALL JSON strings,
+                    // including unknown fields skipped by DecodeUtf8SliceBounded.
+                    if (code >= 0xD800 && code <= 0xDBFF) {
+                        if (pos + 6 > len || utf8[pos] != (byte)'\\' || utf8[pos + 1] != (byte)'u') return false;
+                        pos += 2;
+                        int low = 0;
+                        for (int k = 0; k < 4; k++) {
+                            int hv = HexVal(utf8[pos++]);
+                            if (hv < 0) return false;
+                            low = (low << 4) | hv;
+                        }
+                        if (low < 0xDC00 || low > 0xDFFF) return false;
+                    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                        return false;
+                    }
+                } else if (esc != (byte)'"' && esc != (byte)'\\' && esc != (byte)'/' && esc != (byte)'b' && esc != (byte)'f' && esc != (byte)'n' && esc != (byte)'r' && esc != (byte)'t') {
+                    return false;
+                }
+            } else if (b >= 0x80) {
+                if (!ValidateUtf8Char(utf8, ref pos, len)) return false;
+            } else {
+                pos++;
+            }
+        }
+        return false;
+    }
+
+    private static bool ScanJsonNumber(byte[] utf8, ref int pos, int len, long deadlineQpc, out int numStart, out int numLen, out bool timedOut) {
+        numStart = pos; numLen = 0; timedOut = false;
+        if (pos < len && utf8[pos] == (byte)'-') pos++;
+        if (pos >= len) return false;
+        if (utf8[pos] == (byte)'0') {
+            pos++;
+        } else if (utf8[pos] >= (byte)'1' && utf8[pos] <= (byte)'9') {
+            pos++;
+            while (pos < len && utf8[pos] >= (byte)'0' && utf8[pos] <= (byte)'9') {
+                if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+                pos++;
+            }
+        } else {
+            return false;
+        }
+        if (pos < len && utf8[pos] == (byte)'.') {
+            pos++;
+            if (pos >= len || utf8[pos] < (byte)'0' || utf8[pos] > (byte)'9') return false;
+            while (pos < len && utf8[pos] >= (byte)'0' && utf8[pos] <= (byte)'9') {
+                if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+                pos++;
+            }
+        }
+        if (pos < len && (utf8[pos] == (byte)'e' || utf8[pos] == (byte)'E')) {
+            pos++;
+            if (pos < len && (utf8[pos] == (byte)'+' || utf8[pos] == (byte)'-')) pos++;
+            if (pos >= len || utf8[pos] < (byte)'0' || utf8[pos] > (byte)'9') return false;
+            while (pos < len && utf8[pos] >= (byte)'0' && utf8[pos] <= (byte)'9') {
+                if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+                pos++;
+            }
+        }
+        numLen = pos - numStart;
+        return numLen > 0;
+    }
+
+    private sealed class JsonFrame {
+        public bool IsObject;
+        public HashSet<string> Keys;
+        public int State; // 0: start, 1: expect key/end, 2: expect colon, 3: expect value, 4: expect comma/end
+        public string ActiveKey;
+    }
+
+    private static byte[] EncodeBounded(string s, int start, int count, long deadlineQpc, out bool timedOut, out bool badEncoding) {
+        timedOut = false;
+        badEncoding = false;
+        var enc = new System.Text.UTF8Encoding(false, true);
+        try {
+            using (var ms = new MemoryStream(count)) {
+                var encoder = enc.GetEncoder();
+                char[] inBuf = new char[4096];
+                byte[] outBuf = new byte[enc.GetMaxByteCount(4096)];
+                int offset = 0;
+                while (offset < count) {
+                    if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
+                    int chunk = Math.Min(4096, count - offset);
+                    s.CopyTo(start + offset, inBuf, 0, chunk);
+                    bool flush = (offset + chunk >= count);
+                    int bytesWritten = encoder.GetBytes(inBuf, 0, chunk, outBuf, 0, flush);
+                    ms.Write(outBuf, 0, bytesWritten);
+                    offset += chunk;
+                }
+                return ms.ToArray();
+            }
+        } catch (System.Text.EncoderFallbackException) {
+            badEncoding = true;
+            return null;
+        }
+    }
+
+    public static MlvAgyParseResult ParseStdoutBytesBounded(byte[] utf8, long deadlineQpc) {
+        var res = new MlvAgyParseResult();
+        if (utf8 == null || utf8.Length == 0) return res;
+        if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+        int len = utf8.Length;
+        int lineStart = 0;
+        while (lineStart < len) {
+            if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+            int scan = lineStart;
+            int nl = -1;
+            while (scan < len) {
+                if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                int chunk = Math.Min(4096, len - scan);
+                nl = Array.IndexOf(utf8, (byte)'\n', scan, chunk);
+                if (nl >= 0) break;
+                scan += chunk;
+            }
+            int lineEnd = (nl >= 0) ? nl : len;
+            if (lineEnd > lineStart && utf8[lineEnd - 1] == (byte)'\r') lineEnd--;
+            int tStart = lineStart;
+            while (tStart < lineEnd && (utf8[tStart] == (byte)' ' || utf8[tStart] == (byte)'\t' || utf8[tStart] == (byte)'\r' || utf8[tStart] == (byte)'\n')) {
+                if ((tStart & 4095) == 0 && DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                tStart++;
+            }
+            int tEnd = lineEnd;
+            while (tEnd > tStart && (utf8[tEnd - 1] == (byte)' ' || utf8[tEnd - 1] == (byte)'\t' || utf8[tEnd - 1] == (byte)'\r' || utf8[tEnd - 1] == (byte)'\n')) {
+                if ((tEnd & 4095) == 0 && DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                tEnd--;
+            }
+            lineStart = (nl >= 0) ? (nl + 1) : len;
+            if (tEnd <= tStart) continue;
+            var stack = new List<JsonFrame>();
+            bool lineDup = false;
+            string lineEvent = null;
+            bool rootIsObject = false;
+            string lineInitModel = null;
+            string lineStatus = null, lineReason = null, lineResponse = null;
+            bool lineReasonInvalid = false;
+            long? lineNumTurns = null, lineCacheRead = null, lineOutputTokens = null;
+            bool lineMalformed = false;
+            int pos = tStart;
+            int uLen = tEnd;
+            bool wsTimedOut;
+            pos = SkipJsonWs(utf8, pos, uLen, deadlineQpc, out wsTimedOut);
+            if (wsTimedOut) { res.TimedOut = true; return res; }
+            bool rootDone = false;
+            while (!lineMalformed) {
+                if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                pos = SkipJsonWs(utf8, pos, uLen, deadlineQpc, out wsTimedOut);
+                if (wsTimedOut) { res.TimedOut = true; return res; }
+                if (stack.Count == 0) {
+                    if (rootDone) {
+                        if (pos < uLen) lineMalformed = true;
+                        break;
+                    }
+                    if (pos >= uLen) { lineMalformed = true; break; }
+                    byte ch = utf8[pos];
+                    if (ch == (byte)'{') {
+                        rootIsObject = true;
+                        pos++;
+                        stack.Add(new JsonFrame { IsObject = true, Keys = new HashSet<string>(StringComparer.Ordinal), State = 0 });
+                    } else if (ch == (byte)'[') {
+                        pos++;
+                        stack.Add(new JsonFrame { IsObject = false, State = 0 });
+                    } else {
+                        int dStart, dLen; bool dEsc, dTo;
+                        if (ch == (byte)'"') {
+                            if (!ScanJsonString(utf8, ref pos, uLen, deadlineQpc, out dStart, out dLen, out dEsc, out dTo)) {
+                                if (dTo) { res.TimedOut = true; return res; }
+                                lineMalformed = true;
+                            }
+                        } else if (ch == (byte)'-' || (ch >= (byte)'0' && ch <= (byte)'9')) {
+                            if (!ScanJsonNumber(utf8, ref pos, uLen, deadlineQpc, out dStart, out dLen, out dTo)) {
+                                if (dTo) { res.TimedOut = true; return res; }
+                                lineMalformed = true;
+                            }
+                        } else if (pos + 4 <= uLen && utf8[pos] == (byte)'t' && utf8[pos + 1] == (byte)'r' && utf8[pos + 2] == (byte)'u' && utf8[pos + 3] == (byte)'e') {
+                            pos += 4;
+                        } else if (pos + 5 <= uLen && utf8[pos] == (byte)'f' && utf8[pos + 1] == (byte)'a' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'s' && utf8[pos + 4] == (byte)'e') {
+                            pos += 5;
+                        } else if (pos + 4 <= uLen && utf8[pos] == (byte)'n' && utf8[pos + 1] == (byte)'u' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'l') {
+                            pos += 4;
+                        } else {
+                            lineMalformed = true;
+                        }
+                        rootDone = true;
+                    }
+                    continue;
+                }
+                var top = stack[stack.Count - 1];
+                if (top.IsObject) {
+                    if (top.State == 0 || top.State == 1) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (top.State == 0 && utf8[pos] == (byte)'}') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        int kStart, kLen; bool kEsc, kTo;
+                        if (!ScanJsonString(utf8, ref pos, uLen, deadlineQpc, out kStart, out kLen, out kEsc, out kTo)) {
+                            if (kTo) { res.TimedOut = true; return res; }
+                            lineMalformed = true; break;
+                        }
+                        bool keyTo;
+                        string key;
+                        try { key = DecodeUtf8SliceBounded(utf8, kStart, kLen, kEsc, deadlineQpc, out keyTo); }
+                        catch (FormatException) { lineMalformed = true; break; }
+                        if (keyTo) { res.TimedOut = true; return res; }
+                        if (!top.Keys.Add(key)) lineDup = true;
+                        top.ActiveKey = key;
+                        top.State = 2;
+                        continue;
+                    }
+                    if (top.State == 2) {
+                        if (pos >= uLen || utf8[pos] != (byte)':') { lineMalformed = true; break; }
+                        pos++;
+                        top.State = 3;
+                        continue;
+                    }
+                    if (top.State == 4) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (utf8[pos] == (byte)',') { pos++; top.State = 1; continue; }
+                        if (utf8[pos] == (byte)'}') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        lineMalformed = true; break;
+                    }
+                } else {
+                    if (top.State == 0) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (utf8[pos] == (byte)']') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        top.State = 3;
+                    } else if (top.State == 4) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (utf8[pos] == (byte)',') { pos++; top.State = 3; continue; }
+                        if (utf8[pos] == (byte)']') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        lineMalformed = true; break;
+                    }
+                }
+                if (pos >= uLen) { lineMalformed = true; break; }
+                byte vch = utf8[pos];
+                int depth = stack.Count;
+                string p1 = (depth >= 1 && stack[0].IsObject) ? stack[0].ActiveKey : null;
+                string p2 = (depth >= 2 && stack[1].IsObject) ? stack[1].ActiveKey : null;
+                string p3 = (depth >= 3 && stack[2].IsObject) ? stack[2].ActiveKey : null;
+                bool checkReason = (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal));
+                if (vch == (byte)'{') {
+                    if (checkReason) lineReasonInvalid = true;
+                    if (stack.Count >= 4096) { lineMalformed = true; break; }
+                    pos++;
+                    stack.Add(new JsonFrame { IsObject = true, Keys = new HashSet<string>(StringComparer.Ordinal), State = 0 });
+                } else if (vch == (byte)'[') {
+                    if (checkReason) lineReasonInvalid = true;
+                    if (stack.Count >= 4096) { lineMalformed = true; break; }
+                    pos++;
+                    stack.Add(new JsonFrame { IsObject = false, State = 0 });
+                } else if (vch == (byte)'"') {
+                    int sStart, sLen; bool sEsc, sTo;
+                    if (!ScanJsonString(utf8, ref pos, uLen, deadlineQpc, out sStart, out sLen, out sEsc, out sTo)) {
+                        if (sTo) { res.TimedOut = true; return res; }
+                        lineMalformed = true; break;
+                    }
+                    bool needStr = (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) ||
+                                   (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) ||
+                                   (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) &&
+                                    (string.Equals(p2, "status", StringComparison.Ordinal) ||
+                                     string.Equals(p2, "finished_reason", StringComparison.Ordinal) ||
+                                     string.Equals(p2, "response", StringComparison.Ordinal)));
+                    if (needStr) {
+                        bool strTo;
+                        string val;
+                        try { val = DecodeUtf8SliceBounded(utf8, sStart, sLen, sEsc, deadlineQpc, out strTo); }
+                        catch (FormatException) { lineMalformed = true; break; }
+                        if (strTo) { res.TimedOut = true; return res; }
+                        if (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) lineEvent = val;
+                        else if (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) lineInitModel = val;
+                        else if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal)) {
+                            if (string.Equals(p2, "status", StringComparison.Ordinal)) lineStatus = val ?? "";
+                            else if (string.Equals(p2, "finished_reason", StringComparison.Ordinal)) lineReason = val ?? "";
+                            else if (string.Equals(p2, "response", StringComparison.Ordinal)) lineResponse = val ?? "";
+                        }
+                    }
+                    top.State = 4;
+                } else if (vch == (byte)'-' || (vch >= (byte)'0' && vch <= (byte)'9')) {
+                    if (checkReason) lineReasonInvalid = true;
+                    int nStart, nLen; bool nTo;
+                    if (!ScanJsonNumber(utf8, ref pos, uLen, deadlineQpc, out nStart, out nLen, out nTo)) {
+                        if (nTo) { res.TimedOut = true; return res; }
+                        lineMalformed = true; break;
+                    }
+                    if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "num_turns", StringComparison.Ordinal)) {
+                        if (nLen <= 12) {
+                            int nt;
+                            if (int.TryParse(System.Text.Encoding.ASCII.GetString(utf8, nStart, nLen), out nt) && nt >= 0) lineNumTurns = nt;
+                        }
+                    } else if (depth == 3 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "usage", StringComparison.Ordinal)) {
+                        if (nLen <= 22) {
+                            long tv;
+                            string numStr = System.Text.Encoding.ASCII.GetString(utf8, nStart, nLen);
+                            if (string.Equals(p3, "cache_read_tokens", StringComparison.Ordinal) && long.TryParse(numStr, out tv) && tv >= 0) lineCacheRead = tv;
+                            else if (string.Equals(p3, "output_tokens", StringComparison.Ordinal) && long.TryParse(numStr, out tv) && tv >= 0) lineOutputTokens = tv;
+                        }
+                    }
+                    top.State = 4;
+                } else if (pos + 4 <= uLen && utf8[pos] == (byte)'t' && utf8[pos + 1] == (byte)'r' && utf8[pos + 2] == (byte)'u' && utf8[pos + 3] == (byte)'e') {
+                    if (checkReason) lineReasonInvalid = true;
+                    pos += 4; top.State = 4;
+                } else if (pos + 5 <= uLen && utf8[pos] == (byte)'f' && utf8[pos + 1] == (byte)'a' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'s' && utf8[pos + 4] == (byte)'e') {
+                    if (checkReason) lineReasonInvalid = true;
+                    pos += 5; top.State = 4;
+                } else if (pos + 4 <= uLen && utf8[pos] == (byte)'n' && utf8[pos + 1] == (byte)'u' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'l') {
+                    if (checkReason) lineReasonInvalid = true;
+                    pos += 4; top.State = 4;
+                } else {
+                    lineMalformed = true; break;
+                }
+            }
+            if (lineMalformed) {
+                res.MalformedJson = true;
+            } else {
+                if (lineDup) res.DuplicateKey = true;
+                if (rootIsObject && lineEvent != null) {
+                    if (string.Equals(lineEvent, "init", StringComparison.Ordinal)) {
+                        if (res.ResultSeen || res.InitSeen) res.OrderValid = false;
+                        res.InitSeen = true;
+                        if (lineInitModel != null) res.InitModel = lineInitModel;
+                    } else if (string.Equals(lineEvent, "result", StringComparison.Ordinal)) {
+                        if (!res.InitSeen || res.ResultSeen) res.OrderValid = false;
+                        res.ResultSeen = true;
+                        if (lineStatus != null) res.Status = lineStatus;
+                        if (lineReason != null) res.Reason = lineReason;
+                        if (lineReasonInvalid) res.ReasonInvalid = true;
+                        if (lineResponse != null) res.Response = lineResponse;
+                        if (lineNumTurns.HasValue) res.NumTurns = lineNumTurns.Value;
+                        if (lineCacheRead.HasValue) res.CacheReadTokens = lineCacheRead.Value;
+                        if (lineOutputTokens.HasValue) res.OutputTokens = lineOutputTokens.Value;
+                    }
+                }
+            }
+        }
+        return res;
+    }
+}
+
+public sealed class MlvLedgerAppendResult {
+    public bool RowWritten;
+    public bool WriteUncertain;
+    public bool IoCompleted;
+    public Exception Error;
+}
+
+public static class MlvLedgerIo {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CancelSynchronousIo(IntPtr hThread);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DuplicateHandle(IntPtr hSrcProc, IntPtr hSrc, IntPtr hDstProc, out IntPtr lpDst, uint access, bool inherit, uint opts);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private static int RemainingMs(long deadlineQpc) {
+        long remTicks = deadlineQpc - System.Diagnostics.Stopwatch.GetTimestamp();
+        if (remTicks <= 0) return 0;
+        double ms = Math.Floor(remTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+        if (ms <= 0) return 0;
+        return ms >= int.MaxValue ? int.MaxValue : (int)ms;
+    }
+
+    public static MlvLedgerAppendResult AppendBounded(string path, byte[] bytes, long deadlineQpc) {
+        var res = new MlvLedgerAppendResult { RowWritten = false, IoCompleted = true, Error = null };
+        int remOpenMs = RemainingMs(deadlineQpc);
+        if (remOpenMs <= 0) {
+            res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+            return res;
+        }
+        int openGate = 0; // 0 = opening, 1 = handed off to caller, 2 = caller timed out
+        object handleLock = new object();
+        IntPtr workerHandle = IntPtr.Zero;
+        FileStream openedStream = null;
+        Task writeTask = null;
+        Task flushTask = null;
+        using (var cts = new CancellationTokenSource(remOpenMs)) {
+            var token = cts.Token;
+            var openTask = Task.Run(() => {
+                IntPtr hDup = IntPtr.Zero;
+                if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), out hDup, 0, false, 2)) {
+                    lock (handleLock) { workerHandle = hDup; }
+                }
+                FileStream fs = null;
+                try {
+                    token.ThrowIfCancellationRequested();
+                    if (RemainingMs(deadlineQpc) <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                    var dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    token.ThrowIfCancellationRequested();
+                    if (RemainingMs(deadlineQpc) <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                    fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 1, true);
+                    if (Interlocked.CompareExchange(ref openGate, 1, 0) != 0) {
+                        fs.Dispose();
+                        fs = null;
+                        throw new OperationCanceledException(token);
+                    }
+                    var handoff = fs;
+                    fs = null;
+                    return handoff;
+                } catch {
+                    if (fs != null) fs.Dispose();
+                    throw;
+                } finally {
+                    lock (handleLock) {
+                        if (workerHandle != IntPtr.Zero) { CloseHandle(workerHandle); workerHandle = IntPtr.Zero; }
+                    }
+                }
+            });
+            try {
+                if (!openTask.Wait(RemainingMs(deadlineQpc))) {
+                    cts.Cancel();
+                    if (Interlocked.CompareExchange(ref openGate, 2, 0) != 0) {
+                        openTask.ContinueWith(t => {
+                            if (t.Status == TaskStatus.RanToCompletion && t.Result != null) {
+                                try { t.Result.Dispose(); } catch { }
+                            }
+                        }, TaskScheduler.Default);
+                    } else {
+                        lock (handleLock) {
+                            if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
+                        }
+                    }
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
+                openedStream = openTask.GetAwaiter().GetResult();
+                int remWriteMs = RemainingMs(deadlineQpc);
+                if (remWriteMs <= 0) {
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
+                cts.CancelAfter(remWriteMs);
+                writeTask = openedStream.WriteAsync(bytes, 0, bytes.Length, token);
+                remWriteMs = RemainingMs(deadlineQpc);
+                if (remWriteMs <= 0) {
+                    cts.Cancel();
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
+                if (!writeTask.Wait(remWriteMs)) {
+                    cts.Cancel();
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
+                writeTask.GetAwaiter().GetResult();
+                res.RowWritten = true;
+                int remFlushMs = RemainingMs(deadlineQpc);
+                if (remFlushMs <= 0) {
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
+                cts.CancelAfter(remFlushMs);
+                flushTask = openedStream.FlushAsync(token);
+                remFlushMs = RemainingMs(deadlineQpc);
+                if (remFlushMs <= 0) {
+                    cts.Cancel();
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
+                if (!flushTask.Wait(remFlushMs)) {
+                    cts.Cancel();
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
+                flushTask.GetAwaiter().GetResult();
+            } catch (OperationCanceledException) {
+                res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+            } catch (Exception ex) {
+                res.Error = ex;
+            } finally {
+                if (writeTask != null && writeTask.Status == TaskStatus.RanToCompletion &&
+                    flushTask != null && flushTask.Status == TaskStatus.RanToCompletion) {
+                    res.RowWritten = true;
+                } else if (writeTask != null) {
+                    res.RowWritten = false;
+                    res.WriteUncertain = true;
+                }
+                res.IoCompleted = openTask.IsCompleted &&
+                                  (writeTask == null || writeTask.IsCompleted) &&
+                                  (flushTask == null || flushTask.IsCompleted);
+                if (openedStream != null && res.IoCompleted) openedStream.Dispose();
+            }
+        }
+        return res;
+    }
+}
+'@
+}
+
+function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000, [long]$DeadlineQpc = 0, [hashtable]$WriteState = $null, [bool]$UseDeadline = $false) {
     # MLV-DISPATCH-LEDGER-WRITER-V3-SERIALIZED - the product-ratio guard requires this exact token in BOTH ledger writer files of every
     # registered checkout. Change it only together with a change to how rows are serialized.
     # SERIALIZED with every other ledger writer by one machine-wide mutex. FileMode.Append records EOF
     # as each stream's private offset, so two unserialized writers can overwrite each other's row.
     # Invoke-Workstream.ps1's Write-DispatchReservation takes the SAME mutex name; keep them equal.
-    $dir = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($Row | ConvertTo-Json -Compress -Depth 4) + "`n")
+    if ($WaitTimeoutMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
+    if ($UseDeadline -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+    $lockClock = [System.Diagnostics.Stopwatch]::StartNew()
     $mutex = [Threading.Mutex]::new($false, 'Global\MLV-App-DispatchLedger')
     $held = $false
+    $ioCompleted = $true
     try {
-        try { $held = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $held = $true }
-        if (-not $held) { throw 'dispatch ledger lock timeout' }
-        $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        while (-not $held) {
+            $capLeftMs = [double]$WaitTimeoutMs - $lockClock.Elapsed.TotalMilliseconds
+            if ($capLeftMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
+            $remWaitMs = $capLeftMs
+            if ($UseDeadline) {
+                $dlLeftMs = Get-AgyRemainingMs $DeadlineQpc
+                if ($dlLeftMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+                $remWaitMs = [math]::Min($remWaitMs, $dlLeftMs)
+            }
+            $sliceMs = [int][math]::Min(200.0, [math]::Max(0.0, [math]::Floor($remWaitMs)))
+            try { $held = $mutex.WaitOne($sliceMs) } catch [Threading.AbandonedMutexException] { $held = $true }
+        }
+        if ($UseDeadline -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+            throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+        }
+        if ($lockClock.Elapsed.TotalMilliseconds -ge [double]$WaitTimeoutMs) {
+            throw [System.TimeoutException]::new('dispatch ledger lock timeout')
+        }
+        if ($UseDeadline) {
+            $appendRes = [MlvLedgerIo]::AppendBounded($Path, $bytes, $DeadlineQpc)
+            $ioCompleted = $appendRes.IoCompleted
+            if ($appendRes.RowWritten -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
+            elseif ($appendRes.WriteUncertain -and $null -ne $WriteState) { $WriteState['writeUncertain'] = $true }
+            if ($null -ne $appendRes.Error) { throw $appendRes.Error }
+        } else {
+            $dir = Split-Path -Parent $Path
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try {
+                try { $stream.Write($bytes, 0, $bytes.Length) }
+                catch {
+                    if ($null -ne $WriteState) { $WriteState['writeUncertain'] = $true }
+                    throw
+                }
+                if ($null -ne $WriteState) { $WriteState['rowWritten'] = $true }
+                try { $stream.Flush($true) }
+                catch {
+                    if ($null -ne $WriteState) {
+                        $WriteState['rowWritten'] = $false
+                        $WriteState['writeUncertain'] = $true
+                    }
+                    throw
+                }
+            } finally { $stream.Dispose() }
+        }
     } finally {
-        if ($held) { $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        if (-not $held -or $ioCompleted) {
+            if ($held) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        } else {
+            # Keep the mutex held (and un-disposed) until process exit so a still-running I/O worker
+            # cannot race with any concurrent writer; OS process teardown ends both together.
+            $script:heldInflightLedgerMutex = $mutex
+        }
     }
 }
 
-function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
+function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQpc = 0) {
+    # PR1145 r43 (luna r96 A1): remove shadowed duplicate above and honor optional DeadlineQpc inside Move retry loop.
+    if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+        throw [TimeoutException]::new('agy final-answer write budget exhausted before temp write')
+    }
     $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         [IO.File]::WriteAllText($tmp, $Content, [Text.UTF8Encoding]::new($false))
@@ -919,14 +1724,23 @@ function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
         # Retry with a short bounded backoff; the final attempt's exception still propagates unchanged.
         $retry = [Diagnostics.Stopwatch]::StartNew(); $delayMs = 10
         while ($true) {
+            if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+                throw [TimeoutException]::new('agy final-answer write budget exhausted before move')
+            }
             try { [IO.File]::Move($tmp, $Path, $true); break }
             catch [UnauthorizedAccessException], [IO.IOException] {
                 if ($retry.ElapsedMilliseconds -ge 2000) { throw }
-                Start-Sleep -Milliseconds $delayMs; $delayMs = [Math]::Min($delayMs * 2, 200)
+                $sleepMs = $delayMs
+                if ($DeadlineQpc -gt 0) {
+                    $remMs = [math]::Floor((Get-AgyRemainingMs $DeadlineQpc))
+                    if ($remMs -le 0) { throw [TimeoutException]::new('agy final-answer write budget exhausted during retry') }
+                    $sleepMs = [int][math]::Min($delayMs, [math]::Min(2147483647.0, $remMs))
+                }
+                Start-Sleep -Milliseconds $sleepMs; $delayMs = [Math]::Min($delayMs * 2, 200)
             }
         }
     } finally {
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
     }
 }
 
@@ -997,13 +1811,19 @@ public static class MlvLaneJob {
   }
   public static bool WaitJobEmpty(IntPtr job, int timeoutMs) {
     Stopwatch clock=Stopwatch.StartNew();
+    bool first=true;
     while(true) {
+      long elapsed=clock.ElapsedMilliseconds;
+      if(!first && elapsed>=timeoutMs) return false;
+      first=false;
       BASIC_ACCOUNTING info;
       if(!QueryInformationJobObject(job,1,out info,(uint)Marshal.SizeOf(typeof(BASIC_ACCOUNTING)),IntPtr.Zero))
         throw new Win32Exception(Marshal.GetLastWin32Error(),"QueryInformationJobObject");
+      if(timeoutMs>0 && clock.ElapsedMilliseconds>=timeoutMs) return false;
       if(info.ActiveProcesses==0) return true;
-      if(clock.ElapsedMilliseconds>=timeoutMs) return false;
-      Thread.Sleep(25);
+      long left=timeoutMs-clock.ElapsedMilliseconds;
+      if(left<=0) return false;
+      Thread.Sleep((int)Math.Min(25, left));
     }
   }
   // r13 (Dot B2): an image hold whose readers are not known gone stays open until the lane PROCESS exits. Rooted here so that neither the end of a
@@ -1180,6 +2000,49 @@ $ImageHolds = [System.Collections.Generic.List[object]]::new()
 $imageHoldRelease = $null
 # The inert host of a codex lane with images (see the launch below); $null on every other lane.
 $codexImageHost = $null
+$agyHost = $null
+$codexHostSource = @'
+$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+$line=[Console]::In.ReadLine(); if([string]::IsNullOrEmpty($line)){exit 126}
+$t=$line.Split('.')
+function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($t[$i]))}
+function Fail([string]$kind,$err){
+  $path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+  [IO.File]::WriteAllText($tmp,"${kind}: $($err.Exception.GetBaseException().Message)",[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path); exit 127
+}
+$p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
+for($i=4;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
+$p.UseShellExecute=$false; $p.RedirectStandardInput=$true
+try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'codex-start-failed' $_}
+try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'codex-stdin-write-failed' $_}
+$c.WaitForExit(); exit $c.ExitCode
+'@
+$agyHostSource = @'
+$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+$line=[Console]::In.ReadLine(); if([string]::IsNullOrEmpty($line)){exit 126}
+$t=$line.Split('.')
+function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($t[$i]))}
+function Fail([string]$kind,$err){
+  $baseErr = if ($err -is [System.Management.Automation.ErrorRecord]) { $err.Exception.GetBaseException() } elseif ($err -is [Exception]) { $err.GetBaseException() } else { $err }
+  $detail = if ($baseErr -and $baseErr.Message) { $baseErr.Message } else { [string]$err }
+  $detail = ($detail -replace '[\r\n]+', ' ').Trim()
+  if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'unknown' }
+  $msg="${kind}: $detail"
+  $tagged="[mlv-agy-host:$(Text 5)] $msg"
+  [Console]::Error.WriteLine($tagged)
+  try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$tagged,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path,$true)}catch{}
+  exit 127
+}
+$p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
+for($i=6;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
+$p.UseShellExecute=$false; $p.RedirectStandardInput=$true
+$dl=[long](Text 4)
+if([Diagnostics.Stopwatch]::GetTimestamp() -ge $dl){Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
+try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'agy-start-failed' $_}
+if([Diagnostics.Stopwatch]::GetTimestamp() -ge $dl){try{$c.Kill($true)}catch{}; Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
+try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'agy-stdin-write-failed' $_}
+$c.WaitForExit(); exit $c.ExitCode
+'@
 $IMAGE_READER_KILL_WAIT_MS = 15000
 # r13 (Dot B2): the readers of a snapshot are the members of the lane's job, not the direct process: a descendant that was handed the path can outlive
 # its parent. The tree kill runs whether or not the direct process has exited, and only the job reporting no live member answers 'released'. Never throws.
@@ -1226,6 +2089,30 @@ function Stop-CodexDirectChildTree {
         try { if (-not ($member.WaitForExit($leftMs))) { return 'uncertain:wait-timeout' } } catch { return 'uncertain:tree-unreadable' }
     }
     if ($treeWalk.Uncertain) { return "uncertain:$($treeWalk.Uncertain)" }
+    return 'killed'
+}
+function Stop-AgyJobTree {
+    param([Parameter(Mandatory = $true)][IntPtr]$Job, [Parameter(Mandatory = $true)][long]$DeadlineQpc, [switch]$OnlyIfActive)
+    if ($Job -eq [IntPtr]::Zero) { return 'uncertain:tree-unreadable' }
+    $isEmpty = $false
+    try {
+        if ($OnlyIfActive) { $isEmpty = [MlvLaneJob]::WaitJobEmpty($Job, 0) }
+    } catch {
+        return 'uncertain:tree-unreadable'
+    }
+    if ($OnlyIfActive -and $isEmpty) {
+        if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { return 'uncertain:wait-timeout' }
+        return 'empty'
+    }
+    try { [MlvLaneJob]::TerminateOrThrow($Job) } catch { return 'uncertain:kill-failed' }
+    $remWait = [int][math]::Min(15000.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
+    if ($remWait -le 0) { return 'uncertain:wait-timeout' }
+    try {
+        if (-not [MlvLaneJob]::WaitJobEmpty($Job, $remWait)) { return 'uncertain:wait-timeout' }
+    } catch {
+        return 'uncertain:tree-unreadable'
+    }
+    if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { return 'uncertain:wait-timeout' }
     return 'killed'
 }
 # `pwsh -File` cannot bind an array: it hands over ONE string, and a second path would bind positionally to
@@ -2213,7 +3100,7 @@ if ($ReasoningEffort) { $cfg.effort = $ReasoningEffort }
 # copied over -- and is filled in per engine below: a codex lane fills it the instant
 # its tier resolves (or its override is accepted); a claude lane fills it only after the
 # child exits, from the canonicalModel(s) its own JSON output reports it actually ran as.
-$RequestedModel = if ($cfg.engine -eq 'claude') { $cfg.model } else { $cfg.tier }
+$RequestedModel = if ($cfg.engine -in @('claude', 'agy')) { $cfg.model } else { $cfg.tier }
 $PinnedByOverride = [bool]$ModelOverride
 $ResolvedModel = 'unknown'
 $AuxiliaryModels = @()
@@ -2262,8 +3149,8 @@ if ($cfg.engine -eq 'codex') {
             $CodexExeStamp.path, $(if ($CodexExeStamp.version) { $CodexExeStamp.version } else { 'version unknown' }))
     }
 }
-$RealExeForLane = if ($cfg.engine -eq 'claude') { $REAL_CLAUDE_EXE } else { $REAL_CODEX_EXE }
-$ConfiguredExeForLane = if ($cfg.engine -eq 'claude') { $CLAUDE_EXE } else { $CODEX_EXE }
+$RealExeForLane = switch ($cfg.engine) { 'claude' { $REAL_CLAUDE_EXE } 'agy' { $REAL_AGY_EXE } default { $REAL_CODEX_EXE } }
+$ConfiguredExeForLane = switch ($cfg.engine) { 'claude' { $CLAUDE_EXE } 'agy' { $AGY_EXE } default { $CODEX_EXE } }
 $LaneEffortMustBeHighRefusal = $null
 if ($ConfiguredExeForLane -eq $RealExeForLane -and $cfg.effort -ne 'high') {
     $LaneEffortMustBeHighRefusal = "lane-effort-must-be-high: a real lane may only run at 'high' effort (owner ruling 2026-09-26); refusing effort '$($cfg.effort)' for lane '$Lane'."
@@ -2323,7 +3210,11 @@ Write-Utf8NoBom $rcptPath (([ordered]@{
 # receipt and a failed run was indistinguishable from one that never ran. That
 # is the exact defect this runner's own card list called SWEEP-RECEIPT-1.
 $startedUtc = (Get-Date).ToUniversalTime()
+$swStartQpc = [System.Diagnostics.Stopwatch]::GetTimestamp()
 $sw         = [System.Diagnostics.Stopwatch]::StartNew()
+$deadlineQpc = $swStartQpc + [long]($TimeoutSec * [System.Diagnostics.Stopwatch]::Frequency)
+$agyNoChildTimeout = $false
+function Get-AgyRemainingMs { param([long]$Deadline) (([double]($Deadline - [System.Diagnostics.Stopwatch]::GetTimestamp())) * 1000.0) / [double][System.Diagnostics.Stopwatch]::Frequency }
 $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
 $exitCode   = -999
 $timedOut   = $false
@@ -2340,6 +3231,11 @@ $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
 # Harvested child stdout; initialised here so the finally can classify work evidence on every path.
 $stdout = ''
+$stdoutTruncated = $false
+$stderrTruncated = $false
+$captureFault = $false
+$agyDeadlineExpired = $false
+$preAgyWorkEvidence = $null
 # Codex answer (last-message file, else stdout) set at harvest; '' on every path that never harvested one.
 $codexAnswerEvidence = ''
 $authority  =[ordered]@{ permissionMode = 'unset'; allowedTools = 'unset'; sandbox = 'unset'; writableRoot = $null }
@@ -2432,14 +3328,22 @@ if ($LaneEffortMustBeHighRefusal) { throw $LaneEffortMustBeHighRefusal }
 # writes 'reserved' and counts toward the product-ratio guard's rate; a launch that
 # Invoke-Workstream already reserved writes 'linked' and does not. A row that cannot be written
 # refuses the launch, because a launch the ledger does not show breaks coverage for seven days.
-$dispatchLedgerState = if ($DispatchReservationId) { 'linked' } else { 'reserved' }
-$dispatchLedgerReservationId = if ($DispatchReservationId) { $DispatchReservationId } else { [guid]::NewGuid().ToString() }
+if ($cfg.engine -eq 'agy' -and $AllowEdits) {
+    throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)"
+}
+$dispatchLedgerState = $null
+$dispatchLedgerReservationId = $null
+$pendingLedgerState = if ($DispatchReservationId) { 'linked' } else { 'reserved' }
+$pendingLedgerReservationId = if ($DispatchReservationId) { $DispatchReservationId } else { [guid]::NewGuid().ToString() }
+$ledgerWriteState = @{ rowWritten = $false; writeUncertain = $false }
 try {
-    Add-DispatchLedgerRow -Path $DispatchLedgerPath -Row ([ordered]@{
+    $ledgerWaitMs = 30000
+    $ledgerDeadlineQpc = if ($cfg.engine -eq 'agy') { $deadlineQpc } else { 0L }
+    Add-DispatchLedgerRow -Path $DispatchLedgerPath -WaitTimeoutMs $ledgerWaitMs -DeadlineQpc $ledgerDeadlineQpc -UseDeadline:($cfg.engine -eq 'agy') -WriteState $ledgerWriteState -Row ([ordered]@{
         schemaVersion = 2
         venue         = 'invoke-lane'
-        reservationId = $dispatchLedgerReservationId
-        state         = $dispatchLedgerState
+        reservationId = $pendingLedgerReservationId
+        state         = $pendingLedgerState
         card          = $Card
         lane          = $Lane
         allowEdits    = [bool]$AllowEdits
@@ -2447,7 +3351,32 @@ try {
         receiptPath   = $rcptPath
         recordedUtc   = (Get-Date).ToUniversalTime().ToString('o')
     })
+    $dispatchLedgerState = $pendingLedgerState
+    $dispatchLedgerReservationId = $pendingLedgerReservationId
+    if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+    }
+} catch [System.TimeoutException] {
+    if ($ledgerWriteState['rowWritten']) {
+        $dispatchLedgerState = $pendingLedgerState
+        $dispatchLedgerReservationId = $pendingLedgerReservationId
+    } elseif ($ledgerWriteState['writeUncertain']) {
+        $dispatchLedgerState = 'uncertain'
+        $dispatchLedgerReservationId = $pendingLedgerReservationId
+    }
+    if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) { throw }
+    throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 } catch {
+    if ($ledgerWriteState['rowWritten']) {
+        $dispatchLedgerState = $pendingLedgerState
+        $dispatchLedgerReservationId = $pendingLedgerReservationId
+    } elseif ($ledgerWriteState['writeUncertain']) {
+        $dispatchLedgerState = 'uncertain'
+        $dispatchLedgerReservationId = $pendingLedgerReservationId
+    }
+    if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        throw [System.TimeoutException]::new("dispatch-ledger-budget-exhausted: $($_.Exception.Message)")
+    }
     throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 }
 
@@ -2694,6 +3623,36 @@ if ($cfg.engine -eq 'claude') {
         # rather than inventing an 'unverified' third state that would only blur the same fact.
         backgroundGateInterpreterSha256 = $backgroundInterpreterLaunchSha256
     }
+} elseif ($cfg.engine -eq 'agy') {
+    if ($AllowEdits) { throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)" }
+    $exe = $AGY_EXE
+    if (-not (Test-Path -LiteralPath $exe)) { throw "launcher missing: $exe" }
+    $SelectedModel = if ($ModelOverride) { $ModelOverride } else { $RequestedModel }
+    $launchFile = $exe
+    $launchArgv = @(
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--model', $SelectedModel,
+        '--mode', 'plan',
+        '--sandbox',
+        '--print-timeout', ("{0}s" -f $TimeoutSec),
+        '-p='
+    )
+    $stdinContent = (@{
+        event   = 'user'
+        message = @{
+            role    = 'user'
+            content = $Prompt
+        }
+    } | ConvertTo-Json -Compress -Depth 4)
+    $authority = [ordered]@{
+        permissionMode = 'plan'
+        allowedTools   = 'READ_ONLY'
+        sandbox        = 'sandbox'
+        writableRoot   = $null
+        maxTurns       = 'n/a (agy stream-json)'
+        denyRules      = @()
+    }
 } else {
     $exe  = $CODEX_EXE
     $sandbox = if ($AllowEdits) { 'workspace-write' } else { 'read-only' }
@@ -2922,7 +3881,7 @@ $psi.RedirectStandardError  = $true
 $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $psi.StandardErrorEncoding  = [System.Text.UTF8Encoding]::new($false)
 
-if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
+if (($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) -or $sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
     throw [TimeoutException]::new('launch-budget-exhausted')
 }
 
@@ -2930,7 +3889,7 @@ if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
 # by an earlier attempt read as a start failure of a clean child, an output-drain timeout, or the child's answer. Removed before any process can write one; a file
 # that cannot be removed fails the launch.
 $hostDrainPath = "$base.host-drain.json"
-foreach ($sidecar in @($hostDrainPath, "$base.codex-host-failure.txt", $lastPath)) {
+foreach ($sidecar in @($hostDrainPath, "$base.codex-host-failure.txt", "$base.agy-host-failure.txt", $lastPath)) {
     if ($sidecar -and (Test-Path -LiteralPath $sidecar)) { Remove-Item -LiteralPath $sidecar -Force -ErrorAction Stop }
 }
 
@@ -2949,7 +3908,8 @@ $p.CreateNoWindow=$true
 $p.RedirectStandardInput=$true; $p.RedirectStandardOutput=$true; $p.RedirectStandardError=$true
 $p.StandardOutputEncoding=[Text.UTF8Encoding]::new($false); $p.StandardErrorEncoding=[Text.UTF8Encoding]::new($false)
 $child=[Diagnostics.Process]::Start($p);
-$ob=[IO.MemoryStream]::new(); $eb=[IO.MemoryStream]::new(); $os=$child.StandardOutput.BaseStream; $es=$child.StandardError.BaseStream
+Add-Type -TypeDefinition 'using System; using System.IO; using System.Threading; using System.Threading.Tasks; public sealed class MlvHostCapStream : MemoryStream { private readonly int _m; public MlvHostCapStream(int m){_m=m;} public override void Write(byte[] b,int o,int c){if(c<=0)return;int r=_m-(int)Math.Min((long)_m,Length);if(r<=0)return;base.Write(b,o,Math.Min(c,r));} public override void WriteByte(byte v){if(Length<_m)base.WriteByte(v);} public override Task WriteAsync(byte[] b,int o,int c,CancellationToken t){Write(b,o,c);return Task.CompletedTask;} public override ValueTask WriteAsync(ReadOnlyMemory<byte> b,CancellationToken t=default){if(b.Length>0){int r=_m-(int)Math.Min((long)_m,Length);if(r>0)base.Write(b.Slice(0,Math.Min(b.Length,r)).Span);}return default;} }'
+$ob=[MlvHostCapStream]::new(16777217); $eb=[MlvHostCapStream]::new(16777217); $os=$child.StandardOutput.BaseStream; $es=$child.StandardError.BaseStream
 $ot=$os.CopyToAsync($ob); $et=$es.CopyToAsync($eb)
 $control=[ordered]@{schema='mlv-lane-child/v1';pid=$child.Id;createdUtc=$child.StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json -Compress
 $tmp=[string]$launch.controlPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
@@ -2992,6 +3952,19 @@ $enc=[Text.UTF8Encoding]::new($false)
     try { $containedHost.createdUtc = $proc.StartTime.ToUniversalTime().ToString('o') } catch { }
     [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
     $jobAssigned = $true
+} elseif ($cfg.engine -eq 'agy') {
+    $agyHost = [pscustomobject]@{ Program = $launchFile; Args = @($launchArgv); FailurePath = "$base.agy-host-failure.txt" }
+    $psi.FileName = (Get-Command pwsh.exe -ErrorAction Stop).Source
+    $psi.ArgumentList.Clear()
+    foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($agyHostSource)))) {
+        [void]$psi.ArgumentList.Add($a)
+    }
+    $jobHandle = [MlvLaneJob]::CreateKillOnClose()
+    if ((Get-AgyRemainingMs $deadlineQpc) -le 0) { throw [TimeoutException]::new('launch-budget-exhausted') }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
+    $jobAssigned = $true
+    if ((Get-AgyRemainingMs $deadlineQpc) -le 0) { throw [TimeoutException]::new('launch-budget-exhausted') }
 } else {
     # r11 (sol r10 B2): the shim bytes Resolve-CodexShimLaunch read must still be the bytes on disk now; a change is refused, typed.
     Set-CodexLaunchStartInfo -Psi $psi -Launch $codexLaunch -Argv $argv -ImageCount @($ImageAttachments).Count
@@ -3002,22 +3975,6 @@ $enc=[Text.UTF8Encoding]::new($false)
     # coercion, no console code page): failure path, stdin bytes, cwd, program, then each argument.
     if ($ImageHolds.Count -gt 0) {
         $codexImageHost = [pscustomobject]@{ Program = [string]$psi.FileName; Args = @($psi.ArgumentList); FailurePath = "$base.codex-host-failure.txt" }
-        $codexHostSource = @'
-$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
-$line=[Console]::In.ReadLine(); if([string]::IsNullOrEmpty($line)){exit 126}
-$t=$line.Split('.')
-function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($t[$i]))}
-function Fail([string]$kind,$err){
-  $path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
-  [IO.File]::WriteAllText($tmp,"${kind}: $($err.Exception.GetBaseException().Message)",[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path); exit 127
-}
-$p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
-for($i=4;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
-$p.UseShellExecute=$false; $p.RedirectStandardInput=$true
-try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'codex-start-failed' $_}
-try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'codex-stdin-write-failed' $_}
-$c.WaitForExit(); exit $c.ExitCode
-'@
         $psi.FileName = (Get-Command pwsh.exe -ErrorAction Stop).Source
         $psi.ArgumentList.Clear()
         foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($codexHostSource)))) {
@@ -3041,8 +3998,8 @@ if ($null -ne $codexImageHost) {
 # $OUTPUT_DRAIN_GRACE_MS for EOF (Complete-BoundedOutputDrain) instead of an unbounded `.Result`.
 $outStream = $proc.StandardOutput.BaseStream
 $errStream = $proc.StandardError.BaseStream
-$outBuf = [System.IO.MemoryStream]::new()
-$errBuf = [System.IO.MemoryStream]::new()
+$outBuf = [MlvBoundedMemoryStream]::new(16777216)
+$errBuf = [MlvBoundedMemoryStream]::new(16777216)
 $outTask = $outStream.CopyToAsync($outBuf)
 $errTask = $errStream.CopyToAsync($errBuf)
 
@@ -3101,13 +4058,34 @@ if ($cfg.engine -eq 'claude') {
     $hostFrame += @($codexImageHost.Args | ForEach-Object { & $hostText $_ })
     $proc.StandardInput.WriteLine($hostFrame -join '.')
     $proc.StandardInput.Close()
+} elseif ($cfg.engine -eq 'agy') {
+    $agyHostNonce = [guid]::NewGuid().ToString('N')
+    $agyHost | Add-Member -NotePropertyName Nonce -NotePropertyValue $agyHostNonce -Force
+    $hostText = { param([string]$s) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)) }
+    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineQpc)), (& $hostText $agyHostNonce))
+    $hostFrame += @($agyHost.Args | ForEach-Object { & $hostText $_ })
+    $frameLine = $hostFrame -join '.'
+    $writeRemMs = [math]::Floor((Get-AgyRemainingMs $deadlineQpc))
+    if ($writeRemMs -le 0) {
+        throw [TimeoutException]::new("agy stdin write budget exhausted before send (${TimeoutSec}s deadline)")
+    }
+    $writeTask = $proc.StandardInput.WriteLineAsync($frameLine)
+    # PR1145 r38 (sol r37 #2): re-sample remaining time after WriteLineAsync returns before blocking on Wait.
+    $writeWaitMs = [math]::Floor((Get-AgyRemainingMs $deadlineQpc))
+    if ($writeWaitMs -le 0) {
+        throw [TimeoutException]::new("agy stdin write budget exhausted (${TimeoutSec}s deadline)")
+    }
+    if (-not $writeTask.Wait([int][math]::Min(2147483647.0, $writeWaitMs))) {
+        throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
+    }
+    $proc.StandardInput.Close()
 } else {
     $proc.StandardInput.Write($stdinContent)
     $proc.StandardInput.Close()
 }
 
 $timedOut = $false
-$remainingMs = [math]::Max(0.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+$remainingMs = if ($cfg.engine -eq 'agy') { [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $deadlineQpc))) } else { [math]::Max(0.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)) }
 if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0, $remainingMs))) {
     $timedOut = $true
     # Closing the job is the authoritative descendant cleanup for a Claude-engine lane (a Codex lane with no image has
@@ -3115,12 +4093,33 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
     # harvesting pipes, which descendants could otherwise keep open indefinitely.
     # r13 (Dot B2): a codex lane with images keeps its job open: Stop-CodexImageReaderTree below kills the tree and must still be able to ask whether it is empty.
     if ($null -eq $codexImageHost) {
-        if ($jobHandle -ne [IntPtr]::Zero) {
-            [void][MlvLaneJob]::CloseHandle($jobHandle)
-            $jobHandle = [IntPtr]::Zero
+        if ($cfg.engine -eq 'agy') {
+            $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -DeadlineQpc $deadlineQpc
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                [void][MlvLaneJob]::CloseHandle($jobHandle)
+                $jobHandle = [IntPtr]::Zero
+            }
+        } else {
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                [void][MlvLaneJob]::CloseHandle($jobHandle)
+                $jobHandle = [IntPtr]::Zero
+            }
+            try { $proc.Kill($true) } catch { }
+            try { [void]$proc.WaitForExit(15000) } catch { }
         }
-        try { $proc.Kill($true) } catch { }
-        try { [void]$proc.WaitForExit(15000) } catch { }
+    }
+}
+if ($cfg.engine -eq 'agy' -and -not $timedOut) {
+    if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true
+    }
+    if ($jobHandle -ne [IntPtr]::Zero) {
+        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -DeadlineQpc $deadlineQpc -OnlyIfActive:(-not $timedOut)
+        [void][MlvLaneJob]::CloseHandle($jobHandle)
+        $jobHandle = [IntPtr]::Zero
+    }
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true
     }
 }
 # r13 (Dot B2 on 01fa433d): the tree before anything else: a clean exit of the direct process says nothing about a descendant it left running. r13 fix iteration 2
@@ -3179,16 +4178,70 @@ if ($ImageHolds.Count -gt 0) {
 # ---------------------------------------------------------------- harvest
 # Bounded: the direct child is gone (or was killed) by here, so only a descendant that inherited a pipe can still hold EOF back.
 # Never report the lane finished before its child exited (the wait above), and never drop the child's exit code ($exitCode is already read).
+$drainDeadlineQpc = if ($cfg.engine -eq 'agy') { $deadlineQpc } else { 0L }
 $drain = Complete-BoundedOutputDrain -OutTask $outTask -ErrTask $errTask -OutBuf $outBuf -ErrBuf $errBuf `
-    -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS
+    -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS -DeadlineQpc $drainDeadlineQpc -UseDeadline:($cfg.engine -eq 'agy')
 $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
+$stdoutTruncated = [bool]$drain.stdoutTruncated
+$stderrTruncated = [bool]$drain.stderrTruncated
+$captureFault = [bool]$drain.captureFault
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and ($drain.timedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0)) {
+    $timedOut = $true
+    $exitCode = -1
+}
 # r13: what the codex image host could not do (typed, like the same throw on the direct path). A start failure means no child ever ran. The host exits 127
 # after writing this file, and only that exit makes the file evidence.
 if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPath $codexImageHost.FailurePath)) {
     $hostFailure = try { [System.IO.File]::ReadAllText($codexImageHost.FailurePath) } catch { "codex-host-failure-unreadable: $($_.Exception.Message)" }
     $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
     if ($hostFailure -like 'codex-start-failed:*') { $exitCode = -999 }
+}
+if ($null -ne $agyHost -and $exitCode -eq 127) {
+    $hostFailure = $null
+    $hostMarkerNote = $null
+    $agyNonceProp = $agyHost.PSObject.Properties['Nonce']
+    $agyNonce = if ($null -ne $agyNonceProp -and -not [string]::IsNullOrWhiteSpace([string]$agyNonceProp.Value)) { [string]$agyNonceProp.Value } else { $null }
+    $agyHostPattern = if ($null -ne $agyNonce) { "\[mlv-agy-host:$([regex]::Escape($agyNonce))\] (agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)" } else { $null }
+    $hasHostMarker = $false
+    try {
+        $hasHostMarker = (Test-Path -LiteralPath $agyHost.FailurePath)
+    } catch {
+        $hostMarkerNote = "agy-host-failure-unreadable: $($_.Exception.Message)"
+    }
+    if ($hasHostMarker) {
+        $rawMarker = $null
+        try {
+            $rawMarker = [System.IO.File]::ReadAllText($agyHost.FailurePath).Trim()
+        } catch {
+            $hostMarkerNote = "agy-host-failure-unreadable: $($_.Exception.Message)"
+        }
+        if ($null -eq $hostMarkerNote) {
+            if ([string]::IsNullOrWhiteSpace($rawMarker)) {
+                $hostMarkerNote = 'agy-host-failure-invalid: empty marker after host exit 127'
+            } elseif ($null -ne $agyHostPattern -and $rawMarker -match ("\A" + $agyHostPattern + "\z")) {
+                $hostFailure = $Matches[1]
+            } else {
+                $hostMarkerNote = 'agy-host-failure-unbound: marker missing current-run nonce or host kind'
+            }
+        }
+    }
+    if ($null -eq $hostFailure -and $null -ne $agyHostPattern -and $stderrText -match ("(?m)^" + $agyHostPattern)) {
+        $hostFailure = $Matches[1]
+    }
+    if ($null -ne $hostFailure) {
+        if ($hostFailure -like 'agy-timeout-before-start:*') {
+            $timedOut = $true
+            $exitCode = -1
+            $agyNoChildTimeout = $true
+        } else {
+            $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
+            if ($hostFailure -like 'agy-start-failed:*') { $exitCode = -999 }
+        }
+    }
+    if ($null -ne $hostMarkerNote) {
+        $failure = if ($failure) { "$failure | $hostMarkerNote" } else { $hostMarkerNote }
+    }
 }
 # The contained host runs the same bounded drain on the CHILD's pipes and leaves this marker when it had to give up on them.
 $hostDrain = $null
@@ -3215,8 +4268,40 @@ if ($cfg.engine -eq 'codex') {
     $lastMessage = if (Test-Path -LiteralPath $lastPath) { Get-Content -LiteralPath $lastPath -Raw } else { '' }
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
-$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
-$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt
+$agyParsed = $null
+$agyRefusalAnswer = ''
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not $stdoutTruncated) {
+    $remParseMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $deadlineQpc)))
+    if ($remParseMs -le 0) {
+        $timedOut = $true; $exitCode = -1
+    } else {
+        $agyParsed = [MlvAgyParser]::ParseStdoutBytesBounded($drain.stdoutBytes, $deadlineQpc)
+        if ($agyParsed.TimedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1
+        } else {
+            $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyParsed.Reason
+            # PR1145 r39 (sol r38 #1): re-check deadline after reason normalization before refusal classification.
+            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                $timedOut = $true; $exitCode = -1
+            } else {
+                $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyParsed.DuplicateKey -and -not $agyParsed.MalformedJson -and $agyParsed.OrderValid -and $agyParsed.InitSeen -and $agyParsed.ResultSeen -and
+                                      $null -ne $agyParsed.InitModel -and [string]::Equals($agyParsed.InitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
+                                      [string]::Equals($agyParsed.Status, 'SUCCESS', [System.StringComparison]::Ordinal) -and
+                                      -not $agyParsed.ReasonInvalid -and
+                                      -not ([string]::Equals($agyPreReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyPreReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)))
+                if ($agyPreCleanResult) { $agyRefusalAnswer = [string]$agyParsed.Response }
+            }
+        }
+    }
+}
+$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+    $timedOut = $true; $exitCode = -1
+}
+$providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+}
 # K4-ANSWER-END
 
 $final = ''
@@ -3297,7 +4382,134 @@ if ($cfg.engine -eq 'claude') {
         }
     } catch { $final = '' }
     if (-not $final) { $final = $stdout }
-    Write-Utf8NoBom $lastPath $final
+    try {
+        Write-Utf8NoBomAtomic $lastPath $final
+    } catch {
+        $lastPath = Clear-FailedLastPath $lastPath
+        $final = ''
+        $ResolvedModel = 'unknown'
+        throw
+    }
+} elseif ($cfg.engine -eq 'agy') {
+    $agyInitModel = if ($null -ne $agyParsed) { $agyParsed.InitModel } else { $null }
+    $agyStatus = if ($null -ne $agyParsed) { [string]$agyParsed.Status } else { '' }
+    $agyReason = if ($null -ne $agyParsed) { [string]$agyParsed.Reason } else { '' }
+    $agyResponse = if ($null -ne $agyParsed) { [string]$agyParsed.Response } else { '' }
+    $agyInitSeen = if ($null -ne $agyParsed) { [bool]$agyParsed.InitSeen } else { $false }
+    $agyResultSeen = if ($null -ne $agyParsed) { [bool]$agyParsed.ResultSeen } else { $false }
+    $agyOrderValid = if ($null -ne $agyParsed) { [bool]$agyParsed.OrderValid } else { $true }
+    $agyDuplicateKey = if ($null -ne $agyParsed) { [bool]$agyParsed.DuplicateKey } else { $false }
+    $agyReasonInvalid = if ($null -ne $agyParsed) { [bool]$agyParsed.ReasonInvalid } else { $false }
+    $agyMalformedJson = if ($null -ne $agyParsed) { [bool]$agyParsed.MalformedJson } else { $false }
+    if ($null -ne $agyParsed) {
+        if ($null -ne $agyParsed.NumTurns) { $numTurns = [int]$agyParsed.NumTurns }
+        if ($null -ne $agyParsed.CacheReadTokens) { $cacheReadTokens = [int64]$agyParsed.CacheReadTokens }
+        if ($null -ne $agyParsed.OutputTokens) { $outputTokens = [int64]$agyParsed.OutputTokens }
+    }
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true; $exitCode = -1; $providerRefusal = $null
+    }
+    if ($timedOut) { $providerRefusal = $null }
+    $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
+    # PR1145 r39 (sol r38 #1): re-check deadline between substance scan, reason normalization, and final answer write.
+    $agyResponseBlank = $true
+    $agyReasonNorm = ''
+    if (-not $timedOut) {
+        $agyResponseBlank = (-not (Test-LaneAnswerHasSubstance -Answer $agyResponse))
+        if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+        } else {
+            $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
+            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+            }
+        }
+    }
+    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $stderrTruncated -and -not $captureFault -and -not $agyMalformedJson -and $exitCode -eq 0 -and
+                        [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
+                        -not $agyReasonInvalid -and
+                        -not ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
+                        $agyModelMatches -and
+                        -not $agyResponseBlank)
+    if ($agyCleanSuccess) {
+        $final = $agyResponse
+        $ResolvedModel = $agyInitModel
+    } else {
+        $final = if (-not $agyResponseBlank) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
+        $ResolvedModel = 'unknown'
+        $agyRawExitZero = ($exitCode -eq 0)
+        if ($agyRawExitZero) { $exitCode = 3 }
+        if (-not $failure -and -not $timedOut) {
+            if ($stdoutTruncated -or $stderrTruncated) { $failure = 'agy-output-truncated'; $providerRefusal = $null }
+            elseif ($captureFault) { $failure = 'agy-output-capture-fault'; $providerRefusal = $null }
+            elseif ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
+            elseif ($agyRawExitZero -and -not $agyMalformedJson -and $agyOrderValid -and $agyModelMatches -and -not $agyReasonInvalid -and [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and [string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout'; $providerRefusal = $null }
+            elseif ($null -eq $providerRefusal) {
+                if (-not $agyOrderValid) { $failure = 'agy-event-order' }
+                elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
+                elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
+                elseif ($agyMalformedJson) { $failure = 'agy-malformed-json' }
+                elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
+                elseif ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
+                elseif ([string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
+                elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
+            }
+        }
+    }
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+    }
+    # PR1145 r40 (sol r39 #1): never start the final-answer write once timeout has been stamped.
+    # PR1145 r41 (sol r40 #1) + r42 (luna r95 A1): atomic write + delete/null $lastPath on throw so receipt metadata never disagrees with disk.
+    if (-not $timedOut) {
+        try {
+            Write-Utf8NoBomAtomic $lastPath $final -DeadlineQpc $deadlineQpc
+            $stdout = $final
+        } catch {
+            $lastPath = Clear-FailedLastPath $lastPath
+            $final = ''
+            $stdout = ''
+            $ResolvedModel = 'unknown'
+            throw
+        }
+    } else {
+        $final = ''
+    }
+    # PR1145 r36 (sol r35 #2): check deadline BEFORE prompt scans / verdict validation so expired lanes never start them,
+    # then re-check after validation completes so late validation never passes as success.
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+    }
+    $agyDeadlineExpired = $timedOut
+    if ($agyDeadlineExpired) {
+        $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
+    } else {
+        try {
+            # PR1145 r38 (sol r37 #1): re-check deadline between prompt char count, verdict detection, and validation.
+            $promptChars = Get-LaneCodePointCount -Text ([string]$Prompt)
+            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'; $agyDeadlineExpired = $true
+                $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
+            } else {
+                $requireVerdict = Test-PromptDemandsVerdict -Prompt $Prompt
+                if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'; $agyDeadlineExpired = $true
+                    $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
+                } else {
+                    $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy' -Answer $stdout -ExitCode $exitCode -PromptChars $promptChars -RequireVerdict:$requireVerdict
+                }
+            }
+        } catch {
+            $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
+        }
+        if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+            $agyDeadlineExpired = $true
+            if ($null -ne $preAgyWorkEvidence -and $preAgyWorkEvidence.Contains('workCompleted')) {
+                $preAgyWorkEvidence.workCompleted = $false
+            }
+        }
+    }
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
     # file, else stdout -- not stderr (the fallback below).
@@ -3313,11 +4525,27 @@ if ($cfg.engine -eq 'claude') {
     if ($null -eq $final) { $final = '' }
     # K4 r4 pass 2 (adversary A4): when the answer has no substance (a ZWSP-only last-message file) $final fell back to
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
-    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }
+    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) {
+        try {
+            Write-Utf8NoBomAtomic $lastPath $final
+        } catch {
+            $lastPath = Clear-FailedLastPath $lastPath
+            $final = ''
+            $ResolvedModel = 'unknown'
+            throw
+        }
+    }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
-        Write-Utf8NoBom $lastPath $codexAnswerEvidence
+        try {
+            Write-Utf8NoBomAtomic $lastPath $codexAnswerEvidence
+        } catch {
+            $lastPath = Clear-FailedLastPath $lastPath
+            $final = ''
+            $ResolvedModel = 'unknown'
+            throw
+        }
     }
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
     # exec emits no modelUsage-style attestation the way claude's own JSON does, so the bar here
@@ -3357,7 +4585,21 @@ catch {
     }
     # r14 (Dot B3 on afdc228b): the direct path, which has no job and no hold. Its child can be alive here, and nothing after this point would stop it. The wait is on the lane's
     # own stopwatch, restarted if the throw came after it stopped (adversary A2 on afdc228b), and what is left of the lane's budget bounds it, down to the floor a stop needs to be observed at all.
-    if ($cfg.engine -eq 'codex' -and $null -eq $codexImageHost -and $null -ne $proc) {
+    if ($cfg.engine -eq 'agy') {
+        if (-not $sw.IsRunning) { $sw.Start() }
+        if ($jobAssigned) {
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -DeadlineQpc $deadlineQpc
+            }
+        } elseif ($null -ne $proc) {
+            $directStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
+            try { $codexDirectChildStop = Stop-CodexDirectChildTree -Proc $proc -LimitMs $directStopLimitMs } catch { $codexDirectChildStop = 'uncertain:tree-unreadable' }
+        }
+        if ($jobHandle -ne [IntPtr]::Zero) {
+            [void][MlvLaneJob]::CloseHandle($jobHandle)
+            $jobHandle = [IntPtr]::Zero
+        }
+    } elseif ($cfg.engine -eq 'codex' -and $null -eq $codexImageHost -and $null -ne $proc) {
         if (-not $sw.IsRunning) { $sw.Start() }
         $directStopLimitMs = [math]::Min([double]$CODEX_DIRECT_KILL_WAIT_MS, [math]::Max([double]$IMAGE_VERIFY_FLOOR_MS, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
         try { $codexDirectChildStop = Stop-CodexDirectChildTree -Proc $proc -LimitMs $directStopLimitMs } catch { $codexDirectChildStop = 'uncertain:tree-unreadable' }
@@ -3367,17 +4609,37 @@ catch {
     # r3: the lane's own deadline is read ONCE, here, before any cleanup spends time, and applies to
     # every exception type the child-wait phase can raise (a host that exits at the deadline raises a
     # RuntimeException, not a TimeoutException).
-    $noChildDeadlineExpired = ($cfg.engine -eq 'claude' -and $awaitingChild -and $sw.Elapsed.TotalSeconds -ge $TimeoutSec)
+    $noChildDeadlineExpired = (
+        ($cfg.engine -eq 'claude' -and $awaitingChild -and $sw.Elapsed.TotalSeconds -ge $TimeoutSec) -or
+        ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0)
+    )
     if ($_.Exception -is [TimeoutException]) {
         $timedOut = $true
         $exitCode = -1
         $failure = $null
+        if ($cfg.engine -eq 'agy') {
+            $providerRefusal = $null
+            $ResolvedModel = 'unknown'
+            $agyDeadlineExpired = $true
+            if ($null -eq $proc -or -not $jobAssigned -or $_.Exception.Message -eq 'launch-budget-exhausted' -or $_.Exception.Message -like 'agy stdin write budget exhausted*') {
+                $agyNoChildTimeout = $true
+            }
+        }
     } else {
         $failure = $_.Exception.Message
+        if ($cfg.engine -eq 'agy' -and $exitCode -eq 0) { $exitCode = 1 }
         if ($noChildDeadlineExpired) {
             # A budget that ran out is a timeout whatever carried the host exit; keep the pre-card failure text.
             $timedOut = $true
             $exitCode = -1
+            if ($cfg.engine -eq 'agy') {
+                $providerRefusal = $null
+                $ResolvedModel = 'unknown'
+                $agyDeadlineExpired = $true
+                if ($null -eq $proc -or -not $jobAssigned) {
+                    $agyNoChildTimeout = $true
+                }
+            }
         }
     }
     # Before assignment the inert host is outside the job. Terminate only the exact
@@ -3534,8 +4796,10 @@ if ([string]$imageHoldRelease -like 'uncertain:*') {
 }
 # r14 (Dot B3): this lane is already failing or timing out; what it could not stop goes on the record beside the cause.
 if ([string]$codexDirectChildStop -like 'uncertain:*') {
-    $stopProblem = "codex-direct-child-${codexDirectChildStop}: the codex child or a descendant may have outlived this lane"
+    $stopPrefix = if ($cfg.engine -eq 'agy') { 'agy' } else { 'codex' }
+    $stopProblem = "${stopPrefix}-direct-child-${codexDirectChildStop}: the ${stopPrefix} child or a descendant may have outlived this lane"
     $failure = if ($failure) { "$failure | $stopProblem" } else { $stopProblem }
+    if ($exitCode -eq 0) { $exitCode = 1 }
 }
 # Cleanup must precede all receipt construction and I/O, including exceptional
 # startup paths. Failure to write evidence cannot keep a provider running.
@@ -3608,10 +4872,16 @@ if (-not $NoWorktreeSweep) {
 # `processEnded` records that the child exited; `complete` records POSITIVE evidence that the WORK
 # finished (exit 0 and, for claude, a success envelope). Until 2026-09-14 `complete` meant only the
 # former, so an exit-1 error_max_turns run was receipted state=complete, complete=true.
-$processEnded = ($exitCode -ne -999)
+$processEnded = ($exitCode -ne -999 -and -not $agyNoChildTimeout -and -not ([string]$codexDirectChildStop -like 'uncertain:*'))
 # K4-EVIDENCE-BEGIN
 try {
-    $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+    if ($cfg.engine -eq 'agy' -and $null -ne $preAgyWorkEvidence) {
+        $workEvidence = $preAgyWorkEvidence
+    } elseif ($cfg.engine -eq 'agy' -and ($timedOut -or $agyDeadlineExpired)) {
+        $workEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
+    } else {
+        $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+    }
 } catch {
     $workEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
 }
@@ -3758,7 +5028,20 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
         } else { $interpreterTamperDetail }
     }
 }
+if ($cfg.engine -ne 'agy' -and ($stdoutTruncated -or $stderrTruncated)) {
+    if (-not $failure) { $failure = 'lane-output-truncated' }
+    if ($exitCode -eq 0) { $exitCode = 3 }
+}
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and $agyDeadlineExpired) {
+    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+}
+if ($cfg.engine -eq 'agy' -and $timedOut -and $null -ne $workEvidence -and $workEvidence.Contains('workCompleted')) {
+    $workEvidence.workCompleted = $false
+}
 $workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
+if ($cfg.engine -eq 'agy' -and -not $workCompleted -and $null -eq $providerRefusal -and $exitCode -eq 0) {
+    $exitCode = 3
+}
 $receipt = [ordered]@{
     schema       = 'mlv-app/fleet-lane-receipt/v1'
     # SAME KEY AT EVERY STAGE. A reader checks `state` once - reserved, complete or
@@ -3860,6 +5143,7 @@ $receipt = [ordered]@{
         # says so explicitly instead of implying a free run.
         costUnavailableWhy = if ($null -ne $costUsd) { $null }
                              elseif ($cfg.engine -eq 'codex') { 'codex exec reports no cost telemetry' }
+                             elseif ($cfg.engine -eq 'agy') { 'agy stream-json reports no cost telemetry' }
                              else { 'claude json carried no total_cost_usd (died before emitting it?)' }
         numTurns           = $numTurns
         cacheCreateTokens  = $cacheCreateTokens
