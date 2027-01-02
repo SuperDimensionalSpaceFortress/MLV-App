@@ -8633,13 +8633,12 @@ void text(QString *self, const QChar *from, qsizetype size)   // QString::QStrin
 
 bool nextPicture = false;
 void *lastPicture = nullptr;
-void *theirNew = nullptr;
-void *memory(size_t size)   // operator new
+void *theirPicture = nullptr;
+void picture(QImage *self, int width, int height, QImage::Format format)   // QImage::QImage(int, int, QImage::Format)
 {
-    if( size == sizeof(QImage) && std::exchange(nextPicture, false) ) throw std::bad_alloc();
-    void *const got = reinterpret_cast<void *(*)(size_t)>(theirNew)(size);
-    if( size == sizeof(QImage) ) lastPicture = got;
-    return got;
+    if( std::exchange(nextPicture, false) ) throw std::bad_alloc();
+    reinterpret_cast<void (*)(QImage *, int, int, QImage::Format)>(theirPicture)(self, width, height, format);
+    lastPicture = self;
 }
 
 bool nextPixels = false;
@@ -8694,8 +8693,8 @@ void GuiSmokeTest::curveText_aPictureWithoutMemoryKeepsTheOldOne()
 {
     const QString before = QString::fromLatin1(curve_text_cases::kOtherClipGradation);
     const QString after = QString::fromLatin1(curve_text_cases::kDefaultGradation);
-    const refusing::Import seam("_Znwy", reinterpret_cast<void *>(&refusing::memory), &refusing::theirNew);
-    QVERIFY2(seam.works(), "Missing seam: the import table of this program has no operator new that can be replaced");
+    const refusing::Import seam("_ZN6QImageC1EiiNS_6FormatE", reinterpret_cast<void *>(&refusing::picture), &refusing::theirPicture);
+    QVERIFY2(seam.works(), "Missing seam: the import table of this program has no QImage(int, int, QImage::Format) that can be replaced");
     const refusing::Import pixelSeam("malloc", reinterpret_cast<void *>(&refusing::pixels), &refusing::theirMalloc, L"Qt6Gui.dll");
     QVERIFY2(pixelSeam.works(), refusing::kNoPixelSeam);
     refusing::lastPicture = nullptr;
