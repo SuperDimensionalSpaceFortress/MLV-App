@@ -770,9 +770,10 @@ function Get-VenueClaimStatus {
 
 function Format-VenueLogText {
     # A claim's or a ticket's own text (run dir, purpose, expiry, pid) as words of ONE line: it is another process's, unchecked, so every control character and line or paragraph
-    # separator in it is written as \uXXXX. A line break there would end the record and let the rest read as lines of the runner's own.
+    # separator in it is written as \uXXXX. A line break there would end the record and let the rest read as lines of the runner's own. A backslash that already spells such a code is
+    # written as \u005c, so two texts never print alike.
     param([AllowNull()]$Value)
-    [regex]::Replace("$Value", '[\x00-\x1F\x7F-\x9F\u2028\u2029]', { param($m) '\u{0:x4}' -f [int]$m.Value[0] })
+    [regex]::Replace("$Value", '[\x00-\x1F\x7F-\x9F\u2028\u2029]|\\(?=u[0-9A-Fa-f]{4})', { param($m) '\u{0:x4}' -f [int]$m.Value[0] })
 }
 
 function Format-VenueClaimStatus {

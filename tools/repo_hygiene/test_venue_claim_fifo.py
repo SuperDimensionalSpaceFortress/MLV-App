@@ -71,9 +71,10 @@ def read_shared(f: Path) -> str:
 
 
 def read_past_a_hold(read, limit_sec: float = 5.0, clock=time.monotonic, sleep=time.sleep) -> str:
-    """read(), again every 50 ms while Windows refuses it for a sharing or a lock violation (winerror 32, 33). One deadline: past it nothing is read again and no answer is taken. Any other error is raised at once."""
+    """read(), again every 50 ms while Windows refuses it for a sharing or a lock violation (winerror 32, 33). One deadline: once the clock has reached it no read() is begun, no sleep is made and no answer is
+    taken; a read() under way is not cut short. Any other error is raised at once."""
     end, refused = clock() + limit_sec, None
-    while refused is None or clock() < end:
+    while clock() < end:
         try:
             text = read()
         except OSError as exc:
@@ -83,9 +84,11 @@ def read_past_a_hold(read, limit_sec: float = 5.0, clock=time.monotonic, sleep=t
         else:
             if clock() <= end:
                 return text
-            raise TimeoutError(f"the read answered after its {limit_sec} s")
-        sleep(max(0.0, min(0.05, end - clock())))
-    raise refused
+            break
+        left = end - clock()
+        if left > 0:
+            sleep(min(0.05, left))
+    raise refused or TimeoutError(f"no answer within {limit_sec} s")
 
 
 @requires_windows_pwsh
@@ -2430,7 +2433,9 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
 
     def assert_the_wait_beat(self, t1: dict, t2: dict, owner_pid: int) -> None:
         """t2 is t1, the cooldown ticket of owner_pid, with nothing but a new heartbeat. A read that waits out a hold can come late, so a ticket that turned ready or was taken anew must not pass for a beat."""
-        self.assertEqual((t1["venue"], repr(t1["ownerPid"]), t1["phase"], bool(t1["nonce"])), ("bachelor", str(owner_pid), "cooldown", True), "not the batch's own cooldown ticket")
+        self.assertEqual((t1["venue"], repr(t1["ownerPid"]), t1["phase"]), ("bachelor", str(owner_pid), "cooldown"), "not the batch's own cooldown ticket")
+        self.assertRegex(json.dumps(t1["nonce"]), r'\A"[0-9a-f]{32}"\Z')
+        self.assertTrue(t1["ownerCreatedUtc"], "the ticket does not say which process owns it")
         for t in (t1, t2):
             self.assertRegex(json.dumps(t["heartbeatUtc"]), r'\A"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z"\Z')
             datetime.strptime(t["heartbeatUtc"][:26], "%Y-%m-%dT%H:%M:%S.%f")   # raises on a date or a time that is none
@@ -2439,12 +2444,12 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         self.assertEqual(same[0], same[1], "more than the heartbeat changed: not the same ticket still in its cooldown")
 
     def test_only_a_new_heartbeat_of_the_same_cooldown_ticket_counts_as_a_beat(self) -> None:
-        t1 = {"venue": "bachelor", "ownerPid": 42, "ownerCreatedUtc": "2026-12-26T19:00:00.0000000Z", "phase": "cooldown", "nonce": "a", "heartbeatUtc": "2026-12-26T20:00:00.0000000Z"}
+        t1 = {"venue": "bachelor", "ownerPid": 42, "ownerCreatedUtc": "2026-12-26T19:00:00.0000000Z", "phase": "cooldown", "nonce": "a" * 32, "heartbeatUtc": "2026-12-26T20:00:00.0000000Z"}
         later = {**t1, "heartbeatUtc": "2026-12-26T20:00:01.0000000Z"}
         self.assert_the_wait_beat(t1, later, 42)
-        both = [("venue", "husbandry"), ("ownerPid", 42.0), ("ownerPid", "42"), ("ownerPid", 43), ("phase", "waiting"), ("nonce", None), ("nonce", "")]
+        both = [("venue", "husbandry"), ("ownerPid", 42.0), ("ownerPid", "42"), ("ownerPid", 43), ("phase", "waiting"), ("nonce", None), ("nonce", ""), ("nonce", True), ("ownerCreatedUtc", None)]
         bad = [({**t1, k: v}, {**later, k: v}) for k, v in both]
-        bad += [(t1, {**later, k: v}) for k, v in (*both, ("nonce", "b"), ("ownerCreatedUtc", "1999-01-01T00:00:00.0000000Z"))]
+        bad += [(t1, {**later, k: v}) for k, v in (*both, ("nonce", "b" * 32),("ownerCreatedUtc", "1999-01-01T00:00:00.0000000Z"))]
         beats = (None, [], "", "x", "2026-02-30T20:00:00.0000000Z", "2026-12-26T25:00:00.0000000Z", "2026-12-26T20:00:01Z", "2026-12-26T20:00:01.0000000Z\n")
         bad += [(t1, t1), *((t1, {**t1, "heartbeatUtc": b}) for b in beats), *(({**t1, "heartbeatUtc": b}, later) for b in beats)]
         for a, b in bad:
@@ -2505,12 +2510,12 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
     def test_the_ticket_read_keeps_its_one_deadline_for_every_hold_read_and_sleep_time(self) -> None:
         # TB-01 sweep on a fake clock in whole ms: the limit, when the hold ends, how long a read takes and how late a sleep ends, each on both sides of the limit
         now, points, wrong = [0], 0, []
-        for limit in (40, 200, 5000):
+        for limit in (0, 40, 200, 5000):
             edges = sorted({0, 1, 49, 50, 51, *(max(0, limit + d) for d in (-51, -50, -10, -1, 0, 1, 10, 50, 51)), 2 * limit, 10**9})
             for hold in edges:
-                for read_ms in sorted({0, 1, 10, 30, limit - 1, limit, limit + 1, 3 * limit}):
-                    for late_ms in (0, 1, 15, limit, 2 * limit):
-                        now[0], starts, points = 0, [], points + 1
+                for read_ms in sorted({0, 1, 10, 30, max(0, limit - 1), limit, limit + 1, 3 * limit}):
+                    for late_ms in sorted({0, 1, 15, limit, 2 * limit}):
+                        now[0], starts, naps, points = 0, [], [], points + 1
                         def read() -> str:
                             starts.append(now[0])
                             now[0] += read_ms
@@ -2518,32 +2523,34 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                                 raise PermissionError(13, "held", "f", 32 + len(starts) % 2)
                             return "the ticket"
                         def sleep(sec: float) -> None:
+                            naps.append((now[0], sec))
                             now[0] += round(sec * 1000) + late_ms
                         try:
                             got = read_past_a_hold(read, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep) == "the ticket"
-                            ended = now[0]
                         except (PermissionError, TimeoutError):
-                            got, ended = False, now[0]
-                        owed = hold + 2 * read_ms + 50 + late_ms < limit or (hold == 0 and read_ms <= limit)   # the hold ends with time left for one more sleep and read
-                        if (any(s >= limit for s in starts[1:]) or (got and ended > limit) or (owed and not got) or ended > limit + read_ms + late_ms
-                                or (not got and ended < limit)):
-                            wrong.append((limit, hold, read_ms, late_ms, got, ended, starts[-2:]))
+                            got = False
+                        ended = now[0]
+                        owed = hold + 2 * read_ms + 50 + late_ms < limit or (hold == 0 and read_ms <= limit and limit > 0)   # the hold ends with time left for one more sleep and read
+                        if (any(s >= limit for s in starts) or any(at >= limit or sec <= 0 for at, sec in naps) or (got and ended > limit) or (owed and not got)
+                                or ended > limit + read_ms + late_ms or (not got and ended < limit)):
+                            wrong.append((limit, hold, read_ms, late_ms, got, ended, starts[-2:], naps[-1:]))
         self.assertGreater(points, 1500)
-        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {points} points (limit, hold end, read, late ms, read it, ended, last starts)")
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {points} points (limit, hold end, read, late ms, read it, ended, last starts, last sleep)")
 
     # ---- another owner's text is written into a log line with no line end in it, so every record is one line ----
     def test_another_owners_text_is_written_as_one_lines_words_whatever_it_holds(self) -> None:
-        # differential: generated texts against an exact oracle (each breaking character becomes its code, every other one stays)
+        # differential: generated texts against an exact oracle. Each breaking character becomes its code, and so does a backslash that would spell one, so the words give the text back; every other character stays
         import random
         breaks, rng = tuple(chr(c) for c in (*range(0x20), *range(0x7F, 0xA0), 0x2028, 0x2029)), random.Random(11)
-        values = [*breaks, *(f"a{c}b" for c in breaks), "", "plain", r"C:\runs\lane-A", "first\r\nT CLAIM_TAKEN batch=1 nonce=f\nlast"]
-        values += ["".join(rng.choice((*breaks, "\r", "\n", "a", " ", "\\", "-> wait", "=", '"', "'", "$")) for _ in range(rng.randint(1, 12))) for _ in range(400)]
+        values = [*breaks, *(f"a{c}b" for c in breaks), "", "plain", r"C:\runs\lane-A", "first\r\nT CLAIM_TAKEN batch=1 nonce=f\nlast", "C:\\runs\\lane\u2028tail", r"C:\runs\lane\u2028tail", r"C:\users\u12", r"\\u000A"]
+        values += ["".join(rng.choice((*breaks, "\r", "\n", "a", " ", "\\", "\\u", "u", "00", "0a", "-> wait", "=", '"', "'", "$")) for _ in range(rng.randint(1, 12))) for _ in range(600)]
         source = self.case / "values.json"
         source.write_text(json.dumps(values), encoding="utf-8")
         got = self.ps(f"$v = Get-Content -LiteralPath '{source}' -Raw | ConvertFrom-Json\n"
                       "[pscustomobject]@{ out = @($v | ForEach-Object { Format-VenueLogText $_ }); none = (Format-VenueLogText $null); number = (Format-VenueLogText 42) } | ConvertTo-Json -Compress")
-        want = ["".join(f"\\u{ord(c):04x}" if c in breaks else c for c in value) for value in values]
+        want = ["".join(f"\\u{ord(c):04x}" if c in breaks or (c == "\\" and re.match(r"u[0-9A-Fa-f]{4}", value[i + 1:])) else c for i, c in enumerate(value)) for value in values]
         self.assertEqual((got["out"], got["none"], got["number"]), (want, "", "42"))
+        self.assertEqual([re.sub(r"\\u([0-9a-f]{4})", lambda m: chr(int(m[1], 16)), out) for out in got["out"]], values)
 
     def test_the_claim_status_the_queue_and_the_idle_holder_are_one_line_each(self) -> None:
         sleeper = self.sleeper()
