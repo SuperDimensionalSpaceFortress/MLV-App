@@ -1,6 +1,7 @@
 #include "ojph_decoder_test_stub.h"
 
 #include <atomic>
+#include <vector>
 
 namespace {
 
@@ -25,6 +26,26 @@ std::atomic<int> & probeCount()
 std::atomic<int> & decodeCount()
 {
     static std::atomic<int> value{0};
+    return value;
+}
+
+std::atomic<int> & encoderNewCount()
+{
+    static std::atomic<int> value{0};
+    return value;
+}
+
+std::atomic<int> & encoderFreeCount()
+{
+    static std::atomic<int> value{0};
+    return value;
+}
+
+/* The real encoders in the order of creation since the last reset; a freed one leaves a null, so a reused address never
+ * takes over its number. Written by the creating/freeing thread only; the four encode threads only read it. */
+std::vector<void *> & encoders()
+{
+    static std::vector<void *> value;
     return value;
 }
 
@@ -53,6 +74,9 @@ void ojphStubReset(const OjphStubPlan & new_plan)
     decoderNewCount().store(0);
     probeCount().store(0);
     decodeCount().store(0);
+    encoderNewCount().store(0);
+    encoderFreeCount().store(0);
+    encoders().clear();
 }
 
 OjphRealCodecScope::OjphRealCodecScope()
@@ -69,6 +93,8 @@ OjphRealCodecScope::~OjphRealCodecScope() { ojphStubReset(m_previous); }
 int ojphStubDecoderNewCount() { return decoderNewCount().load(); }
 int ojphStubProbeCount() { return probeCount().load(); }
 int ojphStubDecodeCount() { return decodeCount().load(); }
+int ojphStubEncoderNewCount() { return encoderNewCount().load(); }
+int ojphStubEncoderFreeCount() { return encoderFreeCount().load(); }
 
 #ifdef ENABLE_JPEG2K
 
@@ -127,15 +153,52 @@ void ojph_decoder_free(void * d)
     if (d && d != &g_handle) ojph_real_decoder_free(d);
 }
 
-/* The JPEG2000 export branch is compiled too; it is not under test, so the
- * encoder seam simply refuses. */
-void * ojph_encoder_new() { return nullptr; }
-void ojph_encoder_set_image(void *, uint32_t, uint32_t, uint32_t, uint32_t, int) {}
-void ojph_encoder_set_lossless(void *, int) {}
-void ojph_encoder_set_decompositions(void *, uint32_t) {}
-void ojph_encoder_set_quantization(void *, float) {}
-size_t ojph_encoder_encode_into(void *, const int32_t *, uint8_t *, size_t) { return 0; }
-void ojph_encoder_free(void *) {}
+/* The JPEG2000 export branch: by default the encoder seam refuses. With a real_codec plan it hands out real encoders, so,
+ * as for the decoder, every non-null handle is a real one. */
+void * ojph_encoder_new()
+{
+    if (!plan().real_codec) return nullptr;
+    void * e = ojph_real_encoder_new();
+    if (e)
+    {
+        encoderNewCount().fetch_add(1);
+        encoders().push_back(e);
+    }
+    return e;
+}
+
+void ojph_encoder_set_image(void * e, uint32_t w, uint32_t h, uint32_t num_comps, uint32_t bit_depth, int is_signed)
+{
+    if (e) ojph_real_encoder_set_image(e, w, h, num_comps, bit_depth, is_signed);
+}
+
+void ojph_encoder_set_lossless(void * e, int lossless) { if (e) ojph_real_encoder_set_lossless(e, lossless); }
+void ojph_encoder_set_decompositions(void * e, uint32_t n) { if (e) ojph_real_encoder_set_decompositions(e, n); }
+void ojph_encoder_set_quantization(void * e, float q) { if (e) ojph_real_encoder_set_quantization(e, q); }
+
+/* Runs on the export's four OpenMP threads: it only reads the plan and the encoder list. */
+size_t ojph_encoder_encode_into(void * e, const int32_t * pixels, uint8_t * out_buf, size_t out_buf_size)
+{
+    if (!e) return 0;
+    const OjphStubPlan & p = plan();
+    const std::vector<void *> & list = encoders();
+    size_t capacity = out_buf_size;
+    if (p.limited_encoder >= 0 && static_cast<size_t>(p.limited_encoder) < list.size() &&
+        list[static_cast<size_t>(p.limited_encoder)] == e && p.limited_capacity < capacity)
+    {
+        capacity = p.limited_capacity;
+    }
+    return ojph_real_encoder_encode_into(e, pixels, out_buf, capacity);
+}
+
+void ojph_encoder_free(void * e)
+{
+    if (!e) return;
+    for (void *& known : encoders())
+        if (known == e) known = nullptr;
+    encoderFreeCount().fetch_add(1);
+    ojph_real_encoder_free(e);
+}
 
 } // extern "C"
 

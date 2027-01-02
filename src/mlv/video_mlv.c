@@ -12418,9 +12418,18 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
         case MLV_JP2K_VERYHIGH:
         case MLV_JP2K_VISULOSSLESS:
         {
-            /* TODO ilia3101: maybe add some error handling to getMlvRawFrameUint16 */
             uint16_t * frame = malloc(pixel_count * sizeof(uint16_t));
-            getMlvRawFrameUint16(video, frame_index, frame);
+            if (!frame)
+            {
+                sprintf(error_message, "Could not allocate memory for frame #%u", frame_index);
+                return 1;
+            }
+            if (getMlvRawFrameUint16(video, frame_index, frame) != 0)
+            {
+                sprintf(error_message, "Could not decode frame #%u", frame_index);
+                free(frame);
+                return 1;
+            }
 
             uint16_t encode_lut[16384];
             uint16_t bl = getMlvBlackLevel(video);
@@ -12540,7 +12549,7 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
                 }
                 else
                 {
-                    sprintf(error_message, "JPEG2000 encoding failed");
+                    sprintf(error_message, "Could not encode frame #%u as JPEG 2000", frame_index);
                     for (int c = 0; c < 4; c++)
                     {
                         if (quarter_bufs[c]) free(quarter_bufs[c]);
@@ -12554,6 +12563,13 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
                 {
                     if (quarter_bufs[c]) free(quarter_bufs[c]);
                     if (encoded_bufs[c]) free(encoded_bufs[c]);
+                }
+
+                if (!block_buf)
+                {
+                    sprintf(error_message, "Could not allocate memory for frame #%u", frame_index);
+                    free(frame);
+                    return 1;
                 }
                 #else
                 sprintf(error_message, "JPEG2000 export is not enabled in this build (ENABLE_JPEG2K)");
