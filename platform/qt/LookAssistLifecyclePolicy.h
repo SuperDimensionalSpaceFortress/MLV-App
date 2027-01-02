@@ -2,9 +2,14 @@
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
 #include <QByteArray>
+#include <QHash>
+#include <QSet>
 #include <QString>
+#include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
+#include <new>
 #include <utility>
 
 namespace look_assist_lifecycle
@@ -1033,6 +1038,86 @@ inline bool shouldCopyClipLocalBaselineOnPaste( const void *targetReceipt,
     return targetReceipt == sourceReceipt
         || ( clipboardReceipt != nullptr && targetReceipt == clipboardReceipt );
 }
+
+/*! True when the session icon of a finished thumbnail job may still be painted. `made` is the job's own copy of the clip's
+ *  receipt, `current` the receipt the clip has now. A grade that landed in between raised the serial, even if it was cleared
+ *  again. The settings are not compared: a clip switch rewrites most of them without changing the look.
+ *  A landed grade paints its own icon, so it wins. standsInForLanded: that icon could not be rendered, and this result shows its look.
+ *  sameLook: what sameThumbnailLook() says. A result that was made for a landed grade needs it, also when the flag was cleared since. */
+template<class Receipt>
+inline bool keepThumbnailResult( const Receipt &made, Receipt &current, bool standsInForLanded = false, bool sameLook = true )
+{
+    return current.lookAssistEnabled() && ( !current.lookAssistGradeLanded() || standsInForLanded )
+        && ( sameLook || !made.lookAssistGradeLanded() )
+        && made.lookThumbnailSerial() == current.lookThumbnailSerial();
+}
+
+/*! True when that decision says no only because Look Assist is off. Such a result is put aside until the switch comes back on.
+ *  iconOwed: the landed grade has no icon of its own, so a result that may not stand in for it waits until its flag is cleared. */
+template<class Receipt>
+inline bool thumbnailWaitsForSwitch( const Receipt &made, Receipt &current, bool iconOwed = false )
+{
+    return ( current.lookAssistGradeLanded() ? iconOwed : !current.lookAssistEnabled() )
+        && made.lookThumbnailSerial() == current.lookThumbnailSerial();
+}
+
+/*! True when a result was made for a landed grade that is owed no icon any more: an earlier result has painted it, and this one shows
+ *  nothing new, also when the landed flag was cleared in between. Only the job for an owed icon starts from a receipt with that flag. */
+template<class Receipt>
+inline bool landedIconIsPaid( const Receipt &made, bool iconOwed )
+{
+    return made.lookAssistGradeLanded() && !iconOwed;
+}
+
+/*! True when a result that was put aside shows the look that the clip asks for now: the same flavor and the same Dynamic switch.
+ *  A receipt without a flavor of its own asks for the default flavor, and the job has filled that in on its copy. */
+template<class Receipt>
+inline bool sameThumbnailLook( const Receipt &made, const Receipt &current, const QString &defaultFlavor )
+{
+    const QString own = current.lookAssistFlavor().trimmed();
+    return normalizeDefaultLookAssistFlavor( made.lookAssistFlavor() ) == normalizeDefaultLookAssistFlavor( own.isEmpty() ? defaultFlavor : own )
+        && made.lookAssistDynamic() == current.lookAssistDynamic();
+}
+
+/*! Which clips have a graded session icon, and which of them the session smoke counts as done. Both places that write a graded icon
+ *  say how it went. When the icon of a landed grade could not be rendered, the one that is there belongs to an older look: it takes
+ *  the mark away, and the clip is owed an icon until one is painted. A dropped result counts its clip only when a graded icon is there. */
+class GradedThumbnailClips
+{
+public:
+    void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); m_owed.remove( clip ); }
+    // The marks go last: without memory for the debt this throws, and everything here is as it was. Not m_owed.insert(): Qt makes a new
+    // entry there without letting an exception out, so refused memory would end the app. operator[] throws and leaves the table alone.
+    // Without memory for the second try alone, the debt is noted without one: an older debt must not stand for this landing.
+    void notRendered( quintptr clip, int frame )
+    {
+        Debt debt = { frame, nullptr };
+        try { debt.secondTryUsed = std::make_shared<std::atomic<bool>>( false ); }
+        catch( const std::bad_alloc & ) {}
+        m_owed[clip] = debt;
+        m_graded.remove( clip );
+        m_counted.remove( clip );
+    }
+    void dropped( quintptr clip ) { if( m_graded.contains( clip ) ) m_counted.insert( clip ); }
+    bool counts( quintptr clip ) const { return m_counted.contains( clip ); }
+    bool owed( quintptr clip ) const { return m_owed.contains( clip ); }
+    int owedFrame( quintptr clip ) const { return m_owed.value( clip ).frame; }   // the frame that the landed grade was made from
+    // All jobs for this debt share it: the first one that fails sets it and is queued once more, and none after that. The debt stays.
+    std::shared_ptr<std::atomic<bool>> secondTryUsed( quintptr clip ) const { return m_owed.value( clip ).secondTryUsed; }
+    void countAgain( void ) { m_counted.clear(); }   // the default look changed: new jobs are queued, the old icons are still there
+    void forget( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.remove( clip ); }
+    void clear( void ) { m_graded.clear(); m_counted.clear(); m_owed.clear(); }
+
+private:
+    struct Debt
+    {
+        int frame = -1;
+        std::shared_ptr<std::atomic<bool>> secondTryUsed;
+    };
+    QSet<quintptr> m_graded;
+    QSet<quintptr> m_counted;
+    QHash<quintptr, Debt> m_owed;
+};
 
 /*! RAII depth counter marking programmatic Look Assist / initialization slider
  *  updates so valueChanged slots do not mistake internal writes for user edits. */

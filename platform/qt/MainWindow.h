@@ -1420,7 +1420,7 @@ private:
     }
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
-    QSet<quintptr> m_preGradedThumbnailClips;
+    look_assist_lifecycle::GradedThumbnailClips m_preGradedThumbnailClips;
     QByteArray m_lastWindowedGeometry;
     lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
     const void *m_dynamicPendingTrimReceipt = nullptr;
@@ -2781,9 +2781,10 @@ private:
     void scheduleClipReopenRetry( int row, unsigned long long generation, int deferrals );
     void resetExportOpenAbortRetries( void );
     bool addClipToExportQueue( int row, QString fileName );
-    void previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );
-    void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
+    bool previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );   // false: there is no picture of this frame, and the icon stays as it was
+    void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt, bool onlyWhenOwed = false );
     void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
+    void showKeptSessionThumbnails( void );
     void setPreviewMode( void );
     double getFramerate( void );
     double getPlaybackFramerate( void );

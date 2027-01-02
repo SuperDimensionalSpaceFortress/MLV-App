@@ -246,8 +246,20 @@ public:
     void setDebayer( uint8_t algorithm )      {m_debayer = algorithm;}
     void setMark( uint8_t mark )              {m_mark = mark;}
     void setExportSnapshot( bool on )         {m_isExportSnapshot = on;}
-    void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed; if( landed ) m_lookAssistRegradePending = false;}
+    // A grade that lands raises the serial: a session icon that is still being made from this receipt is out of date from then on.
+    // gradedHere = false: the flag is only copied from another receipt (a paste), and the serial stays.
+    void setLookAssistGradeLanded( bool landed, bool gradedHere = true )
+    {
+        m_lookAssistGradeLanded = landed;
+        if( landed ) m_lookAssistRegradePending = false;
+        if( landed && gradedHere ) ++m_lookThumbnailSerial;
+        if( gradedHere ) m_lookAssistGradePasted = false;
+    }
+    // A paste wrote look settings over this receipt: an icon job that was queued for its landed grade does not show the pasted one.
+    void setLookAssistGradePasted( void ) {m_lookAssistGradePasted = true;}
+    bool lookAssistGradePasted( void ) const {return m_lookAssistGradePasted;}
     void setLookAssistRegradePending( bool on ){m_lookAssistRegradePending = on;}
+    quint64 lookThumbnailSerial( void ) const {return m_lookThumbnailSerial;}
 
     bool wasNeverLoaded( void ){return m_neverLoaded;}
 
@@ -360,7 +372,7 @@ public:
     int rawLevelsValidatorVersion( void ) {return m_rawLevelsValidatorVersion;}
     QString rawLevelsClipKey( void ) {return m_rawLevelsClipKey;}
     bool lookAssistEnabled( void ) {return m_lookAssistEnabled;}
-    QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
+    QString lookAssistFlavor( void ) const {return m_lookAssistFlavor;}
     bool lookAssistDynamic( void ) const {return m_lookAssistDynamic;}
     QString lookAssistKeyframes( void ) const {return m_lookAssistKeyframes;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}
@@ -531,6 +543,8 @@ private:
     bool m_isExportSnapshot;
     bool m_lookAssistGradeLanded;
     bool m_lookAssistRegradePending = false;   // a click asked for a grade that has not landed; never saved
+    bool m_lookAssistGradePasted = false;      // never saved
+    quint64 m_lookThumbnailSerial = 0;         // a copy carries it, so a job's receipt tells whether its icon is still wanted; never saved
 };
 
 #endif // RECEIPTSETTINGS_H

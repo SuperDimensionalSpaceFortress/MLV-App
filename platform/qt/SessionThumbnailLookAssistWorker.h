@@ -10,6 +10,7 @@
 
 #include <QByteArray>
 #include <QFileInfo>
+#include <QHash>
 #include <QImage>
 #include <QMetaObject>
 #include <QObject>
@@ -59,6 +60,9 @@ public:
         QString clipPath;
         QString defaultFlavor;
         ReceiptSettings initialReceipt;
+        bool plainLook = false;   // the icon shows initialReceipt as it is: no grade is made
+        int iconFrame = -1;       // the frame of the grade that is owed its icon; -1: the job picks one
+        std::shared_ptr<std::atomic<bool>> secondTryUsed;   // of the grade that is owed its icon; without it that job ends at its first failure
         rawlevels::Policy rawPolicy = rawlevels::importPolicy( true );
     };
 
@@ -124,8 +128,31 @@ public:
         if (!paused) m_cv.notify_all();
     }
 
-    void cancelAll()
+    // A delivered result that its clip could not take: Look Assist was off there, or its picture could not be made. At most one per
+    // clip, the newest. Only the receiver's thread uses the kept results. cancelAll() and requestStop() free them all.
+    void keepForSwitch(const Result &result)
     {
+        try { m_kept.insert(result.clipPtrKey, result); }
+        catch (...) {}   // no memory to keep it: the icon that is there stays
+    }
+    void forgetKept(quintptr clipPtrKey) { m_kept.remove(clipPtrKey); }
+
+    // The switch of that clip is on again: its kept result goes to the callback once more if it shows the wanted look, and is freed
+    // if not. A callback that still cannot take it keeps it again. No job is started.
+    void deliverKept(quintptr clipPtrKey, const std::function<bool(const ReceiptSettings &)> &showsWantedLook)
+    {
+        if (!m_kept.contains(clipPtrKey)) return;
+        const Result result = m_kept.take(clipPtrKey);
+        if (m_onComplete && showsWantedLook(result.gradedReceipt)) m_onComplete(result);
+    }
+#ifdef MLV_THUMBNAIL_JOB_TEST
+    int keptCount() const { return int(m_kept.size()); }
+#endif
+
+    // sameLook: the jobs are only started again for the look they had, so a kept result is as good as before and stays.
+    void cancelAll(bool sameLook = false)
+    {
+        if (!sameLook) m_kept.clear();
         std::lock_guard<std::mutex> lock(m_mutex);
         m_generation->fetch_add(1, std::memory_order_acq_rel);
         m_queue.clear();
@@ -134,6 +161,7 @@ public:
 
     void requestStop()
     {
+        m_kept.clear();
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_stopped->load(std::memory_order_acquire))
         {
@@ -230,6 +258,15 @@ public:
         return obj;
     }
 
+    // Whether `render` read a frame. The renderer also reports success over the black picture of a frame that it could not read. The
+    // raw stage counts its runs, and it runs on this thread behind every frame that was read and behind no other one.
+    template <class Render> static bool readsAFrame(const Render &render)
+    {
+        const uint64_t before = llrpGetRunGenerationForCurrentThread();
+        render();
+        return llrpGetRunGenerationForCurrentThread() != before;
+    }
+
 private:
     static constexpr int kWorkerThreads = 2;
     struct Worker
@@ -317,28 +354,23 @@ private:
         (void)worker;
 #endif
         while (true)
+        try
         {
-            Job job;
-            QObject *rawReceiver = nullptr;
-            QPointer<QObject> receiverGuard;
-            std::shared_ptr<std::atomic<bool>> receiverAlive;
-            CompletionCallback onComplete;
-
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this]()
             {
-                std::unique_lock<std::mutex> lock(m_mutex);
-                m_cv.wait(lock, [this]()
-                {
-                    if (m_stopped->load(std::memory_order_acquire)) return true;
-                    return !m_paused && !m_queue.empty();
-                });
-                if (m_stopped->load(std::memory_order_acquire)) break;
-                job = std::move(m_queue.front());
-                m_queue.pop_front();
-                rawReceiver = m_rawReceiver;
-                receiverGuard = m_receiverGuard;
-                receiverAlive = m_receiverAlive;
-                onComplete = m_onComplete;
-            }
+                if (m_stopped->load(std::memory_order_acquire)) return true;
+                return !m_paused && !m_queue.empty();
+            });
+            // Nothing in front of this line needs memory, so a thread without any still sees the stop.
+            if (m_stopped->load(std::memory_order_acquire)) break;
+            Job job = std::move(m_queue.front());
+            m_queue.pop_front();
+            QObject *rawReceiver = m_rawReceiver;
+            QPointer<QObject> receiverGuard = m_receiverGuard;
+            std::shared_ptr<std::atomic<bool>> receiverAlive = m_receiverAlive;
+            CompletionCallback onComplete = m_onComplete;
+            lock.unlock();
 
             const uint64_t expectedGen = job.sessionGeneration;
             auto isHardCancelled = [this, expectedGen, &receiverAlive]() -> bool
@@ -355,19 +387,31 @@ private:
             };
             if (isHardCancelled()) continue;
             Result result;
-            if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
-            if (isHardCancelled()) continue;
-            if (!result.success && isCancelledOrPaused())
+            bool failed = false;
+            try
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!isHardCancelled())
-                {
-                    m_queue.push_front(std::move(job));
-                    m_cv.notify_one();
-                }
+                if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
+            }
+            catch (...)
+            {
+                // Out of memory, for example. An exception that leaves the thread ends the app; so this job just has no result.
+                failed = true;
+            }
+            if (isHardCancelled()) continue;
+            if (!result.success)
+            {
+                lock.lock();
+                if (isHardCancelled()) continue;
+                // A job that ended without seeing a pause has failed too. The failure uses the second try up before the pause of now is
+                // looked at, so a pause gives no further one, also not to an owed job without any. A pause that stopped the job uses up nothing.
+                failed = failed || !pausedDuringJob;
+                if (failed && (job.secondTryUsed ? job.secondTryUsed->exchange(true) : job.plainLook)) continue;
+                if (isCancelledOrPaused()) m_queue.push_front(std::move(job));
+                else if (job.secondTryUsed) m_queue.push_back(std::move(job));
+                else continue;
+                m_cv.notify_one();
                 continue;
             }
-            if (!result.success) continue;
 
             if (onComplete && rawReceiver && receiverAlive)
             {
@@ -384,6 +428,10 @@ private:
                     },
                     Qt::QueuedConnection);
             }
+        }
+        catch (...)
+        {
+            // No memory for the callback, the result, the queue or the delivery. The job is gone, an owed icon stays owed, the thread goes on.
         }
     }
 
@@ -439,11 +487,20 @@ private:
 
         // Keep the lightweight icon renderer, but use the same source as export.
         const uint32_t cutIn = result.gradedReceipt.cutIn();
-        const int analysisFrame = ReceiptApplier::useManualDualIsoAnchor(mlv)
+        const int analysisFrame = job.iconFrame >= 0 ? job.iconFrame
+            : ReceiptApplier::useManualDualIsoAnchor(mlv)
             ? int(CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn, cutIn))
             : selectRepresentativeAnalysisFrame(mlv, isCancelled);
         if (analysisFrame < 0 || uint64_t(analysisFrame) >= getMlvFrames(mlv)) return result;
         result.analysisFrame = analysisFrame;
+
+        if (job.plainLook)
+        {
+            if (!ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc)) return result;
+            processingSetWhiteBalance(proc, result.gradedReceipt.temperature(), result.gradedReceipt.tint() / 10.0);
+            if (!isCancelled() && !readsAFrame([&]() { renderIcon(mlv, proc, cores, result); })) result.success = false;
+            return result;
+        }
 
         if (!isCancelled())
         {
@@ -675,50 +732,57 @@ private:
                         return result;
                     processingSetWhiteBalance(proc, finalTemp, finalTint / 10.0);
 
-                    int ds = 1;
-                    if (rawW > 2000 && rawH > 1500) ds = 9;
-                    else if (rawW < 2000 && rawH < 1500) ds = 5;
-                    else ds = 7;
-                    if (mlv->llrawproc && mlv->llrawproc->dual_iso > 0)
-                    {
-                        ds = (ds > 5) ? 8 : 4;
-                    }
-                    const int width = rawW / ds;
-                    const int height = rawH / ds;
-                    if (width > 0 && height > 0 && !isCancelled())
-                    {
-                        std::vector<unsigned char> rgb(
-                            static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
-                        proc->vignette_strength = 0;
-                        proc->gradient_enable = 0;
-                        int renderedOk = 0;
-                        processingObject_t *thumbClone = processingCloneForAnalysis(proc);
-                        if (thumbClone)
-                        {
-                            mlv_processed_thumbnail_settings_t thumbSettings;
-                            std::memset(&thumbSettings, 0, sizeof(thumbSettings));
-                            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-                            renderedOk = get_area_average_downscale_thumnail_with_processing(
-                                mlv, analysisFrame, ds, cores, thumbClone, &thumbSettings, rgb.data());
-                            processingFreeClone(thumbClone);
-                        }
-                        else
-                        {
-                            renderedOk = get_area_average_downscale_thumnail(
-                                mlv, analysisFrame, ds, cores, rgb.data());
-                        }
-                        if (renderedOk != 0)
-                        {
-                            QImage img(rgb.data(), width, height, width * 3, QImage::Format_RGB888);
-                            result.thumbnailImage = img.copy();
-                            result.success = !result.thumbnailImage.isNull();
-                        }
-                    }
+                    if (!isCancelled()) renderIcon(mlv, proc, cores, result);
                 }
             }
         }
 
         return result;
+    }
+
+    // The picture of result.analysisFrame with the processing as it is now.
+    static void renderIcon(mlvObject_t *mlv, processingObject_t *proc, int cores, Result &result)
+    {
+        const int rawW = mlv->RAWI.xRes;
+        const int rawH = mlv->RAWI.yRes;
+        int ds = 1;
+        if (rawW > 2000 && rawH > 1500) ds = 9;
+        else if (rawW < 2000 && rawH < 1500) ds = 5;
+        else ds = 7;
+        if (mlv->llrawproc && mlv->llrawproc->dual_iso > 0)
+        {
+            ds = (ds > 5) ? 8 : 4;
+        }
+        const int width = rawW / ds;
+        const int height = rawH / ds;
+        if (width <= 0 || height <= 0) return;
+
+        std::vector<unsigned char> rgb(
+            static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
+        proc->vignette_strength = 0;
+        proc->gradient_enable = 0;
+        int renderedOk = 0;
+        processingObject_t *thumbClone = processingCloneForAnalysis(proc);
+        if (thumbClone)
+        {
+            mlv_processed_thumbnail_settings_t thumbSettings;
+            std::memset(&thumbSettings, 0, sizeof(thumbSettings));
+            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+            renderedOk = get_area_average_downscale_thumnail_with_processing(
+                mlv, result.analysisFrame, ds, cores, thumbClone, &thumbSettings, rgb.data());
+            processingFreeClone(thumbClone);
+        }
+        else
+        {
+            renderedOk = get_area_average_downscale_thumnail(
+                mlv, result.analysisFrame, ds, cores, rgb.data());
+        }
+        if (renderedOk != 0)
+        {
+            QImage img(rgb.data(), width, height, width * 3, QImage::Format_RGB888);
+            result.thumbnailImage = img.copy();
+            result.success = !result.thumbnailImage.isNull();
+        }
     }
 
 #endif
@@ -727,7 +791,12 @@ private:
     std::shared_ptr<std::atomic<bool>> m_pausedAtomic;
     std::mutex m_mutex;
     std::condition_variable m_cv;
+#ifdef MLV_THUMBNAIL_JOB_TEST
+    std::deque<Job, ThumbnailJobTestAllocator<Job>> m_queue;   // the console test can refuse it memory
+#else
     std::deque<Job> m_queue;
+#endif
+    QHash<quintptr, Result> m_kept;
     bool m_paused = false;
     QObject *m_rawReceiver = nullptr;
     QPointer<QObject> m_receiverGuard;

@@ -25792,7 +25792,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lastSliderTintValue = ui->horizontalSliderTint->value();
         syncLookAssistDerivedUiToReceipt( receipt );
         storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, true, baseTemperature, baseTint );
-        if( recoveredFloor ) refreshActiveClipLookAssistThumbnail( receipt );
+        refreshActiveClipLookAssistThumbnail( receipt, !recoveredFloor );
         dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
@@ -26322,10 +26322,11 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
             receiptSource->lookAssistGradeLanded(),
             receiptTarget == receiptSource,
             paste,
-            lookAssistPasteMask ) );
+            lookAssistPasteMask ), false );   // copied, not graded here: the icon job of this clip keeps its standing
         if( paste && lookAssistPasteMask.touchesAnyLookAssistField() && receiptTarget != receiptSource )
         {
             m_lookAssistSafetyFallbackReceipts.remove( receiptTarget );
+            receiptTarget->setLookAssistGradePasted();
             m_lookAssistAnalysisCache.invalidateReceipt( receiptTarget );
         }
     }
@@ -26629,7 +26630,7 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 }
 
 //Handles preview pictures - make sure that right clip for row is loaded before!
-void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
+bool MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
     //disable low level raw fixes for preview
     if( !keepRawFix && m_pMlvObject->llrawproc->fix_raw != 0 )
@@ -26666,6 +26667,7 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     auto gren = m_pMlvObject->processing->gradient_enable;
     m_pMlvObject->processing->vignette_strength = 0;
     m_pMlvObject->processing->gradient_enable = 0;
+    int rendered = 0;   // stays 0 when memory runs out: m_pRawImage then still holds what it held before
     if( keepRawFix )
     {
         processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );
@@ -26674,19 +26676,19 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
             mlv_processed_thumbnail_settings_t thumbSettings;
             memset( &thumbSettings, 0, sizeof( thumbSettings ) );
             thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-            get_area_average_downscale_thumnail_with_processing(
+            rendered = get_area_average_downscale_thumnail_with_processing(
                 m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(),
                 thumbClone, &thumbSettings, m_pRawImage );
             processingFreeClone( thumbClone );
         }
         else
         {
-            get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+            rendered = get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
         }
     }
     else
     {
-        get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+        rendered = get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
     }
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
@@ -26712,35 +26714,58 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
                         Qt::SmoothTransformation)
                     );
 
-    pic.setDevicePixelRatio( devicePixelRatio() );
-    m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
-    if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
-    if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
+    // Without a picture of this frame nothing is written: the icon that is there stays.
+    const bool made = rendered != 0 && !pic.isNull();
+    if( made )
+    {
+        pic.setDevicePixelRatio( devicePixelRatio() );
+        m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+        if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
+        if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
+    }
 
     setPreviewMode();
+    return made;
 }
 
-void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
+void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt, bool onlyWhenOwed )
 {
     if( !targetReceipt || !m_fileLoaded || !m_pMlvObject ) return;
     if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return;
     ClipInformation *activeClip = GET_CLIP( SESSION_ACTIVE_CLIP_ROW );
     if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
+    if( onlyWhenOwed && !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( activeClip ) ) ) return;
     const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
-    previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
+    if( previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ) )
+        m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) );
+    else try
+    {
+        // The icon that is there is of an older look, and the landing has put every older job out of date: a new job makes this one, in
+        // the flavor that landed (some landings write it to the receipt only after this).
+        m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ), thumbFrame );
+        targetReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( targetReceipt, targetReceipt->lookAssistFlavor() ) );
+        enqueueSessionThumbnailLookAssist( activeClip );
+    }
+    catch( ... )
+    {
+        // No memory for the debt or its job, and an exception that leaves a slot ends the app. The icon that is there stays. Without its
+        // job the debt waits for the next landing or default look; without the debt the clip keeps the marks that it had.
+    }
 }
 
 void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
 {
     if( !clip || !clip->getReceipt() || clip->getPath().isEmpty() ) return;
     ReceiptSettings *clipReceipt = clip->getReceipt();
-    if( !clipReceipt->lookAssistEnabled() || clipReceipt->lookAssistGradeLanded() )
+    const bool standsInForLanded = clipReceipt->lookAssistGradeLanded();
+    if( !clipReceipt->lookAssistEnabled()
+     || ( standsInForLanded
+          && ( clipReceipt->lookAssistGradePasted() || !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( clip ) ) ) ) )
     {
         return;
     }
     if( !m_sessionThumbnailLookAssistCallbackWired )
     {
-        m_sessionThumbnailLookAssistCallbackWired = true;
         m_sessionThumbnailLookAssistWorker.setCallback(
             this,
             [this]( const SessionThumbnailLookAssistWorker::Result &result )
@@ -26759,8 +26784,22 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 }
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
-                m_preGradedThumbnailClips.insert( result.clipPtrKey );
-                if( targetReceipt->lookAssistGradeLanded() ) return;
+                const bool iconOwed = m_preGradedThumbnailClips.owed( result.clipPtrKey );
+                if( look_assist_lifecycle::landedIconIsPaid( result.gradedReceipt, iconOwed ) )
+                {
+                    m_preGradedThumbnailClips.dropped( result.clipPtrKey );
+                    return;
+                }
+                const bool sameLook = look_assist_lifecycle::sameThumbnailLook(
+                    result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor );
+                const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted() && sameLook;
+                if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn, sameLook ) )
+                {
+                    m_preGradedThumbnailClips.dropped( result.clipPtrKey );
+                    if( look_assist_lifecycle::thumbnailWaitsForSwitch( result.gradedReceipt, *targetReceipt, iconOwed ) )
+                        m_sessionThumbnailLookAssistWorker.keepForSwitch( result );
+                    return;
+                }
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
@@ -26769,11 +26808,20 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
                     Qt::IgnoreAspectRatio,
                     Qt::SmoothTransformation ) );
+                if( pic.isNull() )
+                {
+                    // The icon that is there stays, with its mark, and the result waits for the next time that this clip is asked about.
+                    m_sessionThumbnailLookAssistWorker.keepForSwitch( result );
+                    return;
+                }
                 pic.setDevicePixelRatio( devicePixelRatio() );
                 m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+                m_preGradedThumbnailClips.painted( result.clipPtrKey );
+                m_sessionThumbnailLookAssistWorker.forgetKept( result.clipPtrKey );   // an older result must not come back over this one
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
+        m_sessionThumbnailLookAssistCallbackWired = true;   // behind the call: without memory for it, the next job hands the callback over
     }
 
     SessionThumbnailLookAssistWorker::Job job;
@@ -26781,8 +26829,28 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.clipPath = clip->getPath();
     job.defaultFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( m_defaultLookAssistFlavor );
     job.initialReceipt = *clipReceipt;
+    job.plainLook = standsInForLanded;   // the grade is made already: its icon shows the receipt as it is
+    if( standsInForLanded ) job.iconFrame = m_preGradedThumbnailClips.owedFrame( job.clipPtrKey );
+    if( standsInForLanded ) job.secondTryUsed = m_preGradedThumbnailClips.secondTryUsed( job.clipPtrKey );
     job.rawPolicy = rawLevelsImportPolicy( false );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
+}
+
+// Called after each place that can switch Look Assist on again. A clip that is on asks the callback above once more about the result
+// that came while it was off. No job is started.
+void MainWindow::showKeptSessionThumbnails( void )
+{
+    for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
+    {
+        ReceiptSettings *receipt = GET_RECEIPT( i );
+        if( !receipt || !receipt->lookAssistEnabled() ) continue;
+        m_sessionThumbnailLookAssistWorker.deliverKept(
+            reinterpret_cast<quintptr>( GET_CLIP( i ) ),
+            [this, receipt]( const ReceiptSettings &made )
+            {
+                return look_assist_lifecycle::sameThumbnailLook( made, *receipt, m_defaultLookAssistFlavor );
+            } );
+    }
 }
 
 //Sets the preview mode
@@ -33668,6 +33736,7 @@ void MainWindow::on_actionResetReceipt_triggered()
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "disabled_default_reset" );
     if( resetLookAssistEnabled ) setSliders( ACTIVE_RECEIPT, false );
     delete receipt;
+    showKeptSessionThumbnails();
 }
 
 //Copy receipt to clipboard
@@ -33713,6 +33782,7 @@ void MainWindow::on_actionPasteReceipt_triggered()
     {
         pasteReceiptFromClipboardTo( SESSION_ACTIVE_CLIP_ROW );
     }
+    showKeptSessionThumbnails();
 }
 
 //New Session
@@ -34201,7 +34271,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     if( !ci || !ci->getReceipt() ) continue;
                     const bool l = ci->getReceipt()->lookAssistGradeLanded();
                     if( l ) ++landed;
-                    if( l || m_preGradedThumbnailClips.contains( reinterpret_cast<quintptr>( ci ) ) )
+                    const quintptr key = reinterpret_cast<quintptr>( ci );
+                    if( ( l && !m_preGradedThumbnailClips.owed( key ) ) || m_preGradedThumbnailClips.counts( key ) )
                         ++graded;
                 }
                 if( outLanded ) *outLanded = landed;
@@ -34846,6 +34917,8 @@ void MainWindow::deleteFileFromSession( void )
         int delrow = m_pProxyModel->mapFromSource( m_pModel->index( row, 0, QModelIndex() ) ).row();
         //Remove item from Session List & Remove slider memory
         m_lookAssistDependsOnDynamic.remove( GET_RECEIPT( row ) );
+        m_preGradedThumbnailClips.forget( reinterpret_cast<quintptr>( clip ) );
+        m_sessionThumbnailLookAssistWorker.forgetKept( reinterpret_cast<quintptr>( clip ) );
         m_pModel->removeRow( row, QModelIndex() );
         //influences actual loaded clip?
         if( currentRow > delrow ) currentRow--;
@@ -43572,6 +43645,7 @@ void MainWindow::setupDefaultLookAssistFlavorMenu( void )
 
 void MainWindow::setDefaultLookAssistFlavor( const QString &rawFlavor )
 {
+    const QString previousDefault = m_defaultLookAssistFlavor;
     m_defaultLookAssistFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( rawFlavor );
     {
         auto setStore = automation_settings::openAppSettings();
@@ -43611,8 +43685,8 @@ void MainWindow::setDefaultLookAssistFlavor( const QString &rawFlavor )
     updateDefaultLookAssistFlavorUi();
     if( SESSION_CLIP_COUNT > 0 )
     {
-        m_sessionThumbnailLookAssistWorker.cancelAll();
-        m_preGradedThumbnailClips.clear();
+        m_sessionThumbnailLookAssistWorker.cancelAll( m_defaultLookAssistFlavor == previousDefault );
+        m_preGradedThumbnailClips.countAgain();
         for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
         {
             enqueueSessionThumbnailLookAssist( GET_CLIP( i ) );
@@ -44197,6 +44271,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
         updateLookLabel();
 
         setReceipt( ACTIVE_RECEIPT );
+        showKeptSessionThumbnails();
 
         ReceiptSettings *activeReceiptAtToggle = ACTIVE_RECEIPT;
         const int baselineFrame = ui->horizontalSliderPosition->value();
