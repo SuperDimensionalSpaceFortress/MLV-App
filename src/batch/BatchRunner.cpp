@@ -133,13 +133,35 @@ namespace
 
 /* Installs the cancel handlers for the lifetime of one rendered export and restores the
  * previous dispositions afterwards, so a batch run of several clips cannot leave a stale
- * handler behind and CDNG runs in the same process are unaffected. */
+ * handler behind and CDNG runs in the same process are unaffected.
+ * The flag belongs to the run, not to one clip (BATCH-CANCEL-SKIP-ERRORS-STARTS-NEXT-CLIP-1): BatchRunner::run resets it
+ * once, before its first clip, so a cancel that comes after a clip's last check still ends the run. */
 class BatchRenderCancelScope
 {
 public:
-    BatchRenderCancelScope()
+    static void reset()
     {
         g_batchRenderCancelRequested = 0;
+        s_clipCancelled = false;
+    }
+
+    /* Whether a clip ended with RENDER_CANCELLED. The flag alone does not say so: a signal can also come while a clip fails
+     * on its own (adversary 572fb638 A1). */
+    static void noteClipCancelled() { s_clipCancelled = true; }
+    static bool clipCancelled() { return s_clipCancelled; }
+
+    /* The last question before the rename that publishes a clip (sol r2 1). A cancel that comes after it is too late. Only asked
+     * while an export is open: the flag of a run that ended stays set until the next run. */
+    static bool refusesPublish()
+    {
+        if( !s_open || !cancelled() ) return false;
+        noteClipCancelled();
+        return true;
+    }
+
+    BatchRenderCancelScope()
+    {
+        s_open = true;
         m_previousInt  = std::signal( SIGINT,  batchRenderCancelSignalHandler );
         m_previousTerm = std::signal( SIGTERM, batchRenderCancelSignalHandler );
     }
@@ -148,6 +170,7 @@ public:
     {
         if( m_previousInt  != SIG_ERR ) std::signal( SIGINT,  m_previousInt );
         if( m_previousTerm != SIG_ERR ) std::signal( SIGTERM, m_previousTerm );
+        s_open = false;
     }
 
     BatchRenderCancelScope(const BatchRenderCancelScope &) = delete;
@@ -158,7 +181,12 @@ public:
 private:
     void (*m_previousInt)(int)  = SIG_ERR;
     void (*m_previousTerm)(int) = SIG_ERR;
+    static bool s_clipCancelled;
+    static bool s_open;
 };
+
+bool BatchRenderCancelScope::s_clipCancelled = false;
+bool BatchRenderCancelScope::s_open = false;
 
 qint64 partialRemovalNowMs()
 {
@@ -252,6 +280,7 @@ int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExpo
     BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=0/%2 partial_removed=%3\n")
         .arg(baseName, QString::number(framesToExport),
              partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+    BatchRenderCancelScope::noteClipCancelled();
     return 4;
 }
 
@@ -1056,6 +1085,13 @@ void BatchRunner::logClipFailure( const QString &clip, const ProcessResult &res 
                      QString::number( res.elapsedSeconds, 'f', 1 ) ));
 }
 
+static BatchRunner::BeforePublishForTests s_beforePublishForTests = nullptr;
+
+void BatchRunner::setBeforePublishForTests( BeforePublishForTests fn )
+{
+    s_beforePublishForTests = fn;
+}
+
 bool BatchRunner::publishRenderedOutput( const QString &partialPath, const QString &finalPath )
 {
     /* adversary 86382f40 A4: one replacing rename, never remove-then-rename: a stop between the two, or a rename that
@@ -1073,9 +1109,16 @@ bool BatchRunner::publishRenderedOutput( const QString &partialPath, const QStri
     const std::wstring from = longPath( partialPath );
     const std::wstring to = longPath( finalPath );
     if( from.empty() || to.empty() ) return false;
+#else
+    const QByteArray from = QFile::encodeName( partialPath );
+    const QByteArray to = QFile::encodeName( finalPath );
+#endif
+    if( s_beforePublishForTests ) s_beforePublishForTests( finalPath );
+    if( BatchRenderCancelScope::refusesPublish() ) return false;
+#ifdef Q_OS_WIN
     return MoveFileExW( from.c_str(), to.c_str(), 0x1ul /* MOVEFILE_REPLACE_EXISTING */ | 0x8ul /* WRITE_THROUGH */ ) != 0;
 #else
-    return std::rename( QFile::encodeName( partialPath ).constData(), QFile::encodeName( finalPath ).constData() ) == 0;
+    return std::rename( from.constData(), to.constData() ) == 0;
 #endif
 }
 
@@ -1669,6 +1712,7 @@ int BatchRunner::exportRenderedVideoFile(
     freeProcessingObject( processingObject );
 
     auto cancelAfterEncode = [&]() {
+        BatchRenderCancelScope::noteClipCancelled();
         failedExitStep( [&]() {
             const QString partialRemoved = removeRenderedPartial( partialPath );
             BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
@@ -1900,6 +1944,7 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
+        if( BatchRenderCancelScope::clipCancelled() ) return cancelAfterEncode(); /* refused for the cancel, not a failed rename */
         QFile::remove( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
             .arg(baseName, partialPath, finalPath));
@@ -2490,6 +2535,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
          * DONE or FAIL record, so a progress consumer never keeps the credit of a clip that published nothing. The
          * plain single-clip CLI keeps master's log and exit codes: no FAIL line, and a preflight refusal exits 2. */
         const bool reportEachClip = clipCount > 1 || jobMode || BatchProgressJson::enabled();
+        bool cancelledRun = false;
+        BatchRenderCancelScope::reset();
 
         for( int clipIndex = 0; clipIndex < clipCount; ++clipIndex )
         {
@@ -2614,11 +2661,27 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             {
                 failed++;
                 lastFailureExit = clipExit;
-                if( !BatchContext::skipErrors() ) break;
             }
+
+            /* --skip-errors goes on after a failure, never after a cancel. A cancel that comes when the last clip was
+             * already published, or beside a clip's own failure that ends the run anyway, cuts nothing. */
+            const bool nextWouldStart = clipIndex + 1 < clipCount && ( clipExit == 0 || BatchContext::skipErrors() );
+            const bool cancelStopsRun = BatchRenderCancelScope::cancelled()
+                                     && ( BatchRenderCancelScope::clipCancelled() || nextWouldStart );
+            if( cancelStopsRun )
+            {
+                cancelledRun = true;
+                break;
+            }
+            if( clipExit != 0 && !BatchContext::skipErrors() ) break;
         }
 
         const double totalElapsedRendered = totalTimer.elapsed() / 1000.0;
+        if( cancelledRun && clipCount > 1 )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] WARNING BATCH_CANCELLED not_started=%1\n")
+                       .arg( clipCount - succeeded - failed ));
+        }
         BatchLogger::out(QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=%1 mismatched=%2 applied=%3 not_analysed=%4 rules=%5\n")
                    .arg( QString::number( advisorAnalysed ), QString::number( advisorMismatched ),
                          QString::number( advisorApplied ), QString::number( advisorNotAnalysed ),
@@ -2627,6 +2690,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                    .arg( QString::number( clipCount ), QString::number( succeeded ),
                          QString::number( failed ), QString::number( totalElapsedRendered, 'f', 1 ) ));
         if( clipCount == 1 ) return singleClipExit;
+        if( cancelledRun ) return 4; /* the typed cancellation, also with --skip-errors */
         if( failed == 0 ) return 0;
         if( !BatchContext::skipErrors() ) return lastFailureExit;
         return 1;
