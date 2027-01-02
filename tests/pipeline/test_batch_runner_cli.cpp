@@ -5171,15 +5171,17 @@ TEST(BatchRunnerCli, ARejectedSolveEndsOnTheCameraBalance)
 }
 
 /* The three ways the analysis is skipped. Each gives back the receipt's balance and the live one, to the last bit of the stored
- * tint, and the frame is the one from before the call. */
+ * tint, and the frame is the one from before the call. In the last case the object stands at the camera's balance already, but its
+ * stored tint is -0.0, which == takes for 0.0 and the frame cache does not. */
 TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
 {
-    struct Case { CameraBalance camera; PlainPicture picture; int rawWidth; const char *reason; };
+    struct Case { CameraBalance camera; PlainPicture picture; int rawWidth; const char *reason; double liveKelvin = 5600, liveTint = -3.0; };
     const Case cases[] = {
         { { 9, 4300 }, PlainPicture::Pattern, 0, "invalid raw size" },
         { { 9, 4300 }, PlainPicture::Pattern, 3, "invalid thumbnail size" },
         { { 9, 4300 }, PlainPicture::Black, kPlainWidth, "empty analysis stats" },
-        { { 2, 0 }, PlainPicture::Pattern, 0, "invalid raw size" } }; /* the camera's balance is 6000 K / 0 */
+        { { 2, 0 }, PlainPicture::Pattern, 0, "invalid raw size" }, /* the camera's balance is 6000 K / 0 */
+        { { 2, 0 }, PlainPicture::Pattern, 0, "invalid raw size", 6000, -1e-200 } };
     for( const Case &c : cases )
     {
         QTemporaryDir dir;
@@ -5187,12 +5189,13 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
         MlvPipelineFixture fixture;
         openPlainForLookAssist(fixture, dir, c.camera, c.picture);
         processingObject_t *processing = fixture.processing();
-        processingSetWhiteBalance(processing, 5600, -3.0);
+        processingSetWhiteBalance(processing, c.liveKelvin, c.liveTint);
         const std::vector<uint16_t> frame = freshPlainFrame(fixture);
         const double kelvin = processing->kelvin;
         const double tint = processing->wb_tint;
         const std::vector<double> multipliers(processing->wb_multipliers, processing->wb_multipliers + 3);
-        ASSERT_TRUE(tint < 0.0);
+        ASSERT_TRUE(std::signbit(tint));
+        ASSERT_TRUE((tint == 0.0) == (c.liveKelvin == 6000)); /* the last case stores -0.0 */
 
         bool applied = true;
         const int rawWidth = fixture.video()->RAWI.xRes;
@@ -5206,7 +5209,7 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
         ASSERT_EQ(42, fixture.receipt().tint());
         ASSERT_FALSE(fixture.receipt().lookAssistBaselineValid());
         ASSERT_TRUE(processing->kelvin == kelvin);
-        ASSERT_TRUE(processing->wb_tint == tint);
+        ASSERT_TRUE(processing->wb_tint == tint && std::signbit(processing->wb_tint));
         ASSERT_TRUE(std::vector<double>(processing->wb_multipliers, processing->wb_multipliers + 3) == multipliers);
         ASSERT_TRUE(freshPlainFrame(fixture) == frame);
     }

@@ -766,9 +766,9 @@ bool runHeadlessLookAssist( const char *clipFile, bool noExposureMetadata, QStri
     r.setExposure( 0 );
     // With -1 the solve writes the camera's balance over the live one. A run that enters at another live balance asks for the
     // same base, 6000 K / 0, by its value, so that its pictures are rendered at the live balance.
-    const bool liveBalanceIsSet = staleWhiteBalance || entryKelvin > 0;
-    r.setTemperature( existingTemperature == -1 && liveBalanceIsSet ? 6000 : existingTemperature );
-    r.setTint( existingTint );
+    const bool sameBaseByValue = existingTemperature == -1 && ( staleWhiteBalance || entryKelvin > 0 );
+    r.setTemperature( sameBaseByValue ? 6000 : existingTemperature );
+    r.setTint( sameBaseByValue ? 0 : existingTint );
     if( asShotKelvin > 0 )
     {
         fixture.video()->WBAL.wb_mode = 9;   // WB_KELVIN: the kelvin field is the as-shot balance

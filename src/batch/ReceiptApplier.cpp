@@ -1727,13 +1727,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         processingObject->wb_tint = NAN;
         processingSetWhiteBalance( processingObject, cameraKelvin, receipt->tint() / 10.0 );
     }
-    // The stored tint is set first, so the setter keeps it to the last bit.
+    // The stored tint is set first, so the setter keeps it to the last bit. Always: a comparison takes -0.0 for 0.0.
     const auto giveBackEntryBalance = [&]()
     {
         receipt->setTemperature( entryReceiptTemperature );
         receipt->setTint( entryReceiptTint );
-        if( processingGetWhiteBalanceKelvin( processingObject ) == liveKelvinOnEntry
-         && processingGetWhiteBalanceTint( processingObject ) == liveTintOnEntry ) return;
         processingObject->wb_tint = liveTintOnEntry;
         processingSetWhiteBalance( processingObject, liveKelvinOnEntry, liveTintOnEntry );
     };
