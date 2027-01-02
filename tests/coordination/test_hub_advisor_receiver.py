@@ -2001,6 +2001,8 @@ class SixthPassTests(ReceiverCase):
                      f"ACK: Plan by noon.\n \n    log\n\n    see {self.A}"):
             with self.subTest(body):
                 self.assertEqual(ar.cited_ids(body, {self.A}, REPO), set())
+        # the closing mark of a list item's fence can stand this far in; without it the fence would read as never closed
+        self.assertEqual(ar.cited_ids(f"ACK: Plan by noon.\n\n- ```\n  {self.A}\n\n    ```", {self.A}, REPO), set())
         for body in (f"ACK: Plan for\n    {self.A} by noon.", f"ACK: Plan by noon.\n\n    log\n\nFor {self.A}."):
             with self.subTest(body):   # a line that runs on from its paragraph is shown as text
                 self.assertEqual(ar.cited_ids(body, {self.A}, REPO), {self.A})

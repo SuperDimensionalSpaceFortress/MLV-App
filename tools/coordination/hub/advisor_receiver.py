@@ -327,7 +327,12 @@ def visible_text(body: str, link: Callable[[re.Match], str] = link_label, contai
     Left out are quotes, hidden comments, the addresses of links and HTML tags, and entities are spelled out. `link`
     gives the text that stands for a link. The marks of emphasis and code are still there.
     """
-    return spelled_out(drop(TAG_RE, LINK_RE.sub(link, HIDDEN_RE.sub("", own_text(body, contained)))))
+    return shown_text(own_text(body, contained), link)
+
+
+def shown_text(own: str, link: Callable[[re.Match], str]) -> str:
+    """`visible_text` of what `own_text` has left."""
+    return spelled_out(drop(TAG_RE, LINK_RE.sub(link, HIDDEN_RE.sub("", own))))
 
 
 def advisor_asking(body: str) -> str | None:
@@ -529,7 +534,8 @@ def cited_ids(body: str, asks: Container[int], repo: str, thread: int | None = N
 
 def cited_in(body: str, asks: Container[int], repo: str, thread: int | None, contained: bool) -> set[int]:
     """`cited_ids` in one reading of the body."""
-    if OTHER_LINK_RE.search(HIDDEN_RE.sub("", own_text(body, contained))):
+    own = own_text(body, contained)
+    if OTHER_LINK_RE.search(HIDDEN_RE.sub("", own)):
         return set()
     linked: set[int] = set()
 
@@ -552,8 +558,8 @@ def cited_in(body: str, asks: Container[int], repo: str, thread: int | None, con
             take(whole)
         return " "
 
-    body = INDENTED_RE.sub("\n", "\n".join(re.split(r"\r\n?|\n", body)))
-    text = GITHUB_LINK_RE.sub(take, visible_text(body, follow, contained))
+    # taken out after the fences have been read: one of their closing marks can stand this far in
+    text = GITHUB_LINK_RE.sub(take, shown_text(INDENTED_RE.sub("\n", own), follow))
     return linked | {int(n) for n in CITED_LINK_RE.findall(text)} | {int(n) for n in NUMBER_RE.findall(text) if int(n) in asks}
 
 
