@@ -361,6 +361,15 @@ std::wstring real_user_path() { return g_real_path; }
 std::wstring own_store_path() { return g_own_path; }
 std::wstring own_run_name() { return g_run_name; }
 
+std::wstring registered_path(const std::wstring & path)
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_USERS, path.c_str(), 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return std::wstring();
+    const std::wstring registered = users_path(key);
+    RegCloseKey(key);
+    return registered;
+}
+
 std::wstring current_user_path()
 {
     // Not the predefined key itself: an open without a subkey gives the same pseudo handle back.

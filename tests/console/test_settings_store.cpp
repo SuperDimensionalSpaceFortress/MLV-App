@@ -244,6 +244,23 @@ constexpr wchar_t kAppKey[] = L"Software\\magiclantern.MLVApp\\MLVApp";
 
 QString markerKey() { return QStringLiteral("Playback/SettingsStoreChild"); }
 
+// Two names of one registry key: the registry ignores upper and lower case.
+bool sameKey(const std::wstring & a, const std::wstring & b)
+{
+    return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+// True when `own` is exactly the key of `run` in the container below `software`, letter case included. `software` has to be the
+// user's key Software, in the spelling that the registry has for it.
+bool isStoreOfRun(const std::wstring & own, const std::wstring & user, const std::wstring & software, const std::wstring & run)
+{
+    const std::wstring name = L"Software";
+    const std::wstring container = settings_store::kContainer;
+    return container.compare(0, name.size() + 1, name + L"\\") == 0
+        && software.compare(0, user.size() + 1, user + L"\\") == 0 && sameKey(software, user + L"\\" + name)
+        && own == software + container.substr(name.size()) + L"\\" + run;
+}
+
 // Everything below an open key: names, types, data, and for the app's own settings the time of the last write too, which
 // also shows a write that put the same value back. The keys of the test runs themselves are left out.
 void describe(HKEY key, const std::wstring & path, bool times, std::wstring * out)
@@ -267,10 +284,11 @@ void describe(HKEY key, const std::wstring & path, bool times, std::wstring * ou
         DWORD length = 256;
         if (RegEnumKeyExW(key, index, name, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
         const std::wstring child = path + L"\\" + name;
-        if (child == std::wstring(L"\\") + settings_store::kContainer) continue;
+        if (sameKey(child, std::wstring(L"\\") + settings_store::kContainer)) continue;
         HKEY opened = nullptr;
         if (RegOpenKeyExW(key, name, 0, KEY_READ, &opened) != ERROR_SUCCESS) continue;
-        describe(opened, child, times || child.rfind(L"\\Software\\magiclantern", 0) == 0, out);
+        const std::wstring app = L"\\Software\\magiclantern";
+        describe(opened, child, times || sameKey(child.substr(0, app.size()), app), out);
         RegCloseKey(opened);
     }
 }
@@ -289,10 +307,13 @@ std::vector<std::wstring> subkeys(HKEY key)
 // A key that a child takes for the HKEY_CURRENT_USER of the real user, with saved playback settings in it.
 struct StandIn
 {
-    explicit StandIn(const wchar_t * name) : name(name)
+    // `software` is the spelling of its key Software; the calls below find that key in any spelling.
+    explicit StandIn(const wchar_t * name, const wchar_t * software = L"Software") : name(name)
     {
         RegDeleteTreeW(HKEY_CURRENT_USER, name);
         RegCreateKeyExW(HKEY_CURRENT_USER, name, 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, nullptr);
+        HKEY made = nullptr;
+        if (RegCreateKeyExW(key, software, 0, nullptr, 0, KEY_READ, nullptr, &made, nullptr) == ERROR_SUCCESS) RegCloseKey(made);
         set(kAppKey, L"lastUsedDirectory", L"C:/clips");
         const std::wstring playback = std::wstring(kAppKey) + L"\\Playback";
         for (const wchar_t * value : { L"QualityMode", L"PreviewMode", L"ScaleFactorOverride", L"PreviewResolution", L"AutoTargetFps",
@@ -424,13 +445,16 @@ void openPastTheStore(const wchar_t * subkey)
 //   near        opens another program's key whose name starts like the app's
 //   exit        ends in std::exit(), not in a return to main()
 //   locked      leaves a key in its store that it cannot remove (volatile, so a restart of Windows removes it)
+//   place       runs the row that says where the store is, instead of the suites
 // Without a stand-in it does nothing: "reach" would open the real settings.
 int run_settings_store_child(const std::string & mode)
 {
     if (GetEnvironmentVariableW(settings_store::kStandInVariable, nullptr, 0) == 0) return 5;
+    std::vector<const char *> suites = { "PlaybackQualitySettings.*", "Phase3_*", "ShippingDefaults.*", "PlaybackScopesDuringPlayback.*",
+                                         "PlaybackSwapInterval.*" };
+    if (mode == "place") suites = { "SettingsStore.EachWayToTheSettingsEndsInTheStoreOfThisRun" };
     int failed = 0;
-    for (const char * suite : { "PlaybackQualitySettings.*", "Phase3_*", "ShippingDefaults.*", "PlaybackScopesDuringPlayback.*",
-                                "PlaybackSwapInterval.*" }) {
+    for (const char * suite : suites) {
         minitest::set_filter(suite);
         failed += minitest::run_all();
     }
@@ -563,8 +587,19 @@ TEST(SettingsStore, EachEndOfARunRemovesItsStoreOrFails)
 TEST(SettingsStore, EachWayToTheSettingsEndsInTheStoreOfThisRun)
 {
     ASSERT_EQ(std::string(), settings_store::guard_complaint());
-    ASSERT_TRUE(settings_store::own_store_path()
-                == settings_store::real_user_path() + L"\\" + settings_store::kContainer + L"\\" + settings_store::own_run_name());
+    const std::wstring own = settings_store::own_store_path(), user = settings_store::real_user_path();
+    const std::wstring run = settings_store::own_run_name(), software = settings_store::registered_path(user + L"\\Software");
+    const bool in_place = isStoreOfRun(own, user, software, run);
+    if (!in_place) {
+        // Without the first name of each path, the account number of the user.
+        const auto shown = [](const std::wstring & path) {
+            const size_t at = path.find(L'\\');
+            return at == std::wstring::npos ? std::string() : QString::fromStdWString(path.substr(at)).toStdString();
+        };
+        std::cout << "SETTINGS_STORE_PLACE own=" << shown(own) << " user=" << shown(user) << " software=" << shown(software)
+                  << " run=" << QString::fromStdWString(run).toStdString() << std::endl;
+    }
+    ASSERT_TRUE(in_place);
 
     const auto stored = [](const wchar_t * name) {
         const std::wstring path = settings_store::own_store_path() + L"\\" + kAppKey;
@@ -586,6 +621,36 @@ TEST(SettingsStore, EachWayToTheSettingsEndsInTheStoreOfThisRun)
     }
     ASSERT_FALSE(stored(L"storeRowRaw"));
     ASSERT_EQ(std::string(), settings_store::guard_complaint());
+}
+
+// The hosted Windows machine was red in the row above, and so is a user whose key is not spelled "Software".
+TEST(SettingsStore, TheStoreIsInPlaceHoweverTheUsersSoftwareKeyIsSpelled)
+{
+    for (const wchar_t * spelling : { L"Software", L"SOFTWARE", L"software" }) {
+        StandIn user(L"stand-in-spelling", spelling);
+        ASSERT_TRUE(subkeys(user.key) == std::vector<std::wstring>{ spelling });
+        const std::wstring before = user.contents();
+        Child run(user, "place");
+        ASSERT_TRUE(run.ready());
+        ASSERT_TRUE(before == user.contents());
+        ASSERT_EQ(0, run.end());
+        ASSERT_EQ(0, reported(run.log, "real_store_opens"));
+        ASSERT_TRUE(before == user.contents());
+        ASSERT_EQ(size_t(0), user.runs().size());
+    }
+
+    // What the row above takes for the place of the store: one text for each spelling, and nothing near it.
+    const std::wstring upper = L"S-1\\SOFTWARE", tail = L"\\MLVApp-console-tests\\run-1-a";
+    ASSERT_TRUE(isStoreOfRun(upper + tail, L"S-1", upper, L"run-1-a"));
+    ASSERT_TRUE(isStoreOfRun(L"S-1\\Software" + tail, L"S-1", L"S-1\\Software", L"run-1-a"));
+    ASSERT_FALSE(isStoreOfRun(L"S-1\\Software" + tail, L"S-1", upper, L"run-1-a"));
+    ASSERT_FALSE(isStoreOfRun(L"S-2\\SOFTWARE" + tail, L"S-1", upper, L"run-1-a"));
+    ASSERT_FALSE(isStoreOfRun(L"S-2\\SOFTWARE" + tail, L"S-1", L"S-2\\SOFTWARE", L"run-1-a"));
+    ASSERT_FALSE(isStoreOfRun(L"S-1\\Other" + tail, L"S-1", L"S-1\\Other", L"run-1-a"));
+    ASSERT_FALSE(isStoreOfRun(upper + L"\\mlvapp-console-tests\\run-1-a", L"S-1", upper, L"run-1-a"));
+    ASSERT_FALSE(isStoreOfRun(upper + tail, L"S-1", upper, L"run-1-A"));
+    ASSERT_FALSE(isStoreOfRun(upper + tail + L"\\more", L"S-1", upper, L"run-1-a"));
+    ASSERT_FALSE(isStoreOfRun(tail, L"S-1", L"", L"run-1-a"));
 }
 
 TEST(SettingsStore, TheNextRunRemovesWhatAKilledRunLeftAndNothingElse)

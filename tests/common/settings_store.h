@@ -62,6 +62,11 @@ std::wstring real_user_path();
 std::wstring own_store_path();
 std::wstring current_user_path();
 
+// The path that the registry itself has for an existing key below HKEY_USERS, "" when it cannot be opened. An open ignores
+// upper and lower case; the path keeps the spelling each key was made with, so HKEY_CURRENT_USER can hold "Software" on one
+// machine and "SOFTWARE" on another. The three paths above are spelled that way too.
+std::wstring registered_path(const std::wstring & path);
+
 // The name a run's key has, for this process.
 std::wstring own_run_name();
 #endif
