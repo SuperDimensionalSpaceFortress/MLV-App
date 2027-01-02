@@ -1,6 +1,7 @@
 #include "run_receipt.h"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QString>
 #include <QtGlobal>
 
@@ -95,6 +96,7 @@ void Writer::start_from_environment()
     if (path.isEmpty() || on()) {
         return;
     }
+    m_path = path;
     m_file = open_new(path);
     if (!on()) {
         // The suite runs all the same; the parent refuses a run without a receipt.
@@ -133,7 +135,12 @@ void Writer::close()
     }
 }
 
-// A line did not get into the file (a full disk): the file keeps the lines that are right, and the receipt ends here.
+bool Writer::owns(const QString & path) const
+{
+    return on() && QFileInfo(path) == QFileInfo(m_path);
+}
+
+// A line did not get into the file (a full disk): the file keeps the lines that are right, or goes, and the receipt ends here.
 void Writer::give_up(long keep_lines)
 {
     const long size = keep_lines * static_cast<long>(kLineSize);
@@ -143,8 +150,9 @@ void Writer::give_up(long keep_lines)
     const bool cut = ::ftruncate(m_file, size) == 0;
 #endif
     close();
-    std::cerr << "[ERROR] the run receipt ends at test " << m_entered << ": a line could not be written"
-              << (cut ? "" : ", and the file could not be cut") << std::endl;
+    const bool right = cut || QFile::remove(m_path);
+    std::cerr << "[ERROR] the run receipt ends at test " << m_entered << ", " << m_last_test << ": a line could not be written"
+              << (right ? "" : ", and the file could not be cut or removed: it names an older test") << std::endl;
 }
 
 void Writer::entered(const minitest::TestCase & test)
@@ -212,13 +220,14 @@ void Writer::write_terminal(const char * reason, const int * exit_code, const st
     m_terminal = true;
     const std::string code = exit_code != nullptr ? std::to_string(*exit_code) : "null";
     std::cout << "[TERMINAL] reason=" << reason << " exit=" << code << " entered=" << m_entered << " failed=" << m_failed
-              << " golden=" << m_golden << " last=" << m_last_test << "\n";
+              << " skipped=" << minitest::skip_count() << " golden=" << m_golden << " last=" << m_last_test << "\n";
     const bool output_taken = flush_output();
     // The limits keep the line inside kLineSize also when every character of the detail has to be escaped.
     const bool written = write_line(m_file, 1, "{\"schema\":\"console-run-terminal.v1\",\"run\":" + quoted(m_id, 64) +
                               ",\"pid\":" + std::to_string(process_id()) + ",\"reason\":" + quoted(reason, 32) +
                               ",\"exitCode\":" + code + ",\"phase\":" + quoted(m_phase, 32) +
                               ",\"entered\":" + std::to_string(m_entered) + ",\"failed\":" + std::to_string(m_failed) +
+                              ",\"skipped\":" + std::to_string(minitest::skip_count()) +
                               ",\"golden\":" + quoted(m_golden, 16) + ",\"outputTaken\":" + (output_taken ? "true" : "false") +
                               ",\"firstFailed\":" + quoted(m_first_failed, 200) + ",\"detail\":" + quoted(detail, 160) + "}");
     if (!written) {

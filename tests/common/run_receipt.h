@@ -13,6 +13,8 @@
 
 #include "minitest.h"
 
+#include <QString>
+
 #include <cstddef>
 #include <string>
 
@@ -34,6 +36,8 @@ public:
     // Takes both variables out of the environment, so that no child of a test can write this file, and opens the file.
     void start_from_environment();
     bool on() const { return m_file >= 0; }
+    // Whether this path is the receipt itself: nothing else may be written there.
+    bool owns(const QString & path) const;
 
     void entered(const minitest::TestCase & test) override;
     void failed(const minitest::TestCase & test) override;
@@ -51,6 +55,7 @@ private:
     void write_terminal(const char * reason, const int * exit_code, const std::string & detail);
 
     int m_file = -1; // a descriptor: nothing waits in a buffer
+    QString m_path;
     std::string m_id;
     std::string m_phase = "startup";
     std::string m_last_test;

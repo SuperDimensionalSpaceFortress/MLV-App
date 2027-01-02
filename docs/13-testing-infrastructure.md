@@ -141,7 +141,7 @@ because the output can stop in the middle of a line.
   `completion_missing`, with the code and the last test but no cause. If the step
   itself is gone too, there is no verdict at all, and the run stays unexplained.
 - Exit 0 passes only with a receipt of the same run that says `success` with a
-  golden that matched. Otherwise the step ends with 70. It ends with 71 when the
+  golden that matched and a test that was not skipped. Otherwise the step ends with 70. It ends with 71 when the
   program did not start, and with the program's own code in every other case.
 - The job's shell turns `exit <n>` of a step into 1. The step therefore sets the
   code through `$host.SetShouldExit`. In older logs, "exit code 1" says only that

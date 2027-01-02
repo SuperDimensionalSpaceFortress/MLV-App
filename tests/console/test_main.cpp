@@ -251,7 +251,11 @@ int end_of_suite(int failed, const std::string & hash_output_path, const QString
     if (!hash_output_path.empty()) {
         receipt.phase("hash_output");
         std::string error_message;
-        if (!test_artifacts::write_json(hash_output_path, &error_message)) {
+        const bool is_receipt = receipt.owns(QString::fromStdString(hash_output_path));
+        if (is_receipt) {
+            error_message = "the hash output is the run receipt: " + hash_output_path;
+        }
+        if (is_receipt || !test_artifacts::write_json(hash_output_path, &error_message)) {
             std::cerr << "[ERROR] " << error_message << "\n";
             return receipt.ends("hash_output_error", 2, error_message);
         }

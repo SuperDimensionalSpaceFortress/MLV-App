@@ -45,24 +45,43 @@ function Start-ConsoleRunReceipt {
     return $run
 }
 
-# One line of the receipt as an object, or $null when it is not exactly one record of this schema with these fields.
+# The fields of the two lines, in the writer's order, with its limits (tests/common/run_receipt.cpp).
+$ConsoleRunProgressFields = [ordered]@{ run = 'text:64'; pid = 'count'; entered = 'count'; phase = 'text:32'; test = 'name' }
+$ConsoleRunTerminalFields = [ordered]@{
+    run = 'text:64'; pid = 'count'; reason = 'text:32'; exitCode = 'code'; phase = 'text:32'; entered = 'count'; failed = 'count'
+    skipped = 'count'; golden = 'text:16'; outputTaken = 'flag'; firstFailed = 'name'; detail = 'text:160'
+}
+
+# One line of the receipt as an object, or $null when the writer cannot have written it. Not a JSON parser: one of those takes a list, a
+# field twice or a note, and the writer makes none of them. So each line has one spelling, and its length.
 function Read-ConsoleRunLine {
-    param([string]$Line, [string]$Schema, [hashtable]$Fields)
-    try { $record = ConvertFrom-Json -InputObject $Line -AsHashtable -NoEnumerate -ErrorAction Stop } catch { return $null }
-    if ($record -isnot [System.Collections.IDictionary] -or $record.Count -ne $Fields.Count + 1) { return $null }
-    if ($record['schema'] -isnot [string] -or $record['schema'] -cne $Schema) { return $null }
+    param([string]$Line, [string]$Schema, [System.Collections.Specialized.OrderedDictionary]$Fields)
+    if ($Line.Length -ne $ConsoleRunReceiptMaxBytes / 2 - 1) { return $null }
+    $pattern = '\A\{"schema":"' + [regex]::Escape($Schema) + '"'
     foreach ($name in $Fields.Keys) {
-        if (-not $record.ContainsKey($name)) { return $null }
-        $value = $record[$name]
-        $fits = switch ($Fields[$name]) {
-            # What the writer puts there: printable ASCII, 200 characters at most. So the verdict stays one line.
-            'text' { $value -is [string] -and $value -cmatch '\A[\x20-\x7E]{0,200}\z' }
-            'count' { ($value -is [long] -or $value -is [int]) -and $value -ge 0 }
-            'code' { $null -eq $value -or $value -is [long] -or $value -is [int] }
-            'flag' { $value -is [bool] }
-        }
-        if (-not $fits) { return $null }
+        $kind, $limit = $Fields[$name].Split(':')
+        $pattern += ',"' + $name + '":' + $(switch ($kind) {
+                'text' { '"(?<' + $name + '>(?:[\x20\x21\x23-\x5B\x5D-\x7E]|\\["\\]){0,' + $limit + '})"' }
+                'name' { '"(?<' + $name + '>(?:[A-Za-z0-9_]+\.[A-Za-z0-9_]+)?)"' }
+                'count' { '(?<' + $name + '>0|[1-9][0-9]{0,9})' }
+                'code' { '(?<' + $name + '>null|0|-?[1-9][0-9]{0,9})' }
+                'flag' { '(?<' + $name + '>true|false)' }
+            })
     }
+    $match = [regex]::Match($Line, $pattern + '\} *\z')
+    if (-not $match.Success) { return $null }
+    $record = @{}
+    foreach ($name in $Fields.Keys) {
+        $value = $match.Groups[$name].Value
+        switch ($Fields[$name].Split(':')[0]) {
+            'text' { $record[$name] = $value -replace '\\(.)', '$1' }
+            'name' { if ($value.Length -gt 200) { return $null }; $record[$name] = $value }
+            'count' { if ([long]$value -gt [int]::MaxValue) { return $null }; $record[$name] = [long]$value }
+            'code' { $record[$name] = if ($value -ceq 'null') { $null } else { [long]$value } }
+            'flag' { $record[$name] = $value -ceq 'true' }
+        }
+    }
+    if ($record.pid -eq 0) { return $null }
     return $record
 }
 
@@ -79,8 +98,7 @@ function Read-ConsoleRunReceipt {
     } catch { return $read }
     $end = $text.IndexOf("`n")
     if ($end -lt 0) { return $read }
-    $common = @{ run = 'text'; pid = 'count'; entered = 'count'; phase = 'text' }
-    $progress = Read-ConsoleRunLine $text.Substring(0, $end) 'console-run-progress.v1' ($common + @{ test = 'text' })
+    $progress = Read-ConsoleRunLine $text.Substring(0, $end) 'console-run-progress.v1' $ConsoleRunProgressFields
     if ($null -eq $progress) { return $read }
     if ($progress.run -cne $Run.Id) { $read.State = 'foreign'; return $read }
     $read.Progress = $progress
@@ -88,8 +106,7 @@ function Read-ConsoleRunReceipt {
     # Nothing, or a line without its line feed: the process ended before its terminal record was whole.
     if (-not $rest.Contains("`n")) { $read.State = 'unfinished'; return $read }
     if ($rest.IndexOf("`n") -ne $rest.Length - 1) { return $read }
-    $terminal = Read-ConsoleRunLine $rest.TrimEnd("`n") 'console-run-terminal.v1' ($common + @{
-            reason = 'text'; exitCode = 'code'; failed = 'count'; golden = 'text'; outputTaken = 'flag'; firstFailed = 'text'; detail = 'text' })
+    $terminal = Read-ConsoleRunLine $rest.TrimEnd("`n") 'console-run-terminal.v1' $ConsoleRunTerminalFields
     if ($null -eq $terminal) { return $read }
     if ($terminal.run -cne $Run.Id) { $read.State = 'foreign'; return $read }
     $read.Terminal = $terminal
@@ -105,7 +122,7 @@ function Test-ConsoleRunAgrees {
     if ($Terminal.phase -cnotin 'startup', 'test', 'hash_output', 'golden', 'teardown') { return $false }
     if ($Terminal.golden -cnotin 'matched', 'not_reached') { return $false }
     if (-not ($ConsoleRunReasonCodes.Keys -ccontains $Terminal.reason)) { return $false }
-    if ($Terminal.failed -gt $entered) { return $false }
+    if ($Terminal.failed + $Terminal.skipped -gt $entered) { return $false }
     if (($Terminal.failed -gt 0) -ne ($Terminal.firstFailed -cne '') -or ($entered -gt 0) -ne ($Progress.test -cne '')) { return $false }
     if ($Terminal.phase -ceq 'startup' -and $entered -ne 0) { return $false }
     if ($Terminal.phase -cin 'test', 'hash_output', 'golden' -and $entered -eq 0) { return $false }
@@ -114,9 +131,9 @@ function Test-ConsoleRunAgrees {
     if ($null -eq $codes) { return $null -eq $Terminal.exitCode -and $NativeExit -ne 0 }
     # main() chose the code: it was on its way out.
     if ($Terminal.exitCode -ne $NativeExit -or $codes -notcontains $NativeExit -or $Terminal.phase -cne 'teardown') { return $false }
-    # This is the step that checks the golden: a success that did not compare it, or ran no test, is none.
+    # This is the step that checks the golden: a success that did not compare it, or skipped every test, is none.
     switch -CaseSensitive ($Terminal.reason) {
-        'success' { return $entered -gt 0 -and $Terminal.failed -eq 0 -and $Terminal.golden -ceq 'matched' }
+        'success' { return $entered -gt $Terminal.skipped -and $Terminal.failed -eq 0 -and $Terminal.golden -ceq 'matched' }
         'failed_tests' { return $Terminal.failed -gt 0 -and $Terminal.golden -ceq 'matched' }
         'selection_refused' { return $entered -eq 0 -and $Terminal.golden -ceq 'not_reached' }
         default { return $entered -gt 0 -and $Terminal.golden -ceq 'not_reached' } # the hash file and the golden end the run at once
@@ -154,6 +171,7 @@ function Complete-ConsoleRunReceipt {
         entered       = $(if ($null -ne $progress) { $progress.entered } else { $null })
         lastEntered   = $(if ($null -ne $progress) { $progress.test } else { $null })
         failed        = $(if ($null -ne $terminal) { $terminal.failed } else { $null })
+        skipped       = $(if ($null -ne $terminal) { $terminal.skipped } else { $null })
         firstFailed   = $(if ($null -ne $terminal) { $terminal.firstFailed } else { $null })
         golden        = $(if ($null -ne $terminal) { $terminal.golden } else { 'not_recorded' })
         outputTaken   = $(if ($null -ne $terminal) { $terminal.outputTaken } else { $null })

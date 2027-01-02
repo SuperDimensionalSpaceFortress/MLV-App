@@ -32,6 +32,16 @@ std::string g_child_mode;
 // Outside the code pages that a test host uses, so that a path which goes through one is lost.
 const QString kReceiptName = QStringLiteral("receipt \u674e.txt");
 
+// This process is gone, as when somebody ends it from outside: no handler, no destructor, no flush. On Windows _Exit() is not enough:
+// the C runtime writes its buffers out when it is unloaded.
+[[noreturn]] void end_without_warning(int code)
+{
+#ifdef Q_OS_WIN
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+    std::_Exit(code);
+}
+
 void child_passes() { ASSERT_TRUE(true); }
 void child_first()
 {
@@ -58,7 +68,7 @@ void child_second()
     }
     if (g_child_mode == "killed" || g_child_mode == "record_refused") {
         std::cout << "a line without its end";
-        std::_Exit(37); // no handler, no destructor, no flush: what an end from outside leaves behind
+        end_without_warning(37);
     }
 }
 
@@ -153,7 +163,7 @@ int run_receipt_child(const std::string & mode, run_receipt::Writer & receipt)
         }
     }
     if (mode == "teardown") {
-        qAddPostRoutine([]() { std::_Exit(38); }); // the process is gone while main() takes Qt down
+        qAddPostRoutine([]() { end_without_warning(38); }); // the process is gone while main() takes Qt down
     }
     const int failed = minitest::run_all();
     if (mode == "throw") {
@@ -173,6 +183,9 @@ int run_receipt_child(const std::string & mode, run_receipt::Writer & receipt)
         }
         file.write(mode == "golden_ok" ? "{}" : "{\"a\":\"b\"}"); // this child recorded no artifact
     }
+    if (mode == "hash_is_receipt") {
+        hashes = kReceiptName.toStdString(); // run_child() starts this program in the folder of the receipt
+    }
     if (mode == "hash_bad") {
         hashes = QDir(folder.path()).filePath(QStringLiteral("no-such-folder/hashes.json")).toStdString();
     }
@@ -189,6 +202,7 @@ TEST(RunReceipt, EveryControlledEndHasItsReasonAndKeepsItsCode)
         { "fail", 1, "failed_tests", "1", "Row.Second", "not_reached" },
         { "golden_bad", 3, "golden_mismatch", "1", "Row.Second", "not_reached" },
         { "hash_bad", 2, "hash_output_error", "1", "Row.Second", "not_reached" },
+        { "hash_is_receipt", 2, "hash_output_error", "0", "", "not_reached" },
     };
     int wrong = 0;
     for (const Row & row : rows) {
@@ -196,7 +210,8 @@ TEST(RunReceipt, EveryControlledEndHasItsReasonAndKeepsItsCode)
         const bool right = ended.exit_code == row.exit_code && text_of(ended.terminal, "reason") == row.reason &&
             ended.terminal.value(QStringLiteral("exitCode")).toInt(-1) == row.exit_code && text_of(ended.terminal, "failed") == row.failed &&
             text_of(ended.terminal, "firstFailed") == row.first_failed && text_of(ended.terminal, "golden") == row.golden &&
-            text_of(ended.terminal, "run") == "row-7" && text_of(ended.terminal, "entered") == "3" &&
+            text_of(ended.terminal, "run") == "row-7" && text_of(ended.terminal, "entered") == "3" && text_of(ended.terminal, "skipped") == "0" &&
+            ended.text.size() == static_cast<int>(2 * run_receipt::kLineSize) &&
             text_of(ended.progress, "test") == "Row.Third" && text_of(ended.progress, "phase") == "teardown" &&
             ended.terminal.value(QStringLiteral("outputTaken")).toBool() &&
             ended.out.contains(QStringLiteral("[TERMINAL] reason=%1 exit=%2 ").arg(QLatin1String(row.reason)).arg(row.exit_code)) &&
@@ -237,6 +252,7 @@ TEST(RunReceipt, AnEndWithoutWarningLeavesTheLastEnteredTest)
     ASSERT_EQ(std::string("test"), text_of(ended.progress, "phase"));
     ASSERT_EQ(std::string("2"), text_of(ended.progress, "entered"));
     ASSERT_TRUE(ended.out.contains(QStringLiteral("[PASS] Row.First")));
+    ASSERT_FALSE(ended.out.contains(QStringLiteral("a line without its end"))); // what this test printed itself was not taken
     ASSERT_FALSE(ended.out.contains(QStringLiteral("[TERMINAL]")));
 }
 
