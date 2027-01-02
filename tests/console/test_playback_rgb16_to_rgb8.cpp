@@ -300,17 +300,36 @@ TEST(PlaybackRgb16ToRgb8, TheHelperModeIsReadBeforeQtEditsTheArguments)
     ASSERT_TRUE(readBeforeQt(readRepoText(QStringLiteral("tests/console/test_main.cpp"))));
 }
 
-// Class pin: a relaunch with a test filter runs main() past the snapshot, so only test_main.cpp may spell that option.
+// Class pin: a relaunch with a test selection runs main() past the snapshot unless the selection is refused, so every source of the
+// console tests and of tests/common that can make one is named here: it spells an option of the selection, or includes the rows that
+// do. minitest.h only reads the options. The relaunches are the rows of WrongTestSelection.EndsTheRunWithItsOwnCode and of
+// SelectionWithAnOptionOfQt.IsReadAfterQtTookIt: each of their children is refused before the snapshot, which
+// WrongTestSelection.IsRefusedBeforeThePlaybackSettingsSnapshot pins.
 TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
 {
-    const QString option = QStringLiteral("--gtest") + QStringLiteral("_filter");
-    const QDir dir(repo_file_path(QStringLiteral("tests/console")));
-    const QStringList names = dir.entryList(QStringList() << QStringLiteral("*.cpp") << QStringLiteral("*.h"), QDir::Files);
+    const QString dashes = QStringLiteral("--");
+    const QString filter = dashes + QStringLiteral("gtest_filter");
+    const QString expect = dashes + QStringLiteral("expect-selected");
+    const QString rows = QStringLiteral("selection_rows") + QStringLiteral(".h\"");
+    const auto selects = [&](const QString & source) {
+        return source.contains(filter) || source.contains(expect) || source.contains(rows);
+    };
+    ASSERT_TRUE(selects(QStringLiteral("child.start(exe, { \"") + filter + QStringLiteral("=A.B\" });")));
+    ASSERT_TRUE(selects(QStringLiteral("child.start(exe, { \"") + expect + QStringLiteral("\", \"9\" });")));
+    ASSERT_TRUE(selects(QStringLiteral("#include \"../common/") + rows));
+    ASSERT_FALSE(selects(QStringLiteral("child.start(exe, { \"--rgb16to8-child\" });")));
+
     QStringList users;
-    for (const QString & name : names) {
-        if (readRepoText(QStringLiteral("tests/console/") + name).contains(option)) users << name;
+    for (const QString & folder : { QStringLiteral("tests/common/"), QStringLiteral("tests/console/") }) {
+        const QStringList names = QDir(repo_file_path(folder)).entryList(
+            QStringList() << QStringLiteral("*.cpp") << QStringLiteral("*.h"), QDir::Files, QDir::Name);
+        ASSERT_FALSE(names.isEmpty());
+        for (const QString & name : names) {
+            if (selects(readRepoText(folder + name))) users << folder + name;
+        }
     }
-    ASSERT_EQ(std::string("test_main.cpp"), users.join(QLatin1Char(',')).toStdString());
+    ASSERT_EQ(std::string("tests/common/minitest.h,tests/common/selection_rows.h,tests/console/test_wrong_test_selection.cpp"),
+              users.join(QLatin1Char(',')).toStdString());
 }
 
 TEST(PlaybackRgb16ToRgb8, RequestIsFourThreadsFromTheProductionHelper)
