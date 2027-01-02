@@ -196,6 +196,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_dualiso_amaze_partition.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_static_ev_lut.cpp \
     $$REPO_ROOT/tests/pipeline/test_pixelproc_ev_lut.cpp \
+    $$REPO_ROOT/tests/pipeline/test_processing_gamma_table_builds.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_amaze_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
     $$REPO_ROOT/tests/pipeline/curve_engine_faults.cpp \

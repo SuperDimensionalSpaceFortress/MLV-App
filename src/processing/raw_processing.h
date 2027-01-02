@@ -114,6 +114,8 @@ int processingRgbU16Upsample2xBilinear(const uint16_t * src,
 /* Test seams: process-global call counts (not timings). */
 unsigned long processingDebugFullInitCount(void);        /* initProcessingObject() calls */
 unsigned long processingDebugFinalMatrixPrintCount(void); /* processing_update_matrices printMatrix call site */
+unsigned long processingDebugGammaTableFillCount(void);         /* pre_calc_gamma fills */
+unsigned long processingDebugGammaGradientTableFillCount(void); /* pre_calc_gamma_gradient fills */
 #ifdef __cplusplus
 }
 #endif
