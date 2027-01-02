@@ -8,6 +8,7 @@
 # A row whose file is gone, is not a tracked .ps1 / .psm1, or no longer names Win32_Process / wmic is STALE and fails the test: delete the row.
 # A WMI Create in a file must NOT get a row. Launch through hub-tools\Start-HiddenDetached.ps1 instead (trap card
 # doctrine-outbox/20261114-wmi-create-child-inherits-gpfault-error-box.md). Blank lines and lines starting with # are ignored.
+marketing/tools/venue/discover-job.ps1 | query-only
 tests/coordination/Test-LaunchSites.ps1 | query-only
 tools/coordination/Retire-LaneWorktree.ps1 | query-only
 tools/coordination/autopilot/board-ff.ps1 | query-only
