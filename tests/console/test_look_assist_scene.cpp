@@ -14208,13 +14208,33 @@ TEST(LookAssistScene, WhiteBalanceRetreatKeepsGradeOnlyOnFreshCleanMeasurement)
                 return temperature == 6000 && tint == 5;
             } );
         ASSERT_TRUE( recovered );
-        ASSERT_EQ( 1, calls );
+        ASSERT_EQ( 2, calls );
         ASSERT_EQ( 6000, in.finalTemperature );
         ASSERT_EQ( 5, in.finalTint );
         ASSERT_TRUE( !in.autoWhiteBalanceValid );
         const auto kept = lookAssistResolvePostSafety( in, 240, 0, {}, {} );
         ASSERT_TRUE( kept.finalAction == LookAssistSafetyAction::Keep && !kept.retreated );
         ASSERT_EQ( 240, kept.finalExposure );
+    }
+    {
+        auto in = risk;
+        LookAssistPreset preset;
+        preset.dynamicLook = true;
+        int dampedTempSeen = 0;
+        int dampedTintSeen = 0;
+        const bool recovered = lookAssistTryBaselineWhiteBalance( preset, in, 240, 0, 100,
+            [&]( int temperature, int tint, LookAssistStats *out ) {
+                dampedTempSeen = temperature;
+                dampedTintSeen = tint;
+                *out = clean;
+                return true;
+            } );
+        ASSERT_TRUE( recovered );
+        ASSERT_EQ( 4920, dampedTempSeen );
+        ASSERT_EQ( -13, dampedTintSeen );
+        ASSERT_EQ( 4920, in.finalTemperature );
+        ASSERT_EQ( -13, in.finalTint );
+        ASSERT_TRUE( in.autoWhiteBalanceDecision == QStringLiteral("accepted-damped-wb") );
     }
     /* Read only, because the window cannot be run here: batch, both grades of the window and the session thumbnails hand the mode of
      * their receipt to the preset, and a click on Dynamic makes a grade that depends on it again. */
@@ -14251,7 +14271,7 @@ TEST(LookAssistScene, WhiteBalanceRetreatKeepsGradeOnlyOnFreshCleanMeasurement)
                 return failure != 0;
             } );
         ASSERT_TRUE( !recovered );
-        ASSERT_EQ( failure >= 5 ? 0 : 1, calls );
+        ASSERT_EQ( failure >= 5 ? 0 : ( failure == 0 ? 2 : 2 ), calls );
         ASSERT_EQ( 4200, in.finalTemperature );
         ASSERT_EQ( -25, in.finalTint );
         ASSERT_EQ( 25, static_cast<int>( in.postStats.median ) );

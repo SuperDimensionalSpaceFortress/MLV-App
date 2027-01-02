@@ -254,6 +254,30 @@ TEST(RawLevelsValidator, C9_TwelveBitUnitsAreScaled)
     ASSERT_EQ( 3000, v.whiteToApply );
 }
 
+TEST(RawLevelsValidator, LowHeaderWhiteRaisedWhenPreLlrawprocClipsHigh)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.scene.clipValue = 16000;
+    h.scene.clipSpread = 0;
+    const rawlevels::Verdict v = rawlevels::validate( input( 2047, 6000, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.white == Decision::Corrected );
+    ASSERT_TRUE( v.whiteReason == QStringLiteral( "header_below_clip_raised" ) );
+    ASSERT_EQ( 16000, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, RestrictedLj92HeaderIsNotShrunkBelowHeaderWhite)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.scene.clipValue = 5529;
+    h.scene.clipSpread = 0;
+    const rawlevels::Verdict v = rawlevels::validate( input( 2047, 6000, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.white == Decision::Abstain );
+    ASSERT_TRUE( v.whiteReason == QStringLiteral( "restricted_header_preserved" ) );
+    ASSERT_EQ( 6000, v.whiteToApply );
+}
+
 TEST(RawLevelsValidator, C10_FrameSelectionUnreadableFramesAndBudget)
 {
     ASSERT_TRUE( rawlevels::sampleFrames( 1 ) == std::vector<uint32_t>( { 0 } ) );
