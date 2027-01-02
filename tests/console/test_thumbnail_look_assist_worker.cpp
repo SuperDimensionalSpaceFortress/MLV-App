@@ -19,13 +19,14 @@ std::atomic<bool> memoryIsWatched{false};
 thread_local bool watchedThread = false;
 thread_local int requestsBeforeTheRefusal = 0;
 thread_local std::size_t refusedSize = 0;
+thread_local bool refusalCameOut = false;
 
 void *requestMemory(std::size_t size)
 {
     if (memoryIsWatched.load(std::memory_order_relaxed) && watchedThread && requestsBeforeTheRefusal-- == 0)
     {
         watchedThread = false;
-        refusedSize = size;
+        refusedSize = size ? size : 1;
         throw std::bad_alloc();
     }
     if (void *memory = std::malloc(size ? size : 1)) return memory;
@@ -33,19 +34,18 @@ void *requestMemory(std::size_t size)
 }
 
 // Runs the step and refuses its memory request with that number (0: the first one). The size of the refused request, or 0 when the step
-// asked for fewer and so has run to its end. A refused request must come out of the step as an exception.
+// asked for fewer and so has run to its end. refusalCameOut then says whether the step threw. Only requests of this program are seen: what
+// a Qt library asks for inside itself is always served.
 template <class Step> std::size_t refuseRequest(int number, const Step &step)
 {
-    bool thrown = false;
+    struct Watch { ~Watch() { memoryIsWatched = false; watchedThread = false; } } watch;
+    refusalCameOut = false;
     refusedSize = 0;
     requestsBeforeTheRefusal = number;
     watchedThread = true;
     memoryIsWatched = true;
     try { step(); }
-    catch (const std::bad_alloc &) { thrown = true; }
-    memoryIsWatched = false;
-    watchedThread = false;
-    ASSERT_EQ(refusedSize != 0, thrown);
+    catch (const std::bad_alloc &) { refusalCameOut = true; }
     return refusedSize;
 }
 }
@@ -1357,36 +1357,57 @@ TEST(ThumbnailStaleResult, LandingWithoutMemoryForItsJobKeepsTheIconOwed)
     ASSERT_FALSE(kept.session.graded.owed(key));
 }
 
+// Only the retry token finds no memory. The debt of this landing is noted all the same, with its own frame: without it the icon of the
+// older look would count as done, and an older debt of the clip would stand for this one and show its old frame. The job has no second try.
+TEST(ThumbnailStaleResult, LandingWithoutMemoryForTheSecondTryStillOwesItsIcon)
+{
+    look_assist_lifecycle::GradedThumbnailClips graded;
+    graded.notRendered(1, 3);
+    ASSERT_TRUE(graded.secondTryUsed(1) != nullptr);
+    // The entry of this clip is there already, so the token is all that the next debt asks memory for.
+    const std::size_t tokenSize = refuseRequest(0, [&]() { graded.notRendered(1, 7); });
+    ASSERT_TRUE(tokenSize != 0 && !refusalCameOut);
+    ASSERT_EQ(7, graded.owedFrame(1));
+    ASSERT_TRUE(graded.secondTryUsed(1) == nullptr);   // and not the one of the older debt
+    ASSERT_EQ(std::size_t(0), refuseRequest(1, [&]() { graded.notRendered(1, 8); }));
+    ASSERT_TRUE(graded.secondTryUsed(1) != nullptr);
+    // A clip without a debt asks for its token first, and for its entry after that.
+    graded.painted(2);
+    ASSERT_EQ(tokenSize, refuseRequest(0, [&]() { graded.notRendered(2, 7); }));
+    ASSERT_FALSE(refusalCameOut || graded.counts(2));
+    ASSERT_EQ(7, graded.owedFrame(2));
+
+    // The session: the icon from before does not count, and the job of this landing runs and pays.
+    KeptSession kept;
+    IconClip &clip = kept.clip();
+    kept.pool.runJob = [](const Pool::Job &task, const std::function<bool()> &) { return iconResult(task); };
+    kept.session.deliver(iconResult(iconJob(clip, 9)));
+    ASSERT_EQ(tokenSize, refuseRequest(0, [&]() { kept.landWithFailedRender(); }));
+    ASSERT_FALSE(refusalCameOut || kept.session.counts(clip));
+    ASSERT_TRUE(kept.session.waitForDelivered(2));
+    ASSERT_EQ(1, clip.icon);
+    ASSERT_TRUE(kept.session.counts(clip));
+}
+
 // The memory for the debt itself is refused, apart from the retry token and the queue of the rows above: every request of noting it, one
 // after the other, while the table of debts grows several times. The clip is then as it was before the landing: the mark of its icon, its
 // place in the count, and no debt that is only half there. The debts of the other clips stay too.
 TEST(ThumbnailStaleResult, LandingWithoutMemoryForTheDebtLeavesTheMarks)
 {
+    look_assist_lifecycle::GradedThumbnailClips clips;
     using Clips = look_assist_lifecycle::GradedThumbnailClips;
-    // A clip that owes an icon already has its entry: noting the next debt asks for the retry token only. So its size tells the two apart.
-    Clips owing;
-    owing.notRendered(1, 3);
-    const auto firstTry = owing.secondTryUsed(1);
-    const std::size_t tokenSize = refuseRequest(0, [&]() { owing.notRendered(1, 7); });
-    ASSERT_TRUE(tokenSize != 0);
-    ASSERT_EQ(3, owing.owedFrame(1));
-    ASSERT_TRUE(firstTry && owing.secondTryUsed(1) == firstTry);
-    ASSERT_EQ(std::size_t(0), refuseRequest(1, [&]() { owing.notRendered(1, 7); }));
-    ASSERT_EQ(7, owing.owedFrame(1));
-    ASSERT_TRUE(owing.secondTryUsed(1) && owing.secondTryUsed(1) != firstTry);
-
-    Clips clips;
-    int tokens = 0, insertions = 0, insertionsOfTheFirst = 0;
+    int insertions = 0, insertionsOfTheFirst = 0;
     const int count = 300;
     for (int clip = 1; clip <= count; ++clip)
     {
         const quintptr key = quintptr(clip) * 64;
         clips.painted(key);
-        for (int request = 0;; ++request)
+        for (int request = 1;; ++request)   // request 0 is the retry token: the row above
         {
             const std::size_t refused = refuseRequest(request, [&]() { clips.notRendered(key, clip); });
             if (refused == 0) break;
-            ++(refused == tokenSize ? tokens : insertions);
+            ++insertions;
+            ASSERT_TRUE(refusalCameOut);
             ASSERT_TRUE(clips.counts(key));
             ASSERT_FALSE(clips.owed(key));
             Clips later = clips;   // another default look, and then a dropped result: only the mark of the icon counts the clip again
@@ -1400,17 +1421,16 @@ TEST(ThumbnailStaleResult, LandingWithoutMemoryForTheDebtLeavesTheMarks)
         ASSERT_EQ(clip, clips.owedFrame(key));
         ASSERT_TRUE(clips.secondTryUsed(key) != nullptr);
     }
-    ASSERT_EQ(count, tokens);
     ASSERT_TRUE(insertionsOfTheFirst > 0);
     ASSERT_TRUE(insertions > insertionsOfTheFirst);   // the table has grown on the way
 
-    // What the session shows: the icon from before stays and its clip still counts, no job is queued, and the next landing pays.
+    // What the session shows: the icon from before stays and its clip counts by the landed flag, no job is queued, and the next landing pays.
     KeptSession kept;
     IconClip &clip = kept.clip();
     const quintptr key = reinterpret_cast<quintptr>(&clip);
     kept.pool.runJob = [](const Pool::Job &task, const std::function<bool()> &) { return iconResult(task); };
     kept.session.deliver(iconResult(iconJob(clip, 9)));
-    ASSERT_TRUE(refuseRequest(0, [&]() { kept.landWithFailedRender(); }) != 0);
+    ASSERT_TRUE(refuseRequest(1, [&]() { kept.landWithFailedRender(); }) != 0 && refusalCameOut);
     ASSERT_EQ(0, kept.queued);
     ASSERT_EQ(9, clip.icon);
     ASSERT_TRUE(kept.session.counts(clip) && !kept.session.graded.owed(key));
@@ -1423,7 +1443,8 @@ TEST(ThumbnailStaleResult, LandingWithoutMemoryForTheDebtLeavesTheMarks)
 
 // The window hands its callback to the worker once, and a landing without memory is caught. So the callback counts as handed over only
 // behind that call: else the app would go on, and no icon job would ever reach the window again. The first part reads source text. The
-// second part refuses the worker each memory request of that call, and the same call later does all of it.
+// second part refuses the worker each memory request of that call, and the same call later does all of it. The guard of the receiver gets
+// its memory inside the Qt library, so that one request is not refused here.
 TEST(ThumbnailStaleResult, CallbackThatFoundNoMemoryIsHandedOverLater)
 {
     const QString wire = codeBetween("platform/qt/MainWindow.cpp",
@@ -1439,7 +1460,7 @@ TEST(ThumbnailStaleResult, CallbackThatFoundNoMemoryIsHandedOverLater)
     Pool pool;
     pool.runJob = [](const Pool::Job &task, const std::function<bool()> &) { return iconResult(task); };
     int refusals = 0;
-    while (refuseRequest(refusals, [&]() { pool.setCallback(&receiver, callback); }) != 0) ++refusals;
+    for (; refuseRequest(refusals, [&]() { pool.setCallback(&receiver, callback); }) != 0; ++refusals) ASSERT_TRUE(refusalCameOut);
     ASSERT_TRUE(refusals > 0);
     pool.enqueue(iconJob(*session.clips.front(), 1));
     ASSERT_TRUE(session.waitForDelivered(1));
