@@ -338,7 +338,8 @@ struct KeptSession
     void queue()
     {
         Pool::Job task = iconJob(clip(), ++queued);
-        if (clip().receipt.lookAssistGradeLanded()) task.secondTryUsed = session.graded.secondTryUsed(task.clipPtrKey);
+        task.plainLook = clip().receipt.lookAssistGradeLanded();
+        if (task.plainLook) task.secondTryUsed = session.graded.secondTryUsed(task.clipPtrKey);
         pool.enqueue(std::move(task));
     }
     // A grade lands on the open clip, and the render of its icon reports failure.
@@ -1250,9 +1251,9 @@ struct EndingSession : EndingSignals, KeptSession
 
 // The runs that a list of endings allows. A job that is owed to a landed grade has one second try, and a real failure uses it up whatever
 // the pause does. A pause that stopped the job is no failure. A job of an ungraded clip comes back behind a pause only, as before.
-int allowedRuns(const std::vector<Ending> &endings, bool owed)
+// secondTryUsed: the second try is gone before the first run, and that is also so for an owed job that never got one.
+int allowedRuns(const std::vector<Ending> &endings, bool owed, bool secondTryUsed = false)
 {
-    bool secondTryUsed = false;
     for (int run = 0; run < int(endings.size()); ++run)
     {
         if (!owed && endings[run] == Ending::Fails) return run + 1;
@@ -1286,6 +1287,33 @@ TEST(ThumbnailStaleResult, PauseGivesAnOwedIconNoFurtherTry)
                 ++cases;
             }
     ASSERT_EQ(680, cases);
+}
+
+// The landing found no memory for the second try, so its job has none. A pause right behind a real failure must not stand in for it: the
+// first failure ends the job, and the icon stays owed. A pause that stopped the job still uses up nothing.
+TEST(ThumbnailStaleResult, OwedJobWithoutASecondTryEndsAtItsFirstFailure)
+{
+    ASSERT_EQ(1, allowedRuns({Ending::FailsThenPause}, true, true));
+    ASSERT_EQ(2, allowedRuns({Ending::StoppedByPause, Ending::Fails}, true, true));
+    int cases = 0;
+    for (int length = 1; length <= 4; ++length)
+        for (int number = 0; number < 1 << (2 * length); ++number)
+        {
+            std::vector<Ending> endings;
+            for (int i = 0; i < length; ++i) endings.push_back(static_cast<Ending>((number >> (2 * i)) & 3));
+            const int allowed = allowedRuns(endings, true, true);
+            EndingSession tries(endings);
+            const quintptr key = reinterpret_cast<quintptr>(&tries.clip());
+            ASSERT_TRUE(refuseRequest(0, [&]() { tries.landWithFailedRender(); }) != 0 && !refusalCameOut);
+            ASSERT_TRUE(tries.session.graded.secondTryUsed(key) == nullptr);
+            ASSERT_TRUE(tries.finishRuns(qMin(allowed, length)));
+            ASSERT_TRUE(tries.holdBothThreads());
+            ASSERT_EQ(allowed, tries.runs.load());
+            ASSERT_EQ(allowed > length ? 1 : 0, tries.session.painted);
+            ASSERT_EQ(allowed <= length, tries.session.graded.owed(key));
+            ++cases;
+        }
+    ASSERT_EQ(340, cases);
 }
 
 // The queue gets no memory for the job that comes back. The icon stays owed, both threads go on, and the next job for the clip pays it.
