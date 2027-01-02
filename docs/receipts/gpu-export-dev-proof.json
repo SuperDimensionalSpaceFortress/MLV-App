@@ -1,0 +1,25 @@
+{
+  "schema": "mlvapp.gpu-export-dev-proof/1",
+  "status": "pending",
+  "reason": "No measured dev-proof run exists yet. The 2026-11-29/30 Ultra-Magnus (RTX 4090) run named in the owner ruling was not recorded: PR #942 has no comments and its body says the proof never ran; .claude-state/profiling/ultramagnus-cdng-export does not exist; the newest packet on \\\\ultra-magnus\\G\\Temp\\mlvapp-cdng-export-evidence is run-20260620T155759 (June 2026); fleet-runs GPU-EXPORT dirs hold only a 2026-12-01 pipeline-matrix run from another branch (PR #973) without GPU name, driver or app hash. The end-to-end route (tools/profiling/invoke-ultramagnus-cdng-export-evidence.ps1) needs a staged platform/qt/build-release tree, which did not fit this card's time budget. Until a passing receipt lands, gpu_export_dev_proof::recorded() stays false and GPU export runs on the CPU with the reason shown. Successor card: IN-APP-BATCH-GPU-EXPORT-DEV-PROOF-1.",
+  "card": "IN-APP-BATCH-GPU-EXPORT-GATE-1",
+  "successor": "IN-APP-BATCH-GPU-EXPORT-DEV-PROOF-1",
+  "sourceCommit": "9e08bee9a7bdd256974464e5ca98c40ac58872f6",
+  "requiredWhenPassed": [
+    "host",
+    "gpuName",
+    "driverVersion",
+    "sourceCommit",
+    "appSha256",
+    "reconDllSha256",
+    "tests",
+    "filesCompared",
+    "dngPairsMatched",
+    "gpuReplacedFrames",
+    "mismatched",
+    "evidencePacket",
+    "evidencePacketSha256",
+    "createdUtc"
+  ],
+  "createdUtc": "2026-12-14T16:45:00Z"
+}
