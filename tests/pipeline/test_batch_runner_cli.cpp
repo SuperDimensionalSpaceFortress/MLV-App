@@ -5209,7 +5209,8 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
         ASSERT_EQ(42, fixture.receipt().tint());
         ASSERT_FALSE(fixture.receipt().lookAssistBaselineValid());
         ASSERT_TRUE(processing->kelvin == kelvin);
-        ASSERT_TRUE(processing->wb_tint == tint && std::signbit(processing->wb_tint));
+        /* the bytes: after x == y, GCC 13.1 at -O3 takes signbit(x) for the known signbit(y) */
+        ASSERT_TRUE(std::memcmp(&processing->wb_tint, &tint, sizeof tint) == 0);
         ASSERT_TRUE(std::vector<double>(processing->wb_multipliers, processing->wb_multipliers + 3) == multipliers);
         ASSERT_TRUE(freshPlainFrame(fixture) == frame);
     }
