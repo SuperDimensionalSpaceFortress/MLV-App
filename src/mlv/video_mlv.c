@@ -67,6 +67,11 @@ int mlvAnalysisStopped(void)
     return analysis_budget.stop && analysis_budget.stop(analysis_budget.context);
 }
 
+int mlvAnalysisBudgeted(void)
+{
+    return analysis_budget.stop != NULL;
+}
+
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_disk_read_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_decompress_ms = 0.0;
@@ -231,14 +236,21 @@ static MLV_STAGE_THREAD_LOCAL int g_mlv_last_processed8_cache_hit = 0;
 static MLV_STAGE_THREAD_LOCAL int g_mlv_last_processed8_cache_hit_scale_factor = 0;
 static MLV_STAGE_THREAD_LOCAL int g_mlv_last_processed8_prefetch_hit = 0;
 
-static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
+/* A seek that the budget refuses is kept in *end, so the read after it is not made from the wrong place. */
+static uint64_t file_set_pos_end(FILE *stream, uint64_t offset, int whence, mlvIoEnd_t * end)
 {
-    if (mlvAnalysisStopped()) return (uint64_t)-1;
+    if (mlvAnalysisStop(end)) return (uint64_t)-1;
 #if defined(__WIN32)
     return fseeko64(stream, offset, whence);
 #else
     return fseek(stream, offset, whence);
 #endif
+}
+
+static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
+{
+    mlvIoEnd_t end = MLV_IO_WHOLE;
+    return file_set_pos_end(stream, offset, whence, &end);
 }
 
 static uint64_t file_get_pos(FILE *stream)
@@ -255,6 +267,9 @@ static uint64_t file_get_pos(FILE *stream)
 #else
 #define DEBUG(CODE)
 #endif
+/* A read that the analysis budget stopped is no read error: nothing is printed for it. STOPPED is the kept end of that read,
+ * never a new ask of the budget. */
+#define DEBUG_READ_ERROR(STOPPED, CODE) DEBUG( if (!(STOPPED)) { CODE } )
 
 #ifdef __WIN32
 #define FMT_SIZE "%u"
@@ -3435,23 +3450,27 @@ static int mlv_walk_read_take_failure_for_testing(void)
 
 /* r8 (sol A1 on 9272f19b): every read the walk's validators make is of bytes the measured file_size says exist, so a
  * short read there (a stream error, or the file shrank during the open) is an I/O failure, never damage: it sets
- * *io_failed (sticky; NULL = not recorded) and returns 0. Moves the file position. */
+ * *io_failed (sticky; NULL = not recorded) and returns 0. Moves the file position.
+ * *io_failed holds how the first failed read ended (mlvIoEnd_t): MLV_IO_STOPPED when the analysis budget ended it.
+ * After that no read with the same io_failed is started. */
 static int mlv_walk_read(FILE * file, uint64_t pos, void * buf, size_t want, int * io_failed)
 {
-    file_set_pos(file, pos, SEEK_SET);
-    if (!mlv_walk_read_take_failure_for_testing() && mlvAnalysisRead(buf, 1, want, file) == want) return 1;
+    if (io_failed && *io_failed) return 0;
+    mlvIoEnd_t end = MLV_IO_WHOLE;
+    file_set_pos_end(file, pos, SEEK_SET, &end);
+    if (!mlv_walk_read_take_failure_for_testing() && mlvAnalysisReadEnd(buf, 1, want, file, &end) == want) return 1;
     clearerr(file);
-    if (io_failed) *io_failed = 1;
+    if (io_failed && !*io_failed) *io_failed = end == MLV_IO_STOPPED ? MLV_IO_STOPPED : MLV_IO_SHORT;
     return 0;
 }
 
 /* r8 (sol A1 on 9272f19b): the walk's exit when a validator read failed: MLV_ERR_IO before any MAPP is saved, so a
- * read failure never keeps (or saves) an index that treats an intact block as damage. */
-static int mlv_walk_read_failed(mlvObject_t * video, char * error_message)
+ * read failure never keeps (or saves) an index that treats an intact block as damage. A stopped read gives no text. */
+static int mlv_walk_read_failed(mlvObject_t * video, char * error_message, int io_failed)
 {
+    if (io_failed == MLV_IO_STOPPED) return MLV_ERR_IO;
     if (error_message) snprintf(error_message, 256, "Could not read a block header (read error):  %.200s", video->path);
     DEBUG( printf("\n%s\n", error_message ? error_message : ""); )
-    if (!mlvAnalysisStopped()) --video->filenum;
     return MLV_ERR_IO;
 }
 
@@ -3638,6 +3657,9 @@ static int mlv_resync_take_failure_for_testing(void)
 #endif
 }
 
+/* mlv_resync_after_damage: the analysis budget ended the scan. Any other negative value is a failure. */
+#define MLV_RESYNC_STOPPED (-2)
+
 static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_size, uint64_t * found,
                                    const mlv_resync_context_t * ctx)
 {
@@ -3654,16 +3676,17 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
     {
         const uint64_t left = file_size - base;
         const size_t want = left < window ? (size_t)left : window;
-        file_set_pos(file, base, SEEK_SET);
+        mlvIoEnd_t end = MLV_IO_WHOLE;
+        file_set_pos_end(file, base, SEEK_SET, &end);
         /* r6 test seam (mode 3): the read returns short with no stream error, as when the file shrank. */
-        const size_t got = mlvAnalysisRead(buf, 1, injected_failure == 3 ? want / 2 : want, file);
+        const size_t got = mlvAnalysisReadEnd(buf, 1, injected_failure == 3 ? want / 2 : want, file, &end);
         /* r6 (luna A2 on 92aa2682): file_size says these bytes exist, so ANY short read (a stream error, or the file
          * shrank during the open) is a read failure, never "nothing valid after the damage". */
         if (got < want || injected_failure == 2)
         {
             clearerr(file);
             free(buf);
-            return -1;
+            return end == MLV_IO_STOPPED ? MLV_RESYNC_STOPPED : -1;
         }
         for (size_t i = 0; i + 4 <= got; ++i)
         {
@@ -3695,19 +3718,22 @@ static int mlv_resync_after_damage(FILE * file, uint64_t from, uint64_t file_siz
     }
     free(buf);
     /* r8 (sol A1 siblings): a candidate's or successor's header read failing is a read failure, never "not a block". */
-    if (io_failed) return -1;
+    if (io_failed) return io_failed == MLV_IO_STOPPED ? MLV_RESYNC_STOPPED : -1;
     /* r6 (luna A2 siblings): a candidate's own header read can also come back short once the file shrank, and the
      * scan then skips it; "nothing valid to EOF" stands only while the file still has the size the walk measured. */
     if (!ok)
     {
-        file_set_pos(file, 0, SEEK_END);
+        mlvIoEnd_t end = MLV_IO_WHOLE;
+        file_set_pos_end(file, 0, SEEK_END, &end);
+        if (end == MLV_IO_STOPPED) return MLV_RESYNC_STOPPED;
         if (file_get_pos(file) != file_size) return -1;
     }
     return ok;
 }
 
-/* Spanned multichunk MLV file handling */
-static FILE **load_all_chunks(char *base_filename, int *entries)
+/* Spanned multichunk MLV file handling. *end is MLV_IO_STOPPED when the analysis budget ended it: the chunks opened so far
+ * are not the whole clip. */
+static FILE **load_all_chunks(char *base_filename, int *entries, mlvIoEnd_t *end)
 {
     int seq_number = 0;
     int max_name_len = strlen(base_filename) + 16;
@@ -3716,7 +3742,7 @@ static FILE **load_all_chunks(char *base_filename, int *entries)
     strncpy(filename, base_filename, max_name_len - 1);
     FILE **files = malloc(sizeof(FILE*));
 
-    files[0] = mlvAnalysisStopped() ? NULL : fopen(filename, "rb");
+    files[0] = mlvAnalysisStop(end) ? NULL : fopen(filename, "rb");
     if(!files[0])
     {
         free(files);
@@ -3758,7 +3784,7 @@ static FILE **load_all_chunks(char *base_filename, int *entries)
         strcpy(&filename[strlen(filename) - 2], seq_name);
 
         /* try to open */
-        files[*entries] = mlvAnalysisStopped() ? NULL : fopen(filename, "rb");
+        files[*entries] = mlvAnalysisStop(end) ? NULL : fopen(filename, "rb");
         if(files[*entries])
         {
             DEBUG( printf("File %s opened\n", filename); )
@@ -3766,7 +3792,7 @@ static FILE **load_all_chunks(char *base_filename, int *entries)
         }
         else
         {
-            DEBUG( printf("File %s not existing\n\n", filename); )
+            DEBUG_READ_ERROR( *end == MLV_IO_STOPPED, printf("File %s not existing\n\n", filename); )
             break;
         }
     }
@@ -4679,8 +4705,9 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
 #define MLV_RAW_DECODE_DATA_FAILURE 1
 #define MLV_RAW_DECODE_RESOURCE_FAILURE 2
 /* r1 adversary A5: a short read (EOF: the file is shorter than the index says) is the frame's data; a read error
- * (sharing violation, network) is not, and the next request tries again. */
-#define MLV_RAW_READ_FAILURE_STATUS(f) (!mlvAnalysisStopped() && feof(f) ? MLV_RAW_DECODE_DATA_FAILURE : MLV_RAW_DECODE_RESOURCE_FAILURE)
+ * (sharing violation, network) is not, and the next request tries again. Neither is a read that the budget stopped: END is
+ * the kept end of the read. */
+#define MLV_RAW_READ_FAILURE_STATUS(END, f) ((END) != MLV_IO_STOPPED && feof(f) ? MLV_RAW_DECODE_DATA_FAILURE : MLV_RAW_DECODE_RESOURCE_FAILURE)
 
 static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame);
 
@@ -4767,7 +4794,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         g_mlv_last_raw_uint16_copy_ms = 0.0;
         if (ret != 0)
         {
-            DEBUG( printf("DNG folder decode error for frame %llu\n", (unsigned long long)frameIndex); )
+            DEBUG_READ_ERROR( ret == DNG_STOPPED, printf("DNG folder decode error for frame %llu\n", (unsigned long long)frameIndex); )
             /* r1 adversary A5: the DNG reader's status does not separate allocation or a sharing-denied open from
              * bad bytes, so a folder frame is never marked BAD (no registry change for DNG folders). */
             return MLV_RAW_DECODE_RESOURCE_FAILURE;
@@ -4860,18 +4887,19 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
     /* Move to start of frame in file and read the RAW data */
     pthread_mutex_lock(video->main_file_mutex + chunk);
 
-    file_set_pos(file, frame_header_offset, SEEK_SET);
+    mlvIoEnd_t read_end = MLV_IO_WHOLE;   /* of the two seeks and the two reads of this frame */
+    file_set_pos_end(file, frame_header_offset, SEEK_SET, &read_end);
 
     if (isMcrawLoaded(video))
     {
         mr_item_t item = {};
         const double disk_read_start = mlv_stage_timing_now();
 
-        if (mlvAnalysisRead(&item, sizeof(mr_item_t), 1, file) != 1)
+        if (mlvAnalysisReadEnd(&item, sizeof(mr_item_t), 1, file, &read_end) != 1)
         {
-            DEBUG( printf("Frame header read error\n"); )
+            DEBUG_READ_ERROR( read_end == MLV_IO_STOPPED, printf("Frame header read error\n"); )
             free(raw_frame);
-            const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
+            const int read_status = MLV_RAW_READ_FAILURE_STATUS(read_end, file);
             pthread_mutex_unlock(video->main_file_mutex + chunk);
             return read_status;
         }
@@ -4907,11 +4935,11 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             pthread_mutex_unlock(video->main_file_mutex + chunk);
             return MLV_RAW_DECODE_DATA_FAILURE;
         }
-        if (mlvAnalysisRead(raw_frame, frame_size, 1, file) != 1)
+        if (mlvAnalysisReadEnd(raw_frame, frame_size, 1, file, &read_end) != 1)
         {
-            DEBUG( printf("Frame data read error\n"); )
+            DEBUG_READ_ERROR( read_end == MLV_IO_STOPPED, printf("Frame data read error\n"); )
             free(raw_frame);
-            const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
+            const int read_status = MLV_RAW_READ_FAILURE_STATUS(read_end, file);
             pthread_mutex_unlock(video->main_file_mutex + chunk);
             return read_status;
         }
@@ -4999,16 +5027,16 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
     else
     {
         const double disk_read_start = mlv_stage_timing_now();
-        if (mlvAnalysisRead(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, file) != 1)
+        if (mlvAnalysisReadEnd(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, file, &read_end) != 1)
         {
-            DEBUG( printf("Frame header read error\n"); )
+            DEBUG_READ_ERROR( read_end == MLV_IO_STOPPED, printf("Frame header read error\n"); )
             free(raw_frame);
-            const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
+            const int read_status = MLV_RAW_READ_FAILURE_STATUS(read_end, file);
             pthread_mutex_unlock(video->main_file_mutex + chunk);
             return read_status;
         }
 
-        file_set_pos(file, frame_offset, SEEK_SET);
+        file_set_pos_end(file, frame_offset, SEEK_SET, &read_end);
 
         if (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
         {
@@ -5019,11 +5047,11 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
                 return MLV_RAW_DECODE_DATA_FAILURE;
             }
-            if(mlvAnalysisRead(raw_frame, frame_size, 1, file) != 1)
+            if(mlvAnalysisReadEnd(raw_frame, frame_size, 1, file, &read_end) != 1)
             {
-                DEBUG( printf("Frame data read error lj92\n"); )
+                DEBUG_READ_ERROR( read_end == MLV_IO_STOPPED, printf("Frame data read error lj92\n"); )
                 free(raw_frame);
-                const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
+                const int read_status = MLV_RAW_READ_FAILURE_STATUS(read_end, file);
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
                 return read_status;
             }
@@ -5147,11 +5175,11 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
                 return MLV_RAW_DECODE_DATA_FAILURE;
             }
-            if(mlvAnalysisRead(raw_frame, frame_size, 1, file) != 1)
+            if(mlvAnalysisReadEnd(raw_frame, frame_size, 1, file, &read_end) != 1)
             {
-                DEBUG( printf("Frame data read error jpeg2k\n"); )
+                DEBUG_READ_ERROR( read_end == MLV_IO_STOPPED, printf("Frame data read error jpeg2k\n"); )
                 free(raw_frame);
-                const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
+                const int read_status = MLV_RAW_READ_FAILURE_STATUS(read_end, file);
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
                 return read_status;
             }
@@ -5203,11 +5231,11 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         else /* If not compressed just unpack to 16bit */
         {
             if(packed_frame_size > raw_frame_capacity - 4u
-               || mlvAnalysisRead(raw_frame, packed_frame_size, 1, file) != 1)
+               || mlvAnalysisReadEnd(raw_frame, packed_frame_size, 1, file, &read_end) != 1)
             {
-                DEBUG( printf("Frame data read error none\n"); )
+                DEBUG_READ_ERROR( read_end == MLV_IO_STOPPED, printf("Frame data read error none\n"); )
                 free(raw_frame);
-                const int read_status = MLV_RAW_READ_FAILURE_STATUS(file);
+                const int read_status = MLV_RAW_READ_FAILURE_STATUS(read_end, file);
                 pthread_mutex_unlock(video->main_file_mutex + chunk);
                 return read_status;
             }
@@ -11803,9 +11831,13 @@ static int save_mapp(mlvObject_t * video)
     return 0;
 }
 
+/* load_mapp: the analysis budget ended the load. Any other value but 0 is "no usable map", and the clip is walked. */
+#define MAPP_LOAD_STOPPED 2
+
 /* Load MLV App map file (.MAPP) */
 static int load_mapp(mlvObject_t * video)
 {
+    mlvIoEnd_t end = MLV_IO_WHOLE;   /* of every read and seek below: one that is not whole ends the load */
     int mapp_name_len = strlen(video->path);
     char * mapp_filename = alloca(mapp_name_len + 4);
     memset(mapp_filename, 0x00, mapp_name_len + 4);
@@ -11814,18 +11846,19 @@ static int load_mapp(mlvObject_t * video)
     memcpy(dot, ".MAPP\0", 6);
 
     /* open .MAPP file for reading */
-    FILE* mappf = mlvAnalysisStopped() ? NULL : fopen(mapp_filename, "rb");
+    FILE* mappf = mlvAnalysisStop(&end) ? NULL : fopen(mapp_filename, "rb");
     if (!mappf)
     {
+        if (end == MLV_IO_STOPPED) return MAPP_LOAD_STOPPED;
         DEBUG( printf("Could not open %s\n\n", mapp_filename); )
         return 1;
     }
 
     /* Read .MAPP header */
     mapp_header_t mapp_header = { 0 };
-    if ( mlvAnalysisRead(&mapp_header, sizeof(mapp_header_t), 1, mappf) != 1 )
+    if ( mlvAnalysisReadEnd(&mapp_header, sizeof(mapp_header_t), 1, mappf, &end) != 1 )
     {
-        DEBUG( printf("Could not read header from %s\n", mapp_filename); )
+        DEBUG_READ_ERROR( end == MLV_IO_STOPPED, printf("Could not read header from %s\n", mapp_filename); )
         goto mapp_error;
     }
     DEBUG( printf("Header loaded from %s\n", mapp_filename); )
@@ -11850,9 +11883,10 @@ static int load_mapp(mlvObject_t * video)
     }
 
     uint64_t mark_pos = file_get_pos(mappf);
-    file_set_pos(mappf, 0, SEEK_END);
+    file_set_pos_end(mappf, 0, SEEK_END, &end);
     uint64_t mapp_file_size = file_get_pos(mappf);
-    file_set_pos(mappf, mark_pos, SEEK_SET);
+    file_set_pos_end(mappf, mark_pos, SEEK_SET, &end);
+    if( end == MLV_IO_STOPPED ) goto mapp_error;
     if( mapp_header.mapp_size != mapp_file_size )
     {
         DEBUG( printf("MAPP file size is wrong: %s\n", mapp_filename); )
@@ -11861,23 +11895,23 @@ static int load_mapp(mlvObject_t * video)
 
     /* Read MLV block headers */
     int ret = 0;
-    ret += mlvAnalysisRead(&(video->MLVI), sizeof(mlv_file_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->RAWI), sizeof(mlv_rawi_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->RAWC), sizeof(mlv_rawc_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->IDNT), sizeof(mlv_idnt_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->EXPO), sizeof(mlv_expo_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->LENS), sizeof(mlv_lens_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->ELNS), sizeof(mlv_elns_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->RTCI), sizeof(mlv_rtci_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->WBAL), sizeof(mlv_wbal_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->STYL), sizeof(mlv_styl_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->WAVI), sizeof(mlv_wavi_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->DISO), sizeof(mlv_diso_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->DARK), sizeof(mlv_dark_hdr_t), 1, mappf);
-    ret += mlvAnalysisRead(&(video->camid), sizeof(camera_id_t), 1, mappf);
+    ret += mlvAnalysisReadEnd(&(video->MLVI), sizeof(mlv_file_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->RAWI), sizeof(mlv_rawi_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->RAWC), sizeof(mlv_rawc_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->IDNT), sizeof(mlv_idnt_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->EXPO), sizeof(mlv_expo_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->LENS), sizeof(mlv_lens_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->ELNS), sizeof(mlv_elns_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->RTCI), sizeof(mlv_rtci_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->WBAL), sizeof(mlv_wbal_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->STYL), sizeof(mlv_styl_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->WAVI), sizeof(mlv_wavi_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->DISO), sizeof(mlv_diso_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->DARK), sizeof(mlv_dark_hdr_t), 1, mappf, &end);
+    ret += mlvAnalysisReadEnd(&(video->camid), sizeof(camera_id_t), 1, mappf, &end);
     if(ret != 14)
     {
-        DEBUG( printf("ret = %d, could not read metadata from %s\n", ret, mapp_filename); )
+        DEBUG_READ_ERROR( end == MLV_IO_STOPPED, printf("ret = %d, could not read metadata from %s\n", ret, mapp_filename); )
         goto mapp_error;
     }
     DEBUG( printf("Metadata loaded from %s\n", mapp_filename); )
@@ -11894,9 +11928,9 @@ static int load_mapp(mlvObject_t * video)
             goto mapp_error;
         }
 
-        if ( mlvAnalysisRead(video->video_index, video_index_size, 1, mappf) != 1 )
+        if ( mlvAnalysisReadEnd(video->video_index, video_index_size, 1, mappf, &end) != 1 )
         {
-            DEBUG( printf("Could not read video index from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( end == MLV_IO_STOPPED, printf("Could not read video index from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("Video index loaded from %s\n", mapp_filename); )
@@ -11925,9 +11959,9 @@ static int load_mapp(mlvObject_t * video)
             goto mapp_error;
         }
 
-        if ( mlvAnalysisRead(video->audio_index, audio_index_size, 1, mappf) != 1 )
+        if ( mlvAnalysisReadEnd(video->audio_index, audio_index_size, 1, mappf, &end) != 1 )
         {
-            DEBUG( printf("Could not read audio index from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( end == MLV_IO_STOPPED, printf("Could not read audio index from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("Audio index loaded from %s\n", mapp_filename); )
@@ -11945,9 +11979,9 @@ static int load_mapp(mlvObject_t * video)
             goto mapp_error;
         }
 
-        if ( mlvAnalysisRead(video->vers_index, vers_index_size, 1, mappf) != 1 )
+        if ( mlvAnalysisReadEnd(video->vers_index, vers_index_size, 1, mappf, &end) != 1 )
         {
-            DEBUG( printf("Could not read VERS index from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( end == MLV_IO_STOPPED, printf("Could not read VERS index from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("VERS index loaded from %s\n", mapp_filename); )
@@ -11959,9 +11993,9 @@ static int load_mapp(mlvObject_t * video)
         video->audio_buffer_size = mapp_header.audio_size;
         video->audio_size = mapp_header.audio_size;
         video->audio_data = malloc(mapp_header.audio_size);
-        if ( mlvAnalysisRead(video->audio_data, mapp_header.audio_size, 1, mappf) != 1 )
+        if ( mlvAnalysisReadEnd(video->audio_data, mapp_header.audio_size, 1, mappf, &end) != 1 )
         {
-            DEBUG( printf("Could not read audio data from %s\n", mapp_filename); )
+            DEBUG_READ_ERROR( end == MLV_IO_STOPPED, printf("Could not read audio data from %s\n", mapp_filename); )
             goto mapp_error;
         }
         DEBUG( printf("Audio data loaded from %s\n", mapp_filename); )
@@ -12005,7 +12039,7 @@ mapp_error:
     }
     if(mappf) fclose(mappf);
 
-    return 1;
+    return end == MLV_IO_STOPPED ? MAPP_LOAD_STOPPED : 1;
 }
 
 #define LOG_THRESH 0.0061
@@ -12850,14 +12884,15 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
 
     int res = mr_decoder_open(ctx, mcrawPath);
 
-    if (res == 0 && !mlvAnalysisStopped()) {
-        res = mr_decoder_parse(ctx);
-    }
+    /* A failure keeps its own result: the budget is asked only after a step that worked. */
+    if (res == 0) res = mlvAnalysisStopped() ? kMrErrorCancelled : mr_decoder_parse(ctx);
+    if (res == 0 && mlvAnalysisStopped()) res = kMrErrorCancelled;
 
-    if (res != 0 || mlvAnalysisStopped())
+    if (res != 0)
     {
         mr_decoder_close(ctx);
         mr_decoder_free(ctx);
+        if (res == kMrErrorCancelled) return MLV_ERR_IO;   /* a stop: no error text, as in openMlvClip */
         sprintf(error_message, "Could not open file:  %s", video->path);
         DEBUG( printf("\n%s\n", error_message); )
         return MLV_ERR_OPEN; // can not open file
@@ -13038,7 +13073,7 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
      * set full audio buffer size (video->audio_buffer_size) and
      * aligned usable audio data size (video->audio_size) */
     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-    readMlvAudioData(video);
+    if (readMlvAudioData(video)) return MLV_ERR_IO;
     if (mlvAnalysisStopped()) return MLV_ERR_IO;
 
     /* Save mapp file if this feature is on */
@@ -13122,10 +13157,14 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
         snprintf(error_message, 256, "Out of memory opening DNG folder:  %.200s", video->path);
         return MLV_ERR_OPEN;
     }
-    if (dng_sequence_open(dirPath, seq) != 0 || !seq->info.valid || mlvAnalysisStopped())
+    int opened = dng_sequence_open(dirPath, seq);
+    if (opened == 0 && !seq->info.valid) opened = 1;
+    if (opened == 0 && mlvAnalysisStopped()) opened = DNG_STOPPED;
+    if (opened != 0)
     {
         dng_sequence_free(seq);
         free(seq);
+        if (opened == DNG_STOPPED) return MLV_ERR_IO;   /* a stop: no error text, as in openMlvClip */
         snprintf(error_message, 256, "No readable CinemaDNG frames in folder:  %.195s", video->path);
         DEBUG( printf("\n%s\n", error_message); )
         return MLV_ERR_OPEN;
@@ -13477,18 +13516,18 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
     return MLV_ERR_NONE;
 }
 
-/* Reads an MLV file in to a mlv object(mlvObject_t struct)
- * only puts metadata in to the mlvObject_t,
- * no debayering or bit unpacking */
-int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error_message)
+/* The work of openMlvClip. *fread_err starts at 1 and is 0 as soon as one read of a block has failed. */
+static int open_mlv_clip_walk(mlvObject_t * video, char * mlvPath, int open_mode, char * error_message, int * fread_err)
 {
     video->is_preview_open = (open_mode == MLV_OPEN_PREVIEW) ? 1 : 0;
     video->path = malloc( strlen(mlvPath) + 1 );
     memcpy(video->path, mlvPath, strlen(mlvPath));
     video->path[strlen(mlvPath)] = 0x0;
-    video->file = load_all_chunks(mlvPath, &video->filenum);
+    mlvIoEnd_t walk_end = MLV_IO_WHOLE;   /* a stop at a seek or between two steps of the walk below */
+    video->file = load_all_chunks(mlvPath, &video->filenum, &walk_end);
     if(!video->file)
     {
+        if (walk_end == MLV_IO_STOPPED) return MLV_ERR_IO;
         sprintf(error_message, "Could not open file:  %s", video->path);
         DEBUG( printf("\n%s\n", error_message); )
         return MLV_ERR_OPEN; // can not open file
@@ -13505,10 +13544,12 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     if(open_mode != MLV_OPEN_PREVIEW && open_mode != MLV_OPEN_SCAN
        && !mlvLookAssistEvidenceEnabled())
     {
-        if(!load_mapp(video)) goto short_cut;
+        const int mapp_status = walk_end == MLV_IO_STOPPED ? MAPP_LOAD_STOPPED : load_mapp(video);
+        if(mapp_status == MAPP_LOAD_STOPPED) return MLV_ERR_IO;
+        if(!mapp_status) goto short_cut;
     }
 
-    if (mlvAnalysisStopped()) return MLV_ERR_IO;
+    if (mlvAnalysisStop(&walk_end)) return MLV_ERR_IO;
     uint64_t block_num = 0; /* Number of blocks in file */
     mlv_hdr_t block_header; /* Basic MLV block header */
     uint64_t video_frames = 0; /* Number of frames in video */
@@ -13524,7 +13565,6 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     int wbal_read = 0; /* Flips to 1 if 1st WBAL block was read */
     int styl_read = 0; /* Flips to 1 if 1st STYL block was read */
     int curv_read = 0; /* Flips to 1 if 1st CURV block was read */
-    int fread_err = 1;
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient-walk state */
     int walk_damage_since_vidf = 0;      /* a damaged region since the last indexed VIDF */
     int walk_last_vidf_valid = 0;
@@ -13549,34 +13589,35 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     for(int i = 0; i < video->filenum; i++)
     {
         /* Getting size of file in bytes */
-        if (mlvAnalysisStopped()) return MLV_ERR_IO;
-        file_set_pos(video->file[i], 0, SEEK_END);
+        if (mlvAnalysisStop(&walk_end)) return MLV_ERR_IO;
+        file_set_pos_end(video->file[i], 0, SEEK_END, &walk_end);
+        if (walk_end == MLV_IO_STOPPED) return MLV_ERR_IO;
         uint64_t file_size = file_get_pos(video->file[i]);
         if ( !file_size )
         {
             sprintf(error_message, "Zero byte size file:  %s", video->path);
             DEBUG( printf("\n%s\n", error_message); )
-            if (!mlvAnalysisStopped()) --video->filenum;
             return MLV_ERR_INVALID;
         }
-        file_set_pos(video->file[i], 0, SEEK_SET); /* Start of file */
+        file_set_pos_end(video->file[i], 0, SEEK_SET, &walk_end); /* Start of file */
 
         /* Read file header */
-        if ( mlvAnalysisRead(&block_header, sizeof(mlv_hdr_t), 1, video->file[i]) != 1 )
+        if ( mlvAnalysisReadEnd(&block_header, sizeof(mlv_hdr_t), 1, video->file[i], &walk_end) != 1 )
         {
+            if (walk_end == MLV_IO_STOPPED) return MLV_ERR_IO;
             sprintf(error_message, "File is too short to be a valid MLV:  %s", video->path);
             DEBUG( printf("\n%s\n", error_message); )
-            if (!mlvAnalysisStopped()) --video->filenum;
             return MLV_ERR_INVALID;
         }
-        file_set_pos(video->file[i], 0, SEEK_SET); /* Start of file */
+        file_set_pos_end(video->file[i], 0, SEEK_SET, &walk_end); /* Start of file */
+        if (walk_end == MLV_IO_STOPPED) return MLV_ERR_IO;
 
         if ( memcmp(block_header.blockType, "MLVI", 4) == 0 )
         {
             if( !mlvi_read )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->MLVI, sizeof(mlv_file_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->MLVI, sizeof(mlv_file_hdr_t), 1, video->file[i]);
                 mlvi_read = 1; // read MLVI only for first chunk
             }
         }
@@ -13584,11 +13625,10 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         {
             sprintf(error_message, "File header is missing, invalid MLV:  %s", video->path);
             DEBUG( printf("\n%s\n", error_message); )
-            if (!mlvAnalysisStopped()) --video->filenum;
             return MLV_ERR_INVALID;
         }
 
-        while ( !mlvAnalysisStopped() && file_get_pos(video->file[i]) < file_size ) /* Check if were at end of file yet */
+        while ( !mlvAnalysisStop(&walk_end) && file_get_pos(video->file[i]) < file_size ) /* Check if were at end of file yet */
         {
             /* Record position to go back to it later if block is read */
             uint64_t block_start = file_get_pos(video->file[i]);
@@ -13596,12 +13636,12 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
              * VIDF/AUDF whose header and frameSpace do not fit, an unknown type) no longer fails the open or ends the
              * walk silently: the walk resyncs to the next validated block and counts the damaged region. */
             int block_damaged = !mlv_block_is_sane(video->file[i], block_start, file_size, NULL, &walk_io_failed);
-            if (walk_io_failed) return mlv_walk_read_failed(video, error_message);
+            if (walk_io_failed) return mlv_walk_read_failed(video, error_message, walk_io_failed);
             if (!block_damaged)
             {
-                file_set_pos(video->file[i], block_start, SEEK_SET);
-                if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&block_header, sizeof(mlv_hdr_t), 1, video->file[i]);
+                file_set_pos_end(video->file[i], block_start, SEEK_SET, &walk_end);
+                if (mlvAnalysisStop(&walk_end)) return MLV_ERR_IO;
+                *fread_err &= fread(&block_header, sizeof(mlv_hdr_t), 1, video->file[i]);
             }
             uint32_t unknown_size = 0;
             if (block_damaged
@@ -13629,26 +13669,26 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                                                &walk_io_failed)
                     && mlv_retag_payload_is_frame(video, video->file[i], block_start, unknown_size, &retag_hdr,
                                                   &walk_io_failed);
-                if (walk_io_failed) return mlv_walk_read_failed(video, error_message);
+                if (walk_io_failed) return mlv_walk_read_failed(video, error_message, walk_io_failed);
                 if (is_retag)
                 {
                     ++video->index_damage_regions;
                     walk_damage_since_vidf = 1;
                     walk_retag_seen = 1;
                     walk_retag_hdr = retag_hdr;
-                    file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
+                    file_set_pos_end(video->file[i], block_start + unknown_size, SEEK_SET, &walk_end);
                     continue;
                 }
                 const int is_unknown = mlv_block_is_unknown_wellformed(video->file[i], block_start, file_size,
                                                                        &unknown_size, &walk_io_failed);
-                if (walk_io_failed) return mlv_walk_read_failed(video, error_message);
+                if (walk_io_failed) return mlv_walk_read_failed(video, error_message, walk_io_failed);
                 if (is_unknown)
                 {
-                    file_set_pos(video->file[i], block_start + unknown_size, SEEK_SET);
+                    file_set_pos_end(video->file[i], block_start + unknown_size, SEEK_SET, &walk_end);
                     continue;
                 }
             }
-            if (walk_io_failed) return mlv_walk_read_failed(video, error_message);   /* the unknown-header read */
+            if (walk_io_failed) return mlv_walk_read_failed(video, error_message, walk_io_failed);   /* the unknown-header read */
             if (block_damaged)
             {
                 ++video->index_damage_regions;
@@ -13672,23 +13712,23 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 }
                 const int resync_status =
                     mlv_resync_after_damage(video->file[i], block_start + 1, file_size, &resync, &resync_ctx);
+                if (resync_status == MLV_RESYNC_STOPPED) return MLV_ERR_IO;
                 if (resync_status < 0)
                 {
                     if (error_message) snprintf(error_message, 256, "Could not read past a damaged block (memory or read error):  %.190s", video->path);
                     DEBUG( printf("\n%s\n", error_message ? error_message : ""); )
-                    if (!mlvAnalysisStopped()) --video->filenum;
                     return MLV_ERR_IO;
                 }
                 if (resync_status > 0)
                 {
                     DEBUG( printf("Damaged block at 0x%"PRIx64", resynced at 0x%"PRIx64"\n", block_start, resync); )
                     walk_resync_pos = resync;
-                    file_set_pos(video->file[i], resync, SEEK_SET);
+                    file_set_pos_end(video->file[i], resync, SEEK_SET, &walk_end);
                 }
                 else
                 {
                     DEBUG( printf("Damaged block at 0x%"PRIx64", nothing valid after it\n", block_start); )
-                    file_set_pos(video->file[i], file_size, SEEK_SET);
+                    file_set_pos_end(video->file[i], file_size, SEEK_SET, &walk_end);
                 }
                 continue;
             }
@@ -13696,7 +13736,8 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             /* Next block location */
             uint64_t next_block = (uint64_t)block_start + (uint64_t)block_header.blockSize;
             /* Go back to start of block for next bit */
-            file_set_pos(video->file[i], block_start, SEEK_SET);
+            file_set_pos_end(video->file[i], block_start, SEEK_SET, &walk_end);
+            if (walk_end == MLV_IO_STOPPED) return MLV_ERR_IO;
 
             /* Now check what kind of block it is and read it in to the mlv object */
             if ( memcmp(block_header.blockType, "NULL", 4) == 0 || memcmp(block_header.blockType, "BKUP", 4) == 0)
@@ -13706,7 +13747,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             else if ( memcmp(block_header.blockType, "VIDF", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, video->file[i]);
 
                 DEBUG( printf("video frame %i | chunk %i | size %lu | offset %lu | time %lu\n",
                                video->VIDF.frameNumber, i, video->VIDF.blockSize - sizeof(mlv_vidf_hdr_t) - video->VIDF.frameSpace,
@@ -13762,7 +13803,6 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                             if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + number_gap + 2u))
                             {
                                 if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
-                                if (!mlvAnalysisStopped()) --video->filenum;
                                 return MLV_ERR_IO;
                             }
                             for (uint64_t g = 1; g <= number_gap; ++g)
@@ -13796,7 +13836,6 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, (uint64_t)lost + 2u))
                     {
                         if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
-                        if (!mlvAnalysisStopped()) --video->filenum;
                         return MLV_ERR_IO;
                     }
                     for (uint32_t g = 0; g < lost; ++g)
@@ -13821,7 +13860,6 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + 2u))
                 {
                     if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
-                    if (!mlvAnalysisStopped()) --video->filenum;
                     return MLV_ERR_IO;
                 }
 
@@ -13851,7 +13889,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             else if ( memcmp(block_header.blockType, "AUDF", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->AUDF, sizeof(mlv_audf_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->AUDF, sizeof(mlv_audf_hdr_t), 1, video->file[i]);
 
                 DEBUG( printf("audio frame %i | chunk %i | size %lu | offset %lu | time %lu\n",
                                video->AUDF.frameNumber, i, video->AUDF.blockSize - sizeof(mlv_audf_hdr_t) - video->AUDF.frameSpace,
@@ -13888,7 +13926,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             else if ( memcmp(block_header.blockType, "RAWI", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->RAWI, sizeof(mlv_rawi_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->RAWI, sizeof(mlv_rawi_hdr_t), 1, video->file[i]);
                 /* RAW-LEVELS-AUTO-DETECT-1: trace only (the last RAWI still wins, as before) */
                 if (video->rawi_block_count == 0)
                 {
@@ -13906,24 +13944,24 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             else if ( memcmp(block_header.blockType, "RAWC", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->RAWC, sizeof(mlv_rawc_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->RAWC, sizeof(mlv_rawc_hdr_t), 1, video->file[i]);
             }
             else if ( memcmp(block_header.blockType, "WAVI", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->WAVI, sizeof(mlv_wavi_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->WAVI, sizeof(mlv_wavi_hdr_t), 1, video->file[i]);
             }
             else if ( memcmp(block_header.blockType, "EXPO", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->EXPO, sizeof(mlv_expo_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->EXPO, sizeof(mlv_expo_hdr_t), 1, video->file[i]);
             }
             else if ( memcmp(block_header.blockType, "LENS", 4) == 0 )
             {
                 if( !lens_read )
                 {
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&video->LENS, sizeof(mlv_lens_hdr_t), 1, video->file[i]);
+                    *fread_err &= fread(&video->LENS, sizeof(mlv_lens_hdr_t), 1, video->file[i]);
                     lens_read = 1; //read only first one
                     //Terminate string, if it isn't terminated.
                     for( int n = 0; n < 32; n++ )
@@ -13938,7 +13976,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if( !elns_read )
                 {
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&video->ELNS, sizeof(mlv_elns_hdr_t), 1, video->file[i]);
+                    *fread_err &= fread(&video->ELNS, sizeof(mlv_elns_hdr_t), 1, video->file[i]);
                     elns_read = 1; //read only first one
                 }
             }
@@ -13947,7 +13985,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if( !wbal_read )
                 {
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&video->WBAL, sizeof(mlv_wbal_hdr_t), 1, video->file[i]);
+                    *fread_err &= fread(&video->WBAL, sizeof(mlv_wbal_hdr_t), 1, video->file[i]);
                     wbal_read = 1; //read only first one
                 }
             }
@@ -13956,7 +13994,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if( !styl_read )
                 {
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&video->STYL, sizeof(mlv_styl_hdr_t), 1, video->file[i]);
+                    *fread_err &= fread(&video->STYL, sizeof(mlv_styl_hdr_t), 1, video->file[i]);
                     styl_read = 1; //read only first one
                 }
             }
@@ -13965,29 +14003,29 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 if( !rtci_read )
                 {
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&video->RTCI, sizeof(mlv_rtci_hdr_t), 1, video->file[i]);
+                    *fread_err &= fread(&video->RTCI, sizeof(mlv_rtci_hdr_t), 1, video->file[i]);
                     rtci_read = 1; //read only first one
                 }
             }
             else if ( memcmp(block_header.blockType, "IDNT", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->IDNT, sizeof(mlv_idnt_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->IDNT, sizeof(mlv_idnt_hdr_t), 1, video->file[i]);
             }
             else if ( memcmp(block_header.blockType, "INFO", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->INFO, sizeof(mlv_info_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->INFO, sizeof(mlv_info_hdr_t), 1, video->file[i]);
                 if(video->INFO.blockSize > sizeof(mlv_info_hdr_t))
                 {
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&video->INFO_STRING, video->INFO.blockSize - sizeof(mlv_info_hdr_t), 1, video->file[i]);
+                    *fread_err &= fread(&video->INFO_STRING, video->INFO.blockSize - sizeof(mlv_info_hdr_t), 1, video->file[i]);
                 }
             }
             else if ( memcmp(block_header.blockType, "DISO", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->DISO, sizeof(mlv_diso_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->DISO, sizeof(mlv_diso_hdr_t), 1, video->file[i]);
             }
             else if ( memcmp(block_header.blockType, "MARK", 4) == 0 )
             {
@@ -14008,7 +14046,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             {
                 /* Find all VERS blocks and make index for them */
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->VERS, sizeof(mlv_vers_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->VERS, sizeof(mlv_vers_hdr_t), 1, video->file[i]);
 
                 DEBUG( printf("VERS blocknum %i | chunk %i | size %lu | offset %lu | time %lu\n",
                                vers_blocks, i, video->VERS.blockSize - sizeof(mlv_vers_hdr_t),
@@ -14045,7 +14083,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             else if ( memcmp(block_header.blockType, "DARK", 4) == 0 )
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                fread_err &= fread(&video->DARK, sizeof(mlv_dark_hdr_t), 1, video->file[i]);
+                *fread_err &= fread(&video->DARK, sizeof(mlv_dark_hdr_t), 1, video->file[i]);
                 video->dark_frame_offset = file_get_pos(video->file[i]);
             }
             else if ( memcmp(block_header.blockType, "CURV", 4) == 0 )
@@ -14054,13 +14092,12 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 {
                     mlv_curv_hdr_t cur_hdr;
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&cur_hdr, sizeof(mlv_curv_hdr_t), 1, video->file[i]);
+                    *fread_err &= fread(&cur_hdr, sizeof(mlv_curv_hdr_t), 1, video->file[i]);
                     uint32_t lut_entries = 0;
                     if(!mlvCurvLutEntryCount(cur_hdr.blockSize, &lut_entries))
                     {
                         sprintf(error_message, "CURV block declares an out-of-range curve size (%" PRIu32 " bytes):  %s", cur_hdr.blockSize, video->path);
                         DEBUG( printf("\n%s\n", error_message); )
-                        if (!mlvAnalysisStopped()) --video->filenum;
                         return MLV_ERR_CORRUPTED;
                     }
                     video->linearise_lut = (uint16_t *)calloc(MLV_LINEARISE_LUT_ENTRIES, sizeof(uint16_t));
@@ -14068,13 +14105,12 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     {
                         sprintf(error_message, "Could not allocate memory for the CURV linearisation table:  %s", video->path);
                         DEBUG( printf("\n%s\n", error_message); )
-                        if (!mlvAnalysisStopped()) --video->filenum;
                         return MLV_ERR_IO;
                     }
                     /* lut_entries is bounded by the allocation above, so this
                      * read can never run past the table. */
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(video->linearise_lut, lut_entries * sizeof(uint16_t), 1, video->file[i]);
+                    *fread_err &= fread(video->linearise_lut, lut_entries * sizeof(uint16_t), 1, video->file[i]);
                     curv_read = 1;
                 }
             }
@@ -14088,7 +14124,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             //DEBUG( printf("Block #%4i  |  %.4s  |%9i Bytes\n", block_num, block_header.blockType, block_header.blockSize); )
 
             /* Move to next block */
-            file_set_pos(video->file[i], next_block, SEEK_SET);
+            file_set_pos_end(video->file[i], next_block, SEEK_SET, &walk_end);
 
             block_num++;
         }
@@ -14099,7 +14135,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
      * that recognised it), every frame from that VIDF to it becomes a BAD placeholder at its own frame number, so the
      * clip opens at its full length instead of one frame short. A retagged VIDF a later VIDF already placed, or one
      * numbered at or before the last indexed VIDF, fails that test and adds nothing. */
-    if (mlvAnalysisStopped()) return MLV_ERR_IO;
+    if (mlvAnalysisStop(&walk_end)) return MLV_ERR_IO;
     if (walk_retag_seen && walk_last_vidf_valid && open_mode != MLV_OPEN_PREVIEW
         && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
     {
@@ -14118,7 +14154,6 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + lost + 2u))
             {
                 if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
-                if (!mlvAnalysisStopped()) --video->filenum;
                 return MLV_ERR_IO;
             }
             for (uint64_t g = 1; g <= lost; ++g)
@@ -14150,7 +14185,6 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         if (!held)
         {
             if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
-            if (!mlvAnalysisStopped()) --video->filenum;
             return MLV_ERR_IO;
         }
         size_t held_count = 0;
@@ -14175,23 +14209,16 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         video_frames = kept;
     }
 
-    /* Return with error if no video frames found */
-    if (mlvAnalysisStopped()) return MLV_ERR_IO;
-    if(!fread_err)
-    {
-        sprintf(error_message, "File read error:  %s", video->path);
-        DEBUG( printf("\n%s\n", error_message); )
-        if (!mlvAnalysisStopped()) --video->filenum;
-        return MLV_ERR_IO;
-    }
+    /* The walk is over: what it found comes before a stop that is seen only now. */
+    if(!*fread_err) return MLV_ERR_IO;   /* openMlvClip writes the text */
     /* Return with error if no video frames found */
     if(!video_frames)
     {
         sprintf(error_message, "No video frames found in:  %s", video->path);
         DEBUG( printf("\n%s\n", error_message); )
-        if (!mlvAnalysisStopped()) --video->filenum;
         return MLV_ERR_INVALID;
     }
+    if (mlvAnalysisStopped()) return MLV_ERR_IO;
 
     /* Set total block amount in mlv */
     video->block_num = block_num;
@@ -14210,7 +14237,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     /* Reads MLV audio into buffer (video->audio_data) and sync it,
      * set full audio buffer size (video->audio_buffer_size) and
      * aligned usable audio data size (video->audio_size) */
-    readMlvAudioData(video);
+    if (readMlvAudioData(video)) return MLV_ERR_IO;
 
     /* Save mapp file if this feature is on */
     if(open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled()) save_mapp(video);
@@ -14275,6 +14302,26 @@ preview_out:
     }
 
     return MLV_ERR_NONE;
+}
+
+/* Reads an MLV file in to a mlv object(mlvObject_t struct)
+ * only puts metadata in to the mlvObject_t,
+ * no debayering or bit unpacking.
+ * An open that the analysis budget ended returns MLV_ERR_IO and writes no error text; every other failure writes one.
+ * A failed open leaves video->filenum at the number of opened chunks, so that the teardown closes each of them. */
+int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error_message)
+{
+    int fread_err = 1;
+    error_message[0] = 0;
+    const int result = open_mlv_clip_walk(video, mlvPath, open_mode, error_message, &fread_err);
+    /* The one place that reports a failed read of a block, whichever block it was: a stop that ended the walk after it,
+     * which writes no text, does not take its place. */
+    if (result == MLV_ERR_IO && !fread_err && !error_message[0])
+    {
+        sprintf(error_message, "File read error:  %s", video->path);
+        DEBUG( printf("\n%s\n", error_message); )
+    }
+    return result;
 }
 
 void setMlvLosslessBpp(mlvObject_t * video)

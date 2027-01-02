@@ -897,6 +897,12 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
             char errorMessage[256] = { 0 };
             if( expired && expired() ) return;
             int ret = llrpValidateExtDarkFrame( mlvObject, dfBytes.data(), errorMessage );
+            if( ret == DF_STOPPED )
+            {
+                /* The analysis budget ended the check: not a rejected dark frame. Stop here, as at expired(). */
+                llrpFreeDarkFrameExtFileName( mlvObject );
+                return;
+            }
             if( !ret )
             {
                 llrpInitDarkFrameExtFileName( mlvObject, dfBytes.data() );

@@ -391,7 +391,8 @@ MLV App does not define a dedicated `mlvAudioObject_t`. Audio state lives
 inline on `mlvObject_t` (`audio_data`, `audio_size`, `audio_index`,
 `WAVI`). The audio API in `src/mlv/audio_mlv.h` is:
 
-- `void readMlvAudioData(mlvObject_t *video)` — fills `audio_data` + size.
+- `int readMlvAudioData(mlvObject_t *video)` — fills `audio_data` + size;
+  returns 1 when the analysis budget ended the read, else 0.
 - `void writeMlvAudioToWave(mlvObject_t *video, char *path)` — full BWAV
   export.
 - `void writeMlvAudioToWaveCut(mlvObject_t *, char *path, uint32_t in, uint32_t out)`

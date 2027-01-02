@@ -8,6 +8,8 @@ TEMPLATE = app
 TARGET = pipeline_tests
 
 DEFINES += STDOUT_SILENT
+# video_mlv.c, audio_mlv.c, mcraw.c, darkframe.c and dng_reader.c are compiled through tests/pipeline/*_with_prints.c: their
+# prints go to a seam, not to stdout (engine_test_seams.h). dng.c is compiled through dng_with_lj92_open.c.
 
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than
@@ -79,12 +81,12 @@ SOURCES += \
     $$REPO_ROOT/src/matrix/matrix.c \
     $$REPO_ROOT/src/mlv/frame_caching.c \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
-    $$REPO_ROOT/src/mlv/video_mlv.c \
+    $$REPO_ROOT/tests/pipeline/video_mlv_with_prints.c \
     $$REPO_ROOT/src/mlv/video_mlv_misc.c \
-    $$REPO_ROOT/src/mlv/audio_mlv.c \
+    $$REPO_ROOT/tests/pipeline/audio_mlv_with_prints.c \
     $$REPO_ROOT/src/mlv/liblj92/lj92.c \
     $$REPO_ROOT/src/mlv/camid/camera_id.c \
-    $$REPO_ROOT/src/mlv/mcraw/mcraw.c \
+    $$REPO_ROOT/tests/pipeline/mcraw_with_prints.c \
     $$REPO_ROOT/src/mlv/mcraw/cJSON.c \
     $$REPO_ROOT/src/mlv/mcraw/RawData.cpp \
     $$REPO_ROOT/src/mlv/mcraw/RawData_Legacy.cpp \
@@ -94,7 +96,7 @@ SOURCES += \
     $$REPO_ROOT/src/mlv/llrawproc/patternnoise.c \
     $$REPO_ROOT/src/mlv/llrawproc/chroma_smooth.c \
     $$REPO_ROOT/src/mlv/llrawproc/hist.c \
-    $$REPO_ROOT/src/mlv/llrawproc/darkframe.c \
+    $$REPO_ROOT/tests/pipeline/darkframe_with_prints.c \
     $$REPO_ROOT/src/mlv/llrawproc/dualiso.c \
     $$REPO_ROOT/src/processing/raw_processing.c \
     $$REPO_ROOT/src/processing/playback_downsample.c \
@@ -110,8 +112,8 @@ SOURCES += \
     $$REPO_ROOT/src/processing/sobel/sobel.c \
     $$REPO_ROOT/src/processing/cafilter/ColorAberrationCorrection.c \
     $$REPO_ROOT/src/processing/tinyexpr/tinyexpr.c \
-    $$REPO_ROOT/src/dng/dng.c \
-    $$REPO_ROOT/src/dng/dng_reader.c \
+    $$REPO_ROOT/tests/pipeline/dng_with_lj92_open.c \
+    $$REPO_ROOT/tests/pipeline/dng_reader_with_prints.c \
     $$REPO_ROOT/platform/mlv_blender/MLVBlender.c \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
     $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
@@ -212,6 +214,7 @@ RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
 
 HEADERS += \
+    $$REPO_ROOT/tests/pipeline/engine_test_seams.h \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \

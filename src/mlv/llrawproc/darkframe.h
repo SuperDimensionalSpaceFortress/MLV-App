@@ -32,6 +32,9 @@ void df_init_filename(mlvObject_t * video, char * df_filename);
 void df_free_filename(mlvObject_t * video);
 
 enum { DF_OFF, DF_EXT, DF_INT };
+/* Returned by df_validate and df_init when the analysis budget of this thread ended the load. It says nothing about the
+ * file, so no error text comes with it. Every other value but 0 is a dark frame that can not be used. */
+#define DF_STOPPED (-1)
 int df_validate(mlvObject_t * video, char * df_filename, char * error_message);
 int df_init(mlvObject_t * video);
 void df_free(mlvObject_t * video);

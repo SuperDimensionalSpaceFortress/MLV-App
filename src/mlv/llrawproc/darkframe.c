@@ -25,14 +25,15 @@
 
 #include "darkframe.h"
 #include "../analysis_io.h"
+#include "../video_mlv.h"   /* MLV_ERR_IO */
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
 #define COERCE(x,lo,hi) MAX(MIN((x),(hi)),(lo))
 
-static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
+static uint64_t file_set_pos_end(FILE *stream, uint64_t offset, int whence, mlvIoEnd_t *end)
 {
-    if (mlvAnalysisStopped()) return (uint64_t)-1;
+    if (mlvAnalysisStop(end)) return (uint64_t)-1;
 #if defined(__WIN32)
     return fseeko64(stream, offset, whence);
 #else
@@ -118,6 +119,8 @@ static void df_unload( mlvObject_t* df_mlv )
         free(df_mlv->cached_frames);
         df_mlv->cached_frames = NULL;
     }
+    mlvFrameHealthFree(df_mlv);
+    free(df_mlv->linearise_lut);
     if(df_mlv->rgb_raw_frames) free(df_mlv->rgb_raw_frames);
     if(df_mlv->rgb_raw_current_frame) free(df_mlv->rgb_raw_current_frame);
     if(df_mlv->cache_memory_block) free(df_mlv->cache_memory_block);
@@ -135,15 +138,16 @@ static void df_unload( mlvObject_t* df_mlv )
 }
 
 /* Build the calibration privately. Cancellation after a successful read
- * or during allocation must leave an existing live calibration intact. */
-static uint16_t *df_unpack_candidate(uint8_t *packed, uint32_t width, uint32_t height, uint32_t bits)
+ * or during allocation must leave an existing live calibration intact.
+ * NULL with *end == MLV_IO_STOPPED is a stop, NULL without it a failure. */
+static uint16_t *df_unpack_candidate(uint8_t *packed, uint32_t width, uint32_t height, uint32_t bits, mlvIoEnd_t *end)
 {
     const uint64_t bytes = (uint64_t)width * height * 2;
-    if (!bytes || bytes > UINT32_MAX - 4u || mlvAnalysisStopped()) return NULL;
+    if (!bytes || bytes > UINT32_MAX - 4u || mlvAnalysisStop(end)) return NULL;
     uint16_t *pixels = calloc((size_t)bytes + 4, 1);
-    if (!pixels || mlvAnalysisStopped()) { free(pixels); return NULL; }
+    if (!pixels || mlvAnalysisStop(end)) { free(pixels); return NULL; }
     dng_unpack_image_bits(pixels, (uint16_t *)packed, width, height, bits);
-    if (mlvAnalysisStopped()) { free(pixels); return NULL; }
+    if (mlvAnalysisStop(end)) { free(pixels); return NULL; }
     return pixels;
 }
 
@@ -163,6 +167,13 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     int ret = openMlvClip(&df_mlv, video->llrawproc->dark_frame_filename, 2, err_msg);
     if(ret != 0)
     {
+        /* openMlvClip writes an error text for every failure but a stop. */
+        if(ret == MLV_ERR_IO && !err_msg[0])
+        {
+            if(error_message != NULL) error_message[0] = 0;
+            df_unload(&df_mlv);
+            return DF_STOPPED;
+        }
 #ifndef STDOUT_SILENT
         printf("DF: %s\n", err_msg);
 #endif
@@ -219,9 +230,11 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
         return 1;
     }
     /* Load dark frame data to the allocated buffer */
-    file_set_pos(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET);
-    if ( mlvAnalysisRead(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
+    mlvIoEnd_t end = MLV_IO_WHOLE;
+    file_set_pos_end(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET, &end);
+    if ( mlvAnalysisReadEnd(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0], &end) != 1 )
     {
+        if(end == MLV_IO_STOPPED) goto stopped;
         sprintf(err_msg, "Could not read dark frame from the file:\n\n%s", video->llrawproc->dark_frame_filename);
 #ifndef STDOUT_SILENT
         printf("DF: %s\n", err_msg);
@@ -232,9 +245,10 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
         df_unload( &df_mlv );
         return 1;
     }
-    uint16_t *pixels = df_unpack_candidate(df_packed_buf, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel);
+    uint16_t *pixels = df_unpack_candidate(df_packed_buf, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel, &end);
     if (!pixels)
     {
+        if(end == MLV_IO_STOPPED) goto stopped;
         free(df_packed_buf);
         df_unload(&df_mlv);
         return 1;
@@ -279,6 +293,13 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     df_unload( &df_mlv );
 
     return 0;
+
+stopped:
+    /* No verdict on the file: the text of the averaging warning above goes too. */
+    if(error_message != NULL) error_message[0] = 0;
+    free(df_packed_buf);
+    df_unload( &df_mlv );
+    return DF_STOPPED;
 }
 
 /* load dark frame from current MLVs internal DARK block header */
@@ -297,20 +318,21 @@ static int df_load_int(mlvObject_t * video)
         return 1;
     }
     /* Load dark frame data to the allocated buffer */
-    file_set_pos(video->file[0], video->dark_frame_offset, SEEK_SET);
-    if ( mlvAnalysisRead(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
+    mlvIoEnd_t end = MLV_IO_WHOLE;
+    file_set_pos_end(video->file[0], video->dark_frame_offset, SEEK_SET, &end);
+    if ( mlvAnalysisReadEnd(df_packed_buf, df_packed_size, 1, video->file[0], &end) != 1 )
     {
 #ifndef STDOUT_SILENT
-        printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);
+        if (end != MLV_IO_STOPPED) printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);
 #endif
         free(df_packed_buf);
-        return 1;
+        return end == MLV_IO_STOPPED ? DF_STOPPED : 1;
     }
-    uint16_t *pixels = df_unpack_candidate(df_packed_buf, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel);
+    uint16_t *pixels = df_unpack_candidate(df_packed_buf, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel, &end);
     if (!pixels)
     {
         free(df_packed_buf);
-        return 1;
+        return end == MLV_IO_STOPPED ? DF_STOPPED : 1;
     }
     /* Free all data related to the dark frame if needed */
     df_free(video);

@@ -9,8 +9,12 @@
 #include "../common/hash_helpers.h"
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "corrupt_clip_fixture.h"
 #include "mlv_pipeline_fixture.h"
 #include "../../src/dng/dng_reader.h"
+extern "C" {
+#include "../../src/mlv/liblj92/lj92.h"
+}
 #include "../../src/mlv/mcraw/mcraw.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
@@ -23,10 +27,20 @@
 #include <QString>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace lookassist;
@@ -126,6 +140,164 @@ std::vector<uint8_t> renderWith( MlvPipelineFixture &fixture, int frame, int tem
     return fixture.renderFrame8( static_cast<uint64_t>( frame ) );
 }
 
+// What the engine sources of engine_test_seams.h print, open and close on this thread while a row collects it.
+struct EngineFiles
+{
+    int opened = 0;
+    int mutexes = 0;            // made and not destroyed
+    int reads = 0;              // calls of fread
+    std::vector<FILE *> open;   // opened and not closed
+    bool endSeen = false;       // kept: a later seek takes the mark off the file
+    std::function<long(void *, FILE *)> insteadOfRead;   // what a read returns without being done, or -1: it is done
+    int lj92Open = 0;           // what the open of an LJ92 strip of a DNG returns without being done, or 0: it is done
+    int listed = 0;             // entries of a folder asked for after its first
+    int listingFailsAt = 0;     // the one of them that is not given, as when the drive is lost, or 0: none
+    mlvObject_t *nested = nullptr;      // the clip that the load of a dark frame has open
+    void *nestedCurve = nullptr;        // its curve table until it is freed
+    int nestedCurves = 0;               // such tables seen
+    int nestedLeft = 0;                 // tables and frame registries that were still there when the teardown ended
+    EngineFiles() { current = this; }
+    ~EngineFiles() { current = nullptr; }
+    EngineFiles(const EngineFiles &) = delete;
+    EngineFiles &operator=(const EngineFiles &) = delete;
+    // Whether a read has hit the end of one of these files by now.
+    bool atEnd()
+    {
+        for (FILE *file : open) endSeen = endSeen || feof(file) != 0;
+        return endSeen;
+    }
+    void forget(FILE *file)
+    {
+        endSeen = endSeen || feof(file) != 0;
+        open.erase(std::remove(open.begin(), open.end(), file), open.end());
+    }
+    static thread_local EngineFiles *current;
+};
+thread_local EngineFiles *EngineFiles::current = nullptr;
+
+struct EnginePrints
+{
+    std::vector<std::string> lines;
+    std::function<void()> onPrint;
+    EnginePrints() { current = this; }
+    ~EnginePrints() { current = nullptr; }
+    EnginePrints(const EnginePrints &) = delete;
+    EnginePrints &operator=(const EnginePrints &) = delete;
+    static thread_local EnginePrints *current;
+};
+thread_local EnginePrints *EnginePrints::current = nullptr;
+
+// The first line that speaks of a fault and that the same step does not print when nobody stops it. Empty: there is none.
+std::string newFaultLine(const std::vector<std::string> &lines, const std::vector<std::string> &usual)
+{
+    for (const std::string &line : lines)
+    {
+        if (std::find(usual.begin(), usual.end(), line) != usual.end()) continue;
+        std::string low;
+        for (const char c : line) low += char(std::tolower(static_cast<unsigned char>(c)));
+        for (const char *word : { "error", "could not", "too short", "invalid", "missing", "failed", "wrong", "corrupt", "not a valid",
+                                  "nothing valid", "no readable", "no video frames", "not existing" })
+            if (low.find(word) != std::string::npos) return line;
+    }
+    return {};
+}
+
+using OpenClip = int (*)(mlvObject_t *, char *, int, char *);
+
+struct OpenedOnce
+{
+    int result = -1;
+    int mutexes = 0;
+    size_t files = 0;
+    int readsAfterStop = 0;
+    std::string text;
+    std::vector<std::string> lines;
+};
+
+// One open and one free of a clip under a budget, and what is left of it.
+OpenedOnce openOnce(OpenClip open, const std::string &clip, int mode, const std::function<bool()> &stop)
+{
+    OpenedOnce run;
+    EngineFiles files;
+    EnginePrints prints;
+    mlvObject_t *const video = initMlvObject();
+    disableMlvCaching(video);
+    std::string name = clip;
+    char error[1024] = {};
+    int readsAtStop = -1;
+    {
+        ReceiptApplier::AnalysisIoScope budget([&] {
+            const bool stopped = stop();
+            if (stopped && readsAtStop < 0) readsAtStop = files.reads;
+            return stopped;
+        });
+        run.result = open(video, &name[0], mode, error);
+    }
+    if (readsAtStop >= 0) run.readsAfterStop = files.reads - readsAtStop;
+    run.text = error;
+    freeMlvObject(video);
+    run.files = files.open.size();
+    run.mutexes = files.mutexes;
+    run.lines = prints.lines;
+    return run;
+}
+
+// Opens a good clip once for each ask of its open. The budget answers stop at that ask and never again, and at each tenth
+// ask also from there on. Every open has to end as MLV_ERR_IO without a text and without a fault line, with no read after
+// the stop, with each file closed and each mutex destroyed. Returns how many did not. Only the asks made while the clip's file is at from..to are tried. The
+// budget, the prints and the files belong to a thread, so four opens run at a time: each one makes its processing tables.
+int opensThatTookAStopForAFault(const char *what, OpenClip open, const std::string &clip, int mode, long from = -1,
+                                long to = std::numeric_limits<long>::max())
+{
+    std::vector<int> wanted;
+    int boundaries = 0;
+    const OpenedOnce whole = openOnce(open, clip, mode, [&] {
+        ++boundaries;
+        const auto &files = EngineFiles::current->open;
+        const long position = files.empty() ? -1 : ftell(files.front());
+        if (position >= from && position <= to) wanted.push_back(boundaries);
+        return false;
+    });
+    std::vector<std::pair<int, bool>> tries;
+    for (size_t i = 0; i < wanted.size(); ++i)
+    {
+        tries.emplace_back(wanted[i], true);
+        if (i % 10 == 0) tries.emplace_back(wanted[i], false);
+    }
+    int results = 0, texts = 0, faults = 0, leaks = 0, late = 0, bad = 0;
+    std::atomic<size_t> next{ 0 };
+    std::mutex counting;
+    const auto work = [&] {
+        for (size_t i = next++; i < tries.size(); i = next++)
+        {
+            const int at = tries[i].first;
+            const bool once = tries[i].second;
+            int asks = 0;
+            const OpenedOnce run = openOnce(open, clip, mode, [&] { ++asks; return once ? asks == at : asks >= at; });
+            const std::string line = newFaultLine(run.lines, whole.lines);
+            const bool leak = run.files != 0 || run.mutexes != whole.mutexes;
+            const std::lock_guard<std::mutex> lock(counting);
+            results += run.result != MLV_ERR_IO;
+            texts += !run.text.empty();
+            faults += !line.empty();
+            leaks += leak;
+            late += run.readsAfterStop != 0;
+            if (run.result == MLV_ERR_IO && run.text.empty() && line.empty() && !leak && run.readsAfterStop == 0) continue;
+            if (++bad <= 3)
+                std::fprintf(stderr, "[STOP-SWEEP] %s ask=%d once=%d result=%d text=%d files=%d mutexes=%d reads=%d line=%s\n",
+                             what, at, int(once), run.result, int(!run.text.empty()), int(run.files),
+                             run.mutexes - whole.mutexes, run.readsAfterStop, line.c_str());
+        }
+    };
+    std::vector<std::thread> others;
+    for (int i = 0; i < 3; ++i) others.emplace_back(work);
+    work();
+    for (std::thread &other : others) other.join();
+    std::fprintf(stderr, "[STOP-SWEEP] %s asks=%d tried=%d opens=%d wrong_result=%d with_text=%d with_fault_line=%d leaks=%d "
+                 "read_after_stop=%d\n", what, boundaries, int(wanted.size()), int(tries.size()), results, texts, faults, leaks, late);
+    return whole.result == MLV_ERR_NONE && whole.files == 0 && !wanted.empty() ? bad : -1;
+}
+
 } // namespace
 
 TEST(LookAssistFixtureScene, ExpirationDuringColorPreparationNeverStartsAnotherProbe)
@@ -220,10 +392,202 @@ TEST(LookAssistFixtureScene, SingleDngExportKeepsLookAssistSourceIdentity)
         ASSERT_TRUE(std::all_of(pixels.begin(), pixels.end(), [](uint16_t v) { return v == 0xffff; }));
     }
     ASSERT_EQ(0, dng_sequence_get_bayer16(&seq, 0, pixels.data()));
+
+    // The same folder as a clip: a stop at any ask of its open, or of a frame, is not a fault of the folder.
+    ASSERT_EQ(0, opensThatTookAStopForAFault("dng-folder", openDngFolderClip, folder.toStdString(), MLV_OPEN_SCAN));
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> clip(initMlvObject(), freeMlvObject);
+    disableMlvCaching(clip.get());
+    std::string name = folder.toStdString();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(clip.get(), &name[0], MLV_OPEN_SCAN, error));
+    std::vector<uint16_t> plane(size_t(clip->RAWI.xRes) * clip->RAWI.yRes);
+    int asks = 0;
+    std::vector<std::string> usual;
+    {
+        EngineFiles files;
+        EnginePrints prints;
+        ReceiptApplier::AnalysisIoScope count([&] { ++asks; return false; });
+        ASSERT_EQ(0, getMlvRawFrameUint16Uncached(clip.get(), 0, plane.data()));
+        ASSERT_EQ(2, files.opened);   // the header and the strip: the counters see both
+        ASSERT_TRUE(files.open.empty());
+        usual = prints.lines;
+    }
+    for (int at = 1, all = asks; at <= all; ++at)
+    {
+        asks = 0;
+        EngineFiles files;
+        EnginePrints prints;
+        ReceiptApplier::AnalysisIoScope once([&] { return ++asks == at; });
+        ASSERT_TRUE(getMlvRawFrameUint16Uncached(clip.get(), 0, plane.data()) != 0);
+        ASSERT_TRUE(files.opened <= 2 && files.open.empty());
+        ASSERT_TRUE(newFaultLine(prints.lines, usual).empty());
+        ASSERT_FALSE(mlvFrameIsKnownBad(clip.get(), 0));
+    }
+
+    // The same frame as a lossless DNG, and a decoder that gets no memory (-2). That is a fault of the frame and not a stop,
+    // so it is printed, on a thread without a budget and on one whose budget never stops.
+    QTemporaryDir lossless;
+    ASSERT_TRUE(lossless.isValid());
+    dng.reset(initDngObject(video.get(), COMPRESSED_RAW, 1, aspect));
+    ASSERT_TRUE(bool(dng));
+    target = QFile::encodeName(lossless.filePath(QStringLiteral("frame.dng")));
+    ASSERT_EQ(0, saveDngFrame(video.get(), dng.get(), 0, target.data(), props.constData()));
+    clip.reset(initMlvObject());
+    disableMlvCaching(clip.get());
+    name = QFile::encodeName(lossless.path()).toStdString();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(clip.get(), &name[0], MLV_OPEN_SCAN, error));
+    plane.assign(size_t(clip->RAWI.xRes) * clip->RAWI.yRes, 0);
+    ASSERT_EQ(0, getMlvRawFrameUint16Uncached(clip.get(), 0, plane.data()));
+    int printed[2] = {};
+    for (const bool budgeted : { false, true })
+    {
+        EngineFiles files;
+        files.lj92Open = LJ92_ERROR_NO_MEMORY;
+        EnginePrints prints;
+        const std::function<bool()> never = [] { return false; };
+        ReceiptApplier::AnalysisIoScope budget(budgeted ? never : std::function<bool()>());
+        ASSERT_TRUE(getMlvRawFrameUint16Uncached(clip.get(), 0, plane.data()) != 0);
+        for (const std::string &line : prints.lines) printed[budgeted] += line.rfind("DNG folder decode error", 0) == 0;
+    }
+    std::fprintf(stderr, "[STOP-SWEEP] decoder without memory: printed=%d with a budget=%d\n", printed[0], printed[1]);
+    ASSERT_EQ(1, printed[0]);
+    ASSERT_EQ(1, printed[1]);
+
+    // A header that came whole, in 4 KiB, before its stream got the error mark is a failed read all the same.
+    int header[3] = {};
+    for (const int kind : { 0, 1, 2 })   // no error mark; the mark; the mark and then a stop
+    {
+        EngineFiles files;
+        bool failed = false;
+        files.insteadOfRead = [&](void *dst, FILE *stream) -> long {
+            const size_t got = fread(dst, 1, 4096, stream);
+            if (kind) fputc(0, stream);   // refused, the stream is open for reading
+            failed = ferror(stream) != 0;
+            return long(got);
+        };
+        const std::function<bool()> behind = [&] { return failed; };
+        ReceiptApplier::AnalysisIoScope budget(kind == 2 ? behind : std::function<bool()>());
+        dng_frame_info_t info{};
+        header[kind] = dng_reader_parse_file(target.constData(), &info);
+    }
+
+    // A listing that breaks off, at whichever entry, is a failed listing: no shorter clip, and no stop if one comes behind it.
+    QTemporaryDir pair;
+    ASSERT_TRUE(pair.isValid());
+    for (const char *copy : { "frame0001.dng", "frame0002.dng" })
+        ASSERT_TRUE(QFile::copy(QFile::decodeName(target), pair.filePath(QString::fromLatin1(copy))));
+    const auto pairPath = QFile::encodeName(pair.path());
+    int listed = 0;
+    const auto list = [&](int failsAt, bool stopBehind) {
+        EngineFiles files;
+        files.listingFailsAt = failsAt;
+        const std::function<bool()> behind = [&] { return files.listed >= failsAt; };
+        ReceiptApplier::AnalysisIoScope budget(stopBehind ? behind : std::function<bool()>());
+        dng_sequence_t two{};
+        const int result = dng_sequence_open(pairPath.constData(), &two);
+        dng_sequence_free(&two);
+        listed = files.listed;
+        return result;
+    };
+    ASSERT_EQ(0, list(0, false));
+    const int entries = listed;
+    int shorter = 0, stopped = 0;
+    for (int at = 1; at <= entries; ++at)
+    {
+        shorter += list(at, false) != 1;
+        stopped += list(at, true) != 1;
+    }
+    std::fprintf(stderr, "[STOP-SWEEP] DNG header whole=%d marked=%d marked and stopped=%d; listing entries=%d taken as whole=%d "
+                 "as a stop=%d\n", header[0], header[1], header[2], entries, shorter, stopped);
+    ASSERT_EQ(0, header[0]);
+    ASSERT_EQ(1, header[1]);
+    ASSERT_EQ(1, header[2]);
+    ASSERT_TRUE(entries >= 2);
+    ASSERT_EQ(0, shorter);
+    ASSERT_EQ(0, stopped);
+}
+
+// A read that failed by itself keeps its outcome when a stop comes right after it. For a clip: the first read into each block
+// header of the clip object fails, one open per header. Header types that the clip does not have are not tried.
+TEST(LookAssistFixtureScene, AFailedReadOfABlockIsReportedWhenAStopFollowsIt)
+{
+    const auto path = QFile::encodeName(repo_file_path(QString::fromLatin1(kTrackedFixtureClips[0].file)));
+    std::vector<uintptr_t> places;
+    bool collect = true;
+    uintptr_t broken = 0;
+    std::string text;
+    const auto open = [&] {
+        EngineFiles files;
+        EnginePrints prints;
+        std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+        disableMlvCaching(video.get());
+        bool failed = false;
+        files.insteadOfRead = [&](void *dst, FILE *) -> long {
+            const uintptr_t place = reinterpret_cast<uintptr_t>(dst) - reinterpret_cast<uintptr_t>(video.get());
+            if (place >= sizeof(mlvObject_t)) return -1;
+            if (collect && std::find(places.begin(), places.end(), place) == places.end()) places.push_back(place);
+            if (collect || failed || place != broken) return -1;
+            failed = true;
+            return 0;
+        };
+        auto name = path;
+        char error[1024] = {};
+        ReceiptApplier::AnalysisIoScope stop([&] { return failed; });
+        const int result = openMlvClip(video.get(), name.data(), MLV_OPEN_SCAN, error);
+        text = error;
+        return result;
+    };
+    ASSERT_EQ(MLV_ERR_NONE, open());
+    collect = false;
+    int hidden = 0;
+    for (const uintptr_t place : places)
+    {
+        broken = place;
+        const int result = open();
+        hidden += result != MLV_ERR_IO || text.rfind("File read error", 0) != 0;
+    }
+    std::fprintf(stderr, "[STOP-SWEEP] failed header reads=%d hidden by the stop=%d\n", int(places.size()), hidden);
+    ASSERT_TRUE(places.size() >= 5);
+    ASSERT_EQ(0, hidden);
+}
+
+// The same for the header of a DNG: 24 bytes come, the stream has its error mark, and then the budget says stop.
+TEST(LookAssistFixtureScene, AFailedReadOfADngHeaderIsNotAStop)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    QByteArray bytes(4096, 0);
+    memcpy(bytes.data(), "II\x2a\0\x08\0\0\0\x01", 9);   // one entry, which does not fit in 24 bytes
+    QFile file(tmp.filePath(QStringLiteral("frame.dng")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(qint64(bytes.size()), file.write(bytes));
+    file.close();
+    const auto path = QFile::encodeName(file.fileName());
+    for (const bool budgeted : { false, true })
+    {
+        EngineFiles files;
+        bool failed = false;
+        files.insteadOfRead = [&](void *dst, FILE *stream) -> long {
+            char whole[4096];   // the whole file: with read-ahead left in the stream fputc writes there and is not refused
+            const size_t got = fread(whole, 1, sizeof(whole), stream);
+            fputc(0, stream);   // refused, the stream is open for reading: this sets its error mark
+            failed = got == sizeof(whole) && ferror(stream) != 0;
+            memcpy(dst, whole, 24);
+            return 24;
+        };
+        const std::function<bool()> afterTheRead = [&] { return failed; };
+        ReceiptApplier::AnalysisIoScope budget(budgeted ? afterTheRead : std::function<bool()>());
+        dng_frame_info_t info{};
+        const int parsed = dng_reader_parse_file(path.constData(), &info);
+        std::fprintf(stderr, "[STOP-SWEEP] failed DNG header budgeted=%d result=%d\n", int(budgeted), parsed);
+        ASSERT_TRUE(failed);
+        ASSERT_EQ(1, parsed);
+        ASSERT_TRUE(files.open.empty());
+    }
 }
 
 TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioIndex)
 {
+    int notReparsed = 0;
     QTemporaryDir tmp;
     ASSERT_TRUE(tmp.isValid());
     const auto dispose = [](mr_ctx_t *ctx) { mr_decoder_close(ctx); mr_decoder_free(ctx); };
@@ -258,7 +622,8 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
             item(METADATA, badMetadata && !i ? "[" : R"({"width":32,"height":16,"pixelFormat":"raw16"})");
         }
         const auto audioOffset = bytes.size();
-        if (writeEntry) item(AUDIO_DATA, "pcm0");
+        // Two pieces for the read under a budget, so that a stop can come inside the first packet.
+        if (writeEntry) item(AUDIO_DATA, variant == Intact ? QByteArray((1 << 20) + 4, 'p') : QByteArray("pcm0"));
         if (variant != NoAudio)
         {
             append(mr_item_t{AUDIO_INDEX, sizeof(mr_audio_index_t)});
@@ -285,7 +650,25 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
         ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
         if (variant == BrokenFooter)
         {
-            ASSERT_TRUE(mr_decoder_parse(ctx.get()) != 0);
+            std::vector<std::string> usual;
+            int refused = 0;
+            {
+                EnginePrints prints;
+                refused = mr_decoder_parse(ctx.get());
+                usual = prints.lines;
+            }
+            ASSERT_TRUE(refused != 0);
+            ASSERT_EQ(size_t(1), usual.size());
+            // The footer is read whole and is no footer. A stop that comes at the next ask after that read changes nothing.
+            ctx.reset(mr_decoder_new(0));
+            ASSERT_TRUE(bool(ctx));
+            ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+            FILE *input = mr_get_file_handle(ctx.get());
+            int asksAfterTheFooter = 0;
+            EnginePrints prints;
+            ReceiptApplier::AnalysisIoScope late([&] { return ftell(input) == long(bytes.size()) && ++asksAfterTheFooter >= 2; });
+            ASSERT_EQ(refused, mr_decoder_parse(ctx.get()));
+            ASSERT_TRUE(prints.lines == usual);
             continue;
         }
         ASSERT_EQ(0, mr_decoder_parse(ctx.get()));
@@ -313,11 +696,61 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
         ASSERT_TRUE(bool(ctx));
         ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
         int boundaries = 0;
+        std::vector<std::string> usual;
         {
+            EnginePrints prints;
             ReceiptApplier::AnalysisIoScope count([&] { ++boundaries; return false; });
             ASSERT_EQ(0, mr_decoder_parse(ctx.get()));
+            usual = prints.lines;
         }
         ASSERT_TRUE(boundaries > 10);
+        // A stop that is answered only once, at each ask in turn: cancelled, and nothing is said about the file.
+        int notCancelled = 0, withFaultLine = 0;
+        for (int at = 1; at <= boundaries; ++at)
+        {
+            ctx.reset(mr_decoder_new(0));
+            ASSERT_TRUE(bool(ctx));
+            ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+            int calls = 0;
+            EnginePrints prints;
+            {
+                ReceiptApplier::AnalysisIoScope once([&] { return ++calls == at; });
+                notCancelled += mr_decoder_parse(ctx.get()) != int(kMrErrorCancelled);
+            }
+            withFaultLine += !newFaultLine(prints.lines, usual).empty();
+            // The stop was for that parse only: the next one on the same file is whole.
+            notReparsed += mr_decoder_parse(ctx.get()) != 0 || mr_get_frame_count(ctx.get()) != 2;
+        }
+        std::fprintf(stderr, "[ONE-STOP] variant=%d asks=%d not_cancelled=%d with_fault_line=%d not_reparsed_so_far=%d\n",
+                     int(variant), boundaries, notCancelled, withFaultLine, notReparsed);
+        ASSERT_EQ(0, notCancelled);
+        ASSERT_EQ(0, withFaultLine);
+        // The whole open, with the sound: a stop in its index or in its packets is not a clip without sound.
+        if (variant == Intact)
+        {
+            ASSERT_EQ(0, opensThatTookAStopForAFault("motion-cam", openMcrawClip, path.toStdString(), MLV_OPEN_FULL));
+            // The first packet cannot be read: a clip without sound, and nothing is read from the place where that read ended.
+            EngineFiles files;
+            EnginePrints prints;
+            int readsThen = -1;
+            files.insteadOfRead = [&](void *, FILE *stream) -> long {
+                if (readsThen >= 0 || ftell(stream) != long(audioOffset) + long(sizeof(mr_item_t))) return -1;
+                readsThen = files.reads;
+                return 0;
+            };
+            auto name = path;
+            char error[1024] = {};
+            std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+            disableMlvCaching(video.get());
+            ASSERT_EQ(MLV_ERR_NONE, openMcrawClip(video.get(), name.data(), MLV_OPEN_FULL, error));
+            std::fprintf(stderr, "[STOP-SWEEP] failed sound packet reads_after=%d\n", files.reads - readsThen);
+            ASSERT_TRUE(readsThen > 0);
+            ASSERT_EQ(readsThen, files.reads);
+        }
+        ctx.reset(mr_decoder_new(0));
+        ASSERT_TRUE(bool(ctx));
+        ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+        ASSERT_EQ(0, mr_decoder_parse(ctx.get()));
         ASSERT_EQ(hasAudio ? 1u : 0u, mr_get_audio_packet_count(ctx.get()));
         for (int limit = 1; limit <= boundaries; ++limit)
         {
@@ -362,6 +795,7 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
         ASSERT_EQ(32, int(getMlvWidth(video.get())));
         ASSERT_EQ(0, int(video->audios));
     }
+    ASSERT_EQ(0, notReparsed);
 }
 
 TEST(LookAssistFixtureScene, MotionCamDeadlineAfterHeaderLeavesMetadataUnread)
@@ -440,6 +874,535 @@ TEST(LookAssistFixtureScene, PayloadReturningLateCannotStartDecodeOrPoisonFrame)
     ASSERT_EQ(0, getMlvRawFrameUint16Uncached(video.get(), 0, pixels.data()));
 }
 
+// LOOK-ASSIST-THUMBNAIL-SHUTDOWN-BOUNDED-WAIT-1: closing the app waits for the read that a Look Assist
+// thread is in, so a read with a budget must ask it between pieces of at most 1 MiB.
+namespace
+{
+
+const size_t kOneMiB = size_t(1) << 20;
+
+// xorshift32: no short period, so bytes that land in the wrong place do not match.
+QByteArray readPattern(size_t bytes)
+{
+    QByteArray out(int(bytes), 0);
+    uint32_t x = 2463534242u;
+    for (size_t i = 0; i < bytes; ++i)
+    {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        out[int(i)] = char(x >> 24);
+    }
+    return out;
+}
+
+using ReadFile = std::unique_ptr<FILE, int (*)(FILE *)>;
+
+ReadFile openPatternFile(const QTemporaryDir &dir, const char *name, const QByteArray &bytes)
+{
+    QFile file(dir.filePath(QString::fromLatin1(name)));
+    const bool written = file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+    file.close();
+    return ReadFile(written ? fopen(QFile::encodeName(file.fileName()).constData(), "rb") : nullptr, fclose);
+}
+
+} // namespace
+
+TEST(LookAssistFixtureScene, LargeBudgetedReadStopsAfterOnePiece)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const ReadFile file = openPatternFile(tmp, "large.bin", readPattern(3 * kOneMiB));
+    ASSERT_TRUE(bool(file));
+    std::vector<char> buffer(3 * kOneMiB);
+    {
+        ReceiptApplier::AnalysisIoScope stop([&] { return ftell(file.get()) > 0; });
+        const size_t items = mlvAnalysisRead(buffer.data(), 3 * kOneMiB, 1, file.get());
+        std::fprintf(stderr, "[PIECEWISE-READ] items=%llu position=%ld\n",
+                     static_cast<unsigned long long>(items), ftell(file.get()));
+        ASSERT_EQ(size_t(0), items);
+    }
+    const long position = ftell(file.get());
+    ASSERT_TRUE(position > 0);
+    ASSERT_TRUE(position <= long(kOneMiB));
+}
+
+// The stop comes right after an ask that said no. The next ask sees it: one piece is waited for, not the rest.
+TEST(LookAssistFixtureScene, LargeBudgetedReadWithAStopJustAfterAnAskWaitsForOnePiece)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const ReadFile file = openPatternFile(tmp, "late.bin", readPattern(3 * kOneMiB));
+    ASSERT_TRUE(bool(file));
+    std::vector<char> buffer(3 * kOneMiB);
+    bool published = false;
+    ReceiptApplier::AnalysisIoScope stop([&] { const bool seen = published; published = true; return seen; });
+    ASSERT_EQ(size_t(0), mlvAnalysisRead(buffer.data(), 3 * kOneMiB, 1, file.get()));
+    ASSERT_TRUE(ftell(file.get()) <= long(kOneMiB));
+}
+
+TEST(LookAssistFixtureScene, LargeBudgetedReadAsksBetweenPiecesOfAtMostOneMiB)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const ReadFile file = openPatternFile(tmp, "asks.bin", readPattern(3 * kOneMiB));
+    ASSERT_TRUE(bool(file));
+    std::vector<char> buffer(3 * kOneMiB);
+    std::vector<long> asked;
+    ReceiptApplier::AnalysisIoScope count([&] { asked.push_back(ftell(file.get())); return false; });
+    ASSERT_EQ(size_t(1), mlvAnalysisRead(buffer.data(), 3 * kOneMiB, 1, file.get()));
+    // One ask before the first piece, one between two pieces, none after the last.
+    ASSERT_EQ(size_t(3), asked.size());
+    asked.push_back(ftell(file.get()));
+    ASSERT_EQ(0L, asked.front());
+    ASSERT_EQ(long(3 * kOneMiB), asked.back());
+    for (size_t i = 1; i < asked.size(); ++i) ASSERT_TRUE(asked[i] - asked[i - 1] <= long(kOneMiB));
+
+    // One byte over the limit is two pieces.
+    rewind(file.get());
+    asked.clear();
+    ASSERT_EQ(kOneMiB + 1, mlvAnalysisRead(buffer.data(), 1, kOneMiB + 1, file.get()));
+    ASSERT_EQ(size_t(2), asked.size());
+    ASSERT_EQ(long(kOneMiB), asked.back());
+}
+
+// A guard, not a proof: it passes on the code before the pieces too. It holds the piecewise read to what fread does.
+TEST(LookAssistFixtureScene, PiecewiseReadGivesWhatFreadGives)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const QByteArray pattern = readPattern(3 * kOneMiB);
+    const ReadFile file = openPatternFile(tmp, "whole.bin", pattern);
+    ASSERT_TRUE(bool(file));
+    int asks = 0;
+    const auto counting = [&] { ++asks; return false; };
+    const size_t shapes[][2] = { { 3 * kOneMiB, 1 }, { 1, 3 * kOneMiB } };
+    for (const auto &shape : shapes)
+        for (const bool budgeted : { true, false })
+        {
+            std::vector<char> plain(3 * kOneMiB), pieces(3 * kOneMiB);
+            rewind(file.get());
+            ASSERT_EQ(shape[1], fread(plain.data(), shape[0], shape[1], file.get()));
+            rewind(file.get());
+            {
+                ReceiptApplier::AnalysisIoScope budget(budgeted ? std::function<bool()>(counting) : std::function<bool()>());
+                ASSERT_EQ(shape[1], mlvAnalysisRead(pieces.data(), shape[0], shape[1], file.get()));
+            }
+            ASSERT_TRUE(pieces == plain);
+            ASSERT_EQ(0, memcmp(pieces.data(), pattern.constData(), pieces.size()));
+        }
+
+    // At most 1 MiB: one read, one ask.
+    {
+        std::vector<char> buffer(kOneMiB);
+        rewind(file.get());
+        asks = 0;
+        ReceiptApplier::AnalysisIoScope budget(counting);
+        ASSERT_EQ(kOneMiB, mlvAnalysisRead(buffer.data(), 1, kOneMiB, file.get()));
+        ASSERT_EQ(1, asks);
+    }
+
+    // The file ends inside the second piece and inside an item: complete items only, and feof.
+    const size_t present = kOneMiB + kOneMiB / 2 + 100, item = 1000, items = 3146;
+    ASSERT_TRUE(present % item != 0);
+    const ReadFile shortFile = openPatternFile(tmp, "short.bin", pattern.left(int(present)));
+    ASSERT_TRUE(bool(shortFile));
+    std::vector<char> buffer(item * items);
+    ReceiptApplier::AnalysisIoScope budget(counting);
+    ASSERT_EQ(present / item, mlvAnalysisRead(buffer.data(), item, items, shortFile.get()));
+    ASSERT_TRUE(feof(shortFile.get()) != 0);
+    ASSERT_TRUE(ferror(shortFile.get()) == 0);
+    ASSERT_EQ(0, memcmp(buffer.data(), pattern.constData(), present / item * item));
+}
+
+namespace
+{
+
+// The tracked clip, read as another class: the payload branch follows videoClass, and no branch decodes before its read
+// is complete. Only the open clip is changed, never a file.
+struct PayloadClip
+{
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video{initMlvObject(), freeMlvObject};
+    FILE *file = nullptr;
+    pthread_mutex_t *mutex = nullptr;
+    std::vector<uint16_t> pixels;
+
+    bool open(uint32_t payloadClass)
+    {
+        disableMlvCaching(video.get());
+        auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+        char error[1024] = {};
+        if (openMlvClip(video.get(), path.data(), MLV_OPEN_SCAN, error) != MLV_ERR_NONE) return false;
+        const uint32_t codecs = MLV_VIDEO_CLASS_FLAG_LJ92 | MLV_VIDEO_CLASS_FLAG_JPEG2K;
+        video->MLVI.videoClass = (video->MLVI.videoClass & ~codecs) | payloadClass;
+        const int chunk = video->video_index[0].chunk_num;
+        file = video->file[chunk];
+        mutex = video->main_file_mutex + chunk;
+        pixels.assign(size_t(video->RAWI.xRes) * video->RAWI.yRes, 0xffff);
+        return true;
+    }
+    bool mutexIsFree()
+    {
+        if (pthread_mutex_trylock(mutex) != 0) return false;
+        pthread_mutex_unlock(mutex);
+        return true;
+    }
+};
+
+const uint32_t kPayloadClasses[] = { 0, MLV_VIDEO_CLASS_FLAG_LJ92, MLV_VIDEO_CLASS_FLAG_JPEG2K };
+
+} // namespace
+
+// The functions of engine_test_seams.h.
+extern "C" int engineVPrintForTest(const char *format, va_list args)
+{
+    EnginePrints *const prints = EnginePrints::current;
+    if (!prints) return 0;
+    char line[2048];
+    const int length = std::vsnprintf(line, sizeof(line), format, args);
+    prints->lines.emplace_back(line);
+    if (prints->onPrint) prints->onPrint();
+    return length;
+}
+
+extern "C" int videoMlvPrintForTest(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    const int length = engineVPrintForTest(format, args);
+    va_end(args);
+    return length;
+}
+
+extern "C" FILE *engineOpenForTest(const char *path, const char *mode)
+{
+    FILE *const file = fopen(path, mode);
+    if (file && EngineFiles::current)
+    {
+        ++EngineFiles::current->opened;
+        EngineFiles::current->open.push_back(file);
+    }
+    return file;
+}
+
+extern "C" int engineCloseForTest(FILE *file)
+{
+    if (EngineFiles::current) EngineFiles::current->forget(file);
+    return fclose(file);
+}
+
+extern "C" size_t engineReadForTest(void *dst, size_t size, size_t count, FILE *file)
+{
+    EngineFiles *const files = EngineFiles::current;
+    if (files) ++files->reads;
+    const long instead = files && files->insteadOfRead ? files->insteadOfRead(dst, file) : -1;
+    return instead < 0 ? fread(dst, size, count, file) : size_t(instead);
+}
+
+extern "C" int engineListingFailsForTest(void)
+{
+    return EngineFiles::current && ++EngineFiles::current->listed == EngineFiles::current->listingFailsAt;
+}
+
+extern "C" int engineLj92OpenForTest(lj92 *decoder, uint8_t *data, int length, int *width, int *height, int *bits, int *components)
+{
+    if (EngineFiles::current && EngineFiles::current->lj92Open) return EngineFiles::current->lj92Open;
+    return lj92_open(decoder, data, length, width, height, bits, components);
+}
+
+extern "C" int engineOpenNestedClipForTest(mlvObject_t *video, char *path, int mode, char *error)
+{
+    const int result = openMlvClip(video, path, mode, error);
+    if (EngineFiles *const files = EngineFiles::current)
+    {
+        files->nested = video;
+        files->nestedCurve = video->linearise_lut;
+        files->nestedCurves += files->nestedCurve != nullptr;
+    }
+    return result;
+}
+
+extern "C" void engineFreeForTest(void *memory)
+{
+    if (EngineFiles::current && memory && memory == EngineFiles::current->nestedCurve) EngineFiles::current->nestedCurve = nullptr;
+    free(memory);
+}
+
+extern "C" int engineMutexInitForTest(pthread_mutex_t *mutex, const pthread_mutexattr_t *attributes)
+{
+    if (EngineFiles::current) ++EngineFiles::current->mutexes;
+    return pthread_mutex_init(mutex, attributes);
+}
+
+extern "C" int engineMutexDestroyForTest(pthread_mutex_t *mutex)
+{
+    if (EngineFiles *const files = EngineFiles::current)
+    {
+        --files->mutexes;
+        if (files->nested && mutex == &files->nested->llrawproc_worker_mutex)   // the last step of df_unload
+        {
+            files->nestedLeft += (files->nested->frame_health != nullptr) + (files->nestedCurve != nullptr);
+            files->nested = nullptr;
+        }
+    }
+    return pthread_mutex_destroy(mutex);
+}
+
+// A print can block (a full pipe that nobody reads), so a frame read that the stop ended must not print on its way to the
+// unlock of the file. The first payload class is the packed frame. The answer that ended the read counts: a budget that says
+// stop only once (oneAnswer) gives the same result.
+TEST(LookAssistFixtureScene, AFrameReadEndedByAStopPrintsNothingAndFreesTheFile)
+{
+    for (const uint32_t payloadClass : kPayloadClasses)
+    for (const bool oneAnswer : { false, true })
+    {
+        PayloadClip clip;
+        ASSERT_TRUE(clip.open(payloadClass));
+        const long start = long(clip.video->video_index[0].frame_offset);
+        long stoppedAt = -1;
+        int printedUnderTheMutex = 0;
+        EnginePrints prints;
+        prints.onPrint = [&] { if (!clip.mutexIsFree()) ++printedUnderTheMutex; };
+        {
+            ReceiptApplier::AnalysisIoScope stop([&] {
+                if (stoppedAt >= 0) return !oneAnswer;
+                // Exactly there: the open leaves the file at its end, which is where the first ask of the decode finds it.
+                if (ftell(clip.file) == start + long(kOneMiB)) stoppedAt = ftell(clip.file);
+                return stoppedAt >= 0;
+            });
+            ASSERT_TRUE(getMlvRawFrameUint16Uncached(clip.video.get(), 0, clip.pixels.data()) != 0);
+        }
+        std::fprintf(stderr, "[STOPPED-READ] class=0x%x one_answer=%d pieces=%ld lines=%d under_mutex=%d first=%s\n",
+                     payloadClass, int(oneAnswer), (stoppedAt - start) / long(kOneMiB), int(prints.lines.size()), printedUnderTheMutex,
+                     prints.lines.empty() ? "-\n" : prints.lines.front().c_str());
+        ASSERT_EQ(start + long(kOneMiB), stoppedAt);   // one whole piece was read, then the stop was seen
+        ASSERT_EQ(0, printedUnderTheMutex);
+        ASSERT_EQ(size_t(0), prints.lines.size());
+        ASSERT_TRUE(clip.mutexIsFree());
+        ASSERT_FALSE(mlvFrameIsKnownBad(clip.video.get(), 0));
+    }
+}
+
+// The counterpart, and a guard: it passes on the code before the change too. A file that ends inside the second piece is a
+// real read error: it is printed once and marks the frame bad, without a budget, with a budget that never stops, and with one
+// that stops at the second ask after the end of the file. The last one fails when the print asks the budget again.
+TEST(LookAssistFixtureScene, AFrameReadThatHitsTheEndOfTheFileStillPrintsOnce)
+{
+    enum Budget { None, NeverStops, StopsAtTheSecondAskAfterTheEnd };
+    for (const uint32_t payloadClass : kPayloadClasses)
+        for (const Budget kind : { None, NeverStops, StopsAtTheSecondAskAfterTheEnd })
+        {
+            PayloadClip clip;
+            ASSERT_TRUE(clip.open(payloadClass));
+            ASSERT_EQ(0, fseek(clip.file, 0, SEEK_END));
+            clip.video->video_index[0].frame_offset = uint64_t(ftell(clip.file)) - (kOneMiB + kOneMiB / 2);
+            EnginePrints prints;
+            {
+                int asksAfterTheEnd = 0;
+                std::function<bool()> stopped;
+                if (kind == NeverStops) stopped = [] { return false; };
+                if (kind == StopsAtTheSecondAskAfterTheEnd)
+                    stopped = [&] { return feof(clip.file) && ++asksAfterTheEnd >= 2; };
+                ReceiptApplier::AnalysisIoScope budget(stopped);
+                ASSERT_TRUE(getMlvRawFrameUint16Uncached(clip.video.get(), 0, clip.pixels.data()) != 0);
+            }
+            ASSERT_EQ(size_t(1), prints.lines.size());
+            ASSERT_TRUE(prints.lines.front().rfind("Frame data read error", 0) == 0);
+            ASSERT_TRUE(clip.mutexIsFree());
+            ASSERT_TRUE(mlvFrameIsKnownBad(clip.video.get(), 0));
+        }
+}
+
+// The stop at each of the first and of the last twenty asks of one open and one frame: none of them is printed as a read
+// error. The asks in between repeat the same few for every block of the clip, and each one costs an open.
+TEST(LookAssistFixtureScene, AStopAtTheFirstAndLastAsksOfAnOpenAndAFrameIsNeverPrintedAsAReadError)
+{
+    const auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    std::vector<uint16_t> pixels;
+    int asks = 0, readErrors = 0;
+    const auto run = [&](int limit) {
+        std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+        disableMlvCaching(video.get());
+        auto name = path;
+        char error[1024] = {};
+        asks = 0;
+        EnginePrints prints;
+        ReceiptApplier::AnalysisIoScope stop([&] { return ++asks >= limit; });
+        const bool opened = openMlvClip(video.get(), name.data(), MLV_OPEN_SCAN, error) == MLV_ERR_NONE;
+        if (opened) pixels.resize(size_t(video->RAWI.xRes) * video->RAWI.yRes);
+        const bool decoded = opened && getMlvRawFrameUint16Uncached(video.get(), 0, pixels.data()) == 0;
+        for (const std::string &line : prints.lines)
+            if (line.find("read error") != std::string::npos || line.find("Could not read") != std::string::npos
+                || line.find("too short") != std::string::npos)
+            {
+                ++readErrors;
+                std::fprintf(stderr, "[STOP-AT-ASK] ask=%d line=%s\n", limit, line.c_str() + (line[0] == '\n' ? 1 : 0));
+            }
+        return decoded;
+    };
+    ASSERT_TRUE(run(std::numeric_limits<int>::max()));
+    const int boundaries = asks;
+    std::fprintf(stderr, "[STOP-AT-ASK] asks=%d\n", boundaries);
+    ASSERT_TRUE(boundaries > 40);
+    for (int limit = 1; limit <= boundaries; limit = limit == 20 ? boundaries - 19 : limit + 1) ASSERT_FALSE(run(limit));
+    ASSERT_EQ(0, readErrors);
+}
+
+// The same at every ask, with a stop that is answered only once: how the open ends, what it says and what it leaves open.
+TEST(LookAssistFixtureScene, AStopAtAnyAskOfAnOpenIsNotAFaultOfTheClip)
+{
+    const std::string clip = QFile::encodeName(repo_file_path(QString::fromLatin1(kTrackedFixtureClips[0].file))).toStdString();
+    ASSERT_EQ(0, opensThatTookAStopForAFault("scan", openMlvClip, clip, MLV_OPEN_SCAN));
+}
+
+// A clip with a damaged block is read in pieces to find the next good one. A stop there, and a real failure there, close the
+// file and destroy its mutex.
+TEST(LookAssistFixtureScene, AStopAtAnyAskOfARecoveryReadClosesTheFile)
+{
+    corrupt_clip::Workspace ws;
+    ASSERT_TRUE(ws.ready());
+    const std::string clip = ws.build(corrupt_clip::Damage::C5_HeaderZeroed, 6);
+    ASSERT_FALSE(clip.empty());
+    // From the damaged block to the end of the block after it: the search for that block and the first reads behind it.
+    const corrupt_clip::VidfLoc damaged = ws.vidfs()[6], after = ws.vidfs()[7];
+    ASSERT_EQ(0, opensThatTookAStopForAFault("recovery", openMlvClip, clip, MLV_OPEN_SCAN, long(damaged.block),
+                                             long(after.block + after.blockSize)));
+
+    const auto never = [] { return false; };
+    const OpenedOnce whole = openOnce(openMlvClip, clip, MLV_OPEN_SCAN, never);
+    ASSERT_EQ(MLV_ERR_NONE, whole.result);
+    for (const int failure : { 1, 2, 3, 4 })
+    {
+        if (failure < 4) mlvSetResyncFailureForTesting(failure);
+        else mlvSetWalkReadFailureForTesting(3);
+        const OpenedOnce run = openOnce(openMlvClip, clip, MLV_OPEN_SCAN, never);
+        mlvSetResyncFailureForTesting(0);
+        mlvSetWalkReadFailureForTesting(0);
+        std::fprintf(stderr, "[STOP-SWEEP] failure=%d result=%d files=%d mutexes=%d\n", failure, run.result, int(run.files),
+                     run.mutexes - whole.mutexes);
+        ASSERT_EQ(MLV_ERR_IO, run.result);
+        ASSERT_FALSE(run.text.empty());
+        ASSERT_FALSE(newFaultLine(run.lines, whole.lines).empty());
+        ASSERT_EQ(size_t(0), run.files);
+        ASSERT_EQ(whole.mutexes, run.mutexes);
+    }
+}
+
+// The index comes from the map file. A stop while it is read is not a broken map, and a map that is really cut is still
+// printed once when the stop comes at the first, second or third ask after the short read, and that stop still ends the open.
+TEST(LookAssistFixtureScene, AStopAtAnyAskOfAMapIsNotABrokenMap)
+{
+    corrupt_clip::Workspace ws;
+    ASSERT_TRUE(ws.ready());
+    const auto never = [] { return false; };
+    ASSERT_EQ(MLV_ERR_NONE, openOnce(openMlvClip, ws.cleanPath(), MLV_OPEN_MAPP, never).result);
+    const std::string mapPath = corrupt_clip::Workspace::mappPath(ws.cleanPath());
+    std::vector<uint8_t> map;
+    ASSERT_TRUE(corrupt_clip::readFile(mapPath, &map));
+    ASSERT_EQ(0, opensThatTookAStopForAFault("map", openMlvClip, ws.cleanPath(), MLV_OPEN_FULL));
+
+    const size_t cut = sizeof(mapp_header_t) + sizeof(mlv_file_hdr_t) + sizeof(mlv_rawi_hdr_t) / 2;
+    ASSERT_TRUE(map.size() > cut);
+    const uint64_t size = cut;
+    memcpy(map.data() + offsetof(mapp_header_t, mapp_size), &size, sizeof(size));
+    ASSERT_TRUE(corrupt_clip::writeFile(mapPath, map, cut));
+    for (const bool once : { false, true })
+    for (const int from : { 0, 1, 2, 3 })   // 0: never
+    {
+        int asksAfterTheEnd = 0;
+        const OpenedOnce run = openOnce(openMlvClip, ws.cleanPath(), MLV_OPEN_FULL, [&] {
+            if (!from || !EngineFiles::current->atEnd()) return false;
+            ++asksAfterTheEnd;
+            return once ? asksAfterTheEnd == from : asksAfterTheEnd >= from;
+        });
+        const auto printed = std::count_if(run.lines.begin(), run.lines.end(), [](const std::string &line) {
+            return line.find("could not read metadata") != std::string::npos;
+        });
+        std::fprintf(stderr, "[STOP-SWEEP] cut map once=%d from=%d result=%d printed=%d\n", int(once), from, run.result, int(printed));
+        ASSERT_EQ(1, int(printed));
+        ASSERT_EQ(int(from ? MLV_ERR_IO : MLV_ERR_NONE), run.result);
+        ASSERT_TRUE(run.text.empty());
+        ASSERT_EQ(size_t(0), run.files);
+    }
+}
+
+// The check of a dark frame file that a stop ends says nothing about the file, and the receipt does not reject it. The
+// tracked clips are lossless, and the check refuses a lossless file after its open, so the open is what this row can stop:
+// it does not reach the read of the dark frame itself.
+TEST(LookAssistFixtureScene, AStopAtAnyAskOfTheOpenOfADarkFrameDoesNotRejectTheFile)
+{
+    MlvPipelineFixture fixture;
+    QString message;
+    const QString dark = repo_file_path(QString::fromLatin1(kTrackedFixtureClips[0].file));
+    ASSERT_TRUE(fixture.openClipFile(dark, &message));
+    ASSERT_TRUE(fixture.applyReceipt(&message));
+    int asks = 0;
+    std::string text;
+    std::vector<std::string> lines;
+    size_t filesLeft = 0;
+    const auto check = [&](int at, bool once) {
+        QByteArray name = QFile::encodeName(dark);
+        char error[1024] = {};
+        asks = 0;
+        EngineFiles files;
+        EnginePrints prints;
+        ReceiptApplier::AnalysisIoScope stop([&] { ++asks; return once ? asks == at : asks >= at; });
+        const int result = llrpValidateExtDarkFrame(fixture.video(), name.data(), error);
+        text = error;
+        lines = prints.lines;
+        filesLeft = files.open.size() + size_t(files.nestedLeft);
+        return result;
+    };
+    ASSERT_TRUE(check(0, true) != 0);
+    ASSERT_FALSE(text.empty());
+    const int boundaries = asks;
+    // The clip is one file, so each check that gets that far says that a next file is "not existing". Only that line is usual.
+    std::vector<std::string> usual;
+    for (const std::string &line : lines)
+        if (line.find("not existing") != std::string::npos) usual.push_back(line);
+    ASSERT_EQ(size_t(1), usual.size());
+    int accepted = 0, texts = 0, faults = 0, leaks = 0;
+    for (const bool once : { true, false })
+        for (int at = 1; at <= boundaries; ++at)
+        {
+            accepted += check(at, once) == 0;
+            texts += !text.empty();
+            faults += !newFaultLine(lines, usual).empty();
+            leaks += filesLeft != 0;
+        }
+    std::fprintf(stderr, "[STOP-SWEEP] dark frame asks=%d accepted=%d with_text=%d with_fault_line=%d leaks=%d\n", boundaries,
+                 accepted, texts, faults, leaks);
+
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const QString logPath = tmp.filePath(QStringLiteral("dark-frame.log"));
+    fixture.receipt().setDarkFrameFileName(dark);
+    fixture.receipt().setDarkFrameEnabled(1);
+    const auto rejected = [&](int at) {
+        asks = 0;
+        BatchLogger::init(logPath);
+        {
+            ReceiptApplier::AnalysisIoScope stop([&] { return ++asks == at; });
+            ReceiptApplier::applyToMlv(&fixture.receipt(), fixture.video(), fixture.processing());
+        }
+        BatchLogger::shutdown();
+        QFile log(logPath);
+        return !log.open(QIODevice::ReadOnly) || log.readAll().contains("rejected");
+    };
+    ASSERT_TRUE(rejected(0));
+    const int receiptAsks = asks;
+    int rejections = 0;
+    for (int at = 1; at <= receiptAsks; ++at) rejections += rejected(at);
+    std::fprintf(stderr, "[STOP-SWEEP] dark frame of a receipt asks=%d rejected=%d\n", receiptAsks, rejections);
+    ASSERT_TRUE(boundaries > 0);
+    ASSERT_EQ(boundaries, receiptAsks);   // the receipt asks nowhere else
+    ASSERT_EQ(0, accepted);
+    ASSERT_EQ(0, texts);
+    ASSERT_EQ(0, faults);
+    ASSERT_EQ(0, leaks);
+    ASSERT_EQ(0, rejections);
+}
+
 TEST(LookAssistFixtureScene, CreatingAMapPreservesTheCurveOnPrivateReopen)
 {
     QTemporaryDir tmp;
@@ -468,6 +1431,51 @@ TEST(LookAssistFixtureScene, CreatingAMapPreservesTheCurveOnPrivateReopen)
         if (mode == MLV_OPEN_MAPP) digest = ReceiptApplier::lookAssistMetadataDigest(video.get());
         else ASSERT_TRUE(!digest.isEmpty() && digest == ReceiptApplier::lookAssistMetadataDigest(video.get()));
     }
+
+    // The same clip as a dark frame, with its curve before the first frame. It is refused as a lossless clip, and, when its
+    // header calls it packed, stopped after the first MiB of its picture. Both ends free the curve and the frame registry of
+    // the clip that was opened for it, and the stop says nothing about the file.
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const QByteArray curved = file.readAll();
+    file.close();
+    mlv_file_hdr_t head;
+    memcpy(&head, curved.constData(), sizeof(head));
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+    disableMlvCaching(video.get());
+    char error[1024] = {};
+    ASSERT_EQ(MLV_ERR_NONE, openMlvClip(video.get(), path.data(), MLV_OPEN_SCAN, error));
+    int left = 0;
+    for (const bool packed : { false, true })
+    {
+        QByteArray bytes = curved;
+        bytes.insert(int(head.blockSize), curved.right(int(sizeof(header)) + table.size()));
+        mlv_file_hdr_t changed = head;
+        if (packed) changed.videoClass &= ~MLV_VIDEO_CLASS_FLAG_LJ92;
+        memcpy(bytes.data(), &changed, sizeof(changed));
+        const auto darkPath = QFile::encodeName(tmp.filePath(packed ? QStringLiteral("packed") : QStringLiteral("lossless")));
+        QFile dark(QFile::decodeName(darkPath));
+        ASSERT_TRUE(dark.open(QIODevice::WriteOnly));
+        ASSERT_EQ(qint64(bytes.size()), dark.write(bytes));
+        dark.close();
+        auto darkName = darkPath;
+        EngineFiles files;
+        bool stopped = false;
+        ReceiptApplier::AnalysisIoScope once([&] {
+            if (stopped || !files.nested || files.open.empty() || !files.nested->video_index) return false;
+            stopped = ftell(files.open.front()) == long(files.nested->video_index[0].frame_offset) + long(kOneMiB);
+            return stopped;
+        });
+        memset(error, 0, sizeof(error));
+        ASSERT_TRUE(llrpValidateExtDarkFrame(video.get(), darkName.data(), error) != 0);
+        std::fprintf(stderr, "[STOP-SWEEP] dark frame packed=%d stopped=%d text=%d curves=%d left=%d files=%d\n", int(packed),
+                     int(stopped), int(error[0] != 0), files.nestedCurves, files.nestedLeft, int(files.open.size()));
+        ASSERT_EQ(packed, stopped);
+        ASSERT_EQ(packed, error[0] == 0);
+        ASSERT_EQ(1, files.nestedCurves);
+        ASSERT_TRUE(files.open.empty());
+        left += files.nestedLeft;
+    }
+    ASSERT_EQ(0, left);
 }
 
 TEST(LookAssistFixtureScene, OrdinaryUnreadableFrameRetainsLogTransfer)

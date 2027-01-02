@@ -128,6 +128,10 @@ typedef struct
     uint64_t wb_fit_cache_misses; /* cache misses (actual WB fits run)        */
 } dng_sequence_t;
 
+/* Every function below that reads a file or decodes a strip returns DNG_STOPPED
+ * (dng.h, non-zero) when the analysis budget of the calling thread ended it, and
+ * another non-zero value for an error of the file. */
+
 /* Parse a single DNG file's IFD0 into *out. Returns 0 on success, non-zero on
  * error (not a DNG / unreadable / unsupported). Does NOT decode pixels. */
 int dng_reader_parse_file(const char * path, dng_frame_info_t * out);

@@ -23,6 +23,11 @@ int mlvAnalysisStopped(void)
     return analysisBudget.stop && analysisBudget.stop(analysisBudget.context);
 }
 
+int mlvAnalysisBudgeted(void)
+{
+    return analysisBudget.stop != nullptr;
+}
+
 mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next)
 {
     const auto prior = analysisBudget;

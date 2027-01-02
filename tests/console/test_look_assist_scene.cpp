@@ -260,13 +260,38 @@ TEST(LookAssistScene, EvidenceIdIsLocalToOneRenderedExport)
     ASSERT_TRUE( batch.contains( QStringLiteral("\"run_id\", evidenceId") ) );
 }
 
+namespace
+{
+// The one call that reads an owner map stands inside the block that an evidence open does not enter.
+bool mapIsLoadedOnlyWithoutEvidence( const QString &core )
+{
+    const QString block = QStringLiteral(
+        "    if(open_mode != MLV_OPEN_PREVIEW && open_mode != MLV_OPEN_SCAN\n"
+        "       && !mlvLookAssistEvidenceEnabled())\n"
+        "    {\n"
+        "        const int mapp_status = walk_end == MLV_IO_STOPPED ? MAPP_LOAD_STOPPED : load_mapp(video);\n"
+        "        if(mapp_status == MAPP_LOAD_STOPPED) return MLV_ERR_IO;\n"
+        "        if(!mapp_status) goto short_cut;\n"
+        "    }\n" );
+    return core.count( block ) == 1
+        && core.count( QRegularExpression( QStringLiteral("\\bload_mapp\\s*\\(") ) ) == 2;   // its definition and that call
+}
+}
+
 TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
 {
     const auto core = readRepoFile( QStringLiteral("src/mlv/video_mlv.c") );
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
     ASSERT_TRUE( core.count( QStringLiteral("open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled()") ) == 2 );
-    ASSERT_TRUE( core.contains( QStringLiteral("&& !mlvLookAssistEvidenceEnabled())\n    {\n        if(!load_mapp") ) );
+    ASSERT_TRUE( mapIsLoadedOnlyWithoutEvidence( core ) );
+    // The same source with the map read just before the guard and only its result used inside: refused.
+    const QString guard = QStringLiteral("    if(open_mode != MLV_OPEN_PREVIEW && open_mode != MLV_OPEN_SCAN\n");
+    QString early = core;
+    early.replace( QStringLiteral("MAPP_LOAD_STOPPED : load_mapp(video);"), QStringLiteral("MAPP_LOAD_STOPPED : loaded;") );
+    early.replace( guard, QStringLiteral("    const int loaded = load_mapp(video);\n") + guard );
+    ASSERT_TRUE( early.count( QStringLiteral("load_mapp(video)") ) == 1 && early.contains( QStringLiteral(": loaded;") ) );
+    ASSERT_FALSE( mapIsLoadedOnlyWithoutEvidence( early ) );
     ASSERT_TRUE( gui.contains( QStringLiteral("QStringLiteral(\"clip\"), QFileInfo( clipPath ).absoluteFilePath()") ) );
     const int refuse = batch.indexOf( QStringLiteral("if( exportDigest.isEmpty()") );
     ASSERT_TRUE( refuse > 0 && batch.indexOf( QStringLiteral("return 4;"), refuse )

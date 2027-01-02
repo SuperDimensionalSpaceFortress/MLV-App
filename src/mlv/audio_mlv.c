@@ -106,9 +106,9 @@ typedef struct {
 
 #pragma pack(pop)
 
-static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
+static uint64_t file_set_pos_end(FILE *stream, uint64_t offset, int whence, mlvIoEnd_t *end)
 {
-    if (mlvAnalysisStopped()) return (uint64_t)-1;
+    if (mlvAnalysisStop(end)) return (uint64_t)-1;
 #if defined(__WIN32)
     return fseeko64(stream, offset, whence);
 #else
@@ -323,9 +323,9 @@ void writeMlvAudioToWave(mlvObject_t * video, char * path)
     fclose(wave_file);
 }
 
-void readMlvAudioData(mlvObject_t * video)
+int readMlvAudioData(mlvObject_t * video)
 {
-    if (!video) return;
+    if (!video) return 0;
     uint64_t audio_sample_size = 0;
     uint64_t block_align = 0;
     if (!mlv_audio_header_usable(video, &audio_sample_size, &block_align)
@@ -335,13 +335,13 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_data = NULL;
         video->audio_size = 0;
         video->audio_buffer_size = 0;
-        return;
+        return 0;
     }
 
-    int fread_err = 1;
+    mlvIoEnd_t end = MLV_IO_WHOLE;   /* of the audio packets: the first one that is not whole */
     uint64_t mlv_audio_buffer_offset = 0;
     uint64_t allocated_size = initMlvAudioSize(video);
-    if (allocated_size > SIZE_MAX) return;
+    if (allocated_size > SIZE_MAX) return 0;
     uint8_t * mlv_audio_buffer = allocated_size ? malloc(allocated_size) : NULL;
     uint64_t mlv_audio_size = allocated_size;
 
@@ -350,7 +350,7 @@ void readMlvAudioData(mlvObject_t * video)
 #ifndef STDOUT_SILENT
     printf("Audio frame buffer allocation error");
 #endif
-        return;
+        return 0;
     }
 
     if (isMcrawLoaded(video))
@@ -361,26 +361,29 @@ void readMlvAudioData(mlvObject_t * video)
 
         for (uint32_t i = 0; i < video->audios; ++i)
         {
-            if (mlvAnalysisStopped()) { fread_err = 0; break; }
+            if (mlvAnalysisStop(&end)) break;
             pthread_mutex_lock(video->main_file_mutex + video->audio_index[i].chunk_num);
 
             /* Go to audio block position */
-            file_set_pos(video->file[0], video->audio_index[i].block_offset, SEEK_SET);
+            mlvIoEnd_t header_end = MLV_IO_WHOLE;
+            file_set_pos_end(video->file[0], video->audio_index[i].block_offset, SEEK_SET, &header_end);
 
             /* Read data header */
-            const size_t header_read = mlvAnalysisRead(&hdr_item, sizeof(mr_item_t), 1, video->file[0]);
-            fread_err &= header_read;
-            if (header_read != 1u) {
+            if (mlvAnalysisReadEnd(&hdr_item, sizeof(mr_item_t), 1, video->file[0], &header_end) != 1) {
                 pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
+                if (header_end == MLV_IO_STOPPED) {
+                    if (end == MLV_IO_WHOLE) end = MLV_IO_STOPPED;
+                    break;
+                }
                 free(mlv_audio_buffer);
-                return;
+                return 0;
             }
 
             if (hdr_item.size > UINT64_MAX - mlv_audio_size)
             {
                 pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
                 free(mlv_audio_buffer);
-                return;
+                return 0;
             }
 
             if (mlv_audio_size + hdr_item.size > allocated_size)
@@ -392,30 +395,33 @@ void readMlvAudioData(mlvObject_t * video)
                                             &required_size)) {
                     pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
                     free(mlv_audio_buffer);
-                    return;
+                    return 0;
                 }
                 uint8_t *resized = realloc(mlv_audio_buffer, (size_t)required_size);
                 if (!resized) {
                     pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
                     free(mlv_audio_buffer);
-                    return;
+                    return 0;
                 }
                 mlv_audio_buffer = resized;
                 allocated_size = required_size;
             }
 
             /* Read to location of audio */
-            fread_err &= mlvAnalysisRead(mlv_audio_buffer + mlv_audio_size, hdr_item.size, 1, video->file[0]);
+            mlvAnalysisReadEnd(mlv_audio_buffer + mlv_audio_size, hdr_item.size, 1, video->file[0], &end);
 
-            if (i == 0)
+            if (i == 0 && end == MLV_IO_WHOLE)   /* else the file is not behind the payload: nothing more is read */
             {
+                /* The timestamp is optional, so a short read of it is no error; a stop is passed on. */
+                mlvIoEnd_t metadata_end = MLV_IO_WHOLE;
                 mr_audio_metadata_t metadata = {};
-                if (mlvAnalysisRead(&metadata, sizeof(mr_audio_metadata_t), 1, video->file[0]) == 1)
+                if (mlvAnalysisReadEnd(&metadata, sizeof(mr_audio_metadata_t), 1, video->file[0], &metadata_end) == 1)
                 {
                     if (metadata.item.type == AUDIO_DATA_METADATA) {
                         video->audio_index[i].frame_time = metadata.timestampNs / 1000000;
                     }
                 }
+                else if (metadata_end == MLV_IO_STOPPED) end = MLV_IO_STOPPED;
             }
 
             pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
@@ -432,28 +438,28 @@ void readMlvAudioData(mlvObject_t * video)
     {
         for (uint32_t i = 0; i < video->audios; ++i)
         {
-            if (mlvAnalysisStopped()) { fread_err = 0; break; }
+            if (mlvAnalysisStop(&end)) break;
             pthread_mutex_lock(video->main_file_mutex + video->audio_index[i].chunk_num);
             /* Go to audio block position */
-            file_set_pos(video->file[video->audio_index[i].chunk_num], video->audio_index[i].frame_offset, SEEK_SET);
+            file_set_pos_end(video->file[video->audio_index[i].chunk_num], video->audio_index[i].frame_offset, SEEK_SET, &end);
             /* Read to location of audio */
-            fread_err &= mlvAnalysisRead(mlv_audio_buffer + mlv_audio_buffer_offset, video->audio_index[i].frame_size, 1, video->file[video->audio_index[i].chunk_num]);
+            mlvAnalysisReadEnd(mlv_audio_buffer + mlv_audio_buffer_offset, video->audio_index[i].frame_size, 1, video->file[video->audio_index[i].chunk_num], &end);
             pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
             /* New audio position */
             mlv_audio_buffer_offset += video->audio_index[i].frame_size;
         }
     }
 
-    if (!fread_err || !mlv_audio_buffer || mlv_audio_size == 0)
+    if (end != MLV_IO_WHOLE || !mlv_audio_buffer || mlv_audio_size == 0)
     {
 #ifndef STDOUT_SILENT
-        if (!fread_err) printf("Audio frame data read error");
+        if (end == MLV_IO_SHORT) printf("Audio frame data read error");
 #endif
         free(mlv_audio_buffer);
         video->audio_data = NULL;
         video->audio_size = 0;
         video->audio_buffer_size = 0;
-        return;
+        return end == MLV_IO_STOPPED;
     }
 
     /* Get time difference of first video and audio frames and calculate the sync offset */
@@ -471,7 +477,7 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_data = NULL;
         video->audio_size = 0;
         video->audio_buffer_size = 0;
-        return;
+        return 0;
     }
     const uint64_t sync_mag = (uint64_t)raw_mag;
     const uint64_t aligned_mag = sync_mag - (sync_mag % audio_sample_size);
@@ -484,7 +490,7 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_data = NULL;
         video->audio_size = 0;
         video->audio_buffer_size = 0;
-        return;
+        return 0;
     }
 
     /* Calculate synced audio size */
@@ -495,7 +501,7 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_data = NULL;
         video->audio_size = 0;
         video->audio_buffer_size = 0;
-        return;
+        return 0;
     }
     /* Check if synced_audio_size is multiple of 'block_align' bytes and add one more block */
     uint64_t synced_audio_size_aligned = synced_audio_size - (synced_audio_size % block_align) + block_align;
@@ -510,7 +516,7 @@ void readMlvAudioData(mlvObject_t * video)
         free(mlv_audio_buffer);
         video->audio_size = 0;
         video->audio_buffer_size = 0;
-        return;
+        return 0;
     }
 
     /* Copy cut/shifted audio data to the synced audio buffer */
@@ -537,4 +543,5 @@ void readMlvAudioData(mlvObject_t * video)
 #ifndef STDOUT_SILENT
     printf("\nnegative_offset = %lu, positive_offset = %lu, synced_audio_size_aligned = %lu, final_audio_size_aligned = %lu\n", negative_offset, positive_offset, synced_audio_size_aligned, final_audio_size_aligned);
 #endif
+    return 0;
 }

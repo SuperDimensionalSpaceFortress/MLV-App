@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 
@@ -153,7 +154,8 @@ int dng_reader_parse_file(const char * path, dng_frame_info_t * out)
     memset(out, 0, sizeof(*out));
     out->cfa_pattern = 0x02010100; /* default RGGB unless overridden */
 
-    if(mlvAnalysisStopped()) return 1;
+    mlvIoEnd_t end = MLV_IO_WHOLE;
+    if(mlvAnalysisStop(&end)) return DNG_STOPPED;
     FILE * f = fopen(path, "rb");
     if(!f) return 1;
 
@@ -165,9 +167,12 @@ int dng_reader_parse_file(const char * path, dng_frame_info_t * out)
     enum { HDR_READ = 65536 };
     uint8_t * buf = (uint8_t *)malloc(HDR_READ);
     if(!buf) { fclose(f); return 1; }
-    size_t got = mlvAnalysisRead(buf, 1, HDR_READ, f);
+    size_t got = mlvAnalysisReadEnd(buf, 1, HDR_READ, f, &end);
+    const int read_failed = ferror(f) != 0; /* a file under 64 KiB ends short here without it, and is whole */
     fclose(f);
-    if(mlvAnalysisStopped() || got < 16) { free(buf); return 1; }
+    if(end == MLV_IO_STOPPED) { free(buf); return DNG_STOPPED; }
+    if(read_failed || got < 16) { free(buf); return 1; } /* before a stop is asked for: it does not hide the failure */
+    if(mlvAnalysisStopped()) { free(buf); return DNG_STOPPED; }
 
     /* TIFF header: byte order, magic 42, IFD0 offset. */
     uint16_t byte_order = rd_u16(buf + 0);
@@ -530,7 +535,8 @@ int dng_reader_decode_strip(const dng_frame_info_t * info,
 
     if(bpp == 16u)
     {
-        if(mlvAnalysisStopped() || strip_size != bytes_16bit) return 1;
+        if(strip_size != bytes_16bit) return 1;
+        if(mlvAnalysisStopped()) return DNG_STOPPED;
         /* (a) 16-bit pass-through: byte-swap each sample. */
         const uint8_t * src = strip;
         for(size_t i = 0; i < pixels; i++)
@@ -562,7 +568,7 @@ int dng_reader_decode_strip(const dng_frame_info_t * info,
         le[src_words] = (uint16_t)(sp[packed_bytes - 1] << 8);
 
     /* dng_unpack_image_bits signature is (output, input, w, h, bpp). */
-    if(mlvAnalysisStopped()) { free(le); return 1; }
+    if(mlvAnalysisStopped()) { free(le); return DNG_STOPPED; }
     dng_unpack_image_bits(out16, le, w, h, bpp);
 
     free(le);
@@ -720,7 +726,8 @@ int dng_sequence_get_frame_meta(const dng_sequence_t * seq,
     if(!seq || !out || index >= seq->count || !seq->info.valid) return 1;
 
     dng_frame_info_t fi;
-    if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
+    const int parsed = dng_reader_parse_file(seq->paths[index], &fi);
+    if(parsed != 0) return parsed;
     if(!dng_reader_sequence_frame_compatible(&seq->info, &fi)) return 1;
 
     dng_fill_dynamic_meta_from_info(&fi, out);
@@ -741,7 +748,8 @@ static int dng_sequence_decode_frame_internal(const dng_sequence_t * seq,
      * offset / byte count / compression can legitimately differ (e.g. variable
      * LJ92 sizes). Re-parse this frame's IFD to get exact strip bounds. */
     dng_frame_info_t fi;
-    if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
+    const int parsed = dng_reader_parse_file(seq->paths[index], &fi);
+    if(parsed != 0) return parsed;
 
     /* Guard against geometry / calibration mismatch with the sequence:
      * - Legacy dng_sequence_get_bayer16 callers receive no per-frame metadata,
@@ -752,27 +760,35 @@ static int dng_sequence_decode_frame_internal(const dng_sequence_t * seq,
     const int compatible = allowDynamicGradeMeta
         ? dng_reader_sequence_frame_compatible(&seq->info, &fi)
         : dng_reader_processing_metadata_matches(&seq->info, &fi);
-    if(!compatible || mlvAnalysisStopped()) return 1;
+    if(!compatible) return 1;
+
+    /* One end for every step on this file: a stop is returned as DNG_STOPPED, a step that failed by itself as 1. */
+    mlvIoEnd_t end = MLV_IO_WHOLE;
+    if(mlvAnalysisStop(&end)) return DNG_STOPPED;
 
     FILE * f = fopen(seq->paths[index], "rb");
     if(!f) return 1;
 
     if(fi.strip_offset > (uint64_t)LONG_MAX
-       || mlvAnalysisStopped() || fseek(f, 0, SEEK_END) != 0) { fclose(f); return 1; }
-    const long file_end = mlvAnalysisStopped() ? -1 : ftell(f);
+       || mlvAnalysisStop(&end) || fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return end == MLV_IO_STOPPED ? DNG_STOPPED : 1;
+    }
+    const long file_end = mlvAnalysisStop(&end) ? -1 : ftell(f);
     size_t allocation_size = 0;
     if(file_end < 0
        || !dng_reader_strip_allocation_size(&fi, (uint64_t)file_end, &allocation_size)
-       || mlvAnalysisStopped() || fseek(f, (long)fi.strip_offset, SEEK_SET) != 0) {
+       || mlvAnalysisStop(&end) || fseek(f, (long)fi.strip_offset, SEEK_SET) != 0) {
         fclose(f);
-        return 1;
+        return end == MLV_IO_STOPPED ? DNG_STOPPED : 1;
     }
 
     uint8_t * strip = (uint8_t *)malloc(allocation_size); /* +4 LJ92 safety */
     if(!strip) { fclose(f); return 1; }
-    size_t rd = mlvAnalysisRead(strip, 1, (size_t)fi.strip_byte_count, f);
+    size_t rd = mlvAnalysisReadEnd(strip, 1, (size_t)fi.strip_byte_count, f, &end);
     fclose(f);
-    if(mlvAnalysisStopped() || rd != fi.strip_byte_count) { free(strip); return 1; }
+    if(end == MLV_IO_WHOLE) mlvAnalysisStop(&end);
+    if(end != MLV_IO_WHOLE) { free(strip); return end == MLV_IO_STOPPED ? DNG_STOPPED : 1; }
 
     int ret = dng_reader_decode_strip(&fi, strip, rd, out16);
     free(strip);
@@ -880,6 +896,7 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
     char ** paths = NULL;
     uint32_t count = 0, cap = 0;
     int enumeration_failed = 0;
+    mlvIoEnd_t end = MLV_IO_WHOLE;
 
 #if defined(_WIN32)
     {
@@ -887,9 +904,10 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
         char * pattern = join_path(dirPath, "*");
         if(!pattern) return 1;
         struct _finddata_t fd;
-        intptr_t h = mlvAnalysisStopped() ? -1 : _findfirst(pattern, &fd);
+        intptr_t h = mlvAnalysisStop(&end) ? -1 : _findfirst(pattern, &fd);
         free(pattern);
-        if(h == -1) return 1;
+        if(h == -1) return end == MLV_IO_STOPPED ? DNG_STOPPED : 1;
+        int next = 0;
         do {
             if(fd.attrib & _A_SUBDIR) continue;
             if(!has_dng_ext(fd.name)) continue;
@@ -907,16 +925,20 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
             char * p = join_path(dirPath, fd.name);
             if(!p) { enumeration_failed = 1; break; }
             paths[count++] = p;
-        } while(!mlvAnalysisStopped() && _findnext(h, &fd) == 0);
+        } while(!mlvAnalysisStop(&end) && (next = _findnext(h, &fd)) == 0);
+        if(next != 0 && errno != ENOENT) enumeration_failed = 1; /* ENOENT is the end of the folder */
         _findclose(h);
     }
 #else
     {
-        DIR * d = mlvAnalysisStopped() ? NULL : opendir(dirPath);
-        if(!d) return 1;
+        DIR * d = mlvAnalysisStop(&end) ? NULL : opendir(dirPath);
+        if(!d) return end == MLV_IO_STOPPED ? DNG_STOPPED : 1;
         struct dirent * de;
-        while(!mlvAnalysisStopped() && (de = readdir(d)) != NULL)
+        while(!mlvAnalysisStop(&end))
         {
+            errno = 0;
+            de = readdir(d);
+            if(!de) { enumeration_failed = errno != 0; break; } /* without errno it is the end of the folder */
             if(!has_dng_ext(de->d_name)) continue;
             if(count >= cap)
             {
@@ -937,22 +959,25 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
     }
 #endif
 
-    if(enumeration_failed || count == 0 || mlvAnalysisStopped())
+    /* A folder that was listed to its end and has no DNG is an error of the folder. */
+    if(enumeration_failed || end == MLV_IO_STOPPED || count == 0 || mlvAnalysisStop(&end))
     {
         for(uint32_t i = 0; i < count; ++i) free(paths[i]);
         free(paths);
-        return 1;
+        return end == MLV_IO_STOPPED ? DNG_STOPPED : 1;
     }
 
     qsort(paths, count, sizeof(char *), path_qsort_cmp);
 
     /* Parse frame 0 for sequence-level metadata. */
     dng_frame_info_t info;
-    if(dng_reader_parse_file(paths[0], &info) != 0 || mlvAnalysisStopped())
+    int parsed = dng_reader_parse_file(paths[0], &info);
+    if(parsed == 0 && mlvAnalysisStop(&end)) parsed = DNG_STOPPED;
+    if(parsed != 0)
     {
         for(uint32_t i = 0; i < count; i++) free(paths[i]);
         free(paths);
-        return 1;
+        return parsed;
     }
 
     pthread_mutex_t * wb_mtx = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
