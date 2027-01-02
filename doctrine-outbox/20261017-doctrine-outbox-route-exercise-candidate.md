@@ -3,6 +3,7 @@ target: specs/mlv-app/cards.md
 kind: trap
 source_commit: PENDING
 law4: attested
+published_as: b9a45a7421924ae1557e03067abc82c8de217f91
 ---
 ## mlv-app/one-config-driven-doctrine-outbox-exercise-3
 rule: the fleet carries ONE doctrine_outbox.py, in the bus at tools/factory/, pinned by each project through factory-pins; every project value sits in doctrine-outbox.config.json at the project root. A project never edits the tool and keeps its local copy (see Pin).

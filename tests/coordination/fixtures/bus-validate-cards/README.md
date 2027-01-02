@@ -8,7 +8,7 @@ runs the `tools/validate-cards.mjs` carried by the fetched bus tip.
 | File | Bus blob | Bus commit that landed it |
 |---|---|---|
 | `validate-cards.mjs` | `14c50e976cab9eb8faa9ca7e65a9f9d7bbee0fd3` | `0c78890` |
-| `fleet-membership.mjs` | `e325e616d2b0ddcb16da42a7fe2d1d1c6a9b8cf0` | `179e527` |
+| `fleet-membership.mjs` | `0696c3c50eb3633023dba1797ec3226911910163` | `df49384` |
 
 `test_vendored_validator_is_byte_identical_to_the_bus_blobs` pins both blob ids. To refresh,
 copy the files from the bus with `git cat-file blob <ref>:tools/<name>` and update the table

@@ -366,11 +366,14 @@ source commit. A re-run is a no-op, by the ledger or, on a fresh clone, by the b
 
 ## Entries already on the bus: `published_as`
 
-Never write an item for an entry someone already appended by hand. If a record is wanted, add
+Never write a new item for an entry already on the bus. If a record is wanted (an entry someone
+appended by hand, or a card already published whose item was edited afterwards), add
 `published_as: <bus sha>`: drain verifies that sha is an ancestor of the fetched bus tip AND the item's
-`### ` heading is a whole line of the target file at that sha, then skips it. A claim that does not verify
-is refused (`PUBLISHED_AS_UNVERIFIED`), never trusted and never appended. After adoption, nobody
-hand-appends MLV entries to the bus.
+heading (`### ` for an entry, `## ` for a card) is a whole line of the target file at that sha, then
+skips it. A claim that does not verify is refused (`PUBLISHED_AS_UNVERIFIED`), never trusted and never
+appended. A retired card item must also be listed in `RETIRED_CARDS`
+(`tests/coordination/test_doctrine_outbox_hooks.py`). After adoption, nobody hand-appends MLV entries
+to the bus.
 
 ## Declaring "nothing to export"
 
