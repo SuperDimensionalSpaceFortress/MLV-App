@@ -5770,7 +5770,7 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
 
     if (bit_shift)
     {
-        *bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+        *bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     }
 
     return 0;
@@ -5926,7 +5926,7 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
 
     if (bit_shift)
     {
-        *bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+        *bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     }
 
     return 0;
@@ -6573,7 +6573,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy(mlvObject_t * video,
     /* Step 4: debayer narrowed bayer → RGB16 at (mid_w, mid_h) directly
      * into the head of the output buffer. (out_w == mid_w by design,
      * and mid_h <= out_h, so this fills rows 0..mid_h-1 of the output.) */
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     const double debayer_start = mlv_stage_timing_now();
     debayerBasicU16RecordingKernelMilliseconds(outputFrame, mid_bayer, mid_w, mid_h, threads, bit_shift);
     const double debayer_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
@@ -6691,7 +6691,7 @@ static int mlv_render_scaled_rgb16_x2_full_xy_core(mlvObject_t * video,
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     const double debayer_start = mlv_stage_timing_now();
     debayerBasicU16RecordingKernelMilliseconds(outputFrame, mid_bayer, mid_w, mid_h, threads, bit_shift);
     const double debayer_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
@@ -6865,7 +6865,7 @@ static int mlv_render_scaled_rgb16_x2_quarter_preview_core(mlvObject_t * video,
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     if (!upscale_to_out)
     {
         /* Reduced-processing mode: debayer + pad straight into the caller's
@@ -7029,7 +7029,7 @@ static int mlv_render_scaled_rgb16_x1_half_preview_core(mlvObject_t * video,
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     if (!upscale_to_full)
     {
         /* Reduced-processing mode: debayer straight into the caller's buffer
@@ -7410,7 +7410,7 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     /* Step 4: debayer narrowed bayer → RGB16 at (mid_w, mid_h). */
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     const double debayer_start = mlv_stage_timing_now();
     debayerBasicU16RecordingKernelMilliseconds(mid_rgb, mid_bayer, mid_w, mid_h, threads, bit_shift);
 
@@ -7486,7 +7486,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy_from_raw(mlvObject_t * video,
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     const double debayer_start = mlv_stage_timing_now();
     debayerBasicU16RecordingKernelMilliseconds(outputFrame, mid_bayer, mid_w, mid_h, threads, bit_shift);
     const double debayer_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
@@ -7599,7 +7599,7 @@ static int mlv_render_scaled_rgb16_v4_x8_full_xy_core(mlvObject_t * video,
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     const double debayer_start = mlv_stage_timing_now();
     debayerBasicU16RecordingKernelMilliseconds(outputFrame, mid_bayer, mid_w, mid_h, threads, bit_shift);
     const double debayer_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
@@ -7872,7 +7872,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                             const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
                             mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
                             g_mlv_last_llrawproc_ms = llrawproc_ms;
-                            const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+                            const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
                             const double debayer_start = mlv_stage_timing_now();
                             debayerBasicU16RecordingKernelMilliseconds(mid_rgb, mid_bayer, mid_w, mid_h, threads, bit_shift);
                             int actual_out_w = 0, actual_out_h = 0;
@@ -7935,7 +7935,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
     }
     memcpy(unpacked, decodedRawFrame, (size_t)in_pixels * sizeof(uint16_t));
 
-    int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     const double llraw_start = mlv_stage_timing_now();
     mlv_pipeline_capture_set_current_frame(frameIndex);
     applyLLRawProcObject(video, unpacked, (size_t)in_pixels * sizeof(uint16_t));
@@ -8391,13 +8391,14 @@ static void mlv_compute_desired_processing_bw_levels(mlvObject_t * video,
                                                      int * expected_black_level,
                                                      int * expected_white_level)
 {
-    *desired_bit_depth = llrpHQDualIso(video)
+    const int hq_dual_iso_active = llrpHQDualIsoAppliedForCurrentThread(video);
+    *desired_bit_depth = hq_dual_iso_active
         ? video->llrawproc->dng_bit_depth
         : getMlvBitdepth(video);
-    *desired_black_level = llrpHQDualIso(video)
+    *desired_black_level = hq_dual_iso_active
         ? (float)video->llrawproc->dng_black_level
         : (float)getMlvBlackLevel(video);
-    *desired_white_level = llrpHQDualIso(video)
+    *desired_white_level = hq_dual_iso_active
         ? video->llrawproc->dng_white_level
         : getMlvWhiteLevel(video);
     *expected_black_level =
@@ -9127,7 +9128,7 @@ static int mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(
 
     const double processed16_start = recordTelemetry ? mlv_stage_timing_now() : 0.0;
     const double debayer_start = recordTelemetry ? mlv_stage_timing_now() : 0.0;
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     if (eff_scale == 1)
     {
         /* CUDA no-readback x1 presents from the retained reconstructed Bayer
@@ -10722,7 +10723,7 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
     }
 
     const double debayer_start = mlv_stage_timing_now();
-    const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+    const int bit_shift = llrpRawFrameBitShiftForCurrentThread(video);
     debayerBasicU16RecordingKernelMilliseconds(rgb, reducedReconnedRaw, reducedWidth, reducedHeight, threads, bit_shift);
     /* Rows the kernel's block crop dropped repeat the last reconstructed row,
      * as in the v3 core. */

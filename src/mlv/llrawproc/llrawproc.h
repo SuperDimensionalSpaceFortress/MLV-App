@@ -894,6 +894,12 @@ void llrpSetDualIsoValidity(mlvObject_t * video, int diso_force);
 
 int llrpHQDualIso(mlvObject_t * video);
 
+/* True when HQ Dual-ISO is enabled AND the current thread's llrawproc pass did
+ * not fall back (NOT_APPLIED / NOT_ATTEMPTED), leaving the frame in 16-bit
+ * Dual-ISO domain; returns 0 on fallback so callers shift/pack RAWI bit depth. */
+int llrpHQDualIsoAppliedForCurrentThread(mlvObject_t * video);
+int llrpRawFrameBitShiftForCurrentThread(mlvObject_t * video);
+
 /* Detect+seed shared->diso_pattern from a full-res raw frame when unseeded, so
  * the scaled playback recon does not mis-detect the dual-ISO row pattern from
  * downsampled data (the x8/x4 cold pink). No-op when not dual-ISO, already

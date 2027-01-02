@@ -2954,7 +2954,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
                         mlv_data,
                         dng_data,
                         frame_index,
-                        (llrpHQDualIso(mlv_data))
+                        (llrpHQDualIsoAppliedForCurrentThread(mlv_data))
                             ? 16
                             : mlv_data->RAWI.raw_info.bits_per_pixel,
                         defer_compress_to_payload,
@@ -2963,7 +2963,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
                 else
                 {
                     profile_stage_start = export_profile_stage_begin(profile_frame);
-                    if(!llrpHQDualIso(mlv_data))
+                    if(!llrpHQDualIsoAppliedForCurrentThread(mlv_data))
                     {
                         dng_data->image_size = dng_get_image_size(mlv_data, IMG_SIZE_PACKED, frame_index);
                         dng_pack_image_bits(dng_data->image_buf,
@@ -3032,7 +3032,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
                         mlv_data,
                         dng_data,
                         frame_index,
-                        (llrpHQDualIso(mlv_data))
+                        (llrpHQDualIsoAppliedForCurrentThread(mlv_data))
                             ? 16
                             : mlv_data->RAWI.raw_info.bits_per_pixel,
                         defer_compress_to_payload,
@@ -3041,7 +3041,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
                 else
                 {
                     profile_stage_start = export_profile_stage_begin(profile_frame);
-                    if(!llrpHQDualIso(mlv_data))
+                    if(!llrpHQDualIsoAppliedForCurrentThread(mlv_data))
                     {
                         dng_data->image_size = dng_get_image_size(mlv_data, IMG_SIZE_PACKED, frame_index);
                         dng_pack_image_bits(dng_data->image_buf,
