@@ -14,18 +14,34 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "tools" / "profiling" / "gui-smoke-process-boundary.psm1"
 RUNNER = ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 PWSH = shutil.which("pwsh")
+# a stand-in that never ends by itself (_PRELUDE sets GS_CALLER_PID to the script that starts it; run_ps hands it _WAIT_CALLER)
+_UNTIL_CALLER_EXITS = "& ([scriptblock]::Create($env:GS_WAIT_CALLER))"
+# A process found by the caller's pid that did not start before the stand-in is not its caller: the pid has been taken over. An equal start time
+# counts as that too: Linux gives start times in 10 ms ticks, so a process started just after the stand-in can read the same one. The caller is a
+# script that ran for longer than a tick before it started the stand-in; one that had not is not waited for, and the stand-in then ends at once.
+# Both are compared in UTC: a start time is a local time, and local times go back by an hour when daylight saving ends.
+# The caller is looked up once and its handle taken before the start time is read: on Windows a process object without one finds its process by
+# pid again at every wait, and a pid taken over after the caller ended would be mistaken for it.
+_FIND_CALLER = ("$caller = Get-Process -Id $env:GS_CALLER_PID -ErrorAction SilentlyContinue; if (-not $caller) { return }; $null = $caller.SafeHandle; "
+                "if ($caller.StartTime.ToUniversalTime() -ge [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()) { return }; ")
+_WAIT_CALLER = _FIND_CALLER + "[void]$caller.WaitForExit(-1)"
 
 _PRELUDE = r"""
 $ErrorActionPreference = 'Stop'
 Import-Module $env:GS_MODULE -Force
+# A stub that must still be running when the code under test looks at it runs $env:GS_WAIT_CALLER: it ends when this script does and never by
+# itself. A stub that sleeps a fixed time ends on its own when the caller is held longer, and the row then reads an exit.
+$env:GS_CALLER_PID = [string]$PID
 function New-Stub([string]$Command) {
     $psi = [Diagnostics.ProcessStartInfo]::new($env:GS_PWSH); $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
@@ -36,27 +52,167 @@ function New-Stub([string]$Command) {
 """
 
 
-def run_ps(body: str, **extra_env: str) -> dict:
+def run_ps(body: str, scripted_steps: int = 0, **extra_env: str) -> dict:
+    # The limit bounds SILENCE, not the total. The parent looks once a second and ends the script 180 s after the last step start it SAW (after
+    # the launch when it saw none), however many steps the row declares; a row whose steps keep starting is never cut. A parent the host holds
+    # cannot look: a step it sees late counts from that look, and a hang is then cut late by at most the holds. A script that has ended is
+    # never rejected for the time it took. A row that declares fewer steps than it runs is refused by Step-Watch.
     assert PWSH, "pwsh is required"
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "probe.ps1"
         script.write_text(_PRELUDE + body, encoding="utf-8")
-        env = dict(os.environ, GS_MODULE=str(MODULE), GS_PWSH=PWSH, GS_TMP=tmp, **extra_env)
-        proc = subprocess.run(
+        beat = Path(tmp) / "beat"
+        env = dict(os.environ, GS_MODULE=str(MODULE), GS_PWSH=PWSH, GS_TMP=tmp, GS_SCRIPTED_STEPS=str(scripted_steps), GS_BEAT=str(beat),
+                   GS_WAIT_CALLER=_WAIT_CALLER, **extra_env)
+        with subprocess.Popen(
             [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)],
-            capture_output=True, text=True, timeout=180, env=env, creationflags=_NO_WINDOW,
-        )
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, creationflags=_NO_WINDOW,
+        ) as proc:
+            seen, seen_at = 0, time.monotonic()
+            try:
+                while True:
+                    try:
+                        stdout, stderr = proc.communicate(timeout=1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        # the clock is read before the look and again after a new step is seen: a parent held between the two can only
+                        # shorten the silence judged, never lengthen it
+                        now = time.monotonic()
+                        beats = beat.stat().st_size if beat.exists() else 0
+                        if beats != seen:
+                            seen, seen_at = beats, time.monotonic()
+                        elif now - seen_at >= 180:
+                            # a script can end between any look and the kill: kill first. Popen.kill does nothing to one that has gone but learn its
+                            # exit code, so a returncode already set here is the script's own, whatever it is, and is judged as such below
+                            proc.kill()
+                            ended_by_itself = proc.returncode is not None
+                            stdout, stderr = proc.communicate(timeout=60)
+                            if ended_by_itself:
+                                break
+                            raise subprocess.TimeoutExpired("pwsh", 180, stdout, stderr)
+            except BaseException:
+                proc.kill()
+                raise
     if proc.returncode != 0:
-        raise AssertionError(f"probe failed rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}")
-    line = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")][-1]
+        raise AssertionError(f"probe failed rc={proc.returncode}\nstdout={stdout}\nstderr={stderr}")
+    line = [ln for ln in stdout.splitlines() if ln.startswith("{")][-1]
     return json.loads(line)
+
+
+# The one bound every fixture wait on a probe takes. $Poll is true once what it waits for is there. The wait gives up only on a poll that began
+# AFTER 30 s had passed and found nothing. So what was there by 30 s is never refused, however long and wherever the host held the caller; what
+# arrives later may be refused (that is the bound), even if it arrives while the caller is held after that last look. No wait requested here or
+# by $Poll is longer than 50 ms (the module's probe wait is set to that by each user), so a caller released late does not sit out a long wait
+# chosen before the hold.
+_BOUNDED_FIXTURE_WAIT = r"""
+function Get-StepClockMs { [double][Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
+function Wait-ForFixture([scriptblock]$Poll, [string]$Failure) {
+    $giveUpAt = (Get-StepClockMs) + 30000
+    while ($true) {
+        $late = (Get-StepClockMs) -ge $giveUpAt
+        if (& $Poll) { return }
+        if ($late) { throw $Failure }
+        Start-Sleep -Milliseconds 50
+    }
+}
+"""
+
+# The watch's clock as a value the row sets (the seam of TheDeadlineIsReachedWithUnderOneMsOfItLeft._scripted), and a step that ends only when the
+# probe it started has been collected. A row then reads what the watch decides at the times IT chose, however slow the host is: on a real clock a
+# fixed count of polls, or a fixed end, can pass before the probe has answered. Step-Watch is true when any of its polls returned a stall verdict.
+# A step fails only when its probe is still unfinished at a poll begun 30 s or more after the step started (Wait-ForFixture).
+_SCRIPTED_WATCH_CLOCK = _BOUNDED_FIXTURE_WAIT + r"""
+$global:WatchNowMs = [double]0
+$global:StepsRun = 0
+& (Get-Module gui-smoke-process-boundary) {
+    function script:Get-GuiSmokeSinceLaunchMs { param([Nullable[int64]]$LaunchTimestamp = $null) return $global:WatchNowMs }
+}
+function Step-Watch($Watch, [double]$AtMs, [long]$DeadlineMs = 0) {
+    $global:StepsRun++
+    if ($global:StepsRun -gt [int]$env:GS_SCRIPTED_STEPS) { throw 'the row ran more scripted steps than it declared' }
+    [IO.File]::AppendAllText($env:GS_BEAT, '.')   # run_ps reads this: a script that keeps starting steps is not hung
+    $global:WatchNowMs = $AtMs
+    $got = @{ stalled = $false }
+    $moduleWaitMs = [int]$Watch.ProbeWaitMs
+    $Watch.ProbeWaitMs = [Math]::Min($moduleWaitMs, 50)
+    try {
+        Wait-ForFixture -Failure 'the log probe did not finish within 30 s of the step start' -Poll {
+            if (Test-GuiSmokeLogProgressStalled -Watch $Watch -DeadlineMs $DeadlineMs) { $got.stalled = $true }
+            $null -eq $Watch.Pending
+        }
+    }
+    finally { $Watch.ProbeWaitMs = $moduleWaitMs }
+    $got.stalled
+}
+"""
+
+
+class _FakeChild:
+    """A stand-in for the subprocess and time modules as run_ps uses them: the child starts a step at each second of `beats` and ends at `end`
+    (fake clock). `hold` = (seam, from_s, held_s) holds the parent once, in its first `seam` call (communicate or monotonic) at or after from_s."""
+
+    PIPE = subprocess.PIPE
+    TimeoutExpired = subprocess.TimeoutExpired
+
+    def __init__(self, beats: list, end: float, hold: tuple | None = None, code: int = 0) -> None:
+        self.beats, self.end, self.hold, self.now, self.held, self.killed, self.returncode = beats, end, hold, 0, 0, False, None
+        self.code = code
+
+    def Popen(self, args: list, env: dict, **_: object) -> "_FakeChild":
+        self.beat = Path(env["GS_BEAT"])
+        return self
+
+    def __enter__(self) -> "_FakeChild":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def _advance(self, until: float) -> None:
+        started = sum(1 for b in self.beats if self.now < b <= until)
+        if started:
+            with self.beat.open("a") as handle:
+                handle.write("." * started)
+        self.now = until
+
+    def _hold_in(self, seam: str) -> float:
+        if self.hold and not self.held and self.hold[0] == seam and self.now >= self.hold[1]:
+            self.held = self.hold[2]
+            return self.held
+        return 0
+
+    def monotonic(self) -> float:
+        self._advance(self.now + self._hold_in("monotonic"))
+        return self.now
+
+    def communicate(self, timeout: float) -> tuple:
+        if self.returncode is None and self.killed:
+            self.returncode = 1   # what a killed process reads on Windows, and what a script's own error reads too
+        if self.returncode is not None:
+            return "{}", ""
+        until = max(self.now, min(self.end, self.now + timeout + self._hold_in("communicate")))
+        self._advance(until)
+        if until < self.end:
+            raise self.TimeoutExpired("pwsh", timeout)
+        self.returncode = self.code
+        return "{}", ""
+
+    def kill(self) -> None:
+        # as Popen.kill: a child that has already gone keeps its own exit code, and returncode says so at once; a live one is ended and its code
+        # is read by the next communicate. The parent can be held on its way here.
+        self._advance(self.now + self._hold_in("kill"))
+        if self.returncode is None and not self.killed:
+            if self.now >= self.end:
+                self.returncode = self.code
+            else:
+                self.killed = True
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
 class ReportedTimeoutIsTheWholeBudget(unittest.TestCase):
     def test_timeout_receipt_names_the_whole_budget_not_the_final_remainder(self) -> None:
         out = run_ps(r"""
-$s = New-Stub 'Start-Sleep -Seconds 120'
+$s = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'
 $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -StandardErrorTask $s.e -TimeoutMs 1500 -ReportedTimeoutMs 600000
 [pscustomobject]@{ timedOut = $r.timedOut; timeoutMs = $r.timeoutMs; failures = @($r.failures); exitCode = $r.exitCode; hasExited = $s.p.HasExited; finalWaitMs = $r.finalWaitMs } | ConvertTo-Json -Compress
 """)
@@ -73,9 +229,9 @@ $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -Standar
         # -2 r3 (adversary 7643a514 A1): a stall verdict waits 1 ms and a reached deadline waits not at all, so finalWaitMs is 1 and 0 there, never the
         # budget remainder the call did not wait (600000 for both before)
         out = run_ps(r"""
-$s1 = New-Stub 'Start-Sleep -Seconds 120'
+$s1 = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'
 $stalled = Wait-GuiSmokeProcessBounded -Process $s1.p -StandardOutputTask $s1.o -StandardErrorTask $s1.e -TimeoutMs 600000 -ReportedTimeoutMs 600000 -NoProgressStalled -NoProgressWindowMs 1500
-$s2 = New-Stub 'Start-Sleep -Seconds 120'
+$s2 = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'
 $deadline = Wait-GuiSmokeProcessBounded -Process $s2.p -StandardOutputTask $s2.o -StandardErrorTask $s2.e -TimeoutMs 600000 -ReportedTimeoutMs 600000 -DeadlineReached
 [pscustomobject]@{ stalled = $stalled.finalWaitMs; stalledOutcome = $stalled.outcome; deadline = $deadline.finalWaitMs; deadlineOutcome = $deadline.outcome } | ConvertTo-Json -Compress
 """)
@@ -86,7 +242,7 @@ $deadline = Wait-GuiSmokeProcessBounded -Process $s2.p -StandardOutputTask $s2.o
 
     def test_without_a_reported_budget_the_wait_time_is_still_the_reported_timeout(self) -> None:
         out = run_ps(r"""
-$s = New-Stub 'Start-Sleep -Seconds 120'
+$s = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'
 $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -StandardErrorTask $s.e -TimeoutMs 1500
 [pscustomobject]@{ timeoutMs = $r.timeoutMs; outcome = $r.outcome } | ConvertTo-Json -Compress
 """)
@@ -162,8 +318,8 @@ Start-Sleep -Milliseconds 1500
 
     def test_no_progress_ends_the_wait_with_a_typed_outcome_and_kills_only_the_started_tree(self) -> None:
         out = run_ps(r"""
-$decoy = New-Stub 'Start-Sleep -Seconds 120'
-$s = New-Stub ('& "' + $env:GS_PWSH + '" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 120"')
+$decoy = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'
+$s = New-Stub ('& "' + $env:GS_PWSH + '" -NoProfile -NonInteractive -Command "& ([scriptblock]::Create(`$env:GS_WAIT_CALLER))"')
 Start-Sleep -Milliseconds 1500
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -StandardErrorTask $s.e -TimeoutMs 600000 -ReportedTimeoutMs 600000 -NoProgressStalled -NoProgressWindowMs 1500
@@ -506,25 +662,33 @@ class NewLogAnnouncedMidRunIsASignOfLife(unittest.TestCase):
     life while an unchanged delayed read gave a whole second window."""
 
     def test_a_fresh_log_announced_mid_run_restarts_the_quiet_clock_at_its_announcement(self) -> None:
-        out = run_ps(r"""
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'freshannounce'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 Set-Content -LiteralPath (Join-Path $dir 'mlvapp-a.log') -Value ('x' * 100) -NoNewline
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1000 -ProbeOpenDelayMs 30000 -ProbeWaitMs 300
-# an armed watch whose app log (a) has been quiet for longer than the window, as after a stall the watchdog has not yet judged (-2 r1: P is set to now)
-$w.Files['mlvapp-a.log'] = [int64]100; $w.Armed = $true; $w.LastProgressMs = Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $w.LaunchTimestamp
-Start-Sleep -Milliseconds 1500
-$quietBefore = [int]((Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $w.LaunchTimestamp) - $w.LastProgressMs)
+# an armed watch whose app log (a) has been quiet for longer than the window, as after a stall the watchdog has not yet judged (-2 r1: P is set to 0)
+$w.Files['mlvapp-a.log'] = [int64]100; $w.Armed = $true; $w.LastProgressMs = [double]0
+$global:WatchNowMs = [double]1500
+$quietBefore = [int]($global:WatchNowMs - $w.LastProgressMs)
 Set-Content -LiteralPath (Join-Path $dir 'mlvapp-b.log') -Value ('y' * 100) -NoNewline
-$stalledAtAnnouncement = [bool](Test-GuiSmokeLogProgressStalled -Watch $w)
-$quietAfter = [int]((Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $w.LaunchTimestamp) - $w.LastProgressMs)
-$known = @($w.Files.Keys) -contains 'mlvapp-b.log'
+# poll until the probe has announced b. Each of its opens is delayed 30 s, so this does not wait for the probe to finish, and a slow host can
+# need several polls. The verdict judged is the one of the poll that received the announcement.
+$w.ProbeWaitMs = 50
+$got = @{ stalled = $false; known = $false }
+Wait-ForFixture -Failure 'b was not announced within 30 s' -Poll {
+    $got.stalled = [bool](Test-GuiSmokeLogProgressStalled -Watch $w)
+    $got.known = @($w.Files.Keys) -contains 'mlvapp-b.log'
+    $got.known
+}
+$stalledAtAnnouncement = $got.stalled; $known = $got.known
+$quietAfter = [int]($global:WatchNowMs - $w.LastProgressMs)
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ stalledAtAnnouncement = $stalledAtAnnouncement; quietBefore = $quietBefore; quietAfter = $quietAfter; known = $known } | ConvertTo-Json -Compress
 """)
-        self.assertTrue(out["known"], "the fresh log was announced (its open never returns: the announcement is all the watch has)")
-        self.assertGreaterEqual(out["quietBefore"], 1000, "the quiet clock had outrun the window")
+        self.assertTrue(out["known"], "the fresh log was announced (its opens are delayed: the announcement comes first)")
+        self.assertEqual(1500, out["quietBefore"], "the quiet clock had outrun the window")
         self.assertFalse(out["stalledAtAnnouncement"], "a log first seen mid-run is a sign of life at its announcement")
-        self.assertLess(out["quietAfter"], 500, "the announcement restarted the quiet clock")
+        self.assertEqual(0, out["quietAfter"], "the announcement restarted the quiet clock")
 
     def test_a_delayed_unchanged_first_read_of_a_mid_run_log_is_a_baseline_not_a_second_window(self) -> None:
         out = run_ps(r"""
@@ -560,6 +724,20 @@ def _runner_snippet(start_marker: str, end_marker: str) -> str:
     return source[start:source.index(end_marker, start)]
 
 
+def _mutated_wait_region(old: str, new: str):
+    """The runner's wait region with one fault put into it, for the rows that must fail on that fault."""
+    real = _runner_snippet
+
+    def snippet(start_marker: str, end_marker: str) -> str:
+        text = real(start_marker, end_marker)
+        if (start_marker, end_marker) != _WAIT_REGION:
+            return text
+        assert old in text, old
+        return text.replace(old, new)
+
+    return mock.patch.dict(globals(), _runner_snippet=snippet)
+
+
 # the runner's two hard-limit regions, executed verbatim: the derivation of the process budget, and the chunked wait + finalize (both sampling
 # branches, the unarmed-watch path and the growing-log path share one bound)
 _DERIVE_REGION = ("$effectiveProcessTimeoutMs = ", "\n\nif ($DryRun)")
@@ -589,17 +767,34 @@ if ($env:GS_PREWAIT) { [void]$process.WaitForExit(30000) }
 # r16 (sol r15 B1): GS_SETUP_MS is runner setup time spent between the launch and the wait region (the app keeps running)
 if ($env:GS_SETUP_MS) { Start-Sleep -Milliseconds ([int]$env:GS_SETUP_MS) }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-. ([scriptblock]::Create($env:GS_WAIT))
+# every wait the region asks the app for is noted on its way in: a bound on what is ASKED holds however long the host holds the caller
+$global:Waits = [System.Collections.Generic.List[int]]::new()
+$global:ScriptedNowMs = $null
+function Note-Wait([int]$Ms) { $global:Waits.Add($Ms); if ($null -ne $global:ScriptedNowMs) { $global:ScriptedNowMs += $Ms }; $Ms }
+# r5: GS_SCRIPTED_LAUNCH_CLOCK makes the launch clock, in the module and in the region, move only by the waits the region asks for, so what is
+# due at each step does not depend on the host
+if ($env:GS_SCRIPTED_LAUNCH_CLOCK) {
+    $global:ScriptedNowMs = [double]0
+    function Get-GuiSmokeSinceLaunchMs { param([Nullable[int64]]$LaunchTimestamp = $null) $global:ScriptedNowMs }
+    & (Get-Module gui-smoke-process-boundary) { function script:Get-GuiSmokeSinceLaunchMs { param([Nullable[int64]]$LaunchTimestamp = $null) $global:ScriptedNowMs } }
+}
+$noted = [regex]::Replace($env:GS_WAIT, '\$process\.WaitForExit\(([^()]+)\)', '$$process.WaitForExit((Note-Wait $1))', 'IgnoreCase')
+$code = ($noted -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"   # every other mention of the method is a call the note missed
+$unnotedSites = [regex]::Matches($code, 'WaitForExit', 'IgnoreCase').Count - [regex]::Matches($code, 'WaitForExit\(\(Note-Wait ', 'IgnoreCase').Count
+. ([scriptblock]::Create($noted))
 $waitedMs = [int]$sw.ElapsedMilliseconds
 $alive = -not $process.HasExited
 if ($alive) { $process.Kill($true) }
 [pscustomobject]@{ hardLimitMs = $hardLimitMs; waitedMs = $waitedMs; timedOut = [bool]$processBoundary.timedOut; outcome = [string]$processBoundary.outcome
     timeoutMs = [int]$processBoundary.timeoutMs; exitCode = [int]$processBoundary.exitCode; alive = $alive; samples = $hostLoadDuringSamples.Count
-    loopEndMs = [int]$hostLoadSampleLoopElapsedMs; expiryMs = $noProgressWatch.ExpiryMs; armed = [bool]$noProgressWatch.Armed } | ConvertTo-Json -Compress
+    loopEndMs = [int]$hostLoadSampleLoopElapsedMs; expiryMs = $noProgressWatch.ExpiryMs; armed = [bool]$noProgressWatch.Armed
+    lastAliveMs = [double]$lastAliveMs; finalWaitMs = [int]$processBoundary.finalWaitMs; unnotedSites = $unnotedSites
+    longestWaitMs = [int]($global:Waits | Measure-Object -Maximum).Maximum; waitCount = $global:Waits.Count
+    lastSampleMs = Get-Variable -Name hostLoadLastSampleAtMs -ValueOnly -ErrorAction SilentlyContinue } | ConvertTo-Json -Compress
 """
 
-_NEVER_EXITS_NO_LOG = "Start-Sleep -Seconds 20"
-_NEVER_EXITS_GROWING_LOG = "1..40 | ForEach-Object { Add-Content -LiteralPath $env:GS_LOG -Value 'tick'; Start-Sleep -Milliseconds 500 }"
+_NEVER_EXITS_NO_LOG = _UNTIL_CALLER_EXITS
+_NEVER_EXITS_GROWING_LOG = _FIND_CALLER + "do { Add-Content -LiteralPath $env:GS_LOG -Value 'tick' } while (-not $caller.WaitForExit(500))"
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
@@ -614,8 +809,17 @@ class LegDerivedHardDeadline(unittest.TestCase):
                       GS_DERIVE=_runner_snippet(*_DERIVE_REGION), GS_WAIT=_runner_snippet(*_WAIT_REGION), **extra)
 
     def _assert_ended_at_the_leg_deadline(self, out: dict) -> None:
-        # the observed behaviour first: the stub never exits within 20 s, so only a leg-derived deadline can end it sooner
-        self.assertLess(out["waitedMs"], 12000, "the process outlived the leg-derived deadline: the job timeout is still its only bound")
+        # the observed behaviour first: the stub never exits while its caller runs, so only a leg-derived deadline can end it. Read on the launch
+        # clock, never as a wall-time cap, which a held host breaks: no wait that saw the app running was chosen at or after D, none asked for more
+        # than one chunk (W = 1000 gives 250 ms), and none was added after the deadline
+        self.assertEqual(0, out["unnotedSites"], "a wait in the region escaped the note")
+        # the region's two chunk waits are its only ones: a third, wherever it is put and however it is written, can run past D
+        code = "\n".join(line for line in _runner_snippet(*_WAIT_REGION).splitlines() if not line.lstrip().startswith("#"))
+        self.assertEqual(["$process.WaitForExit($hostLoadChunkMs)", "$process.WaitForExit($noProgressChunkWaitMs)"],
+                         re.findall(r"(?i)[^\s(]*waitforexit[^)\n]*\)?", code), "the wait region asks for a wait of its own")
+        self.assertLessEqual(out["longestWaitMs"], 250, "a wait longer than one chunk can run past the deadline")
+        self.assertLess(out["lastAliveMs"], 3000, "the process outlived the leg-derived deadline: the job timeout is still its only bound")
+        self.assertEqual(0, out["finalWaitMs"], "the deadline was reached: the finalize starts no wait of its own")
         self.assertTrue(out["timedOut"], "the process is ended at the leg-derived deadline, not left to the one-hour job timeout")
         self.assertFalse(out["alive"], "the owned tree is killed")
         self.assertEqual(124, out["exitCode"])
@@ -663,9 +867,131 @@ class LegDerivedHardDeadline(unittest.TestCase):
         self._assert_ended_at_the_leg_deadline(self._run_runner_wiring(_NEVER_EXITS_GROWING_LOG, 0))
 
     def test_a_short_leg_whose_log_keeps_growing_is_ended_at_the_leg_deadline_with_host_load_sampling(self) -> None:
-        out = self._run_runner_wiring(_NEVER_EXITS_GROWING_LOG, 500)
+        # on a launch clock that only the asked waits move: a host held past D on the real clock leaves no tick to sample, and the row must see one
+        with mock.patch.dict(os.environ, GS_SCRIPTED_LAUNCH_CLOCK="1"):
+            out = self._run_runner_wiring(_NEVER_EXITS_GROWING_LOG, 500)
         self._assert_ended_at_the_leg_deadline(out)
-        self.assertGreaterEqual(out["samples"], 1, "the sampling branch ran")
+        self.assertEqual(6, out["samples"], "samples at 500, 1000, 1500, 2000, 2500 and 3000 ms")
+
+    def test_the_log_writing_stand_in_ends_with_its_caller_even_when_the_pid_is_taken_over(self) -> None:
+        # the pid has been reused, as a stand-in can meet it: from lookup number GS_REPLACED_FROM on, a lookup answers another process, one started
+        # after the stand-in (0: reused before its first look; 1: after it), and so does a wait on a process object whose handle was never taken
+        # (.NET on Windows opens one by pid at each such wait). It must never follow that process, and it must still end when its caller does.
+        # r6: same_tick gives the process found the stand-in's own start time, which Linux does by itself when both start within one 10 ms tick.
+        for name, stub in (("writer", _NEVER_EXITS_GROWING_LOG), ("waiter", _UNTIL_CALLER_EXITS)):
+            for replaced_from, same_tick in ((0, ""), (0, "1"), (1, "")):
+                with self.subTest(stand_in=name, replaced_from_lookup=replaced_from, same_tick=bool(same_tick)):
+                    out = run_ps(r"""
+$env:GS_TRACE = Join-Path $env:GS_TMP 'trace'
+$env:GS_LOG = Join-Path $env:GS_TMP 'writer.log'
+$env:GS_GATE = Join-Path $env:GS_TMP 'other.pid'
+$env:GS_LOOKED = Join-Path $env:GS_TMP 'looked'
+$caller = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'
+$shim = @'
+$script:n = 0
+function Get-Process { param($Id)
+    if ($script:n++ -ge [int]$env:GS_REPLACED_FROM) {
+        while (-not (Test-Path -LiteralPath $env:GS_GATE)) { Start-Sleep -Milliseconds 50 }
+        $Id = [int](Get-Content -LiteralPath $env:GS_GATE)
+    }
+    $real = Microsoft.PowerShell.Management\Get-Process -Id $Id -ErrorAction SilentlyContinue
+    Set-Content -LiteralPath $env:GS_LOOKED -Value 'looked'
+    if (-not $real) { return }
+    $seen = [pscustomobject]@{ Real = $real; Taken = $false; Waited = $false }
+    $seen | Add-Member -MemberType ScriptProperty -Name StartTime -Value {
+        $own = [Diagnostics.Process]::GetCurrentProcess().StartTime; $real = $this.Real.StartTime
+        Add-Content -LiteralPath $env:GS_TRACE -Value "found $($this.Real.Id) started $($real.ToString('o')), stand-in $PID started $($own.ToString('o'))"
+        if ($env:GS_SAME_TICK) { $own } else { $real } }
+    $seen | Add-Member -MemberType ScriptProperty -Name SafeHandle -Value { $this.Taken = $true; $this.Real.SafeHandle }
+    $seen | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms)
+        if (-not $this.Waited) { $this.Waited = $true; Add-Content -LiteralPath $env:GS_TRACE -Value "waits for $($this.Real.Id)" }
+        if ($this.Taken) { return $this.Real.WaitForExit($ms) }
+        [void](Microsoft.PowerShell.Management\Get-Process -Id ([int](Get-Content -LiteralPath $env:GS_GATE))).WaitForExit($ms); $false }
+    $seen
+}
+'@
+$env:GS_CALLER_PID = [string]$caller.p.Id
+Start-Sleep -Milliseconds 50   # a caller is older than its stand-in by more than a Linux start tick (10 ms); a held host only makes it older
+$standIn = New-Stub ($shim + "`n" + $env:GS_STUB)
+$env:GS_CALLER_PID = [string]$PID
+$other = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'   # started after the stand-in, as a process that takes over a pid is
+Set-Content -LiteralPath ($env:GS_GATE + '.part') -Value $other.p.Id
+Move-Item -LiteralPath ($env:GS_GATE + '.part') -Destination $env:GS_GATE
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$wanted = if ($env:GS_WRITES) { $env:GS_LOG } else { $env:GS_LOOKED }
+if ($env:GS_REPLACED_FROM -eq '1') {
+    while (-not (Test-Path -LiteralPath $wanted) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 50 }
+    $caller.p.Kill($true)
+}
+$ended = $standIn.p.WaitForExit(30000)
+$wrote = Test-Path -LiteralPath $env:GS_LOG
+foreach ($s in $standIn, $other, $caller) { if (-not $s.p.HasExited) { $s.p.Kill($true) } }
+$trace = "caller $($caller.p.Id), other $($other.p.Id): " + ((Get-Content -LiteralPath $env:GS_TRACE -ErrorAction SilentlyContinue) -join '; ')
+[pscustomobject]@{ wrote = $wrote; ended = $ended; trace = $trace } | ConvertTo-Json -Compress
+""", GS_STUB=stub, GS_REPLACED_FROM=str(replaced_from), GS_SAME_TICK=same_tick, GS_WRITES="1" if name == "writer" else "")
+                    self.assertTrue(out["ended"], "the stand-in followed the pid to another process: " + out["trace"])
+                    self.assertEqual(name == "writer" and replaced_from == 1, out["wrote"],
+                                     "it writes only while its own caller is the one it found: " + out["trace"])
+
+    def test_a_stand_in_waits_only_for_a_process_that_started_before_it(self) -> None:
+        # the start time of the process found, from 1 s before to 1 s after the stand-in's own, in 100 ns (100000 is one Linux tick). A caller always
+        # started before its stand-in; a process that took the pid over started after it, and a coarse clock can give that one an equal time. The
+        # stand-in's own start is now, and 100 ms before, at and after each clock change of 2026 in the local zone (adversary A1: start times are
+        # local times). TZ sets that zone off Windows; on Windows it is the host's, and a host without a clock change checks "now" only.
+        offsets = (-10_000_000, -2_000_000, -100_000, -1, 0, 1, 100_000, 2_000_000, 10_000_000)
+        own_start = "[Diagnostics.Process]::GetCurrentProcess().StartTime"
+        for name, stub in (("writer", _NEVER_EXITS_GROWING_LOG), ("waiter", _WAIT_CALLER)):
+            self.assertEqual(1, stub.count(own_start))
+            with self.subTest(stand_in=name):
+                out = run_ps(r"""
+$env:GS_LOG = Join-Path $env:GS_TMP 'writer.log'
+function Get-Process { $global:Found }
+$owns = @([Diagnostics.Process]::GetCurrentProcess().StartTime)
+$t = [datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+while ($t.Year -eq 2026) {
+    $n = $t.AddHours(1)
+    if ([TimeZoneInfo]::Local.GetUtcOffset($t) -ne [TimeZoneInfo]::Local.GetUtcOffset($n)) {
+        foreach ($ms in -100, 0, 100) { $owns += $n.AddMilliseconds($ms).ToLocalTime() }
+    }
+    $t = $n
+}
+$rows = foreach ($own in $owns) {
+    $global:Own = $own
+    $waitedFor = foreach ($offset in $env:GS_OFFSETS -split ',') {
+        $global:Waited = $false
+        $global:Found = [pscustomobject]@{ StartTime = $own.ToUniversalTime().AddTicks([long]$offset).ToLocalTime(); SafeHandle = 0 }
+        $global:Found | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $global:Waited = $true; $true }
+        & ([scriptblock]::Create($env:GS_STUB))
+        if ($global:Waited) { [long]$offset }
+    }
+    [pscustomobject]@{ own = $own.ToString('o'); waitedFor = @($waitedFor) }
+}
+[pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
+""", GS_STUB=stub.replace(own_start, "$global:Own"), GS_OFFSETS=",".join(map(str, offsets)), TZ="America/Chicago")
+                if os.name != "nt":
+                    self.assertEqual(7, len(out["rows"]), "now, and three starts around each of the two clock changes")
+                for row in out["rows"]:
+                    self.assertEqual([offset for offset in offsets if offset < 0], row["waitedFor"], "stand-in started " + row["own"])
+
+    def test_a_region_that_never_records_a_sample_fails_the_growing_log_row(self) -> None:
+        # r5 (adversary A2): the row read "no sample was due" from the times alone, which a budget spent before the wait region gives too
+        with _mutated_wait_region("$hostLoadDuringSamples.Add($newSample)", "$null = $newSample"), \
+                mock.patch.dict(os.environ, GS_SETUP_MS="3300"), self.assertRaisesRegex(AssertionError, "samples"):
+            self.test_a_short_leg_whose_log_keeps_growing_is_ended_at_the_leg_deadline_with_host_load_sampling()
+
+    def test_every_due_sample_is_taken_at_any_sampling_interval(self) -> None:
+        # the sampling loop on a launch clock that only the asked waits move, so no host can change the count: every interval on both sides of the
+        # 250 ms chunk and of the 3000 ms deadline. Oracle: a wait is min(interval, chunk, time left); a sample is due a whole interval after the last
+        for sample_ms in (100, 250, 300, 500, 750, 1000, 2999, 3000, 3001, 3100):
+            now = last = due = 0
+            while now < 3000:
+                now += min(sample_ms, 250, 3000 - now)
+                if now - last >= sample_ms:
+                    due, last = due + 1, now
+            with self.subTest(sample_interval_ms=sample_ms), mock.patch.dict(os.environ, GS_SCRIPTED_LAUNCH_CLOCK="1"):
+                out = self._run_runner_wiring(_NEVER_EXITS_GROWING_LOG, sample_ms)
+                self._assert_ended_at_the_leg_deadline(out)
+                self.assertEqual(due, out["samples"], "samples taken on the wait-driven clock")
 
     def test_the_no_progress_window_can_never_outlast_the_leg_deadline(self) -> None:
         out = run_ps(r"""
@@ -921,7 +1247,7 @@ if (-not $s.p.HasExited) { $s.p.Kill($true) }
         self.assertFalse(self._exhausted("exit 7", 600000, 30000))
 
     def test_a_process_still_running_when_the_budget_ends_is_a_deadline_hit(self) -> None:
-        self.assertTrue(self._exhausted("Start-Sleep -Seconds 20", 600000, 300), "an app still alive at the check: the budget ran out under it")
+        self.assertTrue(self._exhausted(_UNTIL_CALLER_EXITS, 600000, 300), "an app still alive at the check: the budget ran out under it")
 
     def test_a_process_that_outlived_its_budget_before_exiting_is_a_deadline_hit(self) -> None:
         # r16: "outlived" is a monotonic fact (seen running at 900 ms of a 500 ms budget), no longer a wall lifetime
@@ -1092,7 +1418,7 @@ class AnOverrunRecognizedAfterAStallVerdictCarriesTheTimeoutReasonNotTheStallOne
     so the typed outcome stayed process_no_progress with a prose "ended before the whole budget" line for an app that outlived the budget (exit 124 was
     right, the reason was not). Class: a stale flag read after a state transition."""
 
-    def _call(self, stub: str, switches: str, budget_args: str) -> dict:
+    def _call(self, stub: str, switches: str, budget_args: str, exit_wait_ms: int = 29000) -> dict:
         # r16 (sol r15 B2): an overrun is a monotonic fact, the app seen running past the budget; budget_args may carry -LastAliveMs $alive, taken at 300 ms
         return run_ps(r"""
 $launch = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -1100,11 +1426,11 @@ $s = New-Stub '%s'
 while ((Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $launch) -lt 300) { Start-Sleep -Milliseconds 20 }
 $t = Get-GuiSmokeSinceLaunchMs -LaunchTimestamp $launch
 $alive = if (-not $s.p.HasExited) { $t } else { [double]0 }
-# 29 s, not 30 s: the 30 s sleeper must still be running after the 300 ms sighting above
-[void]$s.p.WaitForExit(29000)
+# a stub that exits by itself is waited for; a row whose stub never exits passes 0
+[void]$s.p.WaitForExit(%d)
 $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -StandardErrorTask $s.e -TimeoutMs 1 -ReportedTimeoutMs 3000 -NoProgressWindowMs 1000 -LaunchTimestamp $launch %s %s
 [pscustomobject]@{ timedOut = $r.timedOut; outcome = $r.outcome; noProgress = $r.noProgress; window = $r.noProgressWindowMs; exitCode = $r.exitCode; failures = @($r.failures) } | ConvertTo-Json -Compress
-""" % (stub, switches, budget_args))
+""" % (stub, exit_wait_ms, switches, budget_args))
 
     def _assert_plain_timeout(self, out: dict) -> None:
         self.assertTrue(out["timedOut"])
@@ -1124,7 +1450,7 @@ $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -Standar
         self._assert_plain_timeout(self._call("exit 0", "-NoProgressStalled -DeadlineReached", ""))
 
     def test_a_stall_verdict_over_a_process_still_running_is_still_process_no_progress(self) -> None:
-        out = self._call("Start-Sleep -Seconds 30", "-NoProgressStalled", "-LifetimeBudgetMs 600000")
+        out = self._call(_UNTIL_CALLER_EXITS, "-NoProgressStalled", "-LifetimeBudgetMs 600000", exit_wait_ms=0)
         self.assertTrue(out["timedOut"])
         self.assertEqual("process_no_progress", out["outcome"])
         self.assertTrue(out["noProgress"])
@@ -1212,7 +1538,7 @@ $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -Standar
 """ % (since_launch_s, stub, budget_ms))
 
     def test_a_stall_verdict_over_an_app_alive_past_the_whole_budget_is_a_timeout(self) -> None:
-        out = self._boundary("Start-Sleep -Seconds 30", 5, 1000)
+        out = self._boundary(_UNTIL_CALLER_EXITS, 5, 1000)
         self.assertTrue(out["timedOut"])
         self.assertEqual(124, out["exitCode"])
         self.assertEqual("timeout", out["outcome"], "the app was alive at the deadline: that is a timeout, not a stall that ended the leg early")
@@ -1223,13 +1549,13 @@ $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -Standar
         self.assertIn("exceeded the fail-closed process timeout of 3000 ms", text)
 
     def test_a_stall_verdict_over_an_app_alive_inside_the_whole_budget_is_still_process_no_progress(self) -> None:
-        out = self._boundary("Start-Sleep -Seconds 30", 0, 600000)
+        out = self._boundary(_UNTIL_CALLER_EXITS, 0, 600000)
         self.assertEqual("process_no_progress", out["outcome"])
         self.assertTrue(out["noProgress"])
         self.assertEqual(1000, out["window"])
 
     def test_a_stall_verdict_with_no_budget_to_judge_against_is_unchanged(self) -> None:
-        out = self._boundary("Start-Sleep -Seconds 30", 5, 0)
+        out = self._boundary(_UNTIL_CALLER_EXITS, 5, 0)
         self.assertEqual("process_no_progress", out["outcome"], "a caller that passes no -LifetimeBudgetMs is not judged")
 
     def test_the_probe_returns_no_stall_verdict_once_the_whole_budget_is_spent(self) -> None:
@@ -1276,21 +1602,23 @@ class TheDeadlineIsReachedWithUnderOneMsOfItLeft(unittest.TestCase):
     depend on how precisely the host's wait returns. Class: one deadline with two definitions of reached."""
 
     def _scripted(self, readings: str, deadline_ms: int) -> dict:
-        return run_ps(r"""
+        return run_ps(_BOUNDED_FIXTURE_WAIT + r"""
 $m = Get-Module gui-smoke-process-boundary
 $dir = Join-Path $env:GS_TMP 'scriptedclock'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 Set-Content -LiteralPath (Join-Path $dir 'mlvapp-1.log') -Value ('x' * 500) -NoNewline
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 50 -ProbeWaitMs 2000
 # armed on the real clock (P is well under a second after the watch's own launch), so E = P + 50 is long past at every scripted reading below
-$armPollStalled = $false
-for ($i = 0; $i -lt 5 -and (-not $w.Armed -or $null -ne $w.Pending); $i++) {
-    if ($null -ne $w.Pending) { [void]$w.Pending.Finished.WaitOne(30000) }
+$got = @{ armPollStalled = $false }
+$w.ProbeWaitMs = 50
+Wait-ForFixture -Failure 'the arming probe did not finish within 30 s' -Poll {
     $wasArmed = [bool]$w.Armed
     $pollStalled = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 3600000)
     # the poll(s) that arm the watch return no verdict (P and the verdict share one reading, so E = P + 50 is ahead of it): kept, not discarded
-    if (-not $wasArmed -and $pollStalled) { $armPollStalled = $true }
+    if (-not $wasArmed -and $pollStalled) { $got.armPollStalled = $true }
+    $w.Armed -and $null -eq $w.Pending
 }
-if (-not $w.Armed -or $null -ne $w.Pending) { throw 'the arming probe did not finish' }
+$w.ProbeWaitMs = 2000
+$armPollStalled = $got.armPollStalled
 # P is pinned to the launch (adversary 2e95fdc8 A2): a parent descheduled during the real arming poll would otherwise credit P late, and E = P + 50 could land past a scripted reading
 $w.LastProgressMs = [int64]0
 # the next probe blocks for the rest of the test: it never answers, as on a stalled share
@@ -1352,17 +1680,31 @@ class TheProcessBudgetIsSpentFromTheLaunchNotFromALoopStopwatch(unittest.TestCas
         for sample_ms in (0, 500):
             out = self._setup(2200, sample_ms)
             self.assertEqual(3000, out["hardLimitMs"])
-            # 2200 ms of the 3000 ms budget were spent before the wait region: about 800 ms remain, never another whole 3000 ms
-            self.assertLess(out["waitedMs"], 2000, "sample_ms=%d: the wait was granted a fresh budget after the setup" % sample_ms)
+            # 2200 ms of the 3000 ms budget were spent before the wait region: about 800 ms remain, never another whole 3000 ms. Read on the launch
+            # clock: a fresh budget would have the app seen running at or after D
+            self.assertEqual(0, out["unnotedSites"])
+            self.assertLessEqual(out["longestWaitMs"], 250, "sample_ms=%d: a wait longer than one chunk" % sample_ms)
+            self.assertLess(out["lastAliveMs"], 3000, "sample_ms=%d: the wait was granted a fresh budget after the setup" % sample_ms)
+            self.assertEqual(0, out["finalWaitMs"])
             self.assertTrue(out["timedOut"])
             self.assertEqual("timeout", out["outcome"])
             self.assertEqual(124, out["exitCode"])
             self.assertFalse(out["alive"])
 
+    def test_a_wait_added_where_the_budget_is_found_spent_fails_the_row(self) -> None:
+        # r5 (adversary A1): such a wait runs past D. Neither the letter case of the call nor a chunk-sized length may hide it
+        for added in ("[void]$process.waitforexit(2000)", "[void]$process.WaitForExit($noProgressChunkMs)"):
+            for guard in ("if ($hostLoadChunkMs -le 0) {", "if ($noProgressChunkWaitMs -le 0) {"):
+                with self.subTest(added=added, inside=guard), _mutated_wait_region(guard, guard + "\n" + added), \
+                        self.assertRaisesRegex(AssertionError, "a wait was asked once the budget was spent"):
+                    self.test_no_wait_or_probe_starts_once_the_setup_spent_the_whole_budget()
+
     def test_no_wait_or_probe_starts_once_the_setup_spent_the_whole_budget(self) -> None:
         for sample_ms in (0, 500):
             out = self._setup(3300, sample_ms)
-            self.assertLess(out["waitedMs"], 1500, "sample_ms=%d: a wait started after the launch deadline" % sample_ms)
+            self.assertEqual(0, out["waitCount"], "sample_ms=%d: a wait was asked once the budget was spent" % sample_ms)
+            self.assertEqual(0, out["unnotedSites"], "sample_ms=%d: a wait in the region escaped the note" % sample_ms)
+            self.assertEqual([0, 0], [out["lastAliveMs"], out["finalWaitMs"]], "sample_ms=%d: a wait started after the launch deadline" % sample_ms)
             self.assertEqual(0, out["samples"], "no interior sample is taken once the budget is gone")
             self.assertTrue(out["timedOut"])
             self.assertEqual(124, out["exitCode"])
@@ -1486,22 +1828,20 @@ $logRoot = $env:GS_TMP
     def test_after_the_first_growth_a_stopped_log_is_judged_on_the_leg_window_not_the_load_window(self) -> None:
         # scaled: load window 30 s, leg window 600 ms. The app writes its first line (arms), writes again (the load is over), then stops.
         # -2 r1: the load ends on the `gui_smoke.` marker that growth carries (the incident's gui_smoke.foreground_request line), not on any growth
-        out = run_ps(r"""
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'loadspent'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value ('x' * 100)
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 600 -LoadWindowMs 30000 -ProbeWaitMs 2000
-$arm = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
-Start-Sleep -Milliseconds 900
-$quietLoad = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
+$arm = [bool](Step-Watch $w 0 60000)
+$quietLoad = [bool](Step-Watch $w 900 60000)
 Add-Content -LiteralPath $log -Value '[2026-11-19T10:00:04.000Z] [info] [0x1a2b] gui_smoke.foreground_request requested=1 verified=1 (MainWindow.cpp:10277)'
-$grew = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
-Start-Sleep -Milliseconds 900
-$stalled = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 60000)
+$grew = [bool](Step-Watch $w 1000 60000)
+$stalled = [bool](Step-Watch $w 1900 60000)
 $active = [int64]$w.ActiveWindowMs
 Stop-GuiSmokeLogProgressWatch -Watch $w
 [pscustomobject]@{ arm = $arm; quietLoad = $quietLoad; grew = $grew; stalled = $stalled; active = $active } | ConvertTo-Json -Compress
-""")
+""", scripted_steps=4)
         self.assertFalse(out["arm"])
         self.assertFalse(out["quietLoad"], "a silent first stretch (the load) keeps its load window (r9: a healthy silent load is not a stall)")
         self.assertFalse(out["grew"])
@@ -1645,7 +1985,7 @@ $aSecondBeforeTheOrigin = -[int64]$hz
 $w = New-GuiSmokeLogProgressWatch -LogRoot (Join-Path $env:GS_TMP 'nolaunchsentinel') -WindowMs 1000 -LaunchTimestamp $aSecondBeforeTheOrigin
 $keptStamp = [int64]$w.LaunchTimestamp
 Stop-GuiSmokeLogProgressWatch -Watch $w
-$s = New-Stub 'Start-Sleep -Seconds 30'
+$s = New-Stub '& ([scriptblock]::Create($env:GS_WAIT_CALLER))'
 $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -StandardErrorTask $s.e -TimeoutMs 1 -ReportedTimeoutMs 1000 -NoProgressWindowMs 500 -NoProgressStalled -LifetimeBudgetMs 1000 -LaunchTimestamp $aSecondBeforeTheOrigin
 [pscustomobject]@{
     unset = Get-GuiSmokeSinceLaunchMs
@@ -1672,32 +2012,162 @@ class TheLoadAllowanceEndsOnTheGuiSmokeMarker(unittest.TestCase):
     once openMlvSet returns), and LOADED from then on (one-way)."""
 
     def test_a_start_up_growth_does_not_end_the_load_allowance(self) -> None:
-        # scaled: W = 1500, WL = 6000; the log exists, grows once about 0.5 s after arming, then stays silent; judged at about 3 s since launch
-        out = run_ps(r"""
+        # scaled: W = 1500, WL = 6000; the log exists, grows once 0.5 s after arming, then stays silent; judged at 3 s since launch, after the short
+        # window (0.5 s + W) has run out. The clock is scripted and each step waits for its probe: on a real clock a slow host wrote or read the
+        # growth too late for any poll before the 3 s end (CI: "16 not greater than 16").
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'startupgrowth'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value 'Qt start-up line' -NoNewline
-$launch = [Diagnostics.Stopwatch]::GetTimestamp()
-$since = { [double]([Diagnostics.Stopwatch]::GetTimestamp() - $launch) * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
 $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LoadWindowMs 6000 -ProbeWaitMs 300
-$stalledAt = -1; $armedAt = -1; $grownAt = -1
-while ((& $since) -lt 3000 -and $stalledAt -lt 0) {
-    if (Test-GuiSmokeLogProgressStalled -Watch $w) { $stalledAt = [int](& $since) }
-    if ($w.Armed -and $armedAt -lt 0) { $armedAt = [int](& $since) }
-    if ($armedAt -ge 0 -and $grownAt -lt 0 -and (& $since) -ge $armedAt + 500) { Add-Content -LiteralPath $log -Value 'a start-up growth line'; $grownAt = [int](& $since) }
-    Start-Sleep -Milliseconds 100
-}
+$atArm = [bool](Step-Watch $w 0)
+$armed = [bool]$w.Armed
+# the quiet interval before the first growth is judged too
+$atQuiet = [bool](Step-Watch $w 499)
+Add-Content -LiteralPath $log -Value 'a start-up growth line'
+$atGrowth = [bool](Step-Watch $w 500)
 $credited = [int64]$w.Files['mlvapp-1.log']
+$progressMs = [double]$w.LastProgressMs
+$judged = [bool](Step-Watch $w 3000)
 Stop-GuiSmokeLogProgressWatch -Watch $w
-[pscustomobject]@{ stalledAt = $stalledAt; armedAt = $armedAt; grownAt = $grownAt; credited = $credited; phase = $w.Phase; expiry = $w.ExpiryMs } | ConvertTo-Json -Compress
-""")
-        self.assertGreaterEqual(out["armedAt"], 0)
-        self.assertGreaterEqual(out["grownAt"], 0)
+[pscustomobject]@{ atArm = $atArm; armed = $armed; atQuiet = $atQuiet; atGrowth = $atGrowth; credited = $credited; progressMs = $progressMs; judged = $judged
+    phase = $w.Phase; expiry = $w.ExpiryMs } | ConvertTo-Json -Compress
+""", scripted_steps=4)
+        self.assertFalse(out["atQuiet"], "no stall verdict before the first growth")
+        self.assertTrue(out["armed"])
         self.assertGreater(out["credited"], len("Qt start-up line"), "the growth was credited")
-        self.assertEqual(-1, out["stalledAt"], "a start-up growth with no gui_smoke. line ended the load allowance: stalled at %s ms since launch, %s ms after the growth"
-                         % (out["stalledAt"], out["stalledAt"] - out["grownAt"]))
+        self.assertEqual(500, out["progressMs"], "the credited growth is progress at the poll that saw it")
+        self.assertEqual([False, False, False], [out["atArm"], out["atGrowth"], out["judged"]],
+                         "a start-up growth with no gui_smoke. line ended the load allowance: stalled at arming / at the growth / 2500 ms after it")
         self.assertEqual("LOADING", out["phase"])
-        self.assertGreaterEqual(out["expiry"], 6000 - 50, "while loading E is never below min(L, WL)")
+        self.assertEqual(6000, out["expiry"], "while loading E is never below min(L, WL)")
+
+    def test_the_start_up_growth_verdict_does_not_depend_on_how_long_a_probe_takes(self) -> None:
+        # the timing input of a step is how long its probe takes: swept from 0 to 900 ms, below and far above the 50 ms a step's poll waits. The same
+        # growth is credited at the same time and the load allowance runs out at exactly WL whatever the probe cost.
+        delays = (0, 150, 250, 300, 350, 600, 900)
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
+$rows = foreach ($delay in %s) {
+    $dir = Join-Path $env:GS_TMP ('slowprobe' + $delay); New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $log = Join-Path $dir 'mlvapp-1.log'
+    Set-Content -LiteralPath $log -Value 'Qt start-up line' -NoNewline
+    $w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LoadWindowMs 6000 -ProbeDelayMs $delay -ProbeWaitMs 300
+    $v = @(Step-Watch $w 0)
+    $v += Step-Watch $w 499
+    Add-Content -LiteralPath $log -Value 'a start-up growth line' -NoNewline
+    $v += Step-Watch $w 500
+    $credited = [int64]$w.Files['mlvapp-1.log']; $progressMs = [double]$w.LastProgressMs
+    $v += Step-Watch $w 3000
+    $v += Step-Watch $w 5999
+    $v += Step-Watch $w 6000
+    Stop-GuiSmokeLogProgressWatch -Watch $w
+    [pscustomobject]@{ delay = $delay; verdicts = $v; credited = $credited; progressMs = $progressMs }
+}
+[pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
+""" % ", ".join(str(d) for d in delays), scripted_steps=42)
+        self.assertEqual(list(delays), [row["delay"] for row in out["rows"]])
+        for row in out["rows"]:
+            with self.subTest(probe_delay_ms=row["delay"]):
+                self.assertEqual(len("Qt start-up linea start-up growth line"), row["credited"])
+                self.assertEqual(500, row["progressMs"])
+                self.assertEqual([False, False, False, False, False, True], row["verdicts"], "arm, quiet 499, growth, 3000, 5999, 6000 = WL")
+
+    def test_a_scripted_step_gives_up_only_on_a_probe_still_unfinished_after_30_s(self) -> None:
+        # the bound every fixture wait takes (Wait-ForFixture, driven through Step-Watch), on a fake clock (no sleeps): probe durations on both
+        # sides of 30 s, and the caller held (not at all; about 1 s; almost the whole bound; past it) at each kind of place it can be held -- a
+        # clock read, before the poll, after the poll has looked, in the sleep -- first reached early, just before the bound and at it. Times are
+        # ms from the step start.
+        durations = (0, 150, 2000, 29900, 29999, 30000, 30200, 35000, 60000, 90000)
+        places = [(h, seam, t) for h in (900, 1100, 29900, 35000) for seam in ("clock", "poll", "looked", "sleep") for t in (0, 29900, 30000)]
+        cases = [(w, d, 0, "none", 0) for w in (50, 5000) for d in durations] + [(5000, d, *place) for d in durations for place in places]
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
+function Use-Hold([string]$Seam) {
+    if ($Seam -eq $global:Seam -and $global:Released -lt 0 -and $global:FakeNow - 1000 -ge $global:From) {
+        $global:FakeNow += $global:Hold; $global:Released = $global:FakeNow - 1000
+    }
+}
+# the first reading of a step IS its start, so a caller can be held only from the second on
+function Get-StepClockMs { if ($global:ClockReads++ -gt 0) { Use-Hold 'clock' }; $global:FakeNow }
+function Start-Sleep { param($Milliseconds) Use-Hold 'sleep'; $global:Asked = [Math]::Max($global:Asked, $Milliseconds); $global:FakeNow += $Milliseconds }
+function Wait-FakeProbe([double]$Ms) {
+    $global:Asked = [Math]::Max($global:Asked, $Ms)
+    $global:FakeNow += [Math]::Max([double]0, [Math]::Min($Ms, $global:FakeDone - $global:FakeNow))
+    $global:FakeNow -ge $global:FakeDone
+}
+# one poll of the module: it waits for the probe once (0 ms after it has outrun that wait) and collects it if it finished
+function Test-GuiSmokeLogProgressStalled { param($Watch, $DeadlineMs)
+    Use-Hold 'poll'
+    $global:Looked = $global:FakeNow - 1000
+    if (Wait-FakeProbe $(if ($Watch.Hung) { 0 } else { $Watch.ProbeWaitMs })) { $Watch.Pending = $null } else { $Watch.Hung = $true }
+    $global:Looked = $global:FakeNow - 1000
+    Use-Hold 'looked'
+    $false
+}
+$rows = foreach ($case in ($env:GS_CASES | ConvertFrom-Json)) {
+    $wait, $duration, $global:Hold, $global:Seam, $global:From = $case
+    $global:FakeNow = [double]1000; $global:FakeDone = [double](1000 + $duration); $global:Released = -1; $global:Looked = -1; $global:Asked = 0; $global:ClockReads = 0
+    $finished = [pscustomobject]@{}
+    $finished | Add-Member -MemberType ScriptMethod -Name WaitOne -Value { param($ms) Wait-FakeProbe $ms }
+    $w = [pscustomobject]@{ Pending = [pscustomobject]@{ Finished = $finished }; Hung = $false; ProbeWaitMs = $wait }
+    $gaveUp = $false
+    try { [void](Step-Watch $w 0) } catch { if ("$_" -notlike 'the log probe did not finish within 30 s*') { throw }; $gaveUp = $true }
+    [pscustomobject]@{ gaveUp = $gaveUp; elapsed = $global:FakeNow - 1000; released = $global:Released; looked = $global:Looked; asked = $global:Asked }
+}
+[pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
+""", scripted_steps=len(cases), GS_CASES=json.dumps(cases))
+        self.assertEqual(len(cases), len(out["rows"]))
+        for (wait, duration, hold, seam, start), row in zip(cases, out["rows"]):
+            with self.subTest(module_wait_ms=wait, probe_ms=duration, held_ms=hold, held_at=seam, held_from_ms=start):
+                released = max(0, row["released"])
+                if row["gaveUp"]:
+                    # never on a result that was there by the bound: the probe was unfinished at a look made 30 s or more after the start
+                    self.assertGreaterEqual(row["looked"], 30000)
+                    self.assertGreater(duration, row["looked"])
+                else:
+                    self.assertGreaterEqual(row["elapsed"], duration)
+                # and it does give up: a probe still unfinished 100 ms past both the bound and the hold is not waited for
+                if duration > max(30000, released) + 100:
+                    self.assertTrue(row["gaveUp"])
+                self.assertLessEqual(row["elapsed"], max(30000 if row["gaveUp"] else duration, released) + 100)
+                self.assertLessEqual(row["asked"], 50, "no wait longer than 50 ms is requested, so none outlives a hold by more")
+
+    def test_the_hang_limit_ends_a_silent_script_whatever_number_of_steps_it_declares(self) -> None:
+        # run_ps's own limit, on a fake child and a fake clock (no sleeps): the child starts step i at i * gap seconds, then ends one gap later or
+        # never, with its own exit code 0, 1 or 7, and the parent is held once (not at all, or 30 / 200 s in either call, from four times around the
+        # first 180 s).
+        holds = [None] + [(seam, at, held) for seam in ("communicate", "monotonic", "kill") for at in (0, 170, 180, 360) for held in (30, 200)]
+        for steps in (0, 1, 12):
+            for gap in (1, 30, 179, 180, 181, 359, 361, 3100):
+                for hangs in (False, True):
+                    for hold, code in ((hold, code) for hold in holds for code in ((0,) if hangs else (0, 1, 7))):
+                        beats = [gap * (i + 1) for i in range(steps)]
+                        end = float("inf") if hangs else gap * (steps + 1)
+                        child = _FakeChild(beats, end, hold, code)
+                        with self.subTest(declared_steps=steps, seconds_between_steps=gap, hangs=hangs, parent_hold=hold, exit_code=code), \
+                                mock.patch.dict(globals(), subprocess=child, time=child):
+                            try:
+                                outcome = run_ps("", scripted_steps=steps)
+                            except child.TimeoutExpired:
+                                outcome = "ended for silence"
+                            except AssertionError as failed:
+                                outcome = str(failed).splitlines()[0]
+                            own = {} if code == 0 else "probe failed rc=%d" % code
+                            self.assertEqual("ended for silence" if child.killed else own, outcome, "a script that ended keeps its own result")
+                            # the parent decides on what it saw: a step started while it is held inside the kill itself comes too late to be seen
+                            decided = child.now - (child.held if hold and hold[0] == "kill" else 0)
+                            last = max((b for b in beats if b <= decided), default=0)
+                            if child.killed:
+                                self.assertLess(child.now, end, "a script that has ended is never rejected")
+                                self.assertGreaterEqual(decided - last, 180, "never ended less than 180 s after a step start")
+                                self.assertLessEqual(child.now - last, 181 + child.held, "ended late by more than the parent was held")
+                            else:
+                                self.assertGreaterEqual(child.now, end, "a script that never ends is always ended; an ended one is returned")
+                            if hangs:
+                                self.assertTrue(child.killed)
+                            elif gap <= 180:
+                                self.assertFalse(child.killed, "a script that starts a step at least every 180 s is never ended")
+                            if not child.held:
+                                self.assertEqual(hangs or gap > 180, child.killed)
 
     def test_the_gui_smoke_marker_switches_the_watch_to_loaded_and_the_leg_window(self) -> None:
         out = run_ps(r"""
@@ -1773,29 +2243,32 @@ class AWindowThatCannotRunOutByTheLimitMakesNoSilenceVerdict(unittest.TestCase):
     def test_a_loaded_log_that_keeps_growing_past_the_limit_is_never_stalled(self) -> None:
         # W = 1500, L = 3000, D = 4000; the app is LOADED and logs a record about every 200 ms until 3.9 s since launch (W leaves room for a probe that
         # starts slowly: a credited gap of a whole window would be a real stall)
-        out = run_ps(r"""
+        # the clock is scripted (a record every 200 ms of it, 0 to 3800, and one each at 1500 and 1501) and each step waits for its probe: on a
+        # real clock a slow host could reach the end of the loop with no growth credited late enough, or leave a whole window between two credits
+        times = sorted([*range(0, 3900, 200), 1500, 1501])
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'growingatlimit'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value '[2026-11-19T10:00:00.000Z] [info] [0x1a2b] interaction_trace event=gui_smoke.playback_policy mode=realtime (MainWindow.cpp:9879)'
-$launch = [Diagnostics.Stopwatch]::GetTimestamp()
-$since = { [double]([Diagnostics.Stopwatch]::GetTimestamp() - $launch) * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
-$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LimitMs 3000 -LaunchTimestamp $launch -ProbeWaitMs 1000
-$stalledAt = -1; $lastP = -1; $noneSeen = $false; $n = 0
-while ((& $since) -lt 3900 -and $stalledAt -lt 0) {
+$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 1500 -LimitMs 3000 -ProbeWaitMs 1000
+$stalledAt = -1; $lastP = -1; $n = 0
+$expiries = foreach ($at in ($env:GS_TIMES | ConvertFrom-Json)) {
     $n++
     Add-Content -LiteralPath $log -Value ('[2026-11-19T10:00:01.000Z] [info] [0x1a2b] frame {0} presented (MainWindow.cpp:1)' -f $n)
-    if (Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 4000) { $stalledAt = [int](& $since); $lastP = [int]$w.LastProgressMs }
-    if ($w.Armed -and [double]$w.ExpiryMs -lt 0) { $noneSeen = $true }
-    Start-Sleep -Milliseconds 200
+    if ((Step-Watch $w $at 4000) -and $stalledAt -lt 0) { $stalledAt = $at; $lastP = [int]$w.LastProgressMs }
+    [double]$w.ExpiryMs
 }
 $phase = [string]$w.Phase
 Stop-GuiSmokeLogProgressWatch -Watch $w
-[pscustomobject]@{ stalledAt = $stalledAt; lastP = $lastP; noneSeen = $noneSeen; phase = $phase } | ConvertTo-Json -Compress
-""")
+[pscustomobject]@{ stalledAt = $stalledAt; lastP = $lastP; expiries = @($expiries); phase = $phase } | ConvertTo-Json -Compress
+""", scripted_steps=len(times), GS_TIMES=json.dumps(times))
         self.assertEqual("LOADED", out["phase"])
         self.assertEqual(-1, out["stalledAt"], "a log still growing at L was judged stalled at %s ms since launch, its last progress at %s ms"
                          % (out["stalledAt"], out["lastP"]))
-        self.assertTrue(out["noneSeen"], "once P + W is past L the watch carries no expiry (-1)")
+        # every step credits its growth, so E = P + W = at + 1500 while that is at most L = 3000 and none (-1) from the first ms past it: 1500 is
+        # the last step with an expiry and 1501 the first without, so a limit 1 ms longer or shorter is seen
+        self.assertEqual([at + 1500 if at + 1500 <= 3000 else -1 for at in times], out["expiries"],
+                         "once P + W is past L the watch carries no expiry (-1)")
 
     def test_the_expiry_helper_gives_no_expiry_for_a_window_past_the_limit(self) -> None:
         out = run_ps(r"""
@@ -1820,31 +2293,32 @@ class AStallReportsTheSilenceThatRanOutNotTheLoadAllowance(unittest.TestCase):
     window in force is E - P."""
 
     def test_a_loading_stall_reports_wl_minus_p_and_the_boundary_prose_carries_it(self) -> None:
-        # scaled: W = 800, WL = 3000; the log arms at once, grows (no marker) at about 1 s, then stays silent; E = WL = 3000, silence about 2000 ms
-        out = run_ps(r"""
+        # scaled: W = 800, WL = 3000; the log arms at 0, grows (no marker) at 1 s, then stays silent; E = WL = 3000, silence 2000 ms. The clock is
+        # scripted and each step waits for its probe: on a real clock a growth credited after 2.2 s moved E past WL.
+        out = run_ps(_SCRIPTED_WATCH_CLOCK + r"""
 $dir = Join-Path $env:GS_TMP 'loadingstall'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $log = Join-Path $dir 'mlvapp-1.log'
 Set-Content -LiteralPath $log -Value '[2026-11-19T10:00:00.000Z] [info] [0x1a2b] Qt start-up (main.cpp:1)'
-$launch = [Diagnostics.Stopwatch]::GetTimestamp()
-$since = { [double]([Diagnostics.Stopwatch]::GetTimestamp() - $launch) * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
-$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 800 -LoadWindowMs 3000 -LimitMs 30000 -LaunchTimestamp $launch -ProbeWaitMs 1000
-$stalled = $false; $grown = $false
-while ((& $since) -lt 6000 -and -not $stalled) {
-    if (-not $grown -and (& $since) -ge 1000) { Add-Content -LiteralPath $log -Value '[2026-11-19T10:00:01.000Z] [info] [0x1a2b] a start-up growth (main.cpp:2)'; $grown = $true }
-    $stalled = [bool](Test-GuiSmokeLogProgressStalled -Watch $w -DeadlineMs 32000)
-    Start-Sleep -Milliseconds 50
-}
-$s = New-Stub ('& "' + $env:GS_PWSH + '" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"')
+$w = New-GuiSmokeLogProgressWatch -LogRoot $dir -WindowMs 800 -LoadWindowMs 3000 -LimitMs 30000 -ProbeWaitMs 1000
+$early = [bool](Step-Watch $w 0 32000)
+# the quiet interval before the first growth, past W = 800: the load allowance, not the leg window, is what judges it
+$early = [bool](Step-Watch $w 999 32000) -or $early
+Add-Content -LiteralPath $log -Value '[2026-11-19T10:00:01.000Z] [info] [0x1a2b] a start-up growth (main.cpp:2)'
+$early = [bool](Step-Watch $w 1000 32000) -or $early
+$early = [bool](Step-Watch $w 2999 32000) -or $early
+$stalled = [bool](Step-Watch $w 3000 32000)
+$s = New-Stub ('& "' + $env:GS_PWSH + '" -NoProfile -NonInteractive -Command "& ([scriptblock]::Create(`$env:GS_WAIT_CALLER))"')
 $r = Wait-GuiSmokeProcessBounded -Process $s.p -StandardOutputTask $s.o -StandardErrorTask $s.e -TimeoutMs 5000 -NoProgressStalled -NoProgressWindowMs ([int64]$w.ActiveWindowMs)
 Stop-GuiSmokeLogProgressWatch -Watch $w
-[pscustomobject]@{ stalled = $stalled; phase = $w.Phase; p = $w.LastProgressMs; expiry = $w.ExpiryMs; active = [int64]$w.ActiveWindowMs; window = $r.noProgressWindowMs
+[pscustomobject]@{ stalled = $stalled; early = $early; phase = $w.Phase; p = $w.LastProgressMs; expiry = $w.ExpiryMs; active = [int64]$w.ActiveWindowMs; window = $r.noProgressWindowMs
     failures = @($r.failures) } | ConvertTo-Json -Compress -Depth 4
-""")
+""", scripted_steps=5)
+        self.assertFalse(out["early"], "no stall verdict before E = WL")
         self.assertTrue(out["stalled"])
         self.assertEqual("LOADING", out["phase"])
         self.assertEqual(3000, out["expiry"], "E = WL while the allowance from the launch is the later end")
         silence = round(out["expiry"] - out["p"])
-        self.assertGreaterEqual(silence, 800, "the silence that ran out is at least one leg window")
+        self.assertEqual([1000, 2000], [out["p"], silence], "the growth was credited at 1000 and the silence that ran out is WL - P")
         self.assertEqual(silence, out["active"], "a LOADING stall reported %s ms of silence, but the log was silent for %s ms (E - P)" % (out["active"], silence))
         self.assertEqual(silence, out["window"])
         self.assertTrue(any(("no log progress for %d ms" % silence) in f for f in out["failures"]), out["failures"])
@@ -1861,7 +2335,7 @@ class NoSilenceExpiryIsLaterThanTheLimitWhateverTimeTheWatchArms(unittest.TestCa
     capping E at L would claim one. No silence verdict is passed (E = -1) and the hard deadline ends the leg as a timeout. A window that fits after the
     late arming (an explicit -NoProgressTimeoutMs of 2000 ms) still fires by L."""
 
-    _DELAYED_ARMING = "Start-Sleep -Milliseconds 2000; Add-Content -LiteralPath $env:GS_LOG -Value 'first line'; Start-Sleep -Seconds 30"
+    _DELAYED_ARMING = "Start-Sleep -Milliseconds 2000; Add-Content -LiteralPath $env:GS_LOG -Value 'first line'; & ([scriptblock]::Create($env:GS_WAIT_CALLER))"
 
     def _run(self, sample_ms: int, override_ms: int = 0) -> dict:
         extra = {"GS_OVERRIDE_MS": str(override_ms)} if override_ms else {}
