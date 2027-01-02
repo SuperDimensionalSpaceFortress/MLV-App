@@ -8,9 +8,11 @@ heavy slot, C:\\mlvtmp\\locks or the real feed, and no test opens a heavy-slot m
 """
 
 import concurrent.futures
+import contextlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -21,6 +23,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,7 +37,16 @@ PWSH = shutil.which("pwsh.exe") or shutil.which("pwsh")
 pytestmark = pytest.mark.skipif(os.name != "nt" or not PWSH, reason="the heavy-slot A/B tools are Windows PowerShell 7 tools")
 
 POLL = 0.3
+LOG_READ_TRIES = 100     # 0.05 s apart
 UTC = timezone.utc
+# The one allowance for "a is not later than b" between two UTC stamps: the host may step its UTC clock back a little between them (time
+# sync), which reorders an in-order write. It also covers the millisecond cut, and stays far under the 0.5 s a stamp mutant is made late by.
+CLOCK_STEP = timedelta(milliseconds=50)
+
+
+def _in_order(a: datetime, b: datetime) -> bool:
+    """a is not later than b, within CLOCK_STEP."""
+    return a <= b + CLOCK_STEP
 
 
 def _ps(args, timeout=120):
@@ -154,10 +166,11 @@ class Feed:
         self._thread.start()
 
     def _row(self):
-        now = datetime.now()
+        began, now = time.monotonic(), datetime.now()
         stamp = now.strftime("%d.%m.%Y,%H:%M:%S.") + f"{now.microsecond // 1000:03d}"
         with open(self.path, "a", encoding="ascii") as fh:
             fh.write(f"{stamp},20.0,{self.temp},40.0,No,No\n")
+        self.moved = began     # read before the append and kept once it is done: a delay anywhere makes the row older, never fresher
 
     def _run(self):
         while not self._stop.wait(0.2):
@@ -170,6 +183,20 @@ class Feed:
     def close(self):
         self._stop.set()
         self._thread.join(timeout=2)
+
+
+def _complete_lines(path: Path) -> list:
+    """The lines of one of the driver's logs that are written to their end (the newline is there). A read that is denied for a moment (another
+    process has the file) is tried again; one that stays denied for LOG_READ_TRIES tries is raised."""
+    if not path.exists():
+        return []
+    for left in range(LOG_READ_TRIES - 1, -1, -1):
+        try:
+            return [line for line in path.read_text(encoding="utf-8").split("\n")[:-1] if line.strip()]
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)
 
 
 class World:
@@ -204,6 +231,11 @@ class World:
         self.mutex = "Global\\MLV-HeavySlotAbDriver-test-" + uuid.uuid4().hex[:12]
         self.stdout = self.root / "driver.out.txt"
         self.stderr = self.root / "driver.err.txt"
+        self.children = []     # every driver that start() ran: close() lets none of them outlive the test
+
+    def feed_moved_at(self):
+        """When the writer began to append the feed's last row, on time.monotonic()'s clock (not the time somebody saw the row)."""
+        return self.feed.moved
 
     def set_memory(self, commit, phys):
         self.memory.write_text(json.dumps({"freeCommitGB": commit, "freePhysGB": phys}), encoding="ascii")
@@ -232,7 +264,9 @@ class World:
     def start(self, hours, block_minutes, extra=(), poll=POLL):
         out = open(self.stdout, "ab")
         err = open(self.stderr, "ab")
-        return subprocess.Popen(self.args(hours, block_minutes, extra, poll), stdout=out, stderr=err)
+        child = subprocess.Popen(self.args(hours, block_minutes, extra, poll), stdout=out, stderr=err)
+        self.children.append(child)
+        return child
 
     def text(self):
         return self.stdout.read_text(errors="replace") + self.stderr.read_text(errors="replace")
@@ -243,38 +277,54 @@ class World:
         except (OSError, ValueError):
             return None
 
+    def sample_lines(self):
+        return _complete_lines(self.window / "ab-samples.jsonl")
+
+    def row_lines(self):
+        return _complete_lines(self.window / "ab-blocks.jsonl")
+
     def samples(self):
-        path = self.window / "ab-samples.jsonl"
-        if not path.exists():
-            return []
-        rows = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
-                pass
-        return rows
+        return [json.loads(line) for line in self.sample_lines()]
 
     def blocks(self):
-        path = self.window / "ab-blocks.jsonl"
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.exists() else []
+        return [json.loads(line) for line in self.row_lines()]
+
+    def attempts(self):
+        """The switch rewrite attempts a finished driver printed (-ReportSwitchAttempts)."""
+        return _switch_attempts(self.stdout.read_text(encoding="utf-8", errors="replace"))
 
     def receipt(self):
         path = self.window / "ab-receipt.json"
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
     def close(self):
-        self.feed.close()
+        """Ends a driver that still runs (an assertion failed, or a wait ran out) and waits for it, then stops the feed."""
+        try:
+            for child in self.children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=60)
+        finally:
+            self.feed.close()
 
 
 def _wait(pred, timeout, step=0.05):
+    """The first truthy value of `pred`. The bound only makes a test end. The look that gives up starts at or after the deadline, for a host
+    that slept through it, and takes a true answer that came late: it is still true. A caller that may not START anything late asks its own
+    deadline afterwards."""
     end = time.monotonic() + timeout
-    while time.monotonic() < end:
+    while True:
+        late = time.monotonic() >= end
         value = pred()
         if value:
             return value
+        if late:
+            return None
         time.sleep(step)
-    return None
+
+
+def _sleep_until(when: datetime):
+    time.sleep(max(0.0, (when - datetime.now(UTC)).total_seconds()))
 
 
 def _reader_counts(tmp: Path, switch: Path) -> int:
@@ -285,6 +335,19 @@ def _is_live_b(doc) -> bool:
     return bool(doc) and doc.get("state") == "B" and doc.get("count") == 2
 
 
+def _hold_live_b(switch: Path):
+    """The switch, open and saying a live B / count 2, or None. The handle is taken BEFORE the record is read, and the record is read through
+    it: it is not delete-shared, so the driver cannot replace the file while it is open and what was read stays true."""
+    try:
+        holder = open(switch, "rb", buffering=0)
+    except OSError:
+        return None
+    if _is_live_b(_record(holder.read().decode("ascii", "replace"))):
+        return holder
+    holder.close()
+    return None
+
+
 def _read_during_b(w: "World", tmp: Path, timeout=120):
     """r8 (CI run 44317290799 shard 8/8): the reader's answer DURING a B block, by handshake, not by timing.
 
@@ -292,7 +355,10 @@ def _read_during_b(w: "World", tmp: Path, timeout=120):
     reads 1 for a reason the test is not asking about. The driver rewrites the switch file only when a block changes or it reverts, so a
     read counts only when the switch file is BYTE-IDENTICAL, and a live B / count 2, both before and after the reader ran. When the file
     changed during the read, that read is no evidence either way, and the next B block is read again. When the bracket holds and the
-    reader still says 1, that is the defect, returned at once. Returns (count or None, attempts); attempts name every bracket tried."""
+    reader still says 1, that is the defect, returned at once. Returns (count or None, attempts); attempts name every bracket tried.
+    `timeout` only ends the test; it judges nothing. A B block first seen at or after it gives None, which no caller accepts. A host may
+    pause this thread between that check and the call, so a call can start or end after the limit (it runs up to its own 120 s): what makes
+    its answer evidence is the bracket, not the time."""
     end = time.monotonic() + timeout
     attempts = []
     while time.monotonic() < end:
@@ -303,7 +369,7 @@ def _read_during_b(w: "World", tmp: Path, timeout=120):
             except (OSError, ValueError):
                 return None
         before = _wait(b_bytes, max(0.1, end - time.monotonic()))
-        if not before:
+        if not before or time.monotonic() >= end:
             break
         got = _reader_counts(tmp, w.switch)
         try:
@@ -428,6 +494,47 @@ def test_r8_a_read_inside_a_held_b_bracket_that_says_1_is_returned_not_retried(t
     monkeypatch.setattr(sys.modules[__name__], "_reader_counts", lambda _tmp, _path: 1)
     got, attempts = _read_during_b(_SwitchOnly(switch), tmp_path, timeout=10)
     assert got == 1 and attempts == [{"read": 1, "bracket_held": True}], attempts
+
+
+def test_the_reader_is_not_called_after_the_deadline_wherever_the_b_block_and_the_reads_fall(tmp_path, monkeypatch):
+    # sol r12: a budget of 1 s, and a B block first visible at 1.010 s on the last look, started the reader and gave its count
+    class Switch:
+        """The switch file: a B block from `from_ms` on, new bytes for every reader when `rolls`; one read of it takes `read_ms`."""
+
+        def __init__(self, clock, from_ms, read_ms, rolls):
+            self.switch, self.clock, self.from_ms, self.read_ms, self.rolls, self.starts = self, clock, from_ms, read_ms, rolls, []
+
+        def read_bytes(self):
+            self.clock.ms += self.read_ms
+            if self.clock.ms < self.from_ms:
+                raise OSError("no switch yet")
+            return json.dumps({"state": "B", "count": 2, "roll": len(self.starts) if self.rolls else 0}).encode("ascii")
+
+    late = answered = 0
+    for from_ms in [1_010, *range(0, 1_201, 25)]:
+        for read_ms in (0, 10, 60, 400):
+            for reader_ms in (0, 300, 5_000):
+                for rolls in (False, True):
+                    if rolls and not read_ms + reader_ms:
+                        continue     # a block that rolls under a reader that takes no time
+                    clock = _Clock()
+                    fake = Switch(clock, from_ms, read_ms, rolls)
+
+                    def reader(_tmp, _switch):
+                        fake.starts.append(clock.ms)
+                        clock.ms += reader_ms
+                        return 2
+
+                    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+                    monkeypatch.setattr(sys.modules[__name__], "_reader_counts", reader)
+                    got, attempts = _read_during_b(fake, tmp_path, timeout=1.0)
+                    case = (from_ms, read_ms, reader_ms, rolls, fake.starts, got, attempts)
+                    assert all(start < 1_000 for start in fake.starts), case
+                    assert got == (2 if fake.starts and not rolls else None), case
+                    assert len(attempts) == len(fake.starts), case
+                    late += not fake.starts
+                    answered += got == 2
+    assert late and answered, (late, answered)
 
 
 @pytest.mark.parametrize("name", sorted(ABORTS))
@@ -1133,21 +1240,751 @@ def test_r2_A1_a_receipt_that_closed_after_the_grace_is_dead_even_without_a_ledg
 
 
 def test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(tmp_path, me):
+    # CI run 51334939503: a slow runner put 0.465 s between a row's two stamps and a 0.3 s bound turned it red. Judged by ORDER only:
+    # the driver is one thread, so how long any step takes changes no order below (CLOCK_STEP covers a clock stepped back).
     w = World(tmp_path, "slowhost", me)
+    proc = too_slow = None
     try:
-        proc = w.start(0.004, 0.02, ["-ProbeDelaySeconds", "2.0"])   # 14.4 s window, 1.2 s blocks, every poll stalls 2 s
-        assert proc.wait(timeout=120) == 0, w.text()
-        rows = w.blocks()
-        assert len(rows) >= 3, rows
-        parse = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
-        start = parse(rows[0]["windowStartUtc"])
-        for r in rows:
-            assert abs((parse(r["utc"]) - parse(r["startUtc"])).total_seconds()) < 0.3, f"startUtc must be when the state was applied: {r}"
-            idx = int((parse(r["startUtc"]) - start).total_seconds() // 1.2)
-            assert r["block"] in (idx, idx - 1) and r["state"] == "AB"[r["block"] % 2], r
-        assert [r["block"] for r in rows] == sorted(r["block"] for r in rows)
+        # The window runs until the rows are there and the test then stops it, so no pause of the host can leave too few. The window (1 h)
+        # outlasts every limit of this test: the rows (300 s from the launch) and the exit (120 s from the stop).
+        proc = w.start(SLOW_HOST["hours"], SLOW_HOST["block_minutes"], ["-ProbeDelaySeconds", str(SLOW_HOST["probe"]),
+                       "-PostSwitchDelaySeconds", str(SLOW_HOST["post"]), "-ReportSwitchAttempts"])
+        finding, told = _await_second_row(w, proc)
+        if finding == "host-too-slow":
+            too_slow = told
+            pytest.skip(f"HOST_TOO_SLOW: {told}")
+        assert finding in ("rows", "ended"), told    # not: a feed that stands still, or a second poll without a second row
+        (w.window / "ab-stop").write_text("stop", encoding="ascii")
+        assert proc.wait(timeout=120) == 3 and w.receipt()["reason"] == "stop-file", w.text()
+        _assert_slow_host(w.blocks(), w.samples(), w.attempts())
+    finally:
+        code = _stop_and_close(w, proc)
+        # nobody asked this child to end, so any exit code found here is a fault and not a slow host: this failure replaces the skip
+        assert too_slow is None or code is None, f"the child ended by itself with exit code {code}: {too_slow}: {w.text()}"
+
+
+def _stop_and_close(w, proc):
+    """Ends a child that still runs and closes the fixture, also when the kill throws. Returns the exit code of a child found ended."""
+    try:
+        code = proc.poll() if proc else None
+        if proc and code is None:
+            proc.kill()
+            code = proc.returncode     # still None when the kill ended it; set when Popen.kill found it already ended and killed nothing
+        return code
     finally:
         w.close()
+
+
+# 4.2 s blocks, every poll stalls 5 s, longer than a block: block 1 was SCHEDULED before the poll of block 0 that it is APPLIED after, so a
+# log that copies the schedule is red. Each row is built 0.2 s after its switch write returned. One row after the first shows that point.
+SLOW_HOST = {"hours": 1.0, "block_minutes": 0.07, "probe": 5.0, "post": 0.2}
+SLOW_HOST_ROWS = 2
+SLOW_HOST_LIMIT = 300     # seconds: a guard against a hang, never a judgement of the driver's speed
+SLOW_HOST_STILL = 30      # seconds without a new feed row (one is due every 0.2 s) after which the feed stands still
+# ... once this many looks in a row, each after a sleep, have also seen no new row. The feed writer is a thread of this process: a host that
+# paused the whole process ages the feed without a look, and the writer gets its turn within these looks. A pause counts as one look.
+SLOW_HOST_STILL_LOOKS = 20
+
+
+def _record(line: str):
+    """The JSON object a log line holds, or None."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _is_stamp(text) -> bool:
+    """`text` is a stamp in the driver's form."""
+    try:
+        _parse_iso(text)
+    except (AssertionError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _is_arm_of(record, block) -> bool:
+    """The record's arm (and its count, where it has one) is the one the schedule wants for `block`."""
+    return record.get("state") == "AB"[block % 2] and ("count" not in record or (type(record["count"]) is int and record["count"] == 1 + block % 2))
+
+
+def _left_by_a_fault(w, samples, rows):
+    """The first thing the driver has left behind that a healthy driver short of its second row does not leave, or None. A healthy one has
+    printed only AB_DRIVER and AB_BLOCK lines, has no receipt, has a switch (when one can be read) whose arm and count are its own block's,
+    and its logs hold whole records: each row its block's arm, count and stamps in their order and its place on the one window's schedule,
+    each poll the block of a row, that block's arm and a stamp. No block is below 0.
+    samples and rows are the complete lines of the two logs, the samples read first."""
+    for line in w.text().splitlines():
+        if line.strip() and not line.startswith(("AB_DRIVER ", "AB_BLOCK ")):
+            return f"it said {line!r}"
+    if (w.window / "ab-receipt.json").exists():
+        return "it wrote its receipt"
+    switch = w.switch_doc()
+    if switch is not None and not (type(switch.get("block")) is int and switch["block"] >= 0 and "count" in switch
+                                   and _is_arm_of(switch, switch["block"])):
+        return f"its switch is not one of a running window: {switch}"     # REVERTED is no block's arm
+    blocks, windows = set(), set()
+    if switch is not None and "windowStartUtc" in switch:
+        windows.add(str(switch["windowStartUtc"]))
+    for line in rows:
+        row = _record(line) or {}
+        block = row.get("block")
+        stamps = ("utc", "startUtc", "switchWrittenUtc", "scheduledStartUtc", "windowStartUtc")
+        if not (type(block) is int and block >= 0 and "count" in row and _is_arm_of(row, block) and all(_is_stamp(row.get(name)) for name in stamps)):
+            return f"its blocks log holds a bad row: {line}"
+        try:
+            _assert_row_stamps(row)
+        except AssertionError as told:
+            return f"its blocks log holds a bad row: {told}"
+        # the schedule is the window's start plus whole blocks (4.2 s, whole milliseconds, so the cut stamps are exact), and no block is
+        # applied before it is due
+        due = _parse_iso(row["windowStartUtc"]) + block * timedelta(minutes=SLOW_HOST["block_minutes"])
+        if _parse_iso(row["scheduledStartUtc"]) != due or not _in_order(due, _parse_iso(row["startUtc"])):
+            return f"its blocks log holds a row off its window's schedule: {line}"
+        windows.add(row["windowStartUtc"])
+        blocks.add(block)
+    if len(windows) > 1:
+        return f"its records name more than one window start: {sorted(windows)}"
+    for line in samples:
+        poll = _record(line) or {}
+        block = poll.get("block")
+        if not (type(block) is int and block in blocks and _is_arm_of(poll, block) and _is_stamp(poll.get("utc"))):
+            return f"its samples log holds a bad poll, or one of a block without a row: {line}"
+    return None
+
+
+def _await_second_row(w, proc):
+    """Waits for the child, not for a stopwatch, and only observes: the caller judges. Returns (finding, text). The finding is "rows" (the
+    second row is in the blocks log), "ended" (the child has ended), "polled-on" (a second poll without a second row), and at
+    SLOW_HOST_LIMIT one of "feed-still", "fault-left" (_left_by_a_fault) or "host-too-slow" (alive on a moving feed with nothing left behind
+    but what a healthy driver leaves, which includes a child that stopped polling: the text counts its polls and gives the age of the last
+    one). What one look reads counts, when ever the look began or ended: the rows are judged afterwards, by their own stamps. The last three
+    findings come only from a look that STARTED at or after the limit, so no read they rest on is older than the limit; their ages are
+    counted back from that start. A look reads what excuses the driver (the feed) first and what speaks against it after that, the child's
+    status last. What comes after its own read in that last look is not seen here."""
+    began = time.monotonic()
+    polls_before, polled = 0, began
+    seen_at, unmoved = None, 0
+    while True:
+        now = time.monotonic()     # the look's own clock value, taken before its first read
+        moved = w.feed_moved_at()     # the writer's own stamp: a change seen late is not a late change
+        unmoved = unmoved + 1 if moved == seen_at else 0     # looks in a row that saw no new row
+        seen_at = moved
+        samples = w.sample_lines()
+        polls = len(samples)
+        if polls != polls_before:
+            polls_before, polled = polls, time.monotonic()     # first seen: taken after that read returned and before the next one
+        # polls before rows: the driver writes a block's row before the sample of the poll that applied it, so the rows read are no older
+        applied = w.row_lines()
+        rows = len(applied)
+        left = _left_by_a_fault(w, samples, applied) if now - began >= SLOW_HOST_LIMIT else None
+        ended = proc.poll() is not None
+        if rows >= SLOW_HOST_ROWS:
+            return "rows", w.text()
+        if ended:
+            return "ended", w.text()
+        # each poll outlasts a block (the probe delay is longer), so a second poll without a second row is a driver that does not write it
+        if polls >= SLOW_HOST_ROWS:
+            return "polled-on", f"the driver polled {polls} times and wrote {rows} row(s): {w.text()}"
+        if now - began >= SLOW_HOST_LIMIT:
+            last = f"the last poll first seen {max(0.0, now - polled):.3f} s before" if polls else "no poll seen"
+            still = max(0.0, now - moved)
+            seen = f"{rows} row(s) seen in {now - began:.3f} s, {polls} poll(s), the feed last moved {still:.3f} s before, {last}"
+            if still >= SLOW_HOST_STILL and unmoved >= SLOW_HOST_STILL_LOOKS:
+                return "feed-still", f"the driver is alive and its feed stands still: {seen}: {w.text()}"
+            if left:
+                return "fault-left", f"the driver is alive and {left}: {seen}: {w.text()}"
+            if still < SLOW_HOST_STILL:
+                return "host-too-slow", seen
+        time.sleep(0.05)
+
+
+class _Clock:
+    """The module's `time` for one test: a clock in whole milliseconds that only sleeps and looks move, so no wait is real. `woke` is when
+    the last sleep ended, which is where the look after it starts."""
+
+    def __init__(self, stop_at=None):
+        self.ms, self.woke, self.stop_at = 0, 0, stop_at
+
+    def monotonic(self):
+        return self.ms / 1000
+
+    def sleep(self, seconds):
+        to = self.ms + round(seconds * 1000)
+        self.ms = self.woke = self.stop_at if self.stop_at is not None and self.ms < self.stop_at < to else to
+
+
+class _SlowDriver:
+    """The World of the slow-host test and its driver process, in memory. The driver has one row and one poll from the start; the second row
+    is there from `second_ms` on (None: never). `first_poll_ms` delays the first poll, `polls_ms` makes it poll on, `ends_ms` ends it,
+    `look_ms` is the time the samples read of every look takes. In the look that starts where the clock was told to stop, ONE read is late:
+    `late` names it and the time it returns ("status" has read its value before the delay, the others read theirs after it).
+    `first_seen` is when a look first read a poll. `aborts_ms` is when it prints an abort line while it stays alive."""
+
+    returncode = None
+
+    def __init__(self, root: Path, clock: _Clock, second_ms=None, polls_ms=None, feed_stops_ms=None, ends_ms=None, look_ms=0, first_poll_ms=0,
+                 late=("samples", 300_010), aborts_ms=None):
+        self.root, self.window, self.clock = root, root / "window", clock
+        self.aborts_ms = aborts_ms
+        self.window.mkdir(parents=True)
+        self.second_ms, self.polls_ms, self.feed_stops_ms, self.ends_ms, self.look_ms = second_ms, polls_ms, feed_stops_ms, ends_ms, look_ms
+        self.first_poll_ms, self.late = first_poll_ms, late
+        self.first_seen = None
+
+    def start(self, hours, block_minutes, extra=(), poll=POLL):
+        return self
+
+    def poll(self):
+        code = 1 if self.ends_ms is not None and self.clock.ms >= self.ends_ms else None
+        self._delay("status")
+        return code
+
+    def wait(self, timeout=None):
+        return self.poll() or 3
+
+    def attempts(self):
+        return [_attempt(0, 0.010), _attempt(1, 5.500)]
+
+    def kill(self):
+        pass
+
+    def close(self):
+        pass
+
+    def _rows(self):
+        return 2 if self.second_ms is not None and self.clock.ms >= self.second_ms else 1
+
+    def _delay(self, read):
+        if self.clock.stop_at is not None and self.clock.ms == self.clock.stop_at and read == self.late[0]:
+            self.clock.ms = self.late[1]
+
+    def text(self):
+        aborted = self.aborts_ms is not None and self.clock.ms >= self.aborts_ms
+        return "AB_BLOCK \n" * self._rows() + ("AB_ABORT reason=driver-exception: made\n" if aborted else "")
+
+    def switch_doc(self):
+        return None
+
+    def row_lines(self):
+        self._delay("rows")
+        return [json.dumps(row) for row in self.blocks()]
+
+    def blocks(self):
+        return [_log_row(0, 0.010), _log_row(1, 5.500)][:self._rows()]
+
+    def samples(self):
+        return [json.loads(line) for line in self.sample_lines()]
+
+    def sample_lines(self):
+        self.clock.ms += self.look_ms
+        self._delay("samples")
+        polls = 1 if self.polls_ms is None else 1 + self.clock.ms // self.polls_ms
+        if self.clock.ms < self.first_poll_ms:
+            polls = 0
+        if polls and self.first_seen is None:
+            self.first_seen = self.clock.ms
+        return [json.dumps({"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.200))})] * polls
+
+    def feed_moved_at(self):
+        self._delay("feed")
+        return (self.clock.ms if self.feed_stops_ms is None else min(self.clock.ms, self.feed_stops_ms)) / 1000
+
+    def receipt(self):
+        return {"reason": "stop-file"}
+
+
+def _live_row(tmp_path, monkeypatch, stop_at=None, **driver):
+    """The slow-host test itself, run on a driver in memory and the test's own clock."""
+    clock = _Clock(stop_at)
+    fake = _SlowDriver(tmp_path / uuid.uuid4().hex[:8], clock, **driver)
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    monkeypatch.setattr(sys.modules[__name__], "World", lambda *_args, **_kw: fake)
+    test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(tmp_path, None)
+
+
+def _live_row_that_may_not_skip(tmp_path, monkeypatch, **driver):
+    """_live_row for a driver that has to pass or fail. A skip raised inside it would only mark the calling test skipped, which CI counts as
+    green, so a wait that skips a fault (or a row it saw) again would turn no run red."""
+    try:
+        _live_row(tmp_path, monkeypatch, **driver)
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"skipped, but this driver has to pass or fail: {skipped}")
+
+
+@pytest.mark.parametrize("second_ms,stop_at", [(299_950, None), (300_000, None), (300_010, 299_990)])
+def test_a_second_row_seen_by_a_look_that_reaches_the_limit_is_an_observation(tmp_path, monkeypatch, second_ms, stop_at):
+    # sol r8: the last case is a look that starts at 299.990 s and ends at 300.010 s with the second row
+    _live_row_that_may_not_skip(tmp_path, monkeypatch, second_ms=second_ms, stop_at=stop_at)
+
+
+def test_a_second_row_after_the_limit_on_a_moving_feed_is_a_host_too_slow_and_not_a_failure(tmp_path, monkeypatch):
+    # sol r8 TB-01: one row, and the second first visible at 300.001 s. It failed the test and killed a healthy driver.
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _live_row(tmp_path, monkeypatch, second_ms=300_001)
+    assert str(skipped.value) == ("HOST_TOO_SLOW: 1 row(s) seen in 300.000 s, 1 poll(s), the feed last moved 0.000 s before, "
+                                  "the last poll first seen 300.000 s before")
+
+
+@pytest.mark.parametrize("first_poll_ms,told", [
+    (20_000, "1 poll(s), the feed last moved 0.000 s before, the last poll first seen 280.000 s before"),
+    (600_000, "0 poll(s), the feed last moved 0.000 s before, no poll seen"),
+])
+def test_a_child_that_stopped_polling_on_a_moving_feed_is_skipped_with_its_polls_and_the_age_of_the_last(tmp_path, monkeypatch,
+                                                                                                      first_poll_ms, told):
+    # it looks the same as a slow host at the limit, so the skip must leave the trace
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _live_row(tmp_path, monkeypatch, first_poll_ms=first_poll_ms)
+    assert told in str(skipped.value), str(skipped.value)
+
+
+@pytest.mark.parametrize("driver,told", [
+    ({"polls_ms": 5_000}, "polled 2 times and wrote 1 row"),       # it goes on polling and never writes the second row
+    ({"feed_stops_ms": 10_000}, "its feed stands still"),          # alive, and nothing moves
+    ({"ends_ms": 60_000}, "AB_BLOCK"),                             # it ends by itself: the exit code and the reason are judged
+])
+def test_a_driver_that_never_writes_a_second_row_still_fails(tmp_path, monkeypatch, driver, told):
+    with pytest.raises(AssertionError, match=told):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, **driver)
+
+
+def test_the_wait_for_the_second_row_fails_no_slow_driver_and_passes_no_still_feed_wherever_the_row_and_the_looks_fall(tmp_path, monkeypatch):
+    def outcome(**driver):
+        clock = _Clock()
+        fake = _SlowDriver(tmp_path / uuid.uuid4().hex[:8], clock, **driver)
+        monkeypatch.setattr(sys.modules[__name__], "time", clock)
+        finding, told = _await_second_row(fake, fake)
+        # each finding holds what it names, and its text says so
+        assert finding != "rows" or fake._rows() == 2, told
+        assert finding != "polled-on" or "polled 2 times and wrote 1 row" in told, told
+        assert finding != "feed-still" or "its feed stands still" in told, told
+        assert finding != "host-too-slow" or clock.ms >= SLOW_HOST_LIMIT * 1000, clock.ms
+        return {"rows": "row", "ended": "ended", "polled-on": "fail", "feed-still": "fail", "host-too-slow": "skip"}[finding]
+
+    # a healthy driver: whenever its row comes and however long one look takes, never a failure; up to the limit always the row
+    for second in (0, 5_000, 150_000, 299_949, 299_950, 299_951, 299_999, 300_000, 300_001, 300_049, 300_050, 330_000, 600_000, None):
+        for look in (0, 20, 5_000, 40_000, 400_000):
+            got = outcome(second_ms=second, look_ms=look)
+            assert got == "row" if second is not None and second <= 300_000 else got in ("row", "skip"), (second, look, got)
+    # a feed that stopped: a failure from SLOW_HOST_STILL before the limit on
+    for stops, want in ((0, "fail"), (100_000, "fail"), (269_800, "fail"), (270_000, "fail"), (270_200, "skip"), (299_800, "skip")):
+        assert outcome(feed_stops_ms=stops) == want, stops
+    for every in (50, 5_000, 150_000, 299_000):
+        assert outcome(polls_ms=every) == "fail", every
+    for ends in (0, 60_000, 299_950, 300_000):
+        assert outcome(ends_ms=ends) == "ended", ends
+
+
+@pytest.mark.parametrize("driver,told", [
+    ({"feed_stops_ms": 285_000, "look_ms": 40_000}, "its feed stands still"),     # sol r10: stopped before the look that sees the last row of it
+])
+def test_a_feed_that_stopped_is_not_credited_as_moving_when_a_long_look_first_sees_it(tmp_path, monkeypatch, driver, told):
+    with pytest.raises(AssertionError, match=told):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, **driver)
+
+
+# sol r10 and r12: a look starts at 299.990 s (one before the deciding look) or at 300.000 s (the deciding look), its feed read returns at
+# 300.010 s, and the fault is at 300.001 s
+@pytest.mark.parametrize("start", [299_990, 300_000])
+@pytest.mark.parametrize("driver,told", [
+    ({"ends_ms": 300_001}, "AB_BLOCK"),
+    ({"polls_ms": 300_001}, "polled 2 times and wrote 1 row"),
+])
+def test_a_fault_that_arrives_while_a_look_waits_for_the_feed_is_not_skipped(tmp_path, monkeypatch, driver, told, start):
+    with pytest.raises(AssertionError, match=told):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, stop_at=start, late=("feed", 300_010), **driver)
+
+
+def test_an_exit_code_that_the_cleanup_finds_turns_the_skip_into_a_failure(tmp_path, monkeypatch):
+    # sol r12: the status read says "alive" at 300.000 s, the child ends with code 1 at 300.001 s, and the cleanup asks again at 300.010 s
+    with pytest.raises(AssertionError, match="the child ended by itself with exit code 1: 1 row"):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, stop_at=300_000, late=("status", 300_010), ends_ms=300_001)
+
+
+def test_a_kill_that_throws_still_closes_the_feed(tmp_path, monkeypatch):
+    closed = []
+
+    def no_kill(_self):
+        raise OSError("the kill was refused")
+
+    monkeypatch.setattr(_SlowDriver, "kill", no_kill)
+    monkeypatch.setattr(_SlowDriver, "close", lambda _self: closed.append(True))
+    with pytest.raises(OSError, match="the kill was refused"):
+        _live_row(tmp_path, monkeypatch)
+    assert closed == [True]
+
+
+def test_an_exit_that_the_kill_itself_finds_turns_the_skip_into_a_failure(tmp_path, monkeypatch):
+    # sol r13: the cleanup's status read says "alive", the child exits 3, Windows refuses the terminate and Popen.kill records the code. The
+    # kill here is Popen's own; only the two process calls under it are replaced.
+    def denied(_handle, _code):
+        raise PermissionError(5, "access is denied")
+
+    monkeypatch.setattr(subprocess, "_winapi", SimpleNamespace(TerminateProcess=denied, GetExitCodeProcess=lambda _h: 3, STILL_ACTIVE=259))
+    monkeypatch.setattr(_SlowDriver, "kill", subprocess.Popen.terminate)
+    monkeypatch.setattr(_SlowDriver, "_handle", 0, raising=False)
+    with pytest.raises(AssertionError, match="the child ended by itself with exit code 3"):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch)
+
+
+def _says(line):
+    return lambda self: "AB_BLOCK \n" * self._rows() + line + "\n"
+
+
+def _writes_its_receipt(self, *_args, **_kw):
+    (self.window / "ab-receipt.json").write_text("{}", encoding="ascii")
+    return self
+
+
+def _made_poll(block):
+    """A whole line of the samples log, of `block` and its arm."""
+    return json.dumps({"block": block, "state": "AB"[block % 2], "utc": iso(T0 + timedelta(seconds=5.200))})
+
+
+# name: what one driver at the limit has left behind (one row and one poll otherwise), each a fault a healthy driver does not leave
+FAULTS_LEFT = {
+    "abort-line": {"text": _says("AB_ABORT reason=driver-exception: sample write failed")},
+    "refusal": {"text": lambda self: "AB_REFUSED reason=preflight-failed\n", "row_lines": lambda self: [], "sample_lines": lambda self: []},
+    "receipt-failed": {"text": _says("AB_RECEIPT_FAILED the disk is gone")},
+    "revert-failed": {"text": _says("AB_REVERT_FAILED a reader holds the switch")},
+    "stderr-line": {"text": _says("Write-Error: something broke")},
+    "receipt-file": {"start": _writes_its_receipt},
+    "reverted-switch": {"switch_doc": lambda self: {"state": "REVERTED", "count": 1, "block": 0}},
+    "broken-second-sample": {"sample_lines": lambda self: [_made_poll(0), '{"block":1, BROKEN}']},
+    "broken-first-sample": {"sample_lines": lambda self: ['{"block":0, BROKEN}']},
+    "poll-without-row": {"row_lines": lambda self: []},
+    "poll-of-another-block": {"sample_lines": lambda self: [_made_poll(1)]},
+    "wrong-arm-row": {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "state": "B"})]},
+    "wrong-count-row": {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "count": 2})]},
+    "broken-row": {"row_lines": lambda self: ["{BROKEN"]},
+}
+
+
+@pytest.mark.parametrize("name", FAULTS_LEFT)
+def test_a_driver_that_left_a_sign_of_a_fault_is_not_skipped(tmp_path, monkeypatch, name):
+    # sol r13: each of these was HOST_TOO_SLOW, a green run, with the child alive on a moving feed
+    for method, stand_in in FAULTS_LEFT[name].items():
+        monkeypatch.setattr(_SlowDriver, method, stand_in, raising=False)
+    with pytest.raises(AssertionError):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch)
+
+
+def test_a_second_row_on_disk_is_seen_before_its_stdout_line(tmp_path, monkeypatch):
+    # sol r13: the driver appends the row before it prints AB_BLOCK
+    monkeypatch.setattr(_SlowDriver, "row_lines", lambda self: [json.dumps(_log_row(0, 0.010)), json.dumps(_log_row(1, 5.500))], raising=False)
+    monkeypatch.setattr(_SlowDriver, "blocks", lambda self: [_log_row(0, 0.010), _log_row(1, 5.500)])
+    _live_row_that_may_not_skip(tmp_path, monkeypatch)
+
+
+def test_the_live_row_skips_exactly_when_no_later_read_can_have_seen_the_fault_whichever_read_is_late(tmp_path, monkeypatch):
+    """One read of one look is late: a look just before the limit, or the deciding one. A child that ends before the cleanup asks is always a
+    failure; a second poll is one when it is there as the deciding look reads the samples."""
+    seen = set()
+    for start in (299_990, 300_000):
+        for read in ("feed", "samples", "rows", "status"):
+            for to in (300_010, 330_000):
+                asked = to if start == 300_000 else to + 50     # the cleanup's status read; after a look before the limit comes one more look
+                sampled = 300_000 if start == 300_000 and read in ("rows", "status") else asked
+                for at in sorted({299_989, 299_990, 299_991, 299_999, 300_000, 300_001, to - 1, to, to + 1, to + 50, to + 51}):
+                    printed = 300_000 if start == 300_000 and read == "status" else asked     # the output is read after the rows, before the status
+                    for fault, last in (("ends_ms", asked), ("polls_ms", sampled), ("aborts_ms", printed)):
+                        try:
+                            _live_row(tmp_path, monkeypatch, stop_at=start, late=(read, to), **{fault: at})
+                            got = "passed"
+                        except pytest.skip.Exception:
+                            got = "skipped"
+                        except AssertionError:
+                            got = "failed"
+                        assert got == ("failed" if at <= last else "skipped"), (start, read, to, fault, at, got)
+                        seen.add((fault, got))
+    assert len(seen) == 6, seen
+
+
+def test_a_feed_row_is_as_old_as_the_start_of_its_append_however_long_the_writer_is_held(tmp_path, monkeypatch):
+    clock, held = _Clock(), {}
+    feed = Feed.__new__(Feed)     # its writer without the thread
+    feed.path, feed.temp = tmp_path / "feed.csv", 60.0
+
+    @contextlib.contextmanager
+    def held_open(path, mode, encoding):
+        clock.ms += held.get("before", 0)
+        with Path(path).open(mode, encoding=encoding) as fh:
+            yield fh
+            clock.ms += held.get("inside", 0)
+        clock.ms += held.get("after", 0)
+
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    monkeypatch.setattr(sys.modules[__name__], "open", held_open, raising=False)
+    # sol r12: the append closes at 285.000 s, the writer goes on at 320.300 s, and the deciding look starts at 320.400 s
+    clock.ms, held["after"] = 285_000, 35_300
+    feed._row()
+    assert clock.ms == 320_300
+    # the verdict comes SLOW_HOST_STILL_LOOKS looks of 40 s later, and the age is still counted from the append's start, 285.000 s
+    with pytest.raises(AssertionError, match="its feed stands still: .* seen in 1121.400 s, .* the feed last moved 836.400 s before"):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, feed_stops_ms=round(feed.moved * 1000), look_ms=40_000)
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    for where in ("before", "inside", "after"):
+        for ms in (0, 1, 200, 29_999, 30_000, 35_300):
+            held.clear()
+            clock.ms, held[where] = 285_000, ms
+            feed._row()
+            assert feed.moved == 285.0, (where, ms, feed.moved)
+    feed.path, clock.ms = tmp_path / "no-such-dir" / "feed.csv", 300_000     # an append that fails moves nothing
+    with pytest.raises(OSError):
+        feed._row()
+    assert feed.moved == 285.0
+
+
+def test_the_age_of_the_last_poll_is_counted_from_the_read_that_first_saw_it(tmp_path, monkeypatch):
+    # sol r10: the samples read first returns a poll at 270.000 s and a later read of the same look returns at 300.000 s
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _live_row(tmp_path, monkeypatch, first_poll_ms=270_000, stop_at=270_000, late=("rows", 300_000))
+    assert "the last poll first seen 30.050 s before" in str(skipped.value), str(skipped.value)
+
+
+def test_no_skip_rests_on_a_read_older_than_the_limit_wherever_the_faults_and_the_looks_fall(tmp_path, monkeypatch):
+    """Exact oracle over the simulated driver's own event times. A skip comes from a look that started at or after the limit; at that start
+    the feed was not still for SLOW_HOST_STILL, at the END of the look there was no exit, second poll or second row, and its ages are exact."""
+    limit, budget = SLOW_HOST_LIMIT * 1000, SLOW_HOST_STILL * 1000
+    skips = []
+
+    def check(**driver):
+        clock = _Clock(driver.pop("stop_at", None))
+        fake = _SlowDriver(tmp_path / uuid.uuid4().hex[:8], clock, **driver)
+        monkeypatch.setattr(sys.modules[__name__], "time", clock)
+        finding, told = _await_second_row(fake, fake)
+        start, stops = clock.woke, fake.feed_stops_ms
+        still = 0 if stops is None else max(0, start - stops)
+        if finding == "feed-still":
+            assert still >= budget, (driver, told)
+        if finding != "host-too-slow":
+            return
+        skips.append(driver)
+        assert start >= limit, (driver, start, told)
+        for event in (fake.ends_ms, fake.polls_ms, fake.second_ms):
+            assert event is None or event > clock.ms, (driver, start, clock.ms, told)
+        assert still < budget, (driver, start, told)
+        age = "no poll seen" if fake.first_seen is None else f"the last poll first seen {max(0, start - fake.first_seen) / 1000:.3f} s before"
+        assert told.endswith(f"the feed last moved {still / 1000:.3f} s before, {age}"), (driver, start, told)
+        assert f" seen in {start / 1000:.3f} s, " in told, (driver, start, told)
+
+    stops = (None, 0, 269_999, 270_000, 270_050, 285_000, 299_999, 300_001, 330_000)
+    ends = (None, 60_000, 299_999, 300_000, 300_001, 300_011, 400_000)
+    polls = (None, 5_000, 299_999, 300_001, 400_000)
+    for look in (5_000, 40_000, 400_000):     # every fault against every other one, with long looks
+        for stop in stops:
+            for end in ends:
+                for every in polls:
+                    check(look_ms=look, feed_stops_ms=stop, ends_ms=end, polls_ms=every)
+    # one fault each, with looks that take no time and start 0.05 s apart; then with one late feed read, before the deciding look and in it
+    for straddle in ({}, {"stop_at": 299_990, "late": ("feed", 300_010)}, {"stop_at": 300_000, "late": ("feed", 300_010)}):
+        for fault in [{"feed_stops_ms": s} for s in stops] + [{"ends_ms": e} for e in ends] + [{"polls_ms": p} for p in polls]:
+            check(**fault, **straddle)
+    for first in (0, 270_000, 299_950):     # the first poll against the read after it
+        for to in (300_000, 300_010, 330_000):
+            check(first_poll_ms=first, stop_at=first or 299_950, late=("rows", to))
+    assert len(skips) > 50, len(skips)     # the oracle really judged skips
+
+
+@pytest.mark.parametrize("step", [0.05, 0.3, 0.7, 2.0])
+def test_a_wait_sees_what_happened_before_its_deadline(monkeypatch, step):
+    for event_ms in range(0, 1_001, 25):
+        clock = _Clock()
+        monkeypatch.setattr(sys.modules[__name__], "time", clock)
+        assert _wait(lambda: clock.ms >= event_ms, 1.0, step), (step, event_ms)
+        assert clock.ms < 1_000 + 2 * step * 1000, (step, event_ms, clock.ms)
+    clock = _Clock()
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    assert _wait(lambda: False, 1.0, step) is None and 1_000 <= clock.ms < 1_000 + step * 1000 + 1, (step, clock.ms)
+
+
+def test_an_attempts_line_that_holds_a_field_twice_is_refused_by_its_name():
+    good = _attempt(0, 0.010)
+    line = json.dumps(good)
+    assert _attempt_lines(line + "\n") == [good]
+    for name, value in good.items():
+        other = json.dumps({name: value if value is None else 125999999.9 if name.endswith("Ticks") else "x"})[1:-1]
+        for text in ("{" + other + ", " + line[1:], line[:-1] + ", " + other + "}"):     # before the real one and after it
+            with pytest.raises(AssertionError, match=f"stands twice in one attempts line: {name}"):
+                _attempt_lines(text + "\n")
+
+
+def _assert_slow_host(rows, samples, attempts):
+    assert len(rows) >= SLOW_HOST_ROWS, rows
+    _assert_applied_log(rows, samples, SLOW_HOST["block_minutes"] * 60, attempts)
+
+
+def _landed_at(attempts, block):
+    """Where in the record the one attempt stands that landed `block` (the revert that ends the window is not a block)."""
+    hits = [i for i, a in enumerate(attempts) if a["result"] == "landed" and a["state"] != "REVERTED" and a["block"] == block]
+    assert len(hits) == 1, ("one landed attempt per block row", block, attempts)
+    return hits[0]
+
+
+def _landed(attempts, block):
+    """The one attempt of the window that landed `block`."""
+    return attempts[_landed_at(attempts, block)]
+
+
+def _whole(record, name):
+    """A block number or a slot count of a log record: JSON true equals 1 and 2.0 equals 2 in Python, and the driver writes neither."""
+    assert type(record[name]) is int, f"{name}={record[name]!r} is not a whole number: {record}"
+
+
+def _assert_stamps_in_order(stamps, told):
+    """`stamps` are (name, text) in the order the driver takes them: no earlier one may lie more than CLOCK_STEP after a later one."""
+    for i, (first, at) in enumerate(stamps):
+        for then, later in stamps[i + 1:]:
+            assert _in_order(_parse_iso(at), _parse_iso(later)), f"stamps out of order: {then}={later} lies before {first}={at}: {told}"
+
+
+def _assert_row_stamps(row):
+    """A row's own stamps, in the order the driver takes them: the window's start, the start of the block's write, its return
+    (`switchWrittenUtc`). The driver writes that last instant into `utc` too, so the two are equal on a host of any speed."""
+    _assert_stamps_in_order([(name, row[name]) for name in ("windowStartUtc", "startUtc", "switchWrittenUtc")], row)
+    assert _parse_iso(row["utc"]) == _parse_iso(row["switchWrittenUtc"]), f"utc is not when the switch was written: {row}"
+
+
+def _assert_whole_record(attempts, start):
+    """Every attempt of the record, the refused ones and the reverts too, holds what the driver writes, and the readings of all of them come
+    from ONE window start."""
+    least, most = 0, TICK_MS - 1
+    for attempt in attempts:
+        _whole(attempt, "block")
+        assert attempt["state"] in ("REVERTED", "AB"[attempt["block"] % 2]), f"an attempt of the wrong arm: {attempt}"
+        assert attempt["result"] in ("landed", "refused"), f"an attempt with no known result: {attempt}"
+        readings = [name for name in ("chose", "due") if attempt[name + "Utc"] is not None]
+        _assert_stamps_in_order([(name, attempt[name]) for name in [r + "Utc" for r in readings] + ["startUtc", "endUtc"]], attempt)
+        for name in readings:
+            low, high = _lost_part(attempt, name, start)
+            least, most = max(least, low), min(most, high)
+    assert least <= most, f"no one window start renders all the readings of the record: {attempts}"
+
+
+def _assert_every_landed_block_has_its_row(rows, attempts):
+    """The driver writes a block's row right after the attempt that landed it, so the two records name the same blocks. The whole record of
+    attempts is judged here too."""
+    assert len({r["windowStartUtc"] for r in rows}) == 1, f"the rows are of more than one window: {rows}"
+    _assert_whole_record(attempts, _parse_iso(rows[0]["windowStartUtc"]))
+    landed = sorted(a["block"] for a in attempts if a["result"] == "landed" and a["state"] != "REVERTED")
+    have = [r["block"] for r in rows]
+    assert landed == have, f"a landed block and its row do not pair off: landed {landed}, rows {have}"
+
+
+def _assert_row_is_its_attempt(row, attempt):
+    """The row and the attempt that landed it tell of one write: the same start, to the stored precision, and the same arm, which is the one
+    the schedule wants for the block, and stamps in the order the driver takes them."""
+    _whole(row, "block"), _whole(row, "count"), _whole(attempt, "block")
+    # a log that copies the schedule passes every order check if the polls stall long enough, so the starts are compared and not only ordered
+    assert row["startUtc"] == attempt["startUtc"], (
+        f"startUtc {row['startUtc']} is not the start of the landed attempt, {attempt['startUtc']} "
+        f"(a log that copies the schedule, or a stamp taken elsewhere): {row} {attempt}")
+    wants = "AB"[row["block"] % 2]
+    assert row["state"] == attempt["state"] == wants and row["count"] == 1 + row["block"] % 2, (
+        f"block {row['block']}: the row says arm {row['state']} with count {row['count']}, its landed attempt says arm {attempt['state']}, "
+        f"the schedule wants arm {wants}: {row} {attempt}")
+    # no earlier one of the five may lie more than CLOCK_STEP after a later one
+    stamps = [(name, attempt[name]) for name in ("choseUtc", "dueUtc", "startUtc", "endUtc")] + [("switchWrittenUtc", row["switchWrittenUtc"])]
+    for i, (first, at) in enumerate(stamps):
+        for then, later in stamps[i + 1:]:
+            assert _in_order(_parse_iso(at), _parse_iso(later)), f"stamps out of order: {then}={later} lies before {first}={at}: {row} {attempt}"
+
+
+def _block_at(instant, start, block_s):
+    """The block an instant falls in, in whole microseconds (a float quotient is one block off on some edges)."""
+    return (instant - start) // timedelta(seconds=block_s)
+
+
+TICK_MS = 10_000    # 100 ns ticks in a millisecond
+
+
+def _whole_ticks(attempt, name):
+    """The ticks of one reading as the driver writes them: a whole number, or nothing at all (an attempt that chose no block)."""
+    ticks = attempt[name + "Ticks"]
+    assert ticks is None or type(ticks) is int, f"{name}Ticks={ticks!r} is not a whole number of ticks: {attempt}"
+    return ticks
+
+
+def _lost_part(attempt, name, start):
+    """What one reading (`chose` or `due`) says about the part under 1 ms that its cut took off the window start: (least, most), in ticks.
+
+    The ticks are the reading. The text is only the driver's rendering of that same instant: start + the lost part + the ticks, cut to the
+    millisecond (`start` is windowStartUtc, itself such a cut). A text no lost part gives is another reading than the ticks."""
+    text, ticks = attempt[name + "Utc"], _whole_ticks(attempt, name)
+    told = (_parse_iso(text) - start) // timedelta(milliseconds=1) * TICK_MS
+    least, most = max(0, told - ticks), min(TICK_MS - 1, told - ticks + TICK_MS - 1)
+    assert least <= most, f"{name}Utc={text} and {name}Ticks={ticks} are not one reading: {attempt}"
+    return least, most
+
+
+def _reading(attempt, name, start):
+    """One reading of an attempt, in exact ticks since the window start, after its text was found to render it."""
+    _lost_part(attempt, name, start)
+    return attempt[name + "Ticks"]
+
+
+def _readings(attempt, start):
+    """(the CHOOSING reading, the DUE reading) of an attempt in ticks. The window has ONE start, so the two texts must allow one lost part."""
+    chose, due = _lost_part(attempt, "chose", start), _lost_part(attempt, "due", start)
+    assert max(chose[0], due[0]) <= min(chose[1], due[1]), (
+        f"no one window start renders choseUtc={attempt['choseUtc']} with choseTicks={attempt['choseTicks']} "
+        f"and dueUtc={attempt['dueUtc']} with dueTicks={attempt['dueTicks']}: {attempt}")
+    return attempt["choseTicks"], attempt["dueTicks"]
+
+
+def _blocks_read(row, attempt, block_s):
+    """(the block of the attempt's CHOOSING reading, the block of its DUE reading), judged in whole ticks, so a reading on an edge is exact."""
+    start, width = _parse_iso(row["windowStartUtc"]), round(block_s * 1000) * TICK_MS
+    chose, due = _readings(attempt, start)
+    return chose // width, due // width
+
+
+def _assert_block_of_its_readings(row, attempt, block_s):
+    """The row holds the block of the reading it was CHOSEN on, and it was not stale at the attempt's own DUE reading. Equal blocks are not
+    asked of the due reading: a clock stepped back across an edge between the two leaves the driver, rightly, on the later block. That step
+    is bounded by CLOCK_STEP; forwards the two may lie any time apart (a pause is the host's right)."""
+    chose, due = _blocks_read(row, attempt, block_s)
+    chose_ticks, due_ticks = _readings(attempt, _parse_iso(row["windowStartUtc"]))
+    back = chose_ticks - due_ticks
+    assert due <= row["block"], f"block {row['block']} landed when block {due} was due: {row} {attempt}"
+    assert row["block"] == chose, f"block {row['block']} was chosen on a reading in block {chose}: {row} {attempt}"
+    assert back <= CLOCK_STEP // timedelta(milliseconds=1) * TICK_MS, f"the due reading lies too far before the choosing one: {row} {attempt}"
+
+
+def _assert_blocks_fit_their_stamps(rows, block_s, attempts):
+    """Every row holds the block its landed attempt read (_assert_block_of_its_readings) and that attempt's start and arm
+    (_assert_row_is_its_attempt), and no row is ahead of its own stamp."""
+    for r in rows:
+        landed = _landed(attempts, r["block"])
+        _assert_block_of_its_readings(r, landed, block_s)
+        chose, _due = _blocks_read(r, landed, block_s)
+        assert r["block"] == chose, f"block {r['block']} was applied when block {chose} was chosen: {r}"
+        stamped = _block_at(_parse_iso(r["startUtc"]) + CLOCK_STEP, _parse_iso(r["windowStartUtc"]), block_s)
+        assert r["block"] <= stamped, f"block {r['block']} is ahead of its own stamp: {r}"
+        _assert_row_is_its_attempt(r, landed)
+    assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
+    _assert_every_landed_block_has_its_row(rows, attempts)
+
+
+def _assert_applied_log(rows, samples, block_s, attempts):
+    _assert_blocks_fit_their_stamps(rows, block_s, attempts)
+    applied = {r["block"] for r in rows}
+    for sample in samples:     # every poll of the window, not only the last one before each row
+        _whole(sample, "block")
+        assert sample["block"] in applied and sample["state"] == "AB"[sample["block"] % 2], f"a poll of no applied block or arm: {sample}"
+        assert _is_stamp(sample["utc"]), f"a poll without a stamp: {sample}"
+    start = _parse_iso(rows[0]["windowStartUtc"])
+    for r in rows:
+        assert _in_order(_parse_iso(r["startUtc"]), _parse_iso(r["switchWrittenUtc"])), f"startUtc was stamped after the switch was written: {r}"
+        # the driver writes one instant into both fields, so they are equal on a host of any speed
+        assert _parse_iso(r["utc"]) == _parse_iso(r["switchWrittenUtc"]), f"utc is not when the switch was written: {r}"
+    for prev, r in zip(rows, rows[1:]):
+        polled = [_parse_iso(s["utc"]) for s in samples if s["block"] == prev["block"]]
+        assert polled, ("no poll saw the block before this one", prev, samples)
+        # the next state cannot have been applied before the last poll of the one before it, and it is the block due after that poll
+        assert _in_order(max(polled), _parse_iso(r["startUtc"])), f"startUtc predates a poll that still ran under block {prev['block']}: {r}"
+        assert r["block"] >= _block_at(max(polled) - CLOCK_STEP, start, block_s), r
 
 
 def test_r2_A2_the_evaluator_attributes_by_when_a_block_was_applied_not_by_the_schedule(tmp_path):
@@ -1304,6 +2141,7 @@ def test_r2_A10_a_second_driver_with_another_mutex_name_but_the_same_switch_is_r
 # round r4 (head bd40d96d): the CI red, adversary pass 2 (ten majors) and the Dot advisory, each fed its own input
 # ---------------------------------------------------------------------------------------------------------------------------
 def _parse_iso(s: str) -> datetime:
+    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", s), f"not a stamp of the driver (Get-IsoUtc): {s!r}"
     return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
 
 
@@ -1446,15 +2284,16 @@ def test_r4_A10_the_blocks_log_takes_the_start_before_the_switch_is_written(tmp_
         def b_written():
             doc = w.switch_doc()
             if doc and doc.get("state") == "B" and "updatedUtc" in doc:
-                seen["updated"] = _parse_iso(doc["updatedUtc"])
+                seen["updated"], seen["block"] = _parse_iso(doc["updatedUtc"]), doc["block"]
                 return True
             return False
 
         assert _wait(b_written, 60), w.text()
-        assert _wait(lambda: any(r["block"] == 1 for r in w.blocks()), 60), w.text()
-        row = next(r for r in w.blocks() if r["block"] == 1)
-        assert _parse_iso(row["startUtc"]) <= seen["updated"] + timedelta(milliseconds=100), f"startUtc {row['startUtc']} is later than the write {seen['updated']}"
-        assert "switchWrittenUtc" in row and _parse_iso(row["switchWrittenUtc"]) >= _parse_iso(row["startUtc"])
+        assert _wait(lambda: any(r["block"] == seen["block"] for r in w.blocks()), 60), w.text()
+        row = next(r for r in w.blocks() if r["block"] == seen["block"])
+        # updatedUtc is stamped inside the write attempt, after startUtc: an order (a stamp taken after the 2 s pause below is red)
+        assert _in_order(_parse_iso(row["startUtc"]), seen["updated"]), f"startUtc {row['startUtc']} is later than the write {seen['updated']}"
+        assert "switchWrittenUtc" in row and _in_order(_parse_iso(row["startUtc"]), _parse_iso(row["switchWrittenUtc"]))
         proc.wait(timeout=90)
     finally:
         w.close()
@@ -1602,20 +2441,704 @@ def test_r4_B1_a_frozen_future_row_cannot_hide_a_stalled_feed(tmp_path, me):
 # ---------------------------------------------------------------------------------------------------------------------------
 # round r5 (head 5c232129): adversary pass 4 (A1-A7 introduced majors), each fed its own input. Every test fails on 5c232129.
 # ---------------------------------------------------------------------------------------------------------------------------
+def _switch_attempts(stdout: str) -> list:
+    """Every switch rewrite attempt of a finished driver, in order: the AB_ATTEMPT lines of its own stdout (-ReportSwitchAttempts)."""
+    whole = stdout.split("\n")[:-1]     # a line without its end is not a record
+    return _attempt_lines("".join(line[len("AB_ATTEMPT "):] + "\n" for line in whole if line.startswith("AB_ATTEMPT ")))
+
+
+def _one_of_each(pairs):
+    """A JSON object's fields; a name that stands twice is refused (json.loads would keep the last one without a word)."""
+    names = [name for name, _ in pairs]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    assert not twice, f"a field stands twice in one attempts line: {', '.join(twice)}"
+    return dict(pairs)
+
+
+def _attempt_lines(text: str) -> list:
+    assert re.fullmatch(r"(\{[ -~]*\}\n)+", text), ("not the attempts writer's lines", text)
+    attempts = [json.loads(line, object_pairs_hook=_one_of_each) for line in text[:-1].split("\n")]
+    for attempt in attempts:
+        _whole_ticks(attempt, "chose"), _whole_ticks(attempt, "due")
+    return attempts
+
+
+def _refusals(attempts: list) -> list:
+    return [_parse_iso(a["endUtc"]) for a in attempts if a["result"] == "refused"]
+
+
+def _assert_row_is_the_landed_attempt(row, attempts):
+    """A row holds the start and the arm of the attempt that LANDED. Whether that start is late enough is the record's order to say
+    (_assert_landed_after_refusals), never a distance from the holder's release: a host may pause the driver between stamp and write."""
+    _assert_row_is_its_attempt(row, _landed(attempts, row["block"]))
+
+
+def _assert_landed_after_refusals(row, attempts):
+    """A row's startUtc belongs to the attempt that LANDED: no earlier than the last refusal that stands BEFORE that attempt in the record (a
+    refusal after it belongs to a later block, whatever its stamps say). Returns that refusal."""
+    before = _refusals(attempts[:_landed_at(attempts, row["block"])])
+    assert before, ("no refusal before this row's attempt", row, attempts)
+    assert _in_order(before[-1], _parse_iso(row["startUtc"])), f"startUtc {row['startUtc']} predates an attempt refused at {before[-1]}: tickets run under A would be attributed to B"
+    return before[-1]
+
+
+def _assert_landed_blocks(rows, attempts, block_s):
+    """Each row holds the block its landed attempt READ (_assert_block_of_its_readings; not the block of its stamp: a pause between the two is
+    the host's right) and that attempt's start and arm, and the attempt's due reading is no earlier than any attempt refused before it."""
+    for r in rows:
+        at = _landed_at(attempts, r["block"])
+        landed = attempts[at]
+        assert landed["dueUtc"], ("a landed attempt without a due reading", r, attempts)
+        due = _parse_iso(landed["dueUtc"])
+        _assert_block_of_its_readings(r, landed, block_s)
+        refused = _refusals(attempts[:at])
+        assert not refused or _in_order(refused[-1], due), f"the due reading {due} predates an attempt refused at {refused[-1]}: {r}"
+        _assert_row_is_its_attempt(r, landed)
+    assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
+    _assert_every_landed_block_has_its_row(rows, attempts)
+
+
+def _attempt(block, due_s, refused_s=None, start_s=None, chose_s=None):
+    """One made line of -SwitchAttemptsFile, its instants in seconds from the window start. Without chose_s the block was chosen on its due
+    reading."""
+    at = lambda s: iso(T0 + timedelta(seconds=s))
+    start = due_s if start_s is None else start_s
+    chose = due_s if chose_s is None else chose_s
+    return {"block": block, "state": "AB"[block % 2], "choseUtc": at(chose), "choseTicks": round(chose * 10_000_000),
+            "dueUtc": at(due_s), "dueTicks": round(due_s * 10_000_000), "startUtc": at(start),
+            "endUtc": at(start if refused_s is None else refused_s), "result": "landed" if refused_s is None else "refused"}
+
+
+def test_the_landed_block_oracle_judges_the_due_reading_not_the_attempt_stamp():
+    # sol r1 B3, 0.6 s blocks. Stale: block 3 lands at 2.480, when block 4 is due, after a refusal at 2.390.
+    with pytest.raises(AssertionError, match="landed when block 4"):
+        _assert_landed_blocks([_log_row(3, 2.480)], [_attempt(3, 2.385, 2.390), _attempt(3, 2.480)], 0.6)
+    # correct: the clock was read at 2.390 (block 3) and the driver paused 650 ms before it stamped the attempt at 3.040
+    _assert_landed_blocks([_log_row(3, 3.040)], [_attempt(3, 2.350, 2.360), _attempt(3, 2.390, start_s=3.040)], 0.6)
+    # a reading taken before the retry loop (never renewed) predates the refusals it sits after
+    with pytest.raises(AssertionError, match="predates an attempt refused"):
+        _assert_landed_blocks([_log_row(3, 2.300)], [_attempt(3, 1.900, 2.290), _attempt(3, 1.900, start_s=2.300)], 0.6)
+
+
+def _log_row(block, applied_s, written_s=None):
+    at = lambda s: iso(T0 + timedelta(seconds=s))
+    written = at(applied_s + 0.005 if written_s is None else written_s)
+    return {"utc": written, "block": block, "state": "AB"[block % 2], "count": 1 + block % 2, "windowStartUtc": at(0), "startUtc": at(applied_s),
+            "switchWrittenUtc": written, "scheduledStartUtc": at(block * SLOW_HOST["block_minutes"] * 60)}
+
+
+# every judge of a row by its landed attempt, for 0.6 s blocks: test_r5_A8's, test_r2_A2's and test_r4b_A1's
+ROW_JUDGES = {
+    "A8": lambda row, attempts: _assert_landed_blocks([row], attempts, 0.6),
+    "A2": lambda row, attempts: _assert_applied_log([row], [], 0.6, attempts),
+    "A1": lambda row, attempts: _assert_row_is_the_landed_attempt(row, attempts),
+}
+
+
+@pytest.mark.parametrize("judge", ROW_JUDGES)
+def test_a_row_stamped_at_another_instant_than_its_landed_attempt_is_refused_on_both_sides(judge):
+    # sol r12: refused until 2.300, block 4 landed at 2.410, and its row says 4.500
+    attempts = [_attempt(3, 2.290, 2.300), _attempt(4, 2.410)]
+    ROW_JUDGES[judge](_log_row(4, 2.410), attempts)
+    for stamp in (4.500, 2.411, 2.409, 2.400):
+        with pytest.raises(AssertionError, match="is not the start of (the|its) landed attempt"):
+            ROW_JUDGES[judge](_log_row(4, stamp), attempts)
+
+
+@pytest.mark.parametrize("judge", ROW_JUDGES)
+def test_the_arms_of_the_row_of_its_landed_attempt_and_of_the_schedule_are_one(judge):
+    # sol r12: block 21, both readings 126010000 ticks and .601Z, the attempt says arm A, the row says arm B with count 2
+    with pytest.raises(AssertionError, match="the row says arm B with count 2, its landed attempt says arm A, the schedule wants arm B"):
+        ROW_JUDGES[judge](_log_row(21, 12.601), [{**_attempt(21, 12.601), "state": "A"}])
+    for block, at in ((21, 12.601), (20, 12.001)):     # and every other combination
+        for row_arm in "AB":
+            for attempt_arm in "AB":
+                for count in (1, 2):
+                    row, attempt = {**_log_row(block, at), "state": row_arm, "count": count}, {**_attempt(block, at), "state": attempt_arm}
+                    if (row_arm, attempt_arm, count) == ("AB"[block % 2], "AB"[block % 2], 1 + block % 2):
+                        ROW_JUDGES[judge](row, [attempt])
+                        continue
+                    told = (f"block {block}: the row says arm {row_arm} with count {count}, its landed attempt says arm {attempt_arm}, "
+                            f"the schedule wants arm {'AB'[block % 2]}")
+                    with pytest.raises(AssertionError, match=told):
+                        ROW_JUDGES[judge](row, [attempt])
+
+
+# every oracle that is handed all the rows of a window: test_r5_A8's two and test_r2_A2's
+WINDOW_JUDGES = {
+    "landed": lambda rows, attempts: _assert_landed_blocks(rows, attempts, 0.6),
+    "stamps": lambda rows, attempts: _assert_blocks_fit_their_stamps(rows, 0.6, attempts),
+    "applied": lambda rows, attempts: _assert_applied_log(
+        rows, [{"block": r["block"], "state": "AB"[r["block"] % 2], "utc": r["startUtc"]} for r in rows], 0.6, attempts),
+}
+
+
+@pytest.mark.parametrize("judge", WINDOW_JUDGES)
+@pytest.mark.parametrize("kept", [(0, 2), (0, 1), (1, 2)])
+def test_a_landed_block_without_its_row_is_refused(judge, kept):
+    # sol r13: blocks 0, 1 and 2 of 0.6 s landed at 0.010, 0.610 and 1.210, and the log holds only two of the rows
+    starts = {0: 0.010, 1: 0.610, 2: 1.210}
+    attempts = [_attempt(block, at) for block, at in starts.items()]
+    WINDOW_JUDGES[judge]([_log_row(block, at) for block, at in starts.items()], attempts)
+    with pytest.raises(AssertionError, match="a landed block and its row do not pair off"):
+        WINDOW_JUDGES[judge]([_log_row(block, starts[block]) for block in kept], attempts)
+
+
+@pytest.mark.parametrize("judge", ROW_JUDGES)
+@pytest.mark.parametrize("block,where,name,value", [
+    (1, "attempt", "block", True), (1, "row", "block", True), (0, "row", "count", True), (1, "row", "count", 2.0), (1, "attempt", "block", 1.0),
+    (0, "row", "block", False),
+])
+def test_a_boolean_or_a_fraction_is_no_block_number_and_no_slot_count(judge, block, where, name, value):
+    # sol r13: JSON true equals 1 in Python, so all three judges took it
+    row, attempt = _log_row(block, 0.610 * block), _attempt(block, 0.610 * block)
+    ROW_JUDGES[judge](row, [attempt])
+    (row if where == "row" else attempt)[name] = value
+    with pytest.raises(AssertionError, match=re.escape(f"{name}={value!r} is not a whole number")):
+        ROW_JUDGES[judge](row, [attempt])
+
+
+def test_a_poll_whose_block_is_a_boolean_is_refused():
+    rows = [_log_row(0, 0.010), _log_row(1, 0.610), _log_row(2, 1.210)]
+    attempts = [_attempt(0, 0.010), _attempt(1, 0.610), _attempt(2, 1.210)]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=0.100))},
+               {"block": True, "state": "B", "utc": iso(T0 + timedelta(seconds=0.700))}]
+    with pytest.raises(AssertionError, match="block=True is not a whole number"):
+        _assert_applied_log(rows, samples, 0.6, attempts)
+
+
+@pytest.mark.parametrize("judge", ROW_JUDGES)
+@pytest.mark.parametrize("read_s,name,value_s", [
+    (13.100, "startUtc", 12.601),      # sol r13: the attempt starts 499 ms before its own readings
+    (12.601, "endUtc", 12.001),        # it ends before it starts
+    (12.601, "endUtc", 13.100),        # it ends after the row says the write had returned (12.606)
+])
+def test_an_attempt_that_its_own_stamps_make_impossible_is_refused(judge, read_s, name, value_s):
+    attempt = {**_attempt(21, read_s), "startUtc": iso(T0 + timedelta(seconds=12.601)), "endUtc": iso(T0 + timedelta(seconds=12.601))}
+    attempt[name] = iso(T0 + timedelta(seconds=value_s))
+    with pytest.raises(AssertionError, match="out of order"):
+        ROW_JUDGES[judge](_log_row(21, 12.601), [attempt])
+
+
+def test_the_stamps_of_a_write_are_refused_exactly_when_two_of_them_are_reversed_by_more_than_a_clock_step():
+    # Differential, whole milliseconds: the driver takes chose, due, start, end and written in this order, so no earlier one of them may lie
+    # more than CLOCK_STEP after a later one. Every offset from -80 to 80 ms, around the 50 ms edge.
+    rng, at, seen = random.Random(1195), lambda ms: iso(T0 + timedelta(milliseconds=ms)), set()
+    for _ in range(2000):
+        times = [1_000 + rng.choice((-80, -51, -50, -49, 0, 0, 0, 0, 49, 50, 51, 80)) for _ in range(5)]
+        chose, due, start, end, written = times
+        row = {**_log_row(0, 0.0), "startUtc": at(start), "switchWrittenUtc": at(written)}
+        attempt = {**_attempt(0, 0.0), "choseUtc": at(chose), "dueUtc": at(due), "startUtc": at(start), "endUtc": at(end)}
+        fine = all(times[i] <= times[j] + 50 for i in range(5) for j in range(i + 1, 5))
+        seen.add(fine)
+        if fine:
+            _assert_row_is_its_attempt(row, attempt)
+            continue
+        with pytest.raises(AssertionError, match="out of order"):
+            _assert_row_is_its_attempt(row, attempt)
+    assert seen == {True, False}
+
+
+@pytest.mark.parametrize("ending", ["revert-fails", "refusal"])
+def test_no_attempts_are_printed_after_a_failed_revert_or_by_a_refusal(tmp_path, me, ending):
+    # adversary r14 A1: the append ran while the switch still said count 2 and the driver still lived, so a slow disk prolonged that grant.
+    # A2: a refusal writes nothing else.
+    w = World(tmp_path, "noattempts", me, pin_ok=ending != "refusal")
+    holder = None
+    try:
+        if ending == "refusal":
+            w.switch.write_text(json.dumps({"state": "REVERTED", "count": 1}), encoding="ascii")
+        # an hour-long window: a stalled test thread cannot miss the revert (A16). The driver ends on the stop file, written once the switch is
+        # held, or on a block write that the held switch refuses first; either way its revert is refused too
+        proc = w.start(1, 0.1, ["-SwitchRetrySeconds", "1", "-ReportSwitchAttempts"])
+        if ending == "revert-fails":
+            holder = _wait(lambda: _hold_live_b(w.switch), 120)
+            assert holder, w.text()
+            (w.window / "ab-stop").write_text("stop", encoding="ascii")
+        assert proc.wait(timeout=90) == {"revert-fails": 4, "refusal": 2}[ending], w.text()
+        if holder:
+            assert w.receipt()["reason"].startswith("revert-failed"), (w.receipt(), w.text())
+            holder.seek(0)
+            assert _is_live_b(json.loads(holder.read())), w.text()
+        assert "AB_ATTEMPT" not in w.text(), w.text()
+    finally:
+        try:
+            w.close()     # first: it ends a driver that still runs, while the switch is still held
+        finally:
+            if holder:
+                holder.close()
+
+
+# adversary r14 A3: one row and one poll, a live child and a moving feed, and one thing in them that no healthy driver writes
+UNHEALTHY_RECORDS = {
+    "row-stamp": {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "startUtc": "bad"})]},
+    "switch-count": {"switch_doc": lambda self: {"state": "B", "count": 1, "block": 0}},
+    # sol r15: the right arm and the wrong count, so only the count check refuses it
+    "switch-count-of-the-right-arm": {"switch_doc": lambda self: {"state": "A", "count": 2, "block": 0}},
+    # sol r15: the row says the write returned 85 ms before it started
+    "row-stamps-reversed": {"row_lines": lambda self: [json.dumps(_log_row(0, 0.100, 0.015))]},
+    "poll-arm": {"sample_lines": lambda self: [json.dumps({"block": 0, "state": "B", "utc": iso(T0)})]},
+    "poll-stamp": {"sample_lines": lambda self: [json.dumps({"block": 0, "state": "A", "utc": None})]},
+}
+
+
+@pytest.mark.parametrize("name", UNHEALTHY_RECORDS)
+def test_a_driver_whose_records_do_not_hold_together_is_not_skipped(tmp_path, monkeypatch, name):
+    for method, stand_in in UNHEALTHY_RECORDS[name].items():
+        monkeypatch.setattr(_SlowDriver, method, stand_in)
+    with pytest.raises(AssertionError):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch)
+
+
+def test_a_row_whose_stamps_are_one_clock_step_apart_is_skipped(tmp_path, monkeypatch):
+    # the healthy neighbour of "row-stamps-reversed": written 50 ms before the start, which a clock stepped back explains
+    monkeypatch.setattr(_SlowDriver, "row_lines", lambda self: [json.dumps(_log_row(0, 0.065, 0.015))])
+    with pytest.raises(pytest.skip.Exception):
+        _live_row(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("sample", [
+    {"block": 0, "state": "B", "utc": "2026-01-05T00:00:05.200Z"}, {"block": 999, "state": "B", "utc": "2026-01-05T00:00:05.200Z"},
+    {"block": 1, "state": "B", "utc": None},
+])
+def test_every_poll_of_a_finished_window_is_judged(sample):
+    # adversary r14 A4: the oracle read only the polls of the block before each row, and never their arm
+    rows, attempts = [_log_row(0, 0.010), _log_row(1, 5.500)], [_attempt(0, 0.010), _attempt(1, 5.500)]
+    good = {"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.200))}
+    _assert_applied_log(rows, [good], 4.2, attempts)
+    with pytest.raises(AssertionError):
+        _assert_applied_log(rows, [good, sample], 4.2, attempts)
+
+
+@pytest.mark.parametrize("judge", WINDOW_JUDGES)
+@pytest.mark.parametrize("extra", [
+    {"block": 1.5}, {"state": "wrong"}, {"startUtc": "2026-01-05T00:00:10.000Z"}, {"result": "lost"},
+    {"block": True, "state": "REVERTED", "choseUtc": None, "choseTicks": None, "dueUtc": None, "dueTicks": None, "startUtc": "bad",
+     "endUtc": "bad", "result": "landed"},
+])
+def test_every_attempt_of_the_record_is_judged_not_only_the_landed_ones(judge, extra):
+    # adversary r14 A5: a refused attempt, or the revert, could hold anything
+    rows = [_log_row(0, 0.010), _log_row(1, 0.610)]
+    attempts = [_attempt(0, 0.010), _attempt(1, 0.605, 0.606), _attempt(1, 0.610)]
+    WINDOW_JUDGES[judge](rows, attempts)
+    attempts[1] = {**attempts[1], **extra}
+    with pytest.raises(AssertionError):
+        WINDOW_JUDGES[judge](rows, attempts)
+
+
+@pytest.mark.parametrize("judge", WINDOW_JUDGES)
+def test_the_readings_of_all_attempts_come_from_one_window_start(judge):
+    # adversary r14 A6: the first attempt's ticks need a start that lost 0 ticks to the cut, the second's one that lost 1 or more
+    rows = [_log_row(0, 0.010), _log_row(1, 0.610)]
+    attempts = [{**_attempt(0, 0.010), "choseTicks": 109_999, "dueTicks": 109_999},
+                {**_attempt(1, 0.610), "choseTicks": 6_099_999, "dueTicks": 6_099_999}]
+    with pytest.raises(AssertionError, match="no one window start renders all the readings"):
+        WINDOW_JUDGES[judge](rows, attempts)
+
+
+def test_applied_stamp_oracles_reject_a_stale_arm_and_a_refused_attempts_stamp():
+    with pytest.raises(AssertionError, match="landed when block 4"):    # block 1 applied at +4.81 s, when block 4 was due
+        _assert_blocks_fit_their_stamps([_log_row(0, 0.01), _log_row(1, 4.81), _log_row(6, 7.41)], 1.2,
+                                        [_attempt(0, 0.01), _attempt(1, 4.81), _attempt(6, 7.41)])
+    with pytest.raises(AssertionError, match="predates an attempt refused"):    # +6.70 s is the start of a retry loop still refused at +7.70 s
+        _assert_landed_after_refusals(_log_row(1, 6.70, 7.725), [_attempt(1, 6.70, 6.71), _attempt(1, 7.20, 7.21), _attempt(1, 7.69, 7.70), _attempt(1, 7.72)])
+    retried = [_attempt(1, 1.89, 1.90), _attempt(1, 1.93, 1.94), _attempt(3, 3.65, 3.66), _attempt(3, 3.70)]
+    assert _assert_landed_after_refusals(_log_row(3, 3.70), retried) == T0 + timedelta(seconds=3.66)
+
+
+def test_applied_stamp_oracle_accepts_one_start_in_the_same_millisecond_as_the_schedule():
+    rows = [_log_row(0, 0.01), _log_row(2, 2.4), _log_row(4, 4.81)]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=2.23))},
+               {"block": 2, "state": "A", "utc": iso(T0 + timedelta(seconds=4.62))}]
+    _assert_applied_log(rows, samples, 1.2, [_attempt(0, 0.01), _attempt(2, 2.4), _attempt(4, 4.81)])
+
+
+def test_a_clock_step_back_of_a_few_ms_does_not_fail_an_in_order_write():
+    # sol r1 B1: the host may step its UTC clock back (time sync) between two stamps of an in-order write. 2 ms of it, at each order check.
+    rows = [_log_row(0, 0.010, 0.008), _log_row(1, 2.400, 2.410), _log_row(2, 3.000, 3.010)]    # row 0: written reads before start
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=2.402))},
+               {"block": 1, "state": "B", "utc": iso(T0 + timedelta(seconds=2.900))}]    # poll after next start
+    record = [_attempt(0, 0.009, start_s=0.010), _attempt(1, 2.399, start_s=2.400), _attempt(2, 2.999, start_s=3.000)]
+    _assert_applied_log(rows, samples, 1.2, record)
+    _assert_landed_after_refusals(_log_row(1, 3.050, 3.055), [_attempt(1, 3.040, 3.052), _attempt(1, 3.050)])    # refusal reads after the landing's start
+
+
+def test_a_log_that_copies_the_schedule_is_red_however_long_a_poll_stalls():
+    # sol r1 B2: blocks 0, 2, 4 of 4.2 s, startUtc copied from the schedule; a 3.7 s stall after each poll's stamp keeps every order check true.
+    rows = [_log_row(0, 0.0, 0.030), _log_row(2, 8.4, 8.970), _log_row(4, 16.8, 17.920)]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.230))},
+               {"block": 2, "state": "A", "utc": iso(T0 + timedelta(seconds=14.170))}]
+    record = [_attempt(0, 0.020, start_s=0.030), _attempt(2, 8.500, start_s=8.960), _attempt(4, 16.900, start_s=17.910)]
+    with pytest.raises(AssertionError, match="copies the schedule"):
+        _assert_applied_log(rows, samples, 4.2, record)
+
+
+def test_the_applied_stamp_oracles_judge_by_the_drivers_record_not_by_a_distance_in_time():
+    # sol r4 INV-1, 4.2 s blocks: block 2 was due when read at 12.599, and the thread stalled until 16.803 before it stamped the attempt
+    _assert_blocks_fit_their_stamps([_log_row(2, 16.803)], 4.2, [_attempt(2, 12.599, start_s=16.803)])
+    # sol r4 INV-1: genuine starts that fall in the scheduled milliseconds are starts like any other
+    rows = [_log_row(0, 0.020, 0.030), _log_row(2, 8.400, 8.410), _log_row(4, 16.800, 16.810)]
+    samples = [{"block": 0, "state": "A", "utc": iso(T0 + timedelta(seconds=5.230))},
+               {"block": 2, "state": "A", "utc": iso(T0 + timedelta(seconds=13.620))}]
+    _assert_applied_log(rows, samples, 4.2, [_attempt(0, 0.020), _attempt(2, 8.400), _attempt(4, 16.800)])
+    # sol r4 INV-2, 0.6 s blocks: a stale block 20 that landed when block 21 was due, 35 ms past the edge
+    stale = [_attempt(20, 12.550, 12.575), _attempt(20, 12.635)]
+    with pytest.raises(AssertionError, match="landed when block 21"):
+        _assert_landed_blocks([_log_row(20, 12.635, 12.645)], stale, 0.6)
+    with pytest.raises(AssertionError, match="landed when block 21"):
+        _assert_blocks_fit_their_stamps([_log_row(20, 12.635, 12.645)], 0.6, stale)
+    # sol r4 INV-2: block 21 read due at 12.601, then the clock stepped back 3 ms before the attempt was stamped at 12.598
+    stepped = [_attempt(21, 12.601, start_s=12.598)]
+    _assert_landed_blocks([_log_row(21, 12.598, 12.610)], stepped, 0.6)
+    _assert_blocks_fit_their_stamps([_log_row(21, 12.598, 12.610)], 0.6, stepped)
+    # sol r4 INV-2: the last refused attempt started at 13.970, the one that landed at 14.205
+    retried = [_attempt(1, 13.969, 13.974, start_s=13.970), _attempt(1, 14.205)]
+    with pytest.raises(AssertionError, match="is not the start of the landed attempt"):
+        _assert_row_is_the_landed_attempt(_log_row(1, 13.970, 14.270), retried)
+    _assert_row_is_the_landed_attempt(_log_row(1, 14.205, 14.270), retried)
+    # sol r18: stamped at 13.500, the host paused the driver before the replace, the holder let go at 14.000, the write returned at 14.020
+    paused = [_attempt(1, 13.400, 13.420), _attempt(1, 13.500)]
+    _assert_row_is_the_landed_attempt(_log_row(1, 13.500, 14.020), paused)
+    assert _assert_landed_after_refusals(_log_row(1, 13.500, 14.020), paused) == T0 + timedelta(seconds=13.420)
+
+
+def test_a_clock_stepped_back_inside_the_allowance_fails_no_oracle_and_hides_no_stale_block():
+    # sol r5 INV-1, 0.6 s blocks: the polling loop reads 12.601 and picks block 21; the clock steps back 3 ms before the due reading at 12.598
+    stepped, row = [_attempt(21, 12.598, chose_s=12.601)], _log_row(21, 12.598, 12.610)
+    _assert_landed_blocks([row], stepped, 0.6)
+    _assert_blocks_fit_their_stamps([row], 0.6, stepped)
+    # sol r5 INV-1: refused until 12.607, then 25 ms back during the 10 ms retry sleep: block 20 is due, and lands, at 12.592
+    retried, row = [_attempt(20, 12.597, 12.607), _attempt(20, 12.592)], _log_row(20, 12.592)
+    refused = _assert_landed_after_refusals(row, retried)
+    assert row["block"] >= _block_at(refused - CLOCK_STEP, T0, 0.6), (refused, row)
+    _assert_landed_blocks([row], retried, 0.6)
+    # sol r5 INV-2: a refusal that ends at 12.610, 15 ms after the write at 12.595 but behind the landed attempt in the record, is no earlier evidence
+    later = [_attempt(20, 12.470, 12.480), _attempt(20, 12.500), _attempt(21, 12.605, 12.610)]
+    assert _assert_landed_after_refusals(_log_row(20, 12.500, 12.595), later) == T0 + timedelta(seconds=12.480)
+    # the allowance is CLOCK_STEP to the tick: 50 ms back passes, one tick more does not
+    edge = _attempt(21, 12.551, chose_s=12.601)
+    _assert_landed_blocks([_log_row(21, 12.551)], [edge], 0.6)
+    for oracle in (lambda r, a: _assert_landed_blocks([r], [a], 0.6), lambda r, a: _assert_blocks_fit_their_stamps([r], 0.6, [a])):
+        with pytest.raises(AssertionError, match="lies too far before the choosing one"):
+            oracle(_log_row(21, 12.551), {**edge, "choseTicks": edge["choseTicks"] + 1})
+        with pytest.raises(AssertionError, match="landed when block 21"):    # a retry that never moved on: chosen in block 20, landed past the edge
+            oracle(_log_row(20, 12.635), _attempt(20, 12.635, chose_s=12.550))
+        with pytest.raises(AssertionError, match="was chosen on a reading in block 20"):    # no reading of the attempt lies in block 21
+            oracle(_log_row(21, 12.598), _attempt(21, 12.590, chose_s=12.598))
+
+
+@pytest.mark.parametrize("name", ["due", "chose"])
+def test_an_attempt_whose_two_forms_of_one_reading_differ_is_refused_and_both_are_named(name):
+    # sol r5 LR-01: the text says 12.635 (block 21), the ticks say 12.599 (block 20): one of them hides a stale block
+    lying = {**_attempt(20, 12.599), name + "Utc": iso(T0 + timedelta(seconds=12.635))}
+    both = f"{name}Utc=2026-01-05T00:00:12.635Z and {name}Ticks=125990000 are not one reading"
+    with pytest.raises(AssertionError, match=re.escape(both)):
+        _assert_landed_blocks([_log_row(20, 12.599)], [lying], 0.6)
+    with pytest.raises(AssertionError, match=re.escape(both)):
+        _assert_blocks_fit_their_stamps([_log_row(20, 12.599)], 0.6, [lying])
+
+
+def test_the_two_forms_of_a_reading_agree_exactly_when_some_window_start_gives_both():
+    # Property, whole numbers only. The driver cuts window start and reading to the millisecond; the record keeps the cut start, not the part
+    # under 1 ms it lost. So a text n ms after the start fits t ticks exactly when some lost part 0..9999 gives it: t // MS <= n <= (t + 9999) // MS.
+    rng, width = random.Random(1195), 6_000_000    # 0.6 s blocks
+    near = [block * width + d for block in (1, 20, 21, 35) for d in (-10_001, -10_000, -9_999, -1, 0, 1, 9_999, 10_000, 10_001)]
+    for ticks in near + [rng.randrange(1, 40 * width) for _ in range(400)]:
+        for lost in (0, 1, 9_999, rng.randrange(10_000)):
+            told = (lost + ticks) // TICK_MS
+            for n in range(told - 3, told + 4):
+                made = {"dueUtc": iso(T0 + timedelta(milliseconds=n)), "dueTicks": ticks}
+                fits = ticks // TICK_MS <= n <= (ticks + 9_999) // TICK_MS
+                assert fits or n != told, (ticks, lost, n)    # what the driver writes always fits
+                if fits:
+                    assert _reading(made, "due", T0) == ticks, (ticks, lost, n)
+                    continue
+                with pytest.raises(AssertionError, match="are not one reading"):
+                    _reading(made, "due", T0)
+
+
+def _pair(chose, due, chose_ms, due_ms):
+    """A made attempt of two readings: their ticks, and their texts as milliseconds after the window start."""
+    return {"choseUtc": iso(T0 + timedelta(milliseconds=chose_ms)), "choseTicks": chose,
+            "dueUtc": iso(T0 + timedelta(milliseconds=due_ms)), "dueTicks": due}
+
+
+def test_no_healthy_pair_of_readings_is_refused_on_either_side_of_a_millisecond_or_block_edge():
+    rng = random.Random(1195)
+    edges = [block * width for width in (1_200_000, 6_000_000, 42_000_000) for block in (1, 20, 21, 35)]
+    near = [edge + d for edge in edges for d in (-10_001, -10_000, -9_999, -1, 0, 1, 9_999, 10_000, 10_001)]
+    for chose in near:
+        for due in [chose + d for d in (-500_000, -10_001, -10_000, -9_999, -1, 0, 1, 9_999, 10_000, 10_001, 170_000_000)]:
+            for lost in (0, 1, 9_999, rng.randrange(10_000)):
+                made = _pair(chose, due, (lost + chose) // TICK_MS, (lost + due) // TICK_MS)
+                assert _readings(made, T0) == (chose, due), (chose, due, lost)
+
+
+def test_a_pair_of_readings_is_refused_exactly_when_no_window_start_renders_both():
+    # Differential: the oracle here tries, one by one, every part under 1 ms that the cut of the window start can have lost.
+    rng, width, seen = random.Random(8), 6_000_000, set()
+    near = [block * width + d for block in (1, 20, 35) for d in (-10_000, -1, 0, 1, 9_999)]
+    for _ in range(600):
+        chose = rng.choice(near + [rng.randrange(20_000, 40 * width)])
+        due = chose + rng.choice((-10_000, -9_999, -1, 0, 0, 1, 9_999, 10_000, rng.randrange(-20_000, 20_000)))
+        chose_ms, due_ms = chose // TICK_MS + rng.randrange(-1, 3), due // TICK_MS + rng.randrange(-1, 3)
+        fits = any((lost + chose) // TICK_MS == chose_ms and (lost + due) // TICK_MS == due_ms for lost in range(TICK_MS))
+        made = _pair(chose, due, chose_ms, due_ms)
+        seen.add(fits)
+        if fits:
+            assert _readings(made, T0) == (chose, due), (chose, due, chose_ms, due_ms)
+            continue
+        with pytest.raises(AssertionError, match="are not one reading|no one window start renders"):
+            _readings(made, T0)
+    assert seen == {True, False}
+
+
+@pytest.mark.parametrize("chose_text,due_text", [(12.599, 12.600), (12.600, 12.599)])
+def test_two_readings_that_no_one_window_start_renders_are_refused_by_both_oracles(chose_text, due_text):
+    # sol r8 LR-01: both readings are 12.5999999 s. A text of 12.599 means the start lost 0 ticks, a text of 12.600 that it lost 1 or more.
+    chose_utc, due_utc = iso(T0 + timedelta(seconds=chose_text)), iso(T0 + timedelta(seconds=due_text))
+    lying = {**_attempt(20, 12.599), "choseTicks": 125_999_999, "dueTicks": 125_999_999, "choseUtc": chose_utc, "dueUtc": due_utc}
+    both = f"no one window start renders choseUtc={chose_utc} with choseTicks=125999999 and dueUtc={due_utc} with dueTicks=125999999"
+    with pytest.raises(AssertionError, match=re.escape(both)):
+        _assert_landed_blocks([_log_row(20, 12.599)], [lying], 0.6)
+    with pytest.raises(AssertionError, match=re.escape(both)):
+        _assert_blocks_fit_their_stamps([_log_row(20, 12.599)], 0.6, [lying])
+
+
+@pytest.mark.parametrize("name", ["due", "chose"])
+def test_ticks_that_are_not_a_whole_number_are_refused_by_name(name):
+    # sol r8: 125999999.9 in either field passed the reader and both oracles
+    made = {**_attempt(20, 12.599), name + "Ticks": 125_999_999.9}
+    told = re.escape(f"{name}Ticks=125999999.9 is not a whole number of ticks")
+    with pytest.raises(AssertionError, match=told):
+        _attempt_lines(json.dumps(made) + "\n")
+    with pytest.raises(AssertionError, match=told):
+        _assert_landed_blocks([_log_row(20, 12.599)], [made], 0.6)
+    with pytest.raises(AssertionError, match=told):
+        _assert_blocks_fit_their_stamps([_log_row(20, 12.599)], 0.6, [made])
+    for other in (125_999_999.0, "125999999", True):
+        with pytest.raises(AssertionError, match="is not a whole number of ticks"):
+            _attempt_lines(json.dumps({**made, name + "Ticks": other}) + "\n")
+
+
+def test_a_row_whose_utc_is_not_the_written_instant_is_refused():
+    # sol r5: started 9.000, written 9.010, while `utc` holds the scheduled 8.400
+    row, record = _log_row(2, 9.000, 9.010), [_attempt(2, 9.000)]
+    _assert_applied_log([row], [], 4.2, record)
+    with pytest.raises(AssertionError, match="utc is not when the switch was written"):
+        _assert_applied_log([{**row, "utc": iso(T0 + timedelta(seconds=8.400))}], [], 4.2, record)
+
+
+def test_the_attempts_reader_takes_only_the_stamps_and_the_line_ends_the_driver_writes():
+    line = json.dumps(_attempt(20, 12.599))
+    assert _attempt_lines(line + "\n" + line + "\n") == [_attempt(20, 12.599)] * 2
+    for text in (line + "\x0b" + line + "\n", line + "\r\n", line, line + "\n\n", ""):
+        with pytest.raises(AssertionError, match="not the attempts writer's lines"):
+            _attempt_lines(text)
+    for stamp in ("2026-01-05T00:00:12.599000Z", "2026-01-05T00:00:12Z", "2026-01-05T00:00:12.599", "2026-01-05T00:00:12.599Z\n"):
+        with pytest.raises(AssertionError, match="not a stamp of the driver"):
+            _parse_iso(stamp)
+
+
+def test_the_attempts_are_printed_once_after_the_verdict_and_the_revert(tmp_path, me):
+    # sol r4 INV-3: nothing of the record leaves the process while the window runs. Low memory from the start: the abort line, then the record.
+    w = World(tmp_path, "printedlast", me)
+    try:
+        w.set_memory(70.0, 1.0)    # physical memory under the floor; free commit stays above the preflight floor
+        # 30-minute blocks: no block edge falls into the run however late the second poll comes, the one that aborts
+        out = subprocess.run(w.args(1, 30, ["-ReportSwitchAttempts"]), capture_output=True, text=True, timeout=120)
+        assert out.returncode == 3 and w.receipt()["reason"].startswith("low-memory"), (out.returncode, out.stdout, out.stderr)
+        kinds = [line.split()[0] for line in out.stdout.splitlines() if line.strip()]
+        first = kinds.index("AB_ATTEMPT")
+        assert kinds[:first] == ["AB_DRIVER", "AB_BLOCK", "AB_ABORT"] and set(kinds[first:]) == {"AB_ATTEMPT"}, out.stdout
+        # a reader can refuse one write and the retry lands it, so only the landed attempts are counted: block 0 with A, then the revert
+        landed = [(a["block"], a["state"]) for a in _switch_attempts(out.stdout) if a["result"] == "landed"]
+        assert landed == [(0, "A"), (0, "REVERTED")], out.stdout
+    finally:
+        w.close()
+
+
+def test_the_retry_loop_prints_nothing_and_the_record_holds_one_line_per_attempt(tmp_path):
+    # sol r1 B4: a diagnostic inside the retry loop can block past the budget. Set-Switch and the printer are cut out of the driver.
+    out = _driver_cut(tmp_path, "\n".join([
+        ". ([scriptblock]::Create((Get-DriverFunction 'Set-Switch')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Write-SwitchAttempts')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Get-IsoUtc')))",
+        "function Test-HeavySlotAbRetryMayStart([DateTime]$Now, [DateTime]$GiveUp, [double]$MaxJitterMs) { return $script:writes -lt 8 }",
+        "$inv = [Globalization.CultureInfo]::InvariantCulture; $SwitchRetrySeconds = 1.0; $SwitchPath = 'unused'; $script:blockSec = 0",
+        "function New-SwitchText { return 'x' }",
+        "function Write-AtomicText([string]$Path, [string]$Text) { $script:writes++; if ($script:writes -le $script:refuse) { throw 'a reader holds the switch' } }",
+        "foreach ($n in 3, 100000) {",
+        "    $script:refuse = $n; $script:writes = 0; $script:switchAttempts = New-Object System.Collections.Generic.List[object]",
+        "    $inside = @(); try { $inside = @(Set-Switch 'REVERTED' 1 -1); $r = 'returned' } catch { $r = 'threw ' + $_.Exception.Message }",
+        "    Write-Output ('{0}|{1}|{2}|{3}' -f $r, $script:writes, $inside.Count, @(Write-SwitchAttempts).Count)",
+        "}",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.strip().splitlines() == ["returned|4|0|4", "threw a reader holds the switch|8|0|8"], out.stdout + out.stderr
+
+
+def test_a_run_that_asks_for_no_report_makes_no_record_and_no_record_shortens_a_pause(tmp_path):
+    # sol r18 B1, adversary r19 A1-A3: a record between a write and its retry, or the next poll, takes time, so a run that prints none makes
+    # none; and time given back out of the pause is given back for a clock step too. The driver's own initial value of the record is
+    # evaluated with the switch off and on; where that leaves a list, one that costs `cost` ms per record takes its place. Cases are
+    # (budget, write, release, jitter, cost, clock step forward during the record), the last three the findings' own inputs.
+    cases = [(50, 8, 55, 29, 0.5, 0), (50, 8, 40, 29, 3, 0), (66.25, 8, 30, 0, 0.5, 0), (200, 8, 25, 20, 0.5, 25), (200, 0, 120, 0, 9, 0)]
+    out = _driver_cut(tmp_path, "\n".join([
+        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public long Cost, Jump; public void Add(object o) { Sim.Work(Cost); Sim.Offset += Jump; Jump = 0; } }"
+        " public class Jit { public static int Add; public int Next(int low, int high) { return Add; } }'",
+        "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[Jit]::new()')",
+        ". ([scriptblock]::Create($fn))",
+        "$init = @($ast.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('$script:switchAttempts =') })",
+        "if ($init.Count -ne 1) { throw 'the record has no one initial value' }",
+        "$SwitchPath = 'unused'; $script:blockSec = 0",
+        "function New-SwitchText { return 'x' }",
+        "function Write-AtomicText([string]$Path, [string]$Text) { $script:starts.Add([Sim]::True); [Sim]::Work($script:writeTicks); if ([Sim]::Held()) { throw 'held' } }",
+        "function Start-Sleep([int]$Milliseconds) { $script:asked.Add($Milliseconds); [Sim]::Nap($Milliseconds) }",
+        "foreach ($case in " + ", ".join("@(%s)" % ",".join(map(str, c)) for c in cases) + ") { foreach ($on in $false, $true) {",
+        "    $budget, $write, $release, $jit, $cost, $jump = $case",
+        "    [Sim]::True = 0; [Sim]::Offset = 0; [Sim]::HoldFrom = 0; [Sim]::HoldTo = [long](10000 * $release)",
+        "    $SwitchRetrySeconds = $budget / 1000.0; $script:writeTicks = [long](10000 * $write); [Jit]::Add = $jit",
+        "    $ReportSwitchAttempts = $on; . ([scriptblock]::Create($init[0].Extent.Text))",
+        "    $made = $null -ne $script:switchAttempts",
+        "    if ($made) { $list = [CostList]::new(); $list.Cost = [long](10000 * $cost); $list.Jump = [long](10000 * $jump); $script:switchAttempts = $list }",
+        "    $script:starts = New-Object System.Collections.Generic.List[long]; $script:asked = New-Object System.Collections.Generic.List[int]",
+        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw' }",
+        "    Write-Output ('{0}|{1}|{2}|{3}' -f $made, $r, (@($script:starts | ForEach-Object { $_ / 10000 }) -join ','), (@($script:asked | Sort-Object -Unique) -join ','))",
+        "} }",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    lines = [line.split("|") for line in out.stdout.strip().splitlines()]
+    assert len(lines) == 2 * len(cases), out.stdout + out.stderr
+    for case, off, on in zip(cases, lines[::2], lines[1::2]):
+        jit, cost = case[3], case[4]
+        # no report: no record, and the starts are write + pause apart, which is all a run with no record does
+        assert off[0] == "False" and on[0] == "True", (case, off, on)
+        starts = [float(t) for t in off[2].split(",")]
+        assert off[1] == "returned" and all(b - a == case[1] + 10 + jit for a, b in zip(starts, starts[1:])), (case, off)
+        # with or without a record every pause asked for is the whole 10 ms + jitter (with one, the record may leave no retry to pause for:
+        # that is the seam's stated cost, and only a run that asked for the report pays it)
+        assert off[3] == str(10 + jit) and on[3] in ("", str(10 + jit)), (case, off, on)
+
+
+def test_the_report_switch_is_read_only_to_make_and_to_print_the_record():
+    code = "\n".join(line.split("#", 1)[0] for line in DRIVER.read_text(encoding="ascii").split("<#", 1)[1].split("#>", 1)[1].split("\n"))
+    uses = [line.strip() for line in code.split("\n") if re.search(r"\$ReportSwitchAttempts\b", line)]
+    assert uses == ["[switch]$ReportSwitchAttempts",
+                    "$script:switchAttempts = if ($ReportSwitchAttempts) { New-Object System.Collections.Generic.List[object] } else { $null }",
+                    "if ($ReportSwitchAttempts -and -not $revertFailed -and -not $script:refused) { Write-SwitchAttempts }"], uses
+
+
+# Stands in a COPY of the driver right before the record is printed: it notes which of the window's three holds are still taken.
+_OWNERSHIP_PROBE = r"""
+    $taken = foreach ($lock in ($SwitchPath + '.lock'), (Join-Path $WindowDir 'ab-window.lock')) {
+        try { [IO.File]::Open($lock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose(); $false } catch { $true }
+    }
+    $m = $null
+    $seen = @{ switchLock = $taken[0]; windowLock = $taken[1]; mutex = [Threading.Mutex]::TryOpenExisting($MutexName, [ref]$m) }
+    if ($m) { $m.Dispose() }
+    [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $SwitchPath) 'holds.json'), ($seen | ConvertTo-Json -Compress))
+"""
+
+
+# The window of the ownership tests is ended by a stop file that is there from the start, never by its own end: the first poll makes the first
+# switch attempt and then ends it, however long the host pauses (sol r17: a 3.6 s window could end before any attempt).
+OWNERSHIP = {"hours": 1.0, "block_minutes": 0.5}
+
+
+def _standin_driver(w, pause_ms: int = 0) -> list:
+    """A copy of the driver with the ownership probe, run to a stop file. `pause_ms` holds the host right after the window clock starts.
+    Returns the arguments."""
+    standin = w.root / "standin"
+    standin.mkdir()
+    anchor = "$blockLen = [TimeSpan]::FromMinutes($BlockMinutes)"
+    call = "    if ($ReportSwitchAttempts -and "
+    text = DRIVER.read_text(encoding="ascii")
+    assert text.count(anchor) == 1 and text.count(call) == 1
+    text = text.replace(call, _OWNERSHIP_PROBE + call)
+    if pause_ms:
+        text = text.replace(anchor, f"Start-Sleep -Milliseconds {pause_ms}; {anchor}")
+    (standin / DRIVER.name).write_text(text, encoding="ascii")
+    shutil.copyfile(MODULE, standin / MODULE.name)
+    w.window.mkdir()
+    (w.window / "ab-stop").write_text("stop", encoding="ascii")
+    args = w.args(OWNERSHIP["hours"], OWNERSHIP["block_minutes"], ["-ReportSwitchAttempts"])
+    return [str(standin / DRIVER.name) if a == str(DRIVER) else a for a in args]
+
+
+@pytest.mark.parametrize("pause_ms", [0, 7_200])    # sol r17: 7.2 s is twice the 3.6 s window this test once had
+def test_the_attempts_are_printed_after_the_window_is_let_go(tmp_path, me, pause_ms):
+    # adversary r17 A2: the diagnostic came before the mutex and the two locks were released, so a stalled one kept a finished window taken.
+    w = World(tmp_path, "letgo", me)
+    try:
+        out = subprocess.run(_standin_driver(w, pause_ms), capture_output=True, text=True, timeout=120)
+        assert out.returncode == 3 and w.receipt()["reason"] == "stop-file", (out.returncode, out.stdout, out.stderr)
+        assert json.loads((w.root / "holds.json").read_text(encoding="utf-8")) == {"switchLock": False, "windowLock": False, "mutex": False}
+        assert _switch_attempts(out.stdout), "the attempts were not printed"
+    finally:
+        w.close()
+
+
+def test_the_ownership_window_has_its_attempt_wherever_the_host_pauses(tmp_path):
+    # The same window on the simulated clock (the stop file is stopRows=1), one pause of 0 to 25 s every 100 ms at its start, and longer
+    # pauses a little into it: there is always a landed attempt to write, so the live test above has a file to read.
+    params = {"Hours": OWNERSHIP["hours"], "BlockMinutes": OWNERSHIP["block_minutes"], "PollSeconds": POLL, "ReportSwitchAttempts": True}
+    pauses = [(0, length) for length in range(0, 25_001, 100)] + [(at, length) for at in (1, 300, 600) for length in (3_700, 600_000)]
+    runs = _simulate(tmp_path, [{"params": params, "stopRows": 1, "pauseAt": at, "pauseFor": length} for at, length in pauses])
+    for pause, run in zip(pauses, runs):
+        assert run["problem"] == "" and run["reason"] == "stop-file", (pause, run)
+        assert any(a["result"] == "landed" for a in _attempt_lines(run["attempts"])), (pause, run)
+
+
+def test_the_record_of_an_attempt_moves_no_written_stamp_and_a_record_that_throws_changes_no_rewrite(tmp_path):
+    # r18 A2 and A6: the record stood between the write and its stamp, and inside the write's try. Set-Switch runs on the simulated clock with a
+    # record that costs 300 ms, then with one that throws: the stamp is the 2 ms the write took, and a landed write stays one write.
+    out = _driver_cut(tmp_path, "\n".join([
+        "Add-Type -TypeDefinition '" + _SIM_CLOCK + " public class CostList { public void Add(object o) { Sim.Work(3000000); } }"
+        " public class FullList { public void Add(object o) { throw new System.OutOfMemoryException(); } }'",
+        "$fn = (Get-DriverFunction 'Set-Switch').Replace('[DateTime]::UtcNow', '[Sim]::Read()')",
+        ". ([scriptblock]::Create($fn))",
+        "$SwitchPath = 'unused'; $script:blockSec = 0; $SwitchRetrySeconds = 1.0",
+        "function New-SwitchText { return 'x' }",
+        "function Write-AtomicText([string]$Path, [string]$Text) { $script:writes++; [Sim]::Work(20000); if ($script:writes -le $script:refuse) { throw 'held' } }",
+        "function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }",
+        "foreach ($list in ([CostList]::new()), ([FullList]::new())) { foreach ($n in 0, 1) {",
+        "    [Sim]::True = 0; $script:writes = 0; $script:refuse = $n; $script:switchAttempts = $list",
+        "    $from = [Sim]::Read()",
+        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw ' + $_.Exception.Message }",
+        "    Write-Output ('{0}|{1}|{2}' -f $r, $script:writes, ($n -eq 0 -and ($script:switchWrittenAt - $from).TotalMilliseconds -lt 3))",
+        "} }",
+    ]))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.strip().splitlines() == ["returned|1|True", "returned|2|False"] * 2, out.stdout + out.stderr
+
+
 def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_retry_loop(tmp_path, me):
     w = World(tmp_path, "retrystart", me)
     holder = None
     try:
-        proc = w.start(0.01, 0.07)     # 36 s window, 4.2 s blocks
+        # 36 s window, 4.2 s blocks; the retry budget must outlast the hold below on any host, so it is not the 10 s default
+        proc = w.start(0.01, 0.07, ["-SwitchRetrySeconds", "60", "-ReportSwitchAttempts"])
         assert _wait(lambda: (w.switch_doc() or {}).get("state") == "A", 60), w.text()
-        holder = open(w.switch, "rb")  # block 1's rewrite (due at 4.2 s) cannot replace the file while this is open
-        time.sleep(7.0)
-        released = datetime.now(UTC)
+        holder = open(w.switch, "rb")  # the next block's rewrite cannot replace the file while this is open
+        opened = datetime.now(UTC)
+        held = json.loads(holder.read())
+        # Held until 10 s past the next edge, by the test's own clock: the attempts are written only after the retry loop, so there is
+        # nothing to wait on. Only a poll stalling for about 10 s past that edge could leave the hold untried.
+        next_edge = _parse_iso(held["windowStartUtc"]) + timedelta(seconds=4.2 * (held["block"] + 1))
+        _sleep_until(max(next_edge, opened) + timedelta(seconds=10))
+        closed = datetime.now(UTC)
         holder.close()
         holder = None
         assert proc.wait(timeout=120) == 0, w.text()
-        row = next(r for r in w.blocks() if r["block"] == 1)
-        assert _parse_iso(row["startUtc"]) >= released - timedelta(milliseconds=150), f"startUtc {row['startUtc']} predates the release {released}: tickets run under A would be attributed to B"
+        attempts = w.attempts()
+        refusals = _refusals(attempts)
+        during = [t for t in refusals if _in_order(opened, t) and _in_order(t, closed)]
+        assert len(during) >= 3, ("no retry loop was really running during the hold", opened, closed, refusals)
+        row = next(r for r in w.blocks() if r["block"] > held["block"])
+        _assert_landed_after_refusals(row, attempts)
+        _assert_row_is_the_landed_attempt(row, attempts)
+        _assert_every_landed_block_has_its_row(w.blocks(), attempts)
     finally:
         if holder:
             holder.close()
@@ -1897,21 +3420,29 @@ def test_r5_A8_a_retry_that_outlasts_block_edges_lands_the_block_due_now_not_an_
     w = World(tmp_path, "staleblock", me)
     holder = None
     try:
-        proc = w.start(0.001, 0.01)      # 3.6 s window, 0.6 s blocks
+        proc = w.start(0.006, 0.01, ["-SwitchRetrySeconds", "60", "-ReportSwitchAttempts"])    # 21.6 s window, 0.6 s blocks
         assert _wait(lambda: (w.switch_doc() or {}).get("state") == "A", 60), w.text()
         holder = open(w.switch, "rb")    # not delete-shared: every rewrite fails until this is closed, across several block edges
-        time.sleep(2.0)
+        held = json.loads(holder.read())
+        far = _parse_iso(held["windowStartUtc"]) + timedelta(seconds=0.6 * (held["block"] + 3))    # an attempt must be refused at least three blocks on
+        # Held past `far` and at least 12 s, by the test's own clock: the attempts are written only after the retry loop. The driver
+        # rewrites at the next 0.6 s edge, so only a poll stalling for about 11 s could leave the hold untried.
+        _sleep_until(max(far, datetime.now(UTC) + timedelta(seconds=12)))
         holder.close()
         holder = None
         assert proc.wait(timeout=60) == 0, w.text()
         rows = w.blocks()
         assert len(rows) >= 2, rows
-        ws = _parse_iso(rows[0]["windowStartUtc"])
-        idx = lambda t: int((t - ws).total_seconds() // 0.6)
-        for r in rows:
-            start = _parse_iso(r["startUtc"])
-            assert idx(start - timedelta(milliseconds=20)) <= r["block"] <= idx(start), f"block {r['block']} was applied when block {idx(start)} was due: {r}"
-            assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
+        attempts = w.attempts()
+        refusals = _refusals(attempts)
+        assert any(t >= far for t in refusals), ("no attempt was refused three blocks on", far, refusals)
+        # the landing attempt began after `refused` (a clock stepped back within CLOCK_STEP aside), so it owes at least the block due then
+        row = next(r for r in rows if r["block"] > held["block"])
+        refused = _assert_landed_after_refusals(row, attempts)
+        owed = _block_at(refused - CLOCK_STEP, _parse_iso(row["windowStartUtc"]), 0.6)
+        assert row["block"] >= owed, f"block {row['block']} was applied after block {owed} was due: {row}"
+        _assert_landed_blocks(rows, attempts, 0.6)
+        _assert_blocks_fit_their_stamps(rows, 0.6, attempts)
     finally:
         if holder:
             holder.close()
@@ -2297,6 +3828,7 @@ def test_r10_B4_a_vanished_window_dir_is_a_failed_receipt_never_a_done(tmp_path)
     out = _driver_cut(tmp_path, "\n".join([
         ". ([scriptblock]::Create((Get-DriverFunction 'Get-IsoUtc')))",
         ". ([scriptblock]::Create((Get-DriverFunction 'Write-AtomicText')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Write-SwitchAttempts')))",    # the finalizer's last step; off here
         "$inv = [Globalization.CultureInfo]::InvariantCulture",
         "$try = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $null -ne $n.Finally -and $n.Finally.Extent.Text.Contains('revertFailed') }, $true)",
         "$body = $try.Finally.Extent.Text; $body = $body.Substring(1, $body.Length - 2)",
@@ -2364,3 +3896,269 @@ def test_r10_B5_sibling_the_evaluator_reads_a_whitespace_heavy_ledger_field_as_u
         fh.write(json.dumps({"at": " " * 64, "event": "reaped", "kind": "held", "ticket": "t030", "pid": 1}) + "\n")
     v, _ = evaluate(tmp_path, "r10evalws", win, hs)
     assert v["verdict"] == "INCONCLUSIVE" and "unknown evidence" in v["reason"], v
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# round r8 (sol r5 on 6f792d35): the driver's own window loop on a simulated clock. The parser cuts its functions, its settings and the
+# window part of its main `try` out of the script; only the clock ([DateTime]::UtcNow), the jitter's seed and the I/O are replaced. No sleep is
+# real, so a pause or a clock step can be put at every point of a window. Each case is one window; its times are ms from the window start.
+# ---------------------------------------------------------------------------------------------------------------------------
+_SIM_CLOCK = " ".join([
+    "using System; public static class Sim {",
+    "public static long True, Offset, PerRead, PauseAt, PauseFor, Step, HoldFrom, HoldTo; public static int Reads, StepRead;",
+    "public static System.Collections.Generic.List<double> Naps = new System.Collections.Generic.List<double>();",
+    "static readonly long Zero = new DateTime(2026, 1, 5, 0, 0, 0, DateTimeKind.Utc).Ticks + 1234;",    # the start has a part under 1 ms
+    # the host pauses the driver once: work that crosses the instant ends later by the pause, a sleep ends no earlier than the pause does
+    "static void Go(long d, bool nap) { long end = True + d; if (PauseFor > 0 && True <= PauseAt && end > PauseAt) {",
+    "end = nap ? Math.Max(end, PauseAt + PauseFor) : end + PauseFor; PauseFor = 0; } True = end; }",
+    "public static void Work(long d) { Go(d, false); }",
+    "public static void Nap(double ms) { Naps.Add(ms); Go((long)(ms * 10000), true); }",
+    "public static bool Held() { return True >= HoldFrom && True < HoldTo; }",
+    "public static DateTime Read() { Reads++; if (Reads == StepRead) Offset -= Step;",
+    "DateTime t = new DateTime(Zero + True + Offset, DateTimeKind.Utc); Go(PerRead, false); return t; } }",
+])
+_SIM_BODY = r"""
+Add-Type -TypeDefinition '@CLOCK@'
+function Get-SimText($Node) { return $Node.Extent.Text.Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[System.Random]::new(7)') }
+$language = 'System.Management.Automation.Language.'
+$top = @($ast.EndBlock.Statements)
+. ([scriptblock]::Create((@($top | Where-Object { $_ -is ($language + 'FunctionDefinitionAst' -as [type]) } | ForEach-Object { Get-SimText $_ }) -join "`n")))
+$defaults = [scriptblock]::Create((@($ast.ParamBlock.Parameters | Where-Object { $null -ne $_.DefaultValue } | ForEach-Object { $_.Name.Extent.Text + ' = ' + $_.DefaultValue.Extent.Text }) -join "`n"))
+$settings = [scriptblock]::Create((@($top | Where-Object { $_ -is ($language + 'AssignmentStatementAst' -as [type]) } | ForEach-Object { Get-SimText $_ }) -join "`n"))
+$main = @($top | Where-Object { $_ -is ($language + 'TryStatementAst' -as [type]) -and $null -ne $_.Finally -and $_.Finally.Extent.Text.Contains('revertFailed') })[0]
+$inside = @($main.Body.Statements | ForEach-Object { Get-SimText $_ })
+$from = 0; while (-not $inside[$from].StartsWith('$script:windowStart = [Sim]::Read()')) { $from++ }
+$to = $from; while (-not $inside[$to].StartsWith('while (')) { $to++ }
+$window = [scriptblock]::Create($inside[$from..$to] -join "`n")
+
+function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }
+function Write-AtomicText([string]$Path, [string]$Text) { [Sim]::Work(20000); if ([Sim]::Held()) { throw 'a reader holds the switch' }; $script:simTexts.Add($Text) }
+function Add-JsonLine([string]$Path, $Obj) { if ($Path -like '*ab-blocks.jsonl') { $script:simRows.Add($Obj) } else { $script:simSamples.Add($Obj) } }
+function Test-Path($LiteralPath, $PathType) { return ($script:stopRows -gt 0 -and $script:simRows.Count -ge $script:stopRows) }    # the stop file
+function Read-Feed { $script:feedRows++; return [pscustomobject]@{ utc = $script:windowStart.AddMilliseconds($script:feedRows); cpu = 20.0; temp = 60.0; watts = 40.0 } }
+function Get-LiveHolders { }
+function Get-MemoryProbe { return [pscustomobject]@{ commit = 70.0; phys = 60.0 } }
+function Get-DiskProbe { return 500.0 }
+function Get-PerfProbe { return [pscustomobject]@{ perf = $null; freq = $null } }
+function Get-EventCount { return 0 }
+function Get-LedgerFinding { }
+function Get-ReceiptFinding { }
+
+foreach ($case in @(Get-Content -LiteralPath '@CASES@' -Raw | ConvertFrom-Json)) {
+    . $defaults
+    $WindowDir = 'unused'
+    $ReportSwitchAttempts = $false
+    foreach ($p in $case.params.PSObject.Properties) { Set-Variable -Name $p.Name -Value $p.Value }
+    . $settings
+    # sim* names: the window part runs in this same scope and has variables of its own ($rows, $sample, $step)
+    $script:simRows = New-Object System.Collections.Generic.List[object]; $script:simSamples = New-Object System.Collections.Generic.List[object]
+    $script:simTexts = New-Object System.Collections.Generic.List[string]; $script:feedRows = 0; $script:feedUnknown = 0
+    $script:stopRows = $case.stopRows
+    [Sim]::True = 0; [Sim]::Offset = 0; [Sim]::Reads = 0; [Sim]::Naps.Clear(); [Sim]::PerRead = $case.perReadTicks
+    [Sim]::PauseAt = 10000 * $case.pauseAt; [Sim]::PauseFor = 10000 * $case.pauseFor; [Sim]::HoldFrom = 10000 * $case.holdFrom; [Sim]::HoldTo = 10000 * $case.holdTo
+    [Sim]::StepRead = $case.stepRead; [Sim]::Step = 10000 * $case.step
+    $problem = ''; $said = @()
+    try { $said = @(. $window) } catch { $problem = $_.Exception.Message }
+    $reads = [Sim]::Reads
+    $attemptText = ''
+    if ($ReportSwitchAttempts) { foreach ($line in @(Write-SwitchAttempts)) { $attemptText += $line.Substring('AB_ATTEMPT '.Length) + "`n" } }
+    [ordered]@{ rows = $script:simRows; samples = $script:simSamples; attempts = $attemptText; texts = $script:simTexts; said = $said; naps = [Sim]::Naps; reads = $reads
+                problem = $problem; reason = $(if ($final) { $final.reason } else { '' }) } | ConvertTo-Json -Depth 8 -Compress
+}
+"""
+
+
+def _simulate(tmp_path: Path, cases: list) -> list:
+    """One window of the driver's own loop per case, on the simulated clock."""
+    none = {"stopRows": 0, "perReadTicks": 1357, "pauseAt": 0, "pauseFor": 0, "holdFrom": 0, "holdTo": 0, "stepRead": 0, "step": 0}
+    path = tmp_path / "sim-cases.json"
+    path.write_text(json.dumps([{**none, **c} for c in cases]), encoding="ascii")
+    out = _driver_cut(tmp_path, _SIM_BODY.replace("@CLOCK@", _SIM_CLOCK).replace("@CASES@", str(path)))
+    assert out.returncode == 0, out.stdout + out.stderr
+    results = [json.loads(line) for line in out.stdout.splitlines()]
+    assert len(results) == len(cases), out.stdout + out.stderr
+    return results
+
+
+def test_the_slow_host_window_has_its_rows_wherever_the_host_pauses(tmp_path):
+    # sol r5 INV-2: a pause from 10.6 s to 21.8 s left the 21.6 s window of the slow-host test with two rows where it asked for three. The same
+    # window as that test, stopped by the same rows, with one pause of 1 to 25 s at every half second (the loop's sleeps and its work alike).
+    params = {"Hours": SLOW_HOST["hours"], "BlockMinutes": SLOW_HOST["block_minutes"], "PollSeconds": POLL, "ProbeDelaySeconds": SLOW_HOST["probe"],
+              "PostSwitchDelaySeconds": SLOW_HOST["post"], "ReportSwitchAttempts": True}
+    # The last part of a pause is the work between two clock readings, in ticks: 20 ms puts the second probe across 10.6 s, as on the slow host.
+    pauses = [(0, 0, 1357), (10_600, 11_200, 200_000)] + [(at, length, 1357) for at in range(0, 22_000, 500) for length in (1_000, 5_000, 12_000, 25_000)]
+    runs = _simulate(tmp_path, [{"params": params, "stopRows": SLOW_HOST_ROWS, "pauseAt": at, "pauseFor": length, "perReadTicks": work} for at, length, work in pauses])
+    for pause, run in zip(pauses, runs):
+        assert run["problem"] == "" and run["reason"] == "stop-file", (pause, run)
+        assert len(run["samples"]) <= len(run["rows"]), ("a poll without its row, which the live wait calls a failure", pause, run)
+        _assert_slow_host(run["rows"], run["samples"], _attempt_lines(run["attempts"]))
+    assert len({run["rows"][1]["block"] for run in runs}) > 3, "no pause moved the second row"
+
+
+def test_a_clock_step_at_any_reading_of_a_window_fails_no_oracle_of_the_retry_tests(tmp_path):
+    # sol r5 INV-1: the clock steps back 3, 25 or 49 ms (CLOCK_STEP also covers the stamps' millisecond cut) at each reading of a window of 0.12 s
+    # blocks whose switch is held over two block edges, or lets go just past the second. Judged as test_r5_A8 judges its live window.
+    block_s = 0.12
+    params = {"Hours": 0.45 / 3600, "BlockMinutes": block_s / 60, "PollSeconds": POLL, "ReportSwitchAttempts": True}
+    holds = [{"params": params, "holdFrom": 60, "holdTo": to} for to in (236, 241, 246, 256)]
+    cases = [{**hold, "stepRead": at, "step": ms} for hold, whole in zip(holds, _simulate(tmp_path, holds)) for at in range(2, whole["reads"] + 1) for ms in (3, 25, 49)]
+    chose_later = refused_later = 0
+    for case, run in zip(cases, _simulate(tmp_path, cases)):
+        rows, attempts = run["rows"], _attempt_lines(run["attempts"])
+        assert run["problem"] == "" and len(rows) >= 2, (case, run)
+        row = next(r for r in rows if r["block"] > 0)
+        refused = _assert_landed_after_refusals(row, attempts)
+        owed = _block_at(refused - CLOCK_STEP, _parse_iso(row["windowStartUtc"]), block_s)
+        assert row["block"] >= owed, f"block {row['block']} was applied after block {owed} was due: {case} {row}"
+        _assert_landed_blocks(rows, attempts, block_s)
+        _assert_blocks_fit_their_stamps(rows, block_s, attempts)
+        chose_later += any(a["choseTicks"] // 1_200_000 > a["dueTicks"] // 1_200_000 for a in attempts if a["result"] == "landed")
+        refused_later += refused > _parse_iso(_landed(attempts, row["block"])["dueUtc"])
+    assert chose_later and refused_later, ("the sweep never put a step across a block edge, or never between a refusal and its retry", chose_later, refused_later)
+
+
+def test_the_attempts_seam_changes_no_reading_sleep_row_or_switch_text_of_the_window(tmp_path):
+    # The driver with and without -ReportSwitchAttempts, on a clock that only sleeps and writes move: everything the window does is equal, and the
+    # seam reads the clock once more per refused attempt only (the record's end).
+    slow = {"Hours": 20 / 3600, "BlockMinutes": 0.07, "PollSeconds": POLL, "ProbeDelaySeconds": 5.0, "PostSwitchDelaySeconds": 0.2}
+    short = {"Hours": 3 / 3600, "BlockMinutes": 0.01, "PollSeconds": POLL}
+    cases = [{"params": short}, {"params": slow}, {"params": slow, "pauseAt": 10_600, "pauseFor": 11_200}, {"params": short, "holdFrom": 100, "holdTo": 1_900},
+             {"params": {**short, "SwitchRetrySeconds": 0.5}, "holdFrom": 100, "holdTo": 60_000}]    # the last one gives up
+    cases = [{**c, "perReadTicks": 0} for c in cases]
+    runs = _simulate(tmp_path, cases + [{**c, "params": {**c["params"], "ReportSwitchAttempts": True}} for c in cases])
+    for case, off, on in zip(cases, runs, runs[len(cases):]):
+        assert off["attempts"] == "" and off["reads"] > 0 and off["naps"] and off["rows"] and off["texts"], (case, off)
+        refused = sum(a["result"] == "refused" for a in _attempt_lines(on["attempts"]))
+        assert on["reads"] == off["reads"] + refused and _attempt_lines(on["attempts"]), (case, off["reads"], on["reads"])
+        for row in on["rows"]:      # a row's written stamp IS the end of the attempt that landed its block: nothing stands between them
+            assert row["switchWrittenUtc"] == _landed(_attempt_lines(on["attempts"]), row["block"])["endUtc"], (case, row)
+        same = [{k: v for k, v in run.items() if k not in ("reads", "attempts")} for run in (off, on)]
+        assert same[0] == same[1], (case, same)
+    # the first window's switch texts as a literal (the driver's own pid and start ticks aside), so a shift both arms share is seen too
+    head = {"schema": "heavy-slot-ab.v1", "windowStartUtc": "2026-01-05T00:00:00.000Z", "endUtc": "2026-01-05T00:00:03.000Z"}
+    writes = ((0, "A", 1, "00.000"), (1, "B", 2, "00.600"), (2, "A", 1, "01.200"), (3, "B", 2, "01.800"), (4, "A", 1, "02.400"))
+    wanted = [{**head, "block": b, "state": s, "count": c, "updatedUtc": f"2026-01-05T00:00:{at}Z"} for b, s, c, at in writes]
+    assert [{k: v for k, v in json.loads(t).items() if k not in ("driverPid", "driverStartTicks")} for t in runs[0]["texts"]] == wanted
+    assert [run["problem"] for run in runs[:len(cases)]] == ["", "", "", "", "a reader holds the switch"], [run["problem"] for run in runs]
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# round r19 (sol r18 on f90f8189)
+# ---------------------------------------------------------------------------------------------------------------------------
+def _assert_published_after_start(run):
+    """On the simulated clock, which steps only where a case says so: each row's start was read before the text that published its block was
+    made, and that text before the write returned. Exact, with no allowance, and independent of the attempt record, which takes its start
+    from the same variable as the row."""
+    published = {t["block"]: t for t in map(json.loads, run["texts"]) if t["state"] != "REVERTED"}
+    assert run["rows"], run
+    for row in run["rows"]:
+        made = _parse_iso(published[row["block"]]["updatedUtc"])
+        assert _parse_iso(row["startUtc"]) <= made <= _parse_iso(row["switchWrittenUtc"]), f"block {row['block']} was stamped out of order: {row} {made}"
+
+
+@pytest.mark.parametrize("mutant", [False, True])
+def test_a_blocks_start_is_read_before_its_switch_is_published(tmp_path, monkeypatch, mutant):
+    # sol r18: a start read after the write reaches the row and the record alike, so no comparison of the two sees it, and 7 ms is inside
+    # CLOCK_STEP. The mutant moves the driver's one start reading after the write.
+    if mutant:
+        text = DRIVER.read_text(encoding="ascii")
+        start = "        $script:switchAttemptStart = [DateTime]::UtcNow    #"
+        wrote = "            $wrote = $true\n"
+        assert text.count(start) == 1 and text.count(wrote) == 1
+        text = text.replace(start, "        #").replace(wrote, wrote + "            $script:switchAttemptStart = [DateTime]::UtcNow\n")
+        copy = tmp_path / DRIVER.name
+        copy.write_text(text, encoding="ascii")
+        monkeypatch.setattr(sys.modules[__name__], "DRIVER", copy)
+    short = {"Hours": 3 / 3600, "BlockMinutes": 0.01, "PollSeconds": POLL, "ReportSwitchAttempts": True}
+    runs = _simulate(tmp_path, [{"params": short}, {"params": short, "holdFrom": 100, "holdTo": 1_900}])
+    for run in runs:
+        if mutant:
+            with pytest.raises(AssertionError, match="was stamped out of order"):
+                _assert_published_after_start(run)
+        else:
+            _assert_published_after_start(run)
+
+
+@pytest.mark.parametrize("pause_from,resumed_at", [(269_800, 301_000), (100_000, 900_000), (269_800, 600_000)])
+def test_a_process_wide_pause_is_not_a_feed_that_stands_still(tmp_path, monkeypatch, pause_from, resumed_at):
+    # sol r18: the host paused the feed writer and the observer alike, and the observer woke first. The writer's next row comes 10 ms later,
+    # and the second block row after that.
+    class Paused(_SlowDriver):
+        def feed_moved_at(self):
+            now = self.clock.ms
+            return (pause_from if resumed_at <= now < resumed_at + 10 else min(now, pause_from) if now < resumed_at else now) / 1000
+
+    class Jump(_Clock):
+        def sleep(self, seconds):
+            super().sleep(seconds)
+            if pause_from < self.ms < resumed_at:
+                self.ms = resumed_at
+
+    for second in (resumed_at + 50, None):     # the second row by the look that sees the writer again, or not at all
+        clock = Jump()
+        fake = Paused(tmp_path / uuid.uuid4().hex[:8], clock, second_ms=second)
+        monkeypatch.setattr(sys.modules[__name__], "time", clock)
+        finding, told = _await_second_row(fake, fake)
+        assert finding == ("rows" if second else "host-too-slow"), (finding, told)
+
+
+def test_a_still_feed_is_confirmed_exactly_at_its_bound_of_looks_wherever_the_pause_ends(tmp_path, monkeypatch):
+    # the writer gets its turn `looks` looks of 50 ms after a pause of the whole process ends: one look short of the bound is a slow host,
+    # the bound and beyond is a feed that stands still. Pauses end at the limit, just past it and long past it.
+    for resumed_at in (300_000, 300_001, 301_000, 900_000):
+        for looks in range(0, 2 * SLOW_HOST_STILL_LOOKS + 1):
+            class Paused(_SlowDriver):
+                def feed_moved_at(self, resumed_at=resumed_at, looks=looks):
+                    now = self.clock.ms
+                    return (now if now < 269_800 else 269_800 if now < resumed_at + looks * 50 else now) / 1000
+
+            class Jump(_Clock):
+                def sleep(self, seconds, resumed_at=resumed_at):
+                    super().sleep(seconds)
+                    if 269_800 < self.ms < resumed_at:
+                        self.ms = resumed_at
+
+            clock = Jump()
+            fake = Paused(tmp_path / uuid.uuid4().hex[:8], clock)
+            monkeypatch.setattr(sys.modules[__name__], "time", clock)
+            finding, told = _await_second_row(fake, fake)
+            assert finding == ("feed-still" if looks >= SLOW_HOST_STILL_LOOKS else "host-too-slow"), (resumed_at, looks, finding, told)
+
+
+@pytest.mark.parametrize("denials", [1, LOG_READ_TRIES - 1, LOG_READ_TRIES])
+def test_a_log_read_that_is_denied_for_a_moment_is_tried_again(monkeypatch, denials):
+    # sol r18: a sharing violation between two driver writes escaped the live observer and failed a healthy driver
+    left = [denials]
+
+    class Log:
+        def exists(self):
+            return True
+
+        def read_text(self, encoding):
+            if left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "the file is in use")
+            return "whole\ncut"
+
+    monkeypatch.setattr(sys.modules[__name__], "time", _Clock())
+    if denials >= LOG_READ_TRIES:
+        with pytest.raises(PermissionError):
+            _complete_lines(Log())
+    else:
+        assert _complete_lines(Log()) == ["whole"]
+
+
+@pytest.mark.parametrize("stand_in", [
+    {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "scheduledStartUtc": "2099-01-05T00:00:00.000Z"})]},
+    {"row_lines": lambda self: [json.dumps({**_log_row(0, 0.010), "windowStartUtc": "2026-01-04T00:00:00.000Z"})]},
+    {"row_lines": lambda self: [json.dumps({**_log_row(-1, 0.010), "state": "B", "count": 2, "scheduledStartUtc": "2026-01-04T23:59:55.800Z"})],
+     "sample_lines": lambda self: [json.dumps({"block": -1, "state": "B", "utc": iso(T0)})]},
+    {"switch_doc": lambda self: {"state": "B", "count": 2, "block": -1}},
+    {"switch_doc": lambda self: {"state": "A", "count": 1, "block": 0, "windowStartUtc": "2026-01-04T00:00:00.000Z"}},
+    {"row_lines": lambda self: [json.dumps(_log_row(1, 0.010))], "sample_lines": lambda self: [_made_poll(1)]},     # applied before it is due
+], ids=["schedule-2099", "another-window-in-a-row", "negative-block", "negative-switch-block", "another-window-in-the-switch", "early"])
+def test_a_driver_whose_records_disagree_with_the_schedule_is_not_skipped(tmp_path, monkeypatch, stand_in):
+    for method, made in stand_in.items():
+        monkeypatch.setattr(_SlowDriver, method, made)
+    with pytest.raises(AssertionError, match="the driver is alive and its"):
+        _live_row_that_may_not_skip(tmp_path, monkeypatch)
