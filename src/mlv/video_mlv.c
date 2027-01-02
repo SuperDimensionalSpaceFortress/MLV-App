@@ -10458,11 +10458,11 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
     pthread_mutex_lock(&video->llrawproc_mutex);
     const int dark_frame = shared->dark_frame;
     /* DUALISO-VSTRIPES-PLAN-SKIP-FULLRES-1: vertical stripes and pattern noise
-     * are skipped on a dual-ISO frame (applyLLRawProcObjectWorker's diso_validity
-     * guards), so on their own they never call for the full-res pass. Keep this
-     * in step with those guards. */
+     * are skipped on a dual-ISO frame (applyLLRawProcObjectWorker asks the same
+     * llrpRowsAreInterleavedIsoFields), so on their own they never call for the
+     * full-res pass. Keep this in step with that worker. */
     const int fixes = shared->focus_pixels || shared->bad_pixels
-                   || (!shared->diso_validity
+                   || (!llrpRowsAreInterleavedIsoFields(shared->diso_validity, shared->dual_iso)
                        && (shared->vertical_stripes || shared->pattern_noise));
     /* Histogram exposure matching (auto -2) estimates ev/black delta from the
      * pixels it is handed. Until a full-resolution recon has settled them the

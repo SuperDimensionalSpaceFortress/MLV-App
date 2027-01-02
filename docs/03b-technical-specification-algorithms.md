@@ -809,7 +809,7 @@ In production the call uses `debug_flags = 0` (`llrawproc.c:306`).
 - `PN_OFF` (0): skip
 - `PN_ON` (1): apply
 
-**Suppression**: pattern-noise correction is suppressed when valid Dual-ISO is being processed (`llrawproc.c:301`: `if (!video->llrawproc->diso_validity && video->llrawproc->pattern_noise)`). This is because the alternating-line ISO structure of Dual-ISO confuses the row-pattern estimator - rows of opposite ISO have a real luma offset that the estimator would interpret as noise and incorrectly subtract.
+**Suppression**: pattern-noise correction and the vertical-stripe correction (5.5) are suppressed when the frame's rows are two interleaved ISO fields (`llrpRowsAreInterleavedIsoFields` in `llrawproc.h`): always on a clip with a Dual-ISO header (`DISO_VALID`), the raw view with Dual-ISO off included, and on a `DISO_FORCED` clip only while a Dual-ISO mode is on. This is because the alternating-line ISO structure of Dual-ISO confuses the row-pattern estimator - rows of opposite ISO have a real luma offset that the estimator would interpret as noise and incorrectly subtract - and the stripe detector, which rates columns against a green of the next row. `DISO_FORCED` alone does not suppress them: the GUI and the receipt loader set it on every clip without a Dual-ISO header, so with Dual-ISO off it is an ordinary clip and gets both corrections. A clip deeper than 14 bits (a 16-bit CinemaDNG) gets neither: `patternnoise.c` reads its samples as `int16_t`, and the 32-bit product in `stripes.c` overflows above 14 bits.
 
 #### 5.7.1 Estimator algorithm
 

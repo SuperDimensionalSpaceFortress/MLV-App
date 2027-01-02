@@ -889,6 +889,18 @@ void llrpSetDualIsoPlaybackRuntimeState(mlvObject_t * video,
                                         int playback_force_disable_alias_map);
 
 enum { DISO_INVALID, DISO_FORCED, DISO_VALID }; // Return values
+
+/* 1 when the frame's rows must be treated as two interleaved ISO fields, so the vertical-stripe and pattern-noise fixes
+ * (which compare neighbouring rows) must leave it alone.
+ * DISO_VALID: the clip has a Dual ISO header, so its rows are interleaved in every mode, the raw view (mode 0) included.
+ * DISO_FORCED: only while a Dual ISO mode is on. The forced mark alone is not enough: the GUI and the receipt loader set
+ * it on every clip without a header, so with mode 0 it says nothing about the rows. */
+static inline int llrpRowsAreInterleavedIsoFields(int diso_validity, int dual_iso_mode)
+{
+    if (diso_validity == DISO_VALID) return 1;
+    return diso_validity == DISO_FORCED && (dual_iso_mode == DISO_20BIT || dual_iso_mode == DISO_FAST);
+}
+
 int llrpGetDualIsoValidity(mlvObject_t * video);
 void llrpSetDualIsoValidity(mlvObject_t * video, int diso_force);
 

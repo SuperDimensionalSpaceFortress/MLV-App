@@ -7052,7 +7052,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     chroma_smooth_mode =
         llrawproc_analysis_chroma_smooth_method(shared->chroma_smooth,
                                                 isolated_analysis);
-    pattern_noise_mode = shared->pattern_noise;
+    pattern_noise_mode = (original_bits_per_pixel > 14) ? 0 : shared->pattern_noise; /* its samples are int16_t */
     diso_validity = shared->diso_validity;
     dual_iso_mode = shared->dual_iso;
     diso1 = shared->diso1;
@@ -7110,13 +7110,13 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         worker->seeded_runtime_state = analysis_seed;
     }
     dark_frame_mode = shared->dark_frame;
-    vertical_stripes_mode = shared->vertical_stripes;
+    vertical_stripes_mode = (original_bits_per_pixel > 14) ? 0 : shared->vertical_stripes; /* RAW_MUL is 32-bit */
 
-    /* LOOK-ASSIST-DUALISO-VSTRIPES-1: no vertical-stripe fix on a dual-ISO frame. The detector (stripes.c) rates the
+    /* LOOK-ASSIST-DUALISO-VSTRIPES-1: no vertical-stripe fix on interleaved ISO rows. The detector (stripes.c) rates the
      * RG row's columns against a green of the next row; with the ISO fields interleaved in row pairs that row can be the
      * other field, so the odd-column coefficients measure the field gap (clamped near 2^+-1) and the apply pass scales
-     * Gr and B by about 1 EV, mostly in the bright field. Pattern noise is skipped the same way below. */
-    if (diso_validity) vertical_stripes_mode = 0;
+     * Gr and B by about 1 EV, mostly in the bright field. Pattern noise: same below. DISO_FORCED, mode 0 gets both. */
+    if (llrpRowsAreInterleavedIsoFields(diso_validity, dual_iso_mode)) vertical_stripes_mode = 0;
     if (vertical_stripes_mode)
     {
         stripe_correction_snapshot = shared->stripe_corrections;
@@ -7294,7 +7294,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         bad_pixels_ms += (mlv_stage_timing_now() - bad_pixels_start) * 1000.0;
     }
 
-    if (!diso_validity && pattern_noise_mode)
+    if (pattern_noise_mode && !llrpRowsAreInterleavedIsoFields(diso_validity, dual_iso_mode))
     {
         const double pattern_noise_start = mlv_stage_timing_now();
 #ifndef STDOUT_SILENT
