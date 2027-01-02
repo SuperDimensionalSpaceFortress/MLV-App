@@ -746,9 +746,13 @@ TEST(BadPixelMapFile, R17_LinkToTheMapHasTheSameLock)
     const QString link = otherDir.filePath("map.bpm");
     const QByteArray map("50 60\n12 34\n");
     writeFile(path, map);
-    std::error_code error;
-    std::filesystem::create_symlink(std::filesystem::path(path.toStdWString()), std::filesystem::path(link.toStdWString()), error);
-    if (error) SKIP_TEST("no symbolic link for this user: " + error.message());
+#ifdef Q_OS_WIN
+    // The std::filesystem of MinGW has no symbolic links. 2: also for a user who is no administrator, when Windows is set so
+    if (!CreateSymbolicLinkW(QDir::toNativeSeparators(link).toStdWString().c_str(), QDir::toNativeSeparators(path).toStdWString().c_str(), 2))
+        SKIP_TEST("no symbolic link for this user: error " + std::to_string(GetLastError()));
+#else
+    ASSERT_TRUE(QFile::link(path, link));
+#endif
     QLockFile other(path + ".lock");
     ASSERT_TRUE(other.tryLock(0));
     const bool added = append(link, "70 80\n");
