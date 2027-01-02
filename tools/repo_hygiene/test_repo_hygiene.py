@@ -803,58 +803,78 @@ def checkout_step_problems(workflow_text: str) -> list[str]:
 
     A step counts only as a whole item of its job's one ``steps:`` list and only in the exact spelling above, so a key at
     another indent, twice, in a comment, as an expression, or on a neighbour step is a difference, and so is an extra key.
+    Every job and step key must be a plain word at its usual indent and every action a plain word, because a flow item, an
+    alias or an escape can hold a checkout that a search for the word does not find. What an action does is not read.
     """
+    key = r"[A-Za-z_][\w-]*:(?: .*)?"
     lines = [line.rstrip() for line in workflow_text.replace("\r\n", "\n").split("\n")]
     lines = [line for line in lines if line and not line.lstrip().startswith("#")]
     text = "\n".join(lines)
     problems: list[str] = []
-    for what, pattern, want in (
-        ("a checkout action", r"(?i)\bcheckout@", len(CHECKOUT_STEPS)),
-        ("a git low-speed setting", r"(?i)low_?speed", 2 * sum(row[4] is not None for row in CHECKOUT_STEPS.values())),
-    ):
-        found = len(re.findall(pattern, text))
-        if found != want:
-            problems.append(f"workflow: {what} is named {found} times, not {want}")
+    want = 2 * sum(row[4] is not None for row in CHECKOUT_STEPS.values())
+    found = len(re.findall(r"(?i)GIT_HTTP_LOW_SPEED|http\.lowspeed", text))
+    if found != want:
+        problems.append(f"workflow: a git low-speed setting is named {found} times, not {want}")
+    if re.search(r"\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})", text):
+        problems.append("workflow: holds a character escape, which can hide a name")
+    if lines.count("jobs:") != 1:
+        return [*problems, "workflow: has not one plain jobs: key"]
     jobs: dict[str, list[list[str]]] = {}
+    in_steps = False
     for line in lines[lines.index("jobs:") + 1 :]:
-        if re.match(r"  \S", line):
+        indent = len(line) - len(line.lstrip(" "))
+        if indent < 6:
+            in_steps = line == "    steps:"
+            plain = re.fullmatch(rf"  [\w-]+:|    {key}", line) and (in_steps or not line.startswith("    steps:"))
+        else:
+            plain = not in_steps or indent > 8 or re.fullmatch(rf"(?:      - |        ){key}", line)
+        if plain and re.match(r"(?: {4}| {6}- | {8})uses:", line):
+            plain = re.fullmatch(r"[ -]*uses: [\w./@-]+(?: # .*)?", line)
+        if not plain:
+            problems.append(f"workflow: this line is not a plain key or action: {line.strip()[:80]}")
+        if indent == 2:
             jobs.setdefault(line.strip().split(":", 1)[0].strip("\"' "), []).append([])
         elif jobs:
             list(jobs.values())[-1][-1].append(line)
-    for job, (place, *_) in CHECKOUT_STEPS.items():
+    for job in [*CHECKOUT_STEPS, *(job for job in jobs if job not in CHECKOUT_STEPS)]:
+        places = [CHECKOUT_STEPS[job][0]] if job in CHECKOUT_STEPS else []
         bodies = jobs.get(job, [])
-        if len(bodies) != 1 or sum(bool(re.match(r"    [\"']?steps\b", line)) for line in bodies[0]) != 1 or "    steps:" not in bodies[0]:
+        if len(bodies) != 1 or bodies[0].count("    steps:") > 1 or (places and "    steps:" not in bodies[0]):
             problems.append(f"{job}: is not one job with one plain list of steps")
             continue
-        body = bodies[0][bodies[0].index("    steps:") + 1 :]
+        body = bodies[0][bodies[0].index("    steps:") + 1 :] if "    steps:" in bodies[0] else []
         end = next((at for at, line in enumerate(body) if not line.startswith("      ")), len(body))
         steps = re.split(r"\n(?=      - )", "\n".join(body[:end]))
-        found_at = [at for at, step in enumerate(steps) if re.search(r"(?i)\bcheckout@", step)]
-        if found_at != [place]:
-            problems.append(f"{job}: its checkout steps are at {found_at}, not at [{place}]")
-        elif steps[place] != checkout_step_text(job):
-            missing = [line.strip() for line in checkout_step_text(job).split("\n") if line not in steps[place].split("\n")]
+        found_at = [at for at, step in enumerate(steps) if re.search(r"(?im)^(?:      - |        )uses: actions/checkout\b", step)]
+        if found_at != places:
+            problems.append(f"{job}: its checkout steps are at {found_at}, not at {places}")
+        elif places and steps[places[0]] != checkout_step_text(job):
+            missing = [line.strip() for line in checkout_step_text(job).split("\n") if line not in steps[places[0]].split("\n")]
             problems.append(f"{job}: the checkout step is not the pinned text; missing {missing}")
     return problems
 
 
-def checkout_end(deadline: int, fetches: list[list[tuple[int, bool]]], pause: int = 20) -> tuple[str, int, int]:
-    """Sums for the pinned checkout action under a step deadline: (how it ends, fetch tries started, seconds).
+CHECKOUT_PAUSE_SECONDS = 20  # the longest pause of the pinned action between two tries; the shortest is 10
 
-    ``fetches`` holds, per fetch of the action, its tries as (seconds, good). The action makes up to three tries per fetch
-    and pauses 10 to 20 s between them. A sum that reaches the deadline counts as ended by it. This is arithmetic over
-    fixed numbers; it does not run the action or the runner.
+
+def checkout_end(deadline: int, fetches: list[list[tuple[int, bool]]]) -> tuple[str, int, int]:
+    """Sums for the main step of the pinned checkout action under its deadline: (how it ends, fetch tries started, seconds).
+
+    ``fetches`` holds, per fetch of the action, its tries as (seconds, good). The action makes up to three tries per fetch.
+    A sum that reaches the deadline gives "stop asked": the runner is then told to stop the step. The time that the stop
+    and the action's post step take comes on top and is not in the sum; the limit of the job bounds that time.
+    This is arithmetic over fixed numbers; it does not run the action or the runner.
     """
     elapsed = started = 0
     for tries in fetches:
         for index, (seconds, good) in enumerate(tries[:3]):
-            elapsed += pause if index else 0
+            elapsed += CHECKOUT_PAUSE_SECONDS if index else 0
             if elapsed >= deadline:
-                return "deadline", started, deadline
+                return "stop asked", started, deadline
             started += 1
             elapsed += seconds
             if elapsed >= deadline:
-                return "deadline", started, deadline
+                return "stop asked", started, deadline
             if good:
                 break
         else:
@@ -1393,9 +1413,42 @@ class RepoHygieneTests(unittest.TestCase):
         good = "name: Tests\n\njobs:\n" + "\n".join(
             f"  {job}:\n    timeout-minutes: 50\n    steps:\n" + other * row[0] + checkout_step_text(job) + "\n\n" + other
             for job, row in CHECKOUT_STEPS.items()
-        )
+        ) + "\n  no-checkout:\n    timeout-minutes: 50\n    steps:\n" + other
         self.assertEqual(checkout_step_problems(good), [])
         self.assertEqual(checkout_step_problems(good.replace("        with:\n", "        # a comment\n        with:\n")), [])
+        for label in ("checkout@ notes", "Lowspeed telemetry"):  # a name is no checkout and no setting
+            with self.subTest(run_name=label):
+                self.assertEqual(checkout_step_problems(good.replace("name: Tests\n", f'name: Tests\nrun-name: "{label}"\n')), [])
+        # A second checkout in a spelling that hides the word, in a job with a checkout and in one without.
+        pin = CHECKOUT_USES.split(" ")[0]
+        hidden, inputs = pin.replace("/c", "/\\u0063"), '"with": {"persist-credentials": false, "fetch-depth": 0}'
+        for job in ("repo-hygiene-python-windows-containment", "no-checkout"):
+            # Each row is added behind the last step of the job, so that the pinned checkout keeps its place and its text.
+            at = good.index(other, good.index(f"  {job}:\n")) + len(other)
+            for label, new in (
+                ("escape in a flow item", f'      - {{"uses": "{hidden}", {inputs}}}\n'),
+                ("escape in a block item", f'      - "uses": "{hidden}"\n'),
+                ("escape in a value", f'      - uses: "{hidden}"\n'),
+                ("escape in a key", f'      - name: x\n        "\\x75ses": {pin}\n'),
+                ("a word over two lines", f'      - uses: "{pin.replace("check", "check" + chr(92) + chr(10) + " " * 10)}"\n'),
+                ("a word over two lines, as a name", f'      - name: x\n        uses:\n          "{pin.replace("check", "check" + chr(92) + chr(10) + " " * 10)}"\n'),
+                ("an alias as the item", "      - *again\n"),
+                ("an alias as the action", "      - uses: *again\n"),
+                ("a merge key", "      - name: x\n        <<: *again\n"),
+                ("items at another indent", "     - name: x\n       run: echo\n"),
+                ("a second list, as a flow list", f'    steps: [{{"uses": "{hidden}"}}]\n'),
+                ("a second list, by an escape", f'    "st\\u0065ps":\n      - uses: {pin}\n'),
+                ("an escaped setting", '    env:\n      "GIT_HTTP_LOW\\x5fSPEED_TIME": "1"\n'),
+                ("a plain second checkout", f"      - uses: {CHECKOUT_USES}\n"),
+            ):
+                with self.subTest(job=job, mutant=label):
+                    self.assertTrue(checkout_step_problems(good[:at] + new + good[at:]))
+        for label, old, new in (
+            ("quoted jobs", "\njobs:\n", '\n"jobs":\n'), ("jobs twice", "\njobs:\n", "\njobs:\n  x:\n    steps:\njobs:\n"),
+            ("a job as a flow map", "  no-checkout:\n", f'  "x": {{"steps": [{{"uses": "{hidden}"}}]}}\n  no-checkout:\n'),
+        ):
+            with self.subTest(mutant=label):
+                self.assertEqual({p.split(":")[0] for p in checkout_step_problems(good.replace(old, new, 1))}, {"workflow"})
         limit, sha = '          GIT_HTTP_LOW_SPEED_LIMIT: "1"\n', CHECKOUT_USES.split("@")[1].split(" ")[0]
         for job, (place, depth, ref, minutes, silent) in CHECKOUT_STEPS.items():
             step = checkout_step_text(job) + "\n"
@@ -1453,7 +1506,7 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertIn(f"{job}: is not one job with one plain list of steps", checkout_step_problems(good + f'  "{job}":\n    steps:\n{step}'))
             with self.subTest(job=job, mutant="a second list of steps"):
                 at = good.index("    steps:\n", head)
-                self.assertIn(f"{job}: is not one job with one plain list of steps", checkout_step_problems(good[:at] + '    "steps": []\n' + good[at:]))
+                self.assertIn(f"{job}: is not one job with one plain list of steps", checkout_step_problems(good[:at] + "    steps:\n" + other + good[at:]))
             with self.subTest(job=job, mutant="the step only as text of the job's name"):
                 at = good.index("    steps:\n", head)
                 moved = good[:at] + "    name: |\n" + step + good[at:].replace(step, "", 1)
@@ -1473,14 +1526,15 @@ class RepoHygieneTests(unittest.TestCase):
                 ("two failed tries first", [[failed, failed, last]], ("good", 3, total)),
                 ("three failed tries", [[failed] * 3], ("fetch failed", 3, 3 * silent + 40)),
                 ("one moving checkout, a second early", [[(deadline - 1, True)]], ("good", 1, deadline - 1)),
-                ("one moving checkout, at the deadline", [[(deadline, True)]], ("deadline", 1, deadline)),
-                ("one moving checkout, a second late", [[(deadline + 1, True)]], ("deadline", 1, deadline)),
+                ("one moving checkout, at the deadline", [[(deadline, True)]], ("stop asked", 1, deadline)),
+                ("one moving checkout, a second late", [[(deadline + 1, True)]], ("stop asked", 1, deadline)),
                 ("a stall in time", [[(latest - 1 + silent, False), last]], ("good", 2, deadline - 1)),
-                ("a late stall", [[(latest + silent, False), last]], ("deadline", 2, deadline)),
-                ("the pause crosses the deadline", [[(deadline - 10, False), last]], ("deadline", 1, deadline)),
+                ("a late stall", [[(latest + silent, False), last]], ("stop asked", 2, deadline)),
+                ("the pause crosses the deadline", [[(deadline - 10, False), last]], ("stop asked", 1, deadline)),
                 ("a second fetch", [[last], [last]], ("good", 2, 2 * slowest)),
-                ("a second fetch after failed tries", [[failed, last], [failed, last]], ("good", 4, 2 * (silent + 20 + slowest)) if slowest == 63 else ("deadline", 4, deadline)),
-                ("a wait that git never ends", [[(10**6, False), last]], ("deadline", 1, deadline)),
+                ("a second fetch after failed tries", [[failed, last], [failed, last]], ("good", 4, 2 * (silent + 20 + slowest)) if slowest == 63 else ("stop asked", 4, deadline)),
+                # A wait outside HTTP, such as the pack index: git never ends it. The job ends later than this sum says.
+                ("a wait that git never ends", [[(10**6, False), last]], ("stop asked", 1, deadline)),
             ):
                 with self.subTest(job=job, case=label):
                     self.assertEqual(checkout_end(deadline, fetches), want)
@@ -1488,7 +1542,7 @@ class RepoHygieneTests(unittest.TestCase):
         for job in ("windows-product-oracles-part", "windows-gui-pilot", "batch-compile"):
             self.assertEqual(CHECKOUT_STEPS[job][3:], (None, None))
         for seconds in (973, 1015):
-            self.assertEqual(checkout_end(15 * 60, [[(seconds, True)]])[0], "deadline")
+            self.assertEqual(checkout_end(15 * 60, [[(seconds, True)]])[0], "stop asked")
 
     def setUp(self) -> None:
         self.tempdir = Path(tempfile.mkdtemp(prefix="repo-hygiene-test-"))

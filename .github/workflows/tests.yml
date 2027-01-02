@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ env.ROUTER_HEAD }}
         # CI-CHECKOUT-STALL-BOUND-SMALL-1: git can end a silent HTTP transfer with an error, and the action then retries the
-        # fetch. Git does not catch every hang, so the step deadline bounds the other waits; that deadline ends the job red.
+        # fetch. Git does not catch every hang. At the step deadline the runner is told to stop the step; the job then ends red.
         timeout-minutes: 6
         env:
           GIT_HTTP_LOW_SPEED_LIMIT: "1"
