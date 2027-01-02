@@ -3,6 +3,7 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 #include "../common/selection_rows.h"
+#include "../common/settings_store.h"
 
 #include <QFile>
 #include <QRegularExpression>
@@ -53,8 +54,7 @@ Outcome outcome_of(const std::vector<std::string> & arguments)
 
 } // namespace
 
-// Refused selections only: a run of console_tests that is not refused takes a snapshot of the user's Playback settings and writes it
-// back (PlaybackSettingsSnapshot in test_main.cpp).
+// Refused selections only: a run of console_tests that is not refused runs its tests, beside the ones of this run.
 TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 {
     ASSERT_EQ(0, selection_rows::count_wrong(selection_rows::refused(
@@ -88,21 +88,48 @@ TEST(SelectionRowsChild, StartsNoRowsAndIsNotGreen)
     ASSERT_EQ(0, green);
 }
 
-// What makes the children above harmless. Source text only: no settings store is opened here.
-TEST(WrongTestSelection, IsRefusedBeforeThePlaybackSettingsSnapshot)
+// What makes the children above harmless: they end before the run takes its settings store (tests/common/settings_store.h).
+TEST(WrongTestSelection, IsRefusedBeforeTheSettingsStoreIsTaken)
 {
     QFile file(repo_file_path(QStringLiteral("tests/console/test_main.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString source = QString::fromUtf8(file.readAll());
     const auto check = source.indexOf(QStringLiteral("const int selection_exit = minitest::check_selection("));
     const auto leave = source.indexOf(QStringLiteral("return selection_exit;"), check);
-    const auto snapshot = source.indexOf(QStringLiteral("PlaybackSettingsSnapshot playback_settings_snapshot;"));
-    ASSERT_TRUE(check > 0 && check < leave && leave < snapshot);
-    // Nor any other object of that class, one without a name included (adversary 9d8d9422 A6).
+    const auto store = source.indexOf(QStringLiteral("settings_store::take_own_store("));
+    ASSERT_TRUE(check > 0 && check < leave && leave < store);
+    // Nor any other use of that store, or a settings object, one without a name included (adversary 9d8d9422 A6).
     const auto start = source.indexOf(QStringLiteral("int main("));
     ASSERT_TRUE(start > 0 && start < check);
-    const QString before = source.mid(start, leave - start).remove(QStringLiteral("PlaybackSettingsSnapshot::constructed()"));
-    ASSERT_FALSE(before.contains(QStringLiteral("PlaybackSettingsSnapshot")));
+    const QString before = source.mid(start, leave - start);
+    ASSERT_FALSE(before.contains(QStringLiteral("settings_store::")));
+    ASSERT_FALSE(before.contains(QStringLiteral("Settings")));
+
+#ifdef Q_OS_WIN
+    // The same by children that can get no store: take_own_store() refuses this name before it opens a key. So a wrong selection keeps
+    // its own code only in front of the store, and a right one, or a helper mode, ends without a test only behind it.
+    struct NoStore {
+        const QByteArray name = QString::fromWCharArray(settings_store::kStandInVariable).toLatin1();
+        const bool was_set = qEnvironmentVariableIsSet(name.constData());
+        const QByteArray before = qgetenv(name.constData());
+        NoStore() { qputenv(name.constData(), "no-such-key"); }
+        ~NoStore() { if (was_set) qputenv(name.constData(), before); else qunsetenv(name.constData()); }
+    };
+    const QString known = QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument");
+    const QString filter = QStringLiteral("--gtest_filter=");
+    const QString expect = QStringLiteral("--expect-selected=");
+    const QString no_store = QStringLiteral("[ERROR] SETTINGS_STORE REFUSED: stand-in name failed, error 161");
+    const NoStore none;
+    using selection_rows::Row;
+    const QList<Row> rows = {
+        Row{ { filter + QStringLiteral("NoSuchSuite.*") }, 7, QStringLiteral("[ERROR] filter selected no test: NoSuchSuite.*") },
+        Row{ { filter + known, expect + QLatin1Char('2') }, 8,
+             QStringLiteral("[ERROR] --expect-selected 2, but 1 selected by the filter: ") + known },
+        Row{ { filter + known, expect + QLatin1Char('1') }, settings_store::kRefusedExitCode, no_store },
+        Row{ { QStringLiteral("--pipeline-noisy-helper") }, settings_store::kRefusedExitCode, no_store },
+    };
+    ASSERT_EQ(0, selection_rows::count_wrong(rows));
+#endif
 }
 
 // The reading both programs use: for each command line the tests that run and the exit code. 7: a filter selects no test. 8: another

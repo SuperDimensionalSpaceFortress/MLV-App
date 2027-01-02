@@ -63,6 +63,15 @@ suite. The `perf_tests` workflow specifically is documented separately in
   `tests/fixtures/golden/hashes.json`.
 - `console_tests --check-golden <path>` compares against an explicit golden
   file.
+- Each run of `console_tests` has a settings store of its own, so it never
+  opens the saved settings of the user (`tests/common/settings_store.h`). On
+  Windows that is the key
+  `HKCU\Software\MLVApp-console-tests\run-<pid>-<creation time>`, removed at
+  the end. The next run removes the key of a killed run. Exit code 88 means
+  that code of the run opened the user's settings, whatever else failed; 87
+  that the run got no store and did not start; 89 that the run passed but
+  could not remove its store. A wrong test selection (see below) is refused
+  before the store is made.
 - `console_tests` also includes a local AVX parity check that builds
   `tests/console/avx_parity_helper.pro` twice (default + `MLVAPP_ENABLE_AVX=1`)
   and asserts both builds render identical frame hashes on the checked-in
