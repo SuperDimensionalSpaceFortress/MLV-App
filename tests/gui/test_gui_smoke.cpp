@@ -2710,6 +2710,15 @@ namespace
 class ViewerIdleHarness : public QObject
 {
 public:
+    // Where Qt says the cursor is. A scripted phase puts its own source here (ViewerIdleScript).
+    using QtCursorReader = QPoint (*)();
+    static QPoint systemQtCursor() { return QCursor::pos(); }
+    static QtCursorReader &qtCursor()
+    {
+        static QtCursorReader r = systemQtCursor;
+        return r;
+    }
+
     ViewerIdleHarness( const viewer_idle::Surfaces &surfaces, int idleMs )
         : m_surfaces( surfaces ), m_idleMs( idleMs )
     {
@@ -2725,7 +2734,7 @@ public:
         ++entries;
         m_idle.setFullscreen( true, m_clock.elapsed() );
         m_haveLast = false;
-        m_pointer.seed( QCursor::pos() );
+        m_pointer.seed( qtCursor()() );
 #ifdef Q_OS_WIN
         hookInstalled = viewer_idle::win_hook::install();
         if( !markHistory ) viewer_idle::win_hook::historyMark().unmark();
@@ -2821,7 +2830,7 @@ private:
         if( m_idle.forceShown() ) m_hider.restore( m_surfaces );
         if( m_idle.fullscreen() )
         {
-            m_pointer.seed( QCursor::pos() );
+            m_pointer.seed( qtCursor()() );
 #ifdef Q_OS_WIN
             noteDeliveredAsTheTick();
 #endif
@@ -2840,7 +2849,7 @@ private:
         }
         if( viewer_idle::eventIsActivity( event, &m_lastGlobal, &m_haveLast ) )
         {
-            m_pointer.seed( QCursor::pos() );
+            m_pointer.seed( qtCursor()() );
 #ifdef Q_OS_WIN
             noteDeliveredAsTheTick();
 #endif
@@ -2863,7 +2872,7 @@ private:
         // As MainWindow::viewerIdleInputs (r8): the hide gate is the action's check AND isFullScreen().
         in.fullscreen = inputs.fullscreen && windowReallyFullscreen;
         // As MainWindow: a logical QPoint, so a sub-logical-pixel move is not seen here (r4 bound, PointerWatch).
-        in.pointerMoved = m_pointer.moved( QCursor::pos() );
+        in.pointerMoved = m_pointer.moved( qtCursor()() );
 #ifdef Q_OS_WIN
         if( positionSampleOnly ) {}
         else if( readRetrievalWitness )
@@ -3226,16 +3235,25 @@ DWORD viewerIdleScriptedQueueStatus( UINT flags )
 {
     return g_viewerIdleQueueStatus & ( ( DWORD( flags ) << 16 ) | flags );
 }
+QPoint viewerIdleScriptedQtCursor() { return g_viewerIdleCursor; }
 
-// CI-SELF-HOSTED-CONSOLE-AND-CURSOR-ROWS-1: all four sources of a scripted phase, from one script: the cursor rests at (500,500), the
-// queue is empty, and no input arrives unless the row says so. What was there before comes back at the end of the scope, or at
-// restore(). Declare it before the harness and its cleanup, so that the hook is removed while the script still stands.
+// CI-SELF-HOSTED-CONSOLE-AND-CURSOR-ROWS-1: every source of a scripted phase, from one script: the cursor rests at (500,500), for Qt
+// too, the queue is empty, and no input arrives unless the row says so. What was there before, readers and script, comes back at the
+// end of the scope, or at restore(). Declare it before the harness and its cleanup, so that the hook is removed while the script
+// still stands.
 class ViewerIdleScript
 {
 public:
     ViewerIdleScript()
     {
-        reset();
+        std::copy( std::begin( g_viewerIdleScript ), std::end( g_viewerIdleScript ), m_points );
+        g_viewerIdleScriptCount = 0;
+        g_viewerIdleScriptReads = 0;
+        g_viewerIdleLastInput = 0;
+        g_viewerIdleCursor = QPoint( 500, 500 );
+        g_viewerIdleCursorWalks = false;
+        g_viewerIdleQueueStatus = 0;
+        ViewerIdleHarness::qtCursor() = viewerIdleScriptedQtCursor;
         viewer_idle::win_hook::historyReader() = viewerIdleScriptedHistory;
         viewer_idle::win_hook::cursorReader() = viewerIdleScriptedCursor;
         viewer_idle::win_hook::queueStatusReader() = viewerIdleScriptedQueueStatus;
@@ -3246,29 +3264,41 @@ public:
     ViewerIdleScript &operator=( const ViewerIdleScript & ) = delete;
     void restore()
     {
+        if( m_restored ) return;
+        m_restored = true;
+        ViewerIdleHarness::qtCursor() = m_qtCursor;
         viewer_idle::win_hook::historyReader() = m_history;
         viewer_idle::win_hook::cursorReader() = m_cursor;
         viewer_idle::win_hook::queueStatusReader() = m_queue;
         viewer_idle::win_hook::lastInputReader() = m_input;
-        reset();
+        std::copy( std::begin( m_points ), std::end( m_points ), g_viewerIdleScript );
+        g_viewerIdleScriptCount = m_count;
+        g_viewerIdleScriptReads = m_reads;
+        g_viewerIdleLastInput = m_lastInput;
+        g_viewerIdleCursor = m_at;
+        g_viewerIdleCursorWalks = m_walks;
+        g_viewerIdleQueueStatus = m_queueStatus;
     }
 
 private:
-    static void reset()
-    {
-        g_viewerIdleScriptCount = 0;
-        g_viewerIdleScriptReads = 0;
-        g_viewerIdleLastInput = 0;
-        g_viewerIdleCursor = QPoint( 500, 500 );
-        g_viewerIdleCursorWalks = false;
-        g_viewerIdleQueueStatus = 0;
-    }
+    bool m_restored = false;
+    viewer_idle::HistoryPoint m_points[viewer_idle::MoveHistoryMark::kMaxPoints];
+    const int m_count = g_viewerIdleScriptCount;
+    const int m_reads = g_viewerIdleScriptReads;
+    const quint32 m_lastInput = g_viewerIdleLastInput;
+    const QPoint m_at = g_viewerIdleCursor;
+    const bool m_walks = g_viewerIdleCursorWalks;
+    const DWORD m_queueStatus = g_viewerIdleQueueStatus;
+    const ViewerIdleHarness::QtCursorReader m_qtCursor = ViewerIdleHarness::qtCursor();
     const viewer_idle::win_hook::HistoryReader m_history = viewer_idle::win_hook::historyReader();
     const viewer_idle::win_hook::CursorReader m_cursor = viewer_idle::win_hook::cursorReader();
     const viewer_idle::win_hook::QueueStatusReader m_queue = viewer_idle::win_hook::queueStatusReader();
     const viewer_idle::win_hook::LastInputReader m_input = viewer_idle::win_hook::lastInputReader();
 };
 } // namespace
+
+// Set by the row that puts failing sources outside the script: the phase with the system's own sources has no place there.
+static bool g_viewerIdleScriptedPhasesOnly = false;
 
 // G10 (r6, key B1, the sol catalogue row): hidden fullscreen; the pointer goes away and back before the GUI thread
 // takes its queue, and Windows coalesces that into ONE WM_MOUSEMOVE at the starting pixel. It reaches the hook proc
@@ -3391,6 +3421,7 @@ void GuiSmokeTest::viewerCursorAutohide_ownHideSameSpotMoveDoesNotReshow()
 
     // The real history and hook: the hide's own cursor change does not re-show it.
     script.restore();
+    if( g_viewerIdleScriptedPhasesOnly ) return;
     QPoint real;
     qInfo( "ownHide, real sources: cursor position readable=%d", int( viewer_idle::win_hook::cursorReader()( &real ) ) );
     harness.enterFullscreen();
@@ -3553,16 +3584,29 @@ void GuiSmokeTest::viewerCursorAutohide_queuedSynthesizedSamePositionMoveStaysHi
 namespace
 {
 // CI-SELF-HOSTED-CONSOLE-AND-CURSOR-ROWS-1: a service session has no desktop that takes input, and GetCursorPos can fail there.
-// The three rows that script the history run again with a position source that fails, twice each. A row that takes its position from
-// outside its script clears the mark, never reads the scripted history, and fails.
+// The scripted phases of the three rows run again, twice each, with a system position that cannot be read and a Qt position that is
+// another one at every look. A phase that takes its position from outside its script clears the mark and never reads the scripted
+// history, or sees movement that the script does not have, and fails.
 bool viewerIdleNoCursor( QPoint * ) { return false; }
+QPoint viewerIdleRestlessQtCursor()
+{
+    static int x = 0;
+    return QPoint( ++x, 0 );
+}
 } // namespace
 
 void GuiSmokeTest::viewerCursorAutohide_scriptedRowsDoNotNeedACursorPositionFromTheSystem()
 {
     viewer_idle::win_hook::CursorReader savedCursor = viewer_idle::win_hook::cursorReader();
-    auto restore = qScopeGuard( [savedCursor]() { viewer_idle::win_hook::cursorReader() = savedCursor; } );
+    const ViewerIdleHarness::QtCursorReader savedQtCursor = ViewerIdleHarness::qtCursor();
+    auto restore = qScopeGuard( [savedCursor, savedQtCursor]() {
+        viewer_idle::win_hook::cursorReader() = savedCursor;
+        ViewerIdleHarness::qtCursor() = savedQtCursor;
+        g_viewerIdleScriptedPhasesOnly = false;
+    } );
     viewer_idle::win_hook::cursorReader() = viewerIdleNoCursor;
+    ViewerIdleHarness::qtCursor() = viewerIdleRestlessQtCursor;
+    g_viewerIdleScriptedPhasesOnly = true;
     const viewer_idle::win_hook::HistoryReader history = viewer_idle::win_hook::historyReader();
     const viewer_idle::win_hook::QueueStatusReader queue = viewer_idle::win_hook::queueStatusReader();
     const viewer_idle::win_hook::LastInputReader input = viewer_idle::win_hook::lastInputReader();
@@ -3576,6 +3620,7 @@ void GuiSmokeTest::viewerCursorAutohide_scriptedRowsDoNotNeedACursorPositionFrom
         {
             ( this->*row )();   // a failed check in it fails this test too
             QVERIFY( viewer_idle::win_hook::cursorReader() == viewerIdleNoCursor );
+            QVERIFY( ViewerIdleHarness::qtCursor() == viewerIdleRestlessQtCursor );
             QVERIFY( viewer_idle::win_hook::historyReader() == history );
             QVERIFY( viewer_idle::win_hook::queueStatusReader() == queue );
             QVERIFY( viewer_idle::win_hook::lastInputReader() == input );
@@ -3591,6 +3636,12 @@ void GuiSmokeTest::viewerCursorAutohide_scriptedSourcesAreGoneAfterAnEarlyReturn
     const viewer_idle::win_hook::CursorReader cursor = viewer_idle::win_hook::cursorReader();
     const viewer_idle::win_hook::QueueStatusReader queue = viewer_idle::win_hook::queueStatusReader();
     const viewer_idle::win_hook::LastInputReader input = viewer_idle::win_hook::lastInputReader();
+    // An earlier row can have left values of its own: they come back too.
+    const QPoint at = g_viewerIdleCursor;
+    const bool walks = g_viewerIdleCursorWalks;
+    const DWORD queued = g_viewerIdleQueueStatus;
+    const quint32 lastInput = g_viewerIdleLastInput;
+    const int count = g_viewerIdleScriptCount;
     bool scripted = false;
     const auto leavesEarly = [&scripted]( bool early ) {
         ViewerIdleScript script;
@@ -3615,11 +3666,30 @@ void GuiSmokeTest::viewerCursorAutohide_scriptedSourcesAreGoneAfterAnEarlyReturn
         QVERIFY( viewer_idle::win_hook::lastInputReader() == input );
         QVERIFY( !viewer_idle::win_hook::installed() );
         QVERIFY( !viewer_idle::win_hook::historyMark().marked() );
-        QCOMPARE( g_viewerIdleCursor, QPoint( 500, 500 ) );
+        QCOMPARE( g_viewerIdleCursor, at );
+        QCOMPARE( g_viewerIdleCursorWalks, walks );
+        QCOMPARE( g_viewerIdleQueueStatus, queued );
+        QCOMPARE( g_viewerIdleLastInput, lastInput );
+        QCOMPARE( g_viewerIdleScriptCount, count );
+        QVERIFY( ViewerIdleHarness::qtCursor() == ViewerIdleHarness::systemQtCursor );
+    }
+
+    // Inside another script the outer one comes back as it was.
+    ViewerIdleScript outer;
+    g_viewerIdleCursor = QPoint( 3, 4 );
+    g_viewerIdleQueueStatus = 5;
+    g_viewerIdleLastInput = 6;
+    viewerIdleSetScript( { viewerIdlePoint( 3, 4, 2 ), viewerIdlePoint( 2, 4, 1 ) } );
+    for( const bool early : { true, false } )
+    {
+        leavesEarly( early );
+        QVERIFY( viewer_idle::win_hook::cursorReader() == viewerIdleScriptedCursor );
+        QCOMPARE( g_viewerIdleCursor, QPoint( 3, 4 ) );
         QVERIFY( !g_viewerIdleCursorWalks );
-        QCOMPARE( g_viewerIdleQueueStatus, DWORD( 0 ) );
-        QCOMPARE( g_viewerIdleLastInput, quint32( 0 ) );
-        QCOMPARE( g_viewerIdleScriptCount, 0 );
+        QCOMPARE( g_viewerIdleQueueStatus, DWORD( 5 ) );
+        QCOMPARE( g_viewerIdleLastInput, quint32( 6 ) );
+        QCOMPARE( g_viewerIdleScriptCount, 2 );
+        QCOMPARE( g_viewerIdleScript[0].time, quint32( 2 ) );
     }
 }
 

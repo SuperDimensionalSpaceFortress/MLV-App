@@ -1,14 +1,19 @@
 #include "run_receipt.h"
 
-#include <QByteArray>
+#include <QFile>
+#include <QString>
 #include <QtGlobal>
 
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
 
 #ifdef Q_OS_WIN
+#include <fcntl.h>
 #include <io.h>
+#include <share.h>
+#include <sys/stat.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -55,23 +60,27 @@ bool flush_output()
     return out && err && std::cout.good() && std::cerr.good();
 }
 
-void write_line(std::FILE * file, long line, std::string text)
+// A new file, or -1. No child inherits it, and on Windows nobody else can open it for writing.
+int open_new(const QString & path)
+{
+#ifdef Q_OS_WIN
+    return _wsopen(reinterpret_cast<const wchar_t *>(path.utf16()), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY | _O_NOINHERIT,
+                   _SH_DENYWR, _S_IREAD | _S_IWRITE);
+#else
+    return ::open(QFile::encodeName(path).constData(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+#endif
+}
+
+// True when the whole line is in the file.
+bool write_line(int file, long line, std::string text)
 {
     text.resize(kLineSize - 1, ' ');
     text += '\n';
-    if (std::fseek(file, line * static_cast<long>(kLineSize), SEEK_SET) == 0) {
-        std::fwrite(text.data(), 1, text.size(), file);
-        std::fflush(file);
-    }
-}
-
-// A child of a test must not hold the file open after this process ended.
-void keep_from_children(std::FILE * file)
-{
+    const long at = line * static_cast<long>(kLineSize);
 #ifdef Q_OS_WIN
-    SetHandleInformation(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))), HANDLE_FLAG_INHERIT, 0);
+    return _lseek(file, at, SEEK_SET) == at && _write(file, text.data(), static_cast<unsigned>(text.size())) == static_cast<int>(text.size());
 #else
-    fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
+    return ::lseek(file, at, SEEK_SET) == at && ::write(file, text.data(), text.size()) == static_cast<ssize_t>(text.size());
 #endif
 }
 
@@ -79,20 +88,19 @@ void keep_from_children(std::FILE * file)
 
 void Writer::start_from_environment()
 {
-    const QByteArray path = qgetenv(kPathVariable);
+    const QString path = qEnvironmentVariable(kPathVariable);
     m_id = qgetenv(kIdVariable).toStdString();
     qunsetenv(kPathVariable);
     qunsetenv(kIdVariable);
     if (path.isEmpty() || on()) {
         return;
     }
-    m_file = std::fopen(path.constData(), "wb");
-    if (m_file == nullptr) {
+    m_file = open_new(path);
+    if (!on()) {
         // The suite runs all the same; the parent refuses a run without a receipt.
-        std::cerr << "[ERROR] the run receipt cannot be written: " << minitest::in_one_line(path.toStdString()) << std::endl;
+        std::cerr << "[ERROR] the run receipt is not a new file that can be written: " << minitest::in_one_line(path.toStdString()) << std::endl;
         return;
     }
-    keep_from_children(m_file);
     g_active = this;
     minitest::run_observer() = this;
     g_previous_terminate = std::set_terminate(&Writer::on_terminate);
@@ -102,17 +110,41 @@ void Writer::start_from_environment()
 
 Writer::~Writer()
 {
-    if (!on()) {
-        return;
-    }
     if (m_reason != nullptr) {
         write_terminal(m_reason, &m_exit_code, m_detail);
     }
-    minitest::run_observer() = nullptr;
-    std::set_terminate(g_previous_terminate);
-    g_active = nullptr;
-    std::fclose(m_file);
-    m_file = nullptr;
+    if (g_active == this) {
+        minitest::run_observer() = nullptr;
+        std::set_terminate(g_previous_terminate);
+        g_active = nullptr;
+    }
+    close();
+}
+
+void Writer::close()
+{
+    if (on()) {
+#ifdef Q_OS_WIN
+        _close(m_file);
+#else
+        ::close(m_file);
+#endif
+        m_file = -1;
+    }
+}
+
+// A line did not get into the file (a full disk): the file keeps the lines that are right, and the receipt ends here.
+void Writer::give_up(long keep_lines)
+{
+    const long size = keep_lines * static_cast<long>(kLineSize);
+#ifdef Q_OS_WIN
+    const bool cut = _chsize(m_file, size) == 0;
+#else
+    const bool cut = ::ftruncate(m_file, size) == 0;
+#endif
+    close();
+    std::cerr << "[ERROR] the run receipt ends at test " << m_entered << ": a line could not be written"
+              << (cut ? "" : ", and the file could not be cut") << std::endl;
 }
 
 void Writer::entered(const minitest::TestCase & test)
@@ -161,14 +193,20 @@ int Writer::ends(const char * reason, int exit_code, const std::string & detail)
 
 void Writer::write_progress()
 {
-    write_line(m_file, 0, "{\"schema\":\"console-run-progress.v1\",\"run\":" + quoted(m_id, 64) +
+    if (!on()) {
+        return;
+    }
+    const bool written = write_line(m_file, 0, "{\"schema\":\"console-run-progress.v1\",\"run\":" + quoted(m_id, 64) +
                               ",\"pid\":" + std::to_string(process_id()) + ",\"entered\":" + std::to_string(m_entered) +
                               ",\"phase\":" + quoted(m_phase, 32) + ",\"test\":" + quoted(m_last_test, 200) + "}");
+    if (!written) {
+        give_up(0); // the line in the file may name an older test
+    }
 }
 
 void Writer::write_terminal(const char * reason, const int * exit_code, const std::string & detail)
 {
-    if (m_terminal) {
+    if (m_terminal || !on()) {
         return;
     }
     m_terminal = true;
@@ -177,12 +215,15 @@ void Writer::write_terminal(const char * reason, const int * exit_code, const st
               << " golden=" << m_golden << " last=" << m_last_test << "\n";
     const bool output_taken = flush_output();
     // The limits keep the line inside kLineSize also when every character of the detail has to be escaped.
-    write_line(m_file, 1, "{\"schema\":\"console-run-terminal.v1\",\"run\":" + quoted(m_id, 64) +
+    const bool written = write_line(m_file, 1, "{\"schema\":\"console-run-terminal.v1\",\"run\":" + quoted(m_id, 64) +
                               ",\"pid\":" + std::to_string(process_id()) + ",\"reason\":" + quoted(reason, 32) +
                               ",\"exitCode\":" + code + ",\"phase\":" + quoted(m_phase, 32) +
                               ",\"entered\":" + std::to_string(m_entered) + ",\"failed\":" + std::to_string(m_failed) +
                               ",\"golden\":" + quoted(m_golden, 16) + ",\"outputTaken\":" + (output_taken ? "true" : "false") +
                               ",\"firstFailed\":" + quoted(m_first_failed, 200) + ",\"detail\":" + quoted(detail, 160) + "}");
+    if (!written) {
+        give_up(1); // the progress line is right
+    }
 }
 
 // std::exit() somewhere below main(), as find_repo_root() does when it refuses. The code is not known here; the parent has it.

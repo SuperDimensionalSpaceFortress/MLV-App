@@ -50,13 +50,25 @@ if mode == "unfinished":
     text = line(progress)
     sys.stdout.write("a line without its end")
 elif mode == "raw":
-    text = edits["raw"]
+    text = edits["raw"].replace("RUN", run)
 if mode != "absent":
     with open(path, "w", encoding="ascii", newline="\\n") as receipt:
         receipt.write(text)
 sys.stdout.flush()
 os._exit(code)
 '''
+
+
+# A terminal record as the program writes it, for the rows that write the file themselves.
+END = {"schema": "console-run-terminal.v1", "run": "RUN", "pid": 7, "reason": "success", "exitCode": 0, "phase": "teardown", "entered": 3,
+       "failed": 0, "golden": "matched", "outputTaken": True, "firstFailed": "", "detail": ""}
+
+
+def program_without_receipt() -> str:
+    """The program as it was before the receipt: it does not read the variables."""
+    older = PROGRAM.replace('os.environ["MLVAPP_TEST_RUN_RECEIPT"]', '"receipt.txt"').replace('os.environ["MLVAPP_TEST_RUN_RECEIPT_ID"]', '"x"')
+    assert older != PROGRAM
+    return older
 
 
 def step_body() -> str:
@@ -71,8 +83,8 @@ def step_body() -> str:
 @unittest.skipUnless(PWSH, "pwsh is required to run the step")
 class ConsoleGoldenStepTests(unittest.TestCase):
     def run_step(self, mode: str, code: int, edits: dict | None = None, event: str = "merge_group", tool: bool = True,
-                 program: str | None = None) -> tuple[int, dict, str]:
-        """The step's exit code, its result record ({} without one) and its output."""
+                 program: str | None = None, tool_text: str | None = None, runner_temp: bool = True) -> tuple[int, dict, str]:
+        """The step's exit code, its result record ({} without one) and its output. tool_text stands in for the receipt tool."""
         body = step_body()
         self.assertEqual(body.count(INVOCATION), 1)
         with tempfile.TemporaryDirectory() as scratch:
@@ -81,11 +93,15 @@ class ConsoleGoldenStepTests(unittest.TestCase):
             if tool:
                 (folder / TOOL).parent.mkdir(parents=True)
                 shutil.copyfile(ROOT / TOOL, folder / TOOL)
+                if tool_text is not None:
+                    (folder / TOOL).write_text(tool_text, encoding="utf-8")
             call = f"& '{program or sys.executable}' '{folder / 'program.py'}' {mode} {code} --check-golden"
             body = body.replace(INVOCATION, call).replace("${{ github.event_name }}", event)
             self.assertNotIn("${{", body)
             (folder / "step.ps1").write_text(body, encoding="utf-8")
             environment = dict(os.environ, RUNNER_TEMP=str(folder / "temp"), ROW_EDITS=json.dumps(edits or {}), QT_ROOT_DIR="qt", MINGW_ROOT="mingw")
+            if not runner_temp:
+                del environment["RUNNER_TEMP"]
             result = subprocess.run(
                 [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", f". '{folder / 'step.ps1'}'"],
                 cwd=folder, env=environment, capture_output=True, text=True, encoding="utf-8", timeout=120, creationflags=no_window_flags(),
@@ -112,27 +128,34 @@ class ConsoleGoldenStepTests(unittest.TestCase):
     def test_a_controlled_failure_keeps_its_code_and_its_reason(self) -> None:
         cases = (
             (1, "failed_tests", {"failed": 1, "firstFailed": "Row.Second"}),
-            (2, "hash_output_error", {}),
+            (2, "hash_output_error", {"golden": "not_reached"}),
             (3, "golden_mismatch", {"golden": "not_reached"}),
-            (7, "selection_refused", {"golden": "not_reached"}),
-            (8, "selection_refused", {"golden": "not_reached"}),
+            (7, "selection_refused", {"golden": "not_reached", "entered": 0}),
+            (8, "selection_refused", {"golden": "not_reached", "entered": 0}),
             (86, "exit_called", {"exitCode": None}),
             (3, "unexpected_exception", {"exitCode": None}),
         )
         records = self.check_all([(f"{reason} {code}", code, "controlled_failure", "finished", code,
-                                   {"terminal": {"reason": reason, "exitCode": code, **extra}}) for code, reason, extra in cases])
+                                   {"terminal": {"reason": reason, "exitCode": code, **extra},
+                                    "progress": {"entered": 0, "test": ""} if "entered" in extra else {}}) for code, reason, extra in cases])
         self.assertEqual([record["reason"] for record in records], [reason for _code, reason, _extra in cases])
 
     def test_an_end_without_a_terminal_record_keeps_its_code_and_names_no_cause(self) -> None:
-        record, _absent = self.check_all([
+        second = {"schema": "console-run-progress.v1", "run": "RUN", "pid": 7, "entered": 2, "phase": "test", "test": "Row.Second"}
+        torn = json.dumps(second).ljust(1023) + "\n" + '{"schema":"console-run-terminal.v1"'
+        record, _absent, cut, cut_at_zero = self.check_all([
             ("killed in a test", 37, "completion_missing", "unfinished", 37, {"progress": {"phase": "test", "test": "Row.Second", "entered": 2}}),
             ("no file", 37, "receipt_absent", "absent", 37, {}),
+            ("the end cut off", 37, "completion_missing", "raw", 37, {"raw": torn}),
+            ("the end cut off, exit 0", 70, "completion_missing", "raw", 0, {"raw": torn}),
         ])
+        for whole in (cut, cut_at_zero):
+            self.assertEqual((whole["lastEntered"], whole["reason"], whole["cause"]), ("Row.Second", "not_recorded", "not observed"))
         self.assertEqual((record["nativeExitHex"], record["lastEntered"], record["phase"]), ("0x00000025", "Row.Second", "test"))
         self.assertEqual((record["reason"], record["cause"]), ("not_recorded", "not observed"))
 
     def test_a_zero_that_the_receipt_does_not_bear_out_fails_the_step(self) -> None:
-        good = {"schema": "console-run-progress.v1", "run": "x", "pid": 7, "entered": 3, "phase": "teardown", "test": "Row.Third"}
+        good = {"schema": "console-run-progress.v1", "run": "RUN", "pid": 7, "entered": 3, "phase": "teardown", "test": "Row.Third"}
         self.check_all([(label, 70, verdict, mode, 0, edits) for label, verdict, mode, edits in (
             ("no file", "receipt_absent", "absent", {}),
             ("no end", "completion_missing", "unfinished", {}),
@@ -145,6 +168,12 @@ class ConsoleGoldenStepTests(unittest.TestCase):
             ("a second end", "receipt_malformed", "raw", {"raw": (json.dumps(good) + "\n") * 3}),
             ("too long", "receipt_malformed", "raw", {"raw": json.dumps(good).ljust(3000) + "\n"}),
             ("a field of another type", "receipt_malformed", "finished", {"terminal": {"failed": "0"}}),
+            ("a field too many", "receipt_malformed", "finished", {"terminal": {"note": "x"}}),
+            ("no schema", "receipt_malformed", "finished", {"terminal": {"schema": []}}),
+            ("a list of the schema", "receipt_malformed", "finished", {"terminal": {"schema": ["console-run-terminal.v1"]}}),
+            ("a list of one record", "receipt_malformed", "raw", {"raw": json.dumps([good]) + "\n" + json.dumps(END) + "\n"}),
+            ("two lines in a name", "receipt_malformed", "finished", {"progress": {"test": "Row.Third\nCONSOLE-RUN verdict=controlled_success"}}),
+            ("a name too long", "receipt_malformed", "finished", {"progress": {"test": "x" * 201}}),
             ("another code", "receipt_inconsistent", "finished", {"terminal": {"exitCode": 1, "reason": "failed_tests", "failed": 1}}),
             ("an unknown reason", "receipt_inconsistent", "finished", {"terminal": {"reason": "fine"}}),
             ("a reason of another code", "receipt_inconsistent", "finished", {"terminal": {"reason": "golden_mismatch"}}),
@@ -153,11 +182,37 @@ class ConsoleGoldenStepTests(unittest.TestCase):
             ("no test", "receipt_inconsistent", "finished", {"progress": {"entered": 0}, "terminal": {"entered": 0}}),
             ("another count", "receipt_inconsistent", "finished", {"terminal": {"entered": 2}}),
             ("another process", "receipt_inconsistent", "finished", {"terminal": {"pid": 8}}),
+            ("another phase", "receipt_inconsistent", "finished", {"progress": {"phase": "test"}}),
+            ("no teardown", "receipt_inconsistent", "finished", {"progress": {"phase": "test"}, "terminal": {"phase": "test"}}),
+            ("an unknown phase", "receipt_inconsistent", "finished", {"progress": {"phase": "x"}, "terminal": {"phase": "x"}}),
+            ("tests without a name", "receipt_inconsistent", "finished", {"progress": {"test": ""}}),
+            ("a failure by name only", "receipt_inconsistent", "finished", {"terminal": {"firstFailed": "Row.First"}}),
             ("exit(0) below main", "receipt_inconsistent", "finished", {"terminal": {"reason": "exit_called", "exitCode": None}}),
         )])
 
     def test_a_success_record_does_not_hide_a_native_failure(self) -> None:
-        self.check_all([("exit 5", 5, "receipt_inconsistent", "finished", 5, {})])
+        impossible = {"reason": "exit_called", "exitCode": None, "failed": 999, "firstFailed": "Row.First"}
+        self.check_all([
+            ("exit 5", 5, "receipt_inconsistent", "finished", 5, {}),
+            ("more failures than tests", 37, "receipt_inconsistent", "finished", 37, {"terminal": impossible}),
+        ])
+
+    def test_a_receipt_that_cannot_be_started_or_read_is_no_success(self) -> None:
+        # The program ends with 0 each time. Only a checkout without the tool, on pull_request, runs without a receipt.
+        text = (ROOT / TOOL).read_text(encoding="utf-8")
+        older = program_without_receipt()
+        rows = (
+            ("an empty tool", 1, {"tool_text": ""}),
+            ("no folder for the receipt", 1, {"runner_temp": False}),
+            ("a tool that cannot finish", 70, {"tool_text": text.replace("function Complete-ConsoleRunReceipt", "function Other")}),
+        )
+        with unittest.mock.patch(f"{__name__}.PROGRAM", older):
+            for label, expected, options in rows:
+                for event in ("merge_group", "pull_request"):
+                    with self.subTest(label, event=event):
+                        exit_code, record, output = self.run_step("finished", 0, event=event, **options)
+                        self.assertEqual((exit_code, record), (expected, {}), output)
+                        self.assertNotIn("head_without_receipt", output)
 
     def test_a_program_that_does_not_start_is_no_result(self) -> None:
         exit_code, record, output = self.run_step("finished", 0, program="no-such-folder/console_tests.exe")
@@ -165,9 +220,7 @@ class ConsoleGoldenStepTests(unittest.TestCase):
 
     def test_a_head_older_than_the_receipt_runs_on_a_pull_request_only(self) -> None:
         # On pull_request the step comes from the merge ref and the checkout is the PR head, so an older head has no receipt tool.
-        older = PROGRAM.replace('os.environ["MLVAPP_TEST_RUN_RECEIPT"]', '"receipt.txt"').replace('os.environ["MLVAPP_TEST_RUN_RECEIPT_ID"]', '"x"')
-        self.assertNotEqual(older, PROGRAM)
-        with unittest.mock.patch(f"{__name__}.PROGRAM", older):
+        with unittest.mock.patch(f"{__name__}.PROGRAM", program_without_receipt()):
             for event, code, expected in (("pull_request", 0, 0), ("pull_request", 3, 3), ("merge_group", 0, 1), ("workflow_dispatch", 0, 1)):
                 with self.subTest(event=event, code=code):
                     exit_code, record, output = self.run_step("finished", code, event=event, tool=False)

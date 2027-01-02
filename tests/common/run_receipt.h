@@ -7,11 +7,13 @@
 // Off unless MLVAPP_TEST_RUN_RECEIPT names a file; off, nothing here writes, prints or flushes. The file holds two lines of kLineSize
 // bytes, each a JSON object padded with spaces: the progress line, rewritten in place before each test and at each phase, and behind
 // it the terminal line, written once. A process that is killed writes no terminal line: its absence is all that this file can say.
+//
+// The file has to be new: an existing one (a golden, a hash file, an older receipt) is never written. When a progress line cannot be
+// written, the file is emptied and the receipt ends, so that it never names an older test as the last one.
 
 #include "minitest.h"
 
 #include <cstddef>
-#include <cstdio>
 #include <string>
 
 namespace run_receipt {
@@ -31,7 +33,7 @@ public:
 
     // Takes both variables out of the environment, so that no child of a test can write this file, and opens the file.
     void start_from_environment();
-    bool on() const { return m_file != nullptr; }
+    bool on() const { return m_file >= 0; }
 
     void entered(const minitest::TestCase & test) override;
     void failed(const minitest::TestCase & test) override;
@@ -44,9 +46,11 @@ private:
     static void on_exit();
     static void on_terminate();
     void write_progress();
+    void give_up(long keep_lines);
+    void close();
     void write_terminal(const char * reason, const int * exit_code, const std::string & detail);
 
-    std::FILE * m_file = nullptr;
+    int m_file = -1; // a descriptor: nothing waits in a buffer
     std::string m_id;
     std::string m_phase = "startup";
     std::string m_last_test;

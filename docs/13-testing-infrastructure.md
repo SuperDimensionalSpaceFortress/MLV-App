@@ -127,7 +127,9 @@ because the output can stop in the middle of a line.
   the program flushes its output and notes each test before it runs it, and notes
   how it ended after the settings are restored and Qt is down. It takes both
   variables out of its environment first, so no child of a test can write the
-  file. Without them nothing changes. A helper mode writes no receipt.
+  file. Without them nothing changes. A helper mode writes no receipt. The file
+  has to be new: an existing one is never written. When a note cannot be
+  written, the receipt ends there, so it never names an older test as the last.
 - The reasons are `success`, `failed_tests` (exit 1), `hash_output_error` (2),
   `golden_mismatch` (3, also an unreadable golden), `selection_refused` (7 or 8),
   `exit_called` (`std::exit` below `main()`, such as the refused repository root)

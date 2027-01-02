@@ -1419,7 +1419,7 @@ PWSH = shutil.which("pwsh")
 # hosted; a hosted part does the same work as before.
 # CI-SELF-HOSTED-CONSOLE-AND-CURSOR-ROWS-1: re-pinned for the receipt around the one console_tests run and its artifact path; the
 # seed of part 1 stays.
-PART_JOB_SHA256 = "b9f59d3cd9103e8ff3135e4eba07a8d6826cd2a9a6414228b0e2ecc8785757e5"
+PART_JOB_SHA256 = "87c6b6f55d2c812bde32b7789d7d4414a9ecac1bd872834ee1458f1b7b45dcfd"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

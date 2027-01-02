@@ -856,17 +856,20 @@ jobs:
         run: |
           Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:MINGW_ROOT\bin;$env:PATH"
-          $consoleRun = $null
-          if (Test-Path -LiteralPath 'tools/testing/console-run-receipt.ps1') {
+          $olderHead = -not (Test-Path -LiteralPath 'tools/testing/console-run-receipt.ps1')
+          if ($olderHead) {
+            if ('${{ github.event_name }}' -ne 'pull_request') { throw "tools/testing/console-run-receipt.ps1 is missing from the checkout" }
+          } else {
+            $consoleRun = $null
             . 'tools/testing/console-run-receipt.ps1'
             $consoleRun = Start-ConsoleRunReceipt -Directory (Join-Path $env:RUNNER_TEMP "console-run")
-          } elseif ('${{ github.event_name }}' -ne 'pull_request') {
-            throw "tools/testing/console-run-receipt.ps1 is missing from the checkout"
+            if ($null -eq $consoleRun) { throw "the receipt of the console_tests run could not be started" }
           }
+          $stepExit = 70
           $global:LASTEXITCODE = $null
           & "tests\build-ci-console\release\console_tests.exe" --check-golden
           $consoleExit = $LASTEXITCODE
-          if ($null -eq $consoleRun) {
+          if ($olderHead) {
             Write-Output "CONSOLE-RUN verdict=head_without_receipt nativeExit=$consoleExit"
             $stepExit = if ($null -eq $consoleExit) { 71 } else { $consoleExit }
           } else {

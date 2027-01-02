@@ -18,6 +18,10 @@
 #include <iostream>
 #include <stdexcept>
 
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+
 // test_main.cpp
 int end_of_suite(int failed, const std::string & hash_output_path, const QString & golden_input_path, run_receipt::Writer & receipt);
 
@@ -25,7 +29,22 @@ namespace {
 
 std::string g_child_mode;
 
+// Outside the code pages that a test host uses, so that a path which goes through one is lost.
+const QString kReceiptName = QStringLiteral("receipt \u674e.txt");
+
 void child_passes() { ASSERT_TRUE(true); }
+void child_first()
+{
+#ifdef Q_OS_WIN
+    if (g_child_mode == "record_refused") {
+        // From here on the progress line cannot be written. The handle stays open: the lock goes with the process.
+        const HANDLE file = CreateFileW(reinterpret_cast<const wchar_t *>(kReceiptName.utf16()), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        ASSERT_TRUE(file != INVALID_HANDLE_VALUE);
+        ASSERT_TRUE(LockFile(file, 0, 0, static_cast<DWORD>(run_receipt::kLineSize), 0) != 0);
+    }
+#endif
+}
 void child_second()
 {
     if (g_child_mode == "fail" || g_child_mode == "golden_bad" || g_child_mode == "hash_bad") {
@@ -37,7 +56,7 @@ void child_second()
     if (g_child_mode == "exit_zero") {
         std::exit(0);
     }
-    if (g_child_mode == "killed") {
+    if (g_child_mode == "killed" || g_child_mode == "record_refused") {
         std::cout << "a line without its end";
         std::_Exit(37); // no handler, no destructor, no flush: what an end from outside leaves behind
     }
@@ -49,6 +68,7 @@ struct Ended
     QString out;
     QString err;
     bool has_file = false;
+    QByteArray text;
     QJsonObject progress;
     QJsonObject terminal;
 };
@@ -59,11 +79,20 @@ QJsonObject line_of(const QByteArray & file, int line)
     return lines.size() > line + 1 ? QJsonDocument::fromJson(lines.at(line)).object() : QJsonObject();
 }
 
-// Runs this program with these arguments and a receipt of its own.
-Ended run_child(const QStringList & arguments, const QByteArray & standard_input = QByteArray())
+// Runs this program with these arguments and a receipt of its own, in a folder of its own: without one nothing is started.
+Ended run_child(const QStringList & arguments, const QByteArray & standard_input = QByteArray(), const QByteArray & already_there = QByteArray())
 {
     QTemporaryDir folder;
-    const QString path = QDir(folder.path()).filePath(QStringLiteral("receipt.txt"));
+    if (!folder.isValid()) {
+        return Ended();
+    }
+    const QString path = QDir(folder.path()).filePath(kReceiptName);
+    if (!already_there.isEmpty()) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(already_there) != already_there.size()) {
+            return Ended();
+        }
+    }
     QProcess child;
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QString::fromLatin1(run_receipt::kPathVariable), path);
@@ -87,9 +116,9 @@ Ended run_child(const QStringList & arguments, const QByteArray & standard_input
     ended.err = QString::fromLocal8Bit(child.readAllStandardError());
     QFile file(path);
     ended.has_file = file.open(QIODevice::ReadOnly);
-    const QByteArray text = ended.has_file ? file.readAll() : QByteArray();
-    ended.progress = line_of(text, 0);
-    ended.terminal = line_of(text, 1);
+    ended.text = ended.has_file ? file.readAll() : QByteArray();
+    ended.progress = line_of(ended.text, 0);
+    ended.terminal = line_of(ended.text, 1);
     return ended;
 }
 
@@ -109,17 +138,17 @@ std::string text_of(const QJsonObject & record, const char * key)
 int run_receipt_child(const std::string & mode, run_receipt::Writer & receipt)
 {
     g_child_mode = mode;
-    minitest::registry() = { { "Row", "First", &child_passes }, { "Row", "Second", &child_second }, { "Row", "Third", &child_passes } };
+    minitest::registry() = { { "Row", "First", &child_first }, { "Row", "Second", &child_second }, { "Row", "Third", &child_passes } };
     std::cout << "RUN_RECEIPT_CHILD variables_left="
               << qEnvironmentVariableIsSet(run_receipt::kPathVariable) + qEnvironmentVariableIsSet(run_receipt::kIdVariable) << "\n";
     if (mode == "no_output") {
-        // A stream that takes nothing: a file that is open for reading.
-        QFile file(QStringLiteral("input.txt"));
-        if (!file.open(QIODevice::WriteOnly)) {
-            return 90;
-        }
-        file.close();
-        if (std::freopen("input.txt", "r", stdout) == nullptr) {
+        // A stream that takes nothing: one that is open for reading.
+#ifdef Q_OS_WIN
+        const char * const nothing = "NUL";
+#else
+        const char * const nothing = "/dev/null";
+#endif
+        if (std::freopen(nothing, "r", stdout) == nullptr) {
             return 91;
         }
     }
@@ -131,15 +160,23 @@ int run_receipt_child(const std::string & mode, run_receipt::Writer & receipt)
         throw std::runtime_error("thrown \"behind\" the tests");
     }
     QString golden;
+    std::string hashes;
+    QTemporaryDir folder;
+    if (!folder.isValid()) {
+        return 90;
+    }
     if (mode.compare(0, 7, "golden_") == 0 || mode == "hash_bad") {
-        golden = QStringLiteral("golden.json");
+        golden = QDir(folder.path()).filePath(QStringLiteral("golden.json"));
         QFile file(golden);
         if (!file.open(QIODevice::WriteOnly)) {
             return 90;
         }
         file.write(mode == "golden_ok" ? "{}" : "{\"a\":\"b\"}"); // this child recorded no artifact
     }
-    return end_of_suite(failed, mode == "hash_bad" ? "no-such-folder/hashes.json" : "", golden, receipt);
+    if (mode == "hash_bad") {
+        hashes = QDir(folder.path()).filePath(QStringLiteral("no-such-folder/hashes.json")).toStdString();
+    }
+    return end_of_suite(failed, hashes, golden, receipt);
 }
 
 // The reason and the exit code of every end that main() chooses, with the order between them: 2 before 3 before 1.
@@ -202,6 +239,28 @@ TEST(RunReceipt, AnEndWithoutWarningLeavesTheLastEnteredTest)
     ASSERT_TRUE(ended.out.contains(QStringLiteral("[PASS] Row.First")));
     ASSERT_FALSE(ended.out.contains(QStringLiteral("[TERMINAL]")));
 }
+
+// A file that is already there is somebody's: the golden, a hash file, the receipt of an older run. It is not touched.
+TEST(RunReceipt, AnExistingFileIsNeverWritten)
+{
+    const Ended ended = run_child({ QStringLiteral("--run-receipt-child"), QStringLiteral("pass") }, QByteArray(), "{\"a\":\"b\"}");
+    ASSERT_EQ(0, ended.exit_code);
+    ASSERT_EQ(std::string("{\"a\":\"b\"}"), ended.text.toStdString());
+    ASSERT_TRUE(ended.err.startsWith(QStringLiteral("[ERROR] the run receipt is not a new file")));
+    ASSERT_TRUE(ended.out.contains(QStringLiteral("variables_left=0")));
+}
+
+#ifdef Q_OS_WIN
+// The line of Row.Second cannot be written: the file must not go on naming Row.First as the last test.
+TEST(RunReceipt, ALineThatCannotBeWrittenLeavesNoOlderTest)
+{
+    const Ended ended = run_mode("record_refused");
+    ASSERT_EQ(37, ended.exit_code);
+    ASSERT_TRUE(ended.has_file);
+    ASSERT_EQ(std::string(), ended.text.toStdString());
+    ASSERT_TRUE(ended.err.contains(QStringLiteral("[ERROR] the run receipt ends at test 2")));
+}
+#endif
 
 // Nothing is called a success before Qt is down: gone in between, the run has no terminal record.
 TEST(RunReceipt, AnEndDuringTheTeardownIsNotASuccess)
