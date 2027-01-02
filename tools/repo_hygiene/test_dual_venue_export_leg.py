@@ -4550,6 +4550,24 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
     EXPORT_KILL_UNCONFIRMED / 48 and no output is enumerated. The survivor is simulated by turning the tree kill into a root-only kill in a copy of the code (the
     state the contract permits); no MLVApp, no clip."""
 
+    # CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1: the clock of the older-children seam. It reads nothing spent until the listing has settled or the fixture's cap is reached, then leaves
+    # less than the floor, so no further scan starts (the product may return directly before that). The product's bound under the seam is 600 s, so it accepts a listing that
+    # settles after the cap: r2 keeps the time of the first read that sees a settled listing (Read-SettledAtMs reads once more for a return the product makes before its own next
+    # read), and the row fails unless that time is under the cap (at the cap is late, as the clock's own -ge says).
+    SETTLED_LISTING_CAP_MS = 60000
+    SETTLED_LISTING_CLOCK = (
+        "$global:settledAtMs = $null; $settledCap = [Diagnostics.Stopwatch]::new(); $settledElapsedMs = { $settledCap.Start(); $settledCap.Elapsed.TotalMilliseconds }\n"
+        "$settledClock = { $ms = & $settledElapsedMs\n"
+        "    if ($null -ne $global:fixtureReplay) { if ($null -eq $global:settledAtMs) { $global:settledAtMs = $ms }; return 599000.0 }\n"
+        f"    if ($ms -ge {SETTLED_LISTING_CAP_MS}) {{ 599000.0 }} else {{ 0.0 }} }}\n"
+        "function Read-SettledAtMs { $null = & $settledClock; $global:settledAtMs }\n")
+
+    def assert_the_listing_settled_inside_the_cap(self, settled_at_ms) -> None:
+        """None: no settled listing (no seam, or the wait ended on the cap's fallback)."""
+        if settled_at_ms is not None:
+            self.assertLess(settled_at_ms, self.SETTLED_LISTING_CAP_MS,
+                            f"the process listing first settled at {settled_at_ms:.1f} ms, not under the fixture's cap of {self.SETTLED_LISTING_CAP_MS} ms")
+
     def export_kill_block(self, survivor: bool, older_children: bool = False) -> dict:
         """Run the job's own export-wait-through-classification block (sliced from the generator's template) on a real two-process tree that times out."""
         src = EXPORT_JOB.read_text(encoding="utf-8")
@@ -4565,8 +4583,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         if older_children:
             for anchor, seam in (("    $app = [Diagnostics.Process]::Start($psi)\n",
                                   f"    $app = [Diagnostics.Process]::Start($psi)\n    Add-FixtureOlderChildren $app.Id $exportBaseline ${str(survivor).lower()}\n"),
-                                 # rows that never go would hold the wait for its whole 15 s: 4 s hold the same verdict
-                                 ("Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000", "Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 4000")):
+                                 # rows that never go would hold the wait for its whole 15 s, and a short bound on the real clock would hang the survivors named on host speed
+                                 # (CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1): polling stops on the settled listing, which every later scan would repeat, or on the fixture's cap
+                                 ("Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000", "Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 600000 -Clock $settledClock")):
                 self.assertEqual(block.count(anchor), 1, f"the older-children seam must apply: {anchor}")
                 block = block.replace(anchor, seam)
         with tempfile.TemporaryDirectory() as d:
@@ -4587,7 +4606,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "$traceLines = [System.Collections.Generic.List[string]]::new()\n"
                 "function Write-JobTrace([string]$Message) { $traceLines.Add($Message) }\n"
                 # the block's own verdict on the kill and the root's wait, as it stands when the tree wait starts (a function reads its caller's $killConfirmed); the wait itself is the module's
-                "function Wait-AttrCudaProcessTreeGone { $global:confirmedBeforeTree = $killConfirmed; $global:fixtureInWait = $true; AttrCudaArtifacts\\Wait-AttrCudaProcessTreeGone @args }\n"
+                "function Wait-AttrCudaProcessTreeGone { $global:confirmedBeforeTree = $killConfirmed; $global:fixtureInWait = $true; AttrCudaArtifacts\\Wait-AttrCudaProcessTreeGone @args; $null = Read-SettledAtMs }\n"
+                + self.SETTLED_LISTING_CLOCK +
                 "function Get-AttrCudaFileSha256Blocks { param($Path, $TracePath, $Label) [pscustomobject]@{ sha256 = 'stub' } }\n"
                 f"$Format = 'prores'; $MaxFrames = 24; $ExportTimeoutSec = 6; $outDir = '{out_dir}'\n"
                 f"$batchLog = '{work / 'batch.log'}'; $profilePath = '{work / 'export-profile.json'}'; $stageLog = '{work / 'stage-timing.log'}'; $Trace = '{work / 'trace.txt'}'\n"
@@ -4600,7 +4620,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "    $childAlive = Test-FixtureChild $childPid\n"
                 "    $named = @(Get-FixtureKillTrialRows $exportTreeGone.survivors)\n"
                 "    [ordered]@{ result = $result; exit = $exitFor[$result]; outputs = $outputs.Count; killConfirmed = $killConfirmed; childStarted = ($null -ne $childPid); childPid = $childPid;\n"
-                "                childAlive = $childAlive; rootExited = $app.HasExited; confirmedBeforeTree = $global:confirmedBeforeTree; treeError = $exportTreeGone.error; named = $named; listingScans = $global:fixtureScans; trace = @($traceLines) } | ConvertTo-Json -Compress -Depth 4\n"
+                "                childAlive = $childAlive; rootExited = $app.HasExited; confirmedBeforeTree = $global:confirmedBeforeTree; treeError = $exportTreeGone.error; named = $named; settledAtMs = $global:settledAtMs; listingScans = $global:fixtureScans; trace = @($traceLines) } | ConvertTo-Json -Compress -Depth 4\n"
                 "} finally {\n"
                 f"    if ($null -eq $childPid) {{ $childPid = try {{ [int]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[0] }} catch {{ $null }} }}\n"
                 "    if (Test-FixtureChild $childPid) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }\n"
@@ -4609,6 +4629,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             proc = run_pwsh(["-File", str(script)], timeout=300)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             got = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assert_the_listing_settled_inside_the_cap(got["settledAtMs"])
             self.assertTrue(got["childStarted"], f"the tree had its descendant before the timeout: {got}")
             self.assertGreaterEqual(got["listingScans"], 3, f"the injected process listing served the baseline, the snapshot and the wait: {got}")
             return got
@@ -4735,6 +4756,48 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                     self.assertEqual(row["queries"], 2 if row["case"] == "dying" else 1, row)
                 self.assertEqual((row["childNamed"], row["survivors"]), (True, 5) if row["case"] == "lives" else (False, 4), row)
 
+    def test_a_listing_that_first_settles_at_or_after_the_cap_fails_the_row(self) -> None:
+        """CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1 r2 (sol r1 on 93357c82): the product's bound under the seam is 600 s, so it accepts a listing that settles after the fixture's
+        own 60 s cap. The row has to fail then. The clock is the fixture's (SETTLED_LISTING_CLOCK) over an injected elapsed time and a stand-in listing, and Start-Sleep does
+        nothing, so no real time passes. Each case is (u, v, early): an unsettled first listing returning at u ms (-1: none), the listing that settles returning at v ms, and
+        early=1 for a listing the product returns on before it reads its clock again (a creation time ahead of its clock). u at or past the cap ends the wait on the 60 s
+        fallback, with no settled listing to judge."""
+        cap = self.SETTLED_LISTING_CAP_MS
+        singles = [(-1, v, 0) for v in (0, 1, 250, 58900, 59999, 59999.9, 60000, 60000.1, 60001, 70000, 598900, 599999)]
+        pairs = [(u, v, 0) for u in (0, 1, 59999, 59999.9, 60000, 70000) for v in (59999, 60000, 70000) if v >= u]
+        cases = singles + pairs + [(-1, 59999, 1), (-1, 60000, 1), (-1, 70000, 1)]
+        got = self.snapshot_and_wait(
+            "function global:Start-Sleep { param([int]$Milliseconds) }\n"
+            + self.SETTLED_LISTING_CLOCK +
+            "$settledElapsedMs = { $global:ms }\n"
+            "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
+            "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1))))\n"
+            "$global:listed = @($sys + @((Row 203 202 $t.AddSeconds(4))))\n"
+            "$scan = { $global:scans++; if ($global:scans -eq 1 -and $global:u -ge 0) { $global:ms = [double]$global:u } else { $global:ms = [double]$global:v; $global:fixtureReplay = $global:listed }; $global:listed }\n"
+            "$rows = @(foreach ($case in @(" + ", ".join(f"@({u}, {v}, {early})" for u, v, early in cases) + ")) {\n"
+            "    $global:u, $global:v, $early = $case; $global:ms = [double]0; $global:scans = 0; $global:fixtureReplay = $null; $global:settledAtMs = $null\n"
+            "    $more = @{}; if ($early) { $more['NowTicks'] = $t.AddSeconds(-5).Ticks }\n"
+            "    $w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 600000 -Clock $settledClock -Scan $scan @more\n"
+            "    [ordered]@{ at = (Read-SettledAtMs); why = $w.error; survivors = @($w.survivors); scans = $global:scans } })\n"
+            "[ordered]@{ rows = $rows } | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(len(got["rows"]), len(cases), got)
+        for (u, v, early), row in zip(cases, got["rows"]):
+            with self.subTest(u=u, v=v, early=early):
+                fallback = u >= cap
+                if not fallback and v >= cap:
+                    with self.assertRaises(AssertionError) as failed:
+                        self.assert_the_listing_settled_inside_the_cap(row["at"])
+                    self.assertIn(f"first settled at {v:.1f} ms", str(failed.exception))
+                    self.assertIn(f"cap of {cap} ms", str(failed.exception))
+                else:
+                    self.assert_the_listing_settled_inside_the_cap(row["at"])
+                self.assertEqual(row["at"], None if fallback else v, row)
+                self.assertEqual(row["scans"], 1 if fallback or u < 0 else 2, row)
+                if early:
+                    self.assertTrue(row["why"].startswith("clock-stepped-back"), row)
+                else:
+                    self.assertEqual((row["why"], row["survivors"]), ("survivors", [203]), row)
+
     def test_control_a_tree_that_is_all_gone_is_an_ordinary_timeout(self) -> None:
         # a trial whose every survivor ran before the root (the root or its child got a number they still name as their parent) says nothing and is run again: test_real_root_kill_trials
         self.assert_an_ordinary_timeout(first_valid_trial(lambda number: self.export_trial(self.export_kill_block(survivor=False))).result)
@@ -4758,11 +4821,23 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertLess(tree_wait, text.index("$logText = try {"), "the tree is settled before any output is read")
         self.assertIn("if (-not $exportTreeGone.confirmed) { $killConfirmed = $false;", text)
 
+    # CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1: a row that reads WHICH processes a wait found over an injected listing calls Wait-OnListing, never the wait with a small bound on the real
+    # clock: under -WaitMs 1200 the first scan starts only while 1100 ms are left, so a slow first call (hosted job 161567084396) scanned nothing and named no survivor. The bound here is
+    # the parameter's largest and the caller's clock ends continued polling: it reads -SpentMs (the time gone before the first scan) until -Scans scans have run, then leaves less
+    # than the floor. The product may return directly before that (a clock stepped back, a listing without survivors), and a failed scan counts as a scan.
+    LISTING_WAIT_HELPER = (
+        "function Wait-OnListing {\n"
+        "    param($Snapshot, [scriptblock]$Scan, $NowTicks, [int]$Scans = 1, [double]$SpentMs = 0)\n"
+        "    $global:listing = @{ scan = $Scan; want = $Scans; done = 0; spent = $SpentMs }\n"
+        "    $more = @{}; if ($PSBoundParameters.ContainsKey('NowTicks')) { $more['NowTicks'] = $NowTicks }\n"
+        "    Wait-AttrCudaProcessTreeGone -Snapshot $Snapshot -WaitMs 600000 -Scan { $global:listing.done++; & $global:listing.scan } -Clock { if ($global:listing.done -ge $global:listing.want) { 599000.0 } else { $global:listing.spent } } @more\n"
+        "}\n")
+
     def snapshot_and_wait(self, body: str, timeout: int = 600) -> dict:
         proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'; Import-Module '{ARTIFACTS_MODULE}' -Force -DisableNameChecking\n"
                          "$t = [datetime]::new(2026, 11, 19, 12, 0, 0, [DateTimeKind]::Utc)\n"
                          "function Row($p, $pp, $c) { [pscustomobject]@{ ProcessId = $p; ParentProcessId = $pp; CreationDate = $c } }\n"
-                         + self.BASELINE_FIXTURE_PROXY + body], timeout=timeout)
+                         + self.BASELINE_FIXTURE_PROXY + self.LISTING_WAIT_HELPER + body], timeout=timeout)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
@@ -4799,11 +4874,11 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
     def test_the_wait_names_a_survivor_ignores_a_reused_pid_and_fails_closed_on_a_failed_scan(self) -> None:
         got = self.snapshot_and_wait(
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)), (Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 400 4 $t), (Row 600 999 $t.AddHours(-1)))\n"
-            "$alive = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @((Row 201 100 $t.AddSeconds(1))) }\n"
+            "$alive = Wait-OnListing -Snapshot $s -Scan { @((Row 201 100 $t.AddSeconds(1))) }\n"
             # r3 (A1 on 4d69f211): a real scan always holds pid 4 (System, older than everything); without it the reused 201 would have no provable parent
-            "$reused = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @((Row 4 0 $t.AddDays(-1)), (Row 201 4 $t.AddMinutes(5))) }\n"
-            "$unread = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @((Row 201 4 $null)) }\n"
-            "$failed = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { throw 'wmi down' }\n"
+            "$reused = Wait-OnListing -Snapshot $s -Scan { @((Row 4 0 $t.AddDays(-1)), (Row 201 4 $t.AddMinutes(5))) }\n"
+            "$unread = Wait-OnListing -Snapshot $s -Scan { @((Row 201 4 $null)) }\n"
+            "$failed = Wait-OnListing -Snapshot $s -Scan { throw 'wmi down' }\n"
             "$unknown = Wait-AttrCudaProcessTreeGone -Snapshot ([pscustomobject]@{ ok = $false; members = @(); error = 'scan-failed: x' }) -WaitMs 1200\n"
             "$none = Wait-AttrCudaProcessTreeGone -Snapshot $null -WaitMs 1200\n"
             "[ordered]@{ alive = $alive.confirmed; survivors = @($alive.survivors); reused = $reused.confirmed; unread = $unread.confirmed; failed = $failed.confirmed;\n"
@@ -4822,12 +4897,12 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         no time to confirm, and an empty scan that ENDS past the bound confirms nothing. A6: ok='false' (a string) is not the boolean $true."""
         got = self.snapshot_and_wait(
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)), (Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 400 4 $t), (Row 600 999 $t.AddHours(-1)))\n"
-            "$late = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @((Row 202 201 $t.AddSeconds(5)), (Row 203 202 $t.AddSeconds(6)), (Row 400 4 $t)) }\n"
-            "$rootChild = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @((Row 205 100 $t.AddSeconds(7))) }\n"
+            "$late = Wait-OnListing -Snapshot $s -Scan { @((Row 202 201 $t.AddSeconds(5)), (Row 203 202 $t.AddSeconds(6)), (Row 400 4 $t)) }\n"
+            "$rootChild = Wait-OnListing -Snapshot $s -Scan { @((Row 205 100 $t.AddSeconds(7))) }\n"
             "$zero = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 0 -Scan { @() }\n"
             "$slow = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { Start-Sleep -Milliseconds 1500; @() }\n"
             "$str = Wait-AttrCudaProcessTreeGone -Snapshot ([pscustomobject]@{ ok = 'false'; rootProcessId = 100; rootCreationTicks = 1; members = @(); error = 'scan-failed: denied' }) -WaitMs 1200 -Scan { @() }\n"
-            "$empty = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @((Row 400 4 $t)) }\n"
+            "$empty = Wait-OnListing -Snapshot $s -Scan { @((Row 400 4 $t)) }\n"
             "[ordered]@{ late = $late.confirmed; lateSurvivors = @($late.survivors); rootChild = $rootChild.confirmed; zero = $zero.confirmed; slow = $slow.confirmed;\n"
             "            slowWhy = $slow.error; str = $str.confirmed; empty = $empty.confirmed } | ConvertTo-Json -Compress")
         self.assertFalse(got["late"], got)
@@ -4845,7 +4920,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         got = self.snapshot_and_wait(
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)), (Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 400 4 $t), (Row 600 999 $t.AddHours(-1)))\n"
             "$n = [ref]0\n"
-            "$kept = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1600 -Scan { $n.Value++; if ($n.Value -eq 1) { @((Row 202 201 $t.AddSeconds(5)), (Row 203 202 $t.AddSeconds(6))) } else { @((Row 203 202 $t.AddSeconds(6))) } }\n"
+            "$kept = Wait-OnListing -Snapshot $s -Scans 2 -Scan { $n.Value++; if ($n.Value -eq 1) { @((Row 202 201 $t.AddSeconds(5)), (Row 203 202 $t.AddSeconds(6))) } else { @((Row 203 202 $t.AddSeconds(6))) } }\n"
             "$sw = [Diagnostics.Stopwatch]::StartNew(); $starts = [System.Collections.Generic.List[double]]::new()\n"
             "$stuck = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1800 -Scan { $starts.Add($sw.Elapsed.TotalMilliseconds); @((Row 201 100 $t.AddSeconds(1))) }\n"
             "$total = $sw.Elapsed.TotalMilliseconds\n"
@@ -4902,6 +4977,31 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertTrue(got["timedOut"], got)
         self.assertFalse(got["killConfirmed"], f"a live descendant is never a confirmed kill: {got}")
 
+    def test_a_listed_wait_names_its_survivors_whatever_time_was_spent_before_its_first_scan(self) -> None:
+        """CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1. The time gone before the first scan is read off the caller's clock, so no row sleeps for it (a two-scan case still sleeps the product's
+        250 ms between its scans): at every value the listed wait runs its one scan (two when two are asked for) and names the exact survivors. The cause is pinned beside it: the same listing under -WaitMs 1200 with 101 ms or more gone runs no scan and names nothing."""
+        got = self.snapshot_and_wait(
+            "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
+            "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1))))\n"
+            "$listed = @(foreach ($spent in 0, 199, 200, 201, 1000, 5000) {\n"
+            "    $w = Wait-OnListing -Snapshot $s -SpentMs $spent -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)))) }\n"
+            "    $one = $global:listing.done\n"
+            "    $two = Wait-OnListing -Snapshot $s -SpentMs $spent -Scans 2 -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)))) }\n"
+            "    [ordered]@{ spent = $spent; scans = $one; confirmed = $w.confirmed; why = $w.error; survivors = @($w.survivors); twoScans = $global:listing.done; twoSurvivors = @($two.survivors) } })\n"
+            "$bounded = @(foreach ($spent in 101, 201) {\n"
+            "    $global:n = 0; $global:gone = [double]$spent\n"
+            "    $w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Clock { $global:gone } -Scan { $global:n++; @($sys + @((Row 203 202 $t.AddSeconds(4)))) }\n"
+            "    [ordered]@{ spent = $spent; scans = $global:n; confirmed = $w.confirmed; why = $w.error; survivors = @($w.survivors) } })\n"
+            "[ordered]@{ listed = $listed; bounded = $bounded } | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual([row["spent"] for row in got["listed"]], [0, 199, 200, 201, 1000, 5000], got)
+        for row in got["listed"]:
+            with self.subTest(spent=row["spent"]):
+                self.assertEqual((row["scans"], row["survivors"], row["why"], row["confirmed"]), (1, [203], "survivors", False), row)
+                self.assertEqual((row["twoScans"], row["twoSurvivors"]), (2, [203]), row)
+        for row in got["bounded"]:
+            with self.subTest(bounded_spent=row["spent"]):
+                self.assertEqual((row["scans"], row["survivors"], row["why"], row["confirmed"]), (0, [], "no-time-to-confirm", False), row)
+
     def test_r3_a_late_grandchild_whose_parents_are_gone_is_a_survivor(self) -> None:
         """r3, adversary A1 on 4d69f211. After the snapshot, member 201 starts 202, 202 starts 203, then 201 and 202 exit: the scan shows only 203, whose parent is gone.
         Its ancestry cannot be proved either way, and it was created after the root, so it is a survivor (fail closed). Same for a parent pid that a YOUNGER process
@@ -4910,15 +5010,15 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         got = self.snapshot_and_wait(
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)), (Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 400 4 $t), (Row 600 999 $t.AddHours(-1)))\n"
             "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
-            "$orphan = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)))) }\n"
-            "$young = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)), (Row 202 4 $t.AddSeconds(9)))) }\n"
-            "$chain = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 202 777 $t.AddSeconds(3)), (Row 203 202 $t.AddSeconds(4)))) }\n"
-            "$unrelated = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 500 4 $t.AddSeconds(4)), (Row 600 999 $t.AddHours(-1)))) }\n"
+            "$orphan = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)))) }\n"
+            "$young = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)), (Row 202 4 $t.AddSeconds(9)))) }\n"
+            "$chain = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 202 777 $t.AddSeconds(3)), (Row 203 202 $t.AddSeconds(4)))) }\n"
+            "$unrelated = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 500 4 $t.AddSeconds(4)), (Row 600 999 $t.AddHours(-1)))) }\n"
             # r3 fix 2 (adversary A1 on 6b788356): after a one-hour clock rollback 203 reads OLDER than the root; it is still no outsider the snapshot saw
-            "$rollback = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t.AddHours(-1).AddSeconds(4)))) }\n"
+            "$rollback = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 203 202 $t.AddHours(-1).AddSeconds(4)))) }\n"
             # a pre-snapshot orphan (its parent 202 already gone) created after the root is a member of the snapshot itself
             "$pre = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 203 202 $t.AddSeconds(4)), (Row 600 999 $t.AddHours(-1))))\n"
-            "$preWait = Wait-AttrCudaProcessTreeGone -Snapshot $pre -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)), (Row 600 999 $t.AddHours(-1)))) }\n"
+            "$preWait = Wait-OnListing -Snapshot $pre -Scan { @($sys + @((Row 203 202 $t.AddSeconds(4)), (Row 600 999 $t.AddHours(-1)))) }\n"
             # adversary A2 advisory on 6b788356: a snapshot missing its fields under strict mode is an unknown tree, never a throw
             "Set-StrictMode -Version Latest\n"
             "$bare = Wait-AttrCudaProcessTreeGone -Snapshot ([pscustomobject]@{}) -WaitMs 1200 -Scan { @() }\n"
@@ -4960,10 +5060,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$a1b = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes $rows -NowTicks $t.AddSeconds(-5).Ticks\n"
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 600 4 $t.AddHours(-2)))) -NowTicks $t.AddMinutes(5).Ticks\n"
             "$scan = { @($sys + @((Row 600 4 $t.AddHours(-2)), (Row 202 600 $t.AddMinutes(-1)), (Row 203 202 $t.AddSeconds(4)))) }\n"
-            "$a2 = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan $scan -NowTicks $t.AddMinutes(-1).AddSeconds(30).Ticks\n"
-            "$a2Control = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 201 100 $t.AddSeconds(1)))) } -NowTicks $t.AddMinutes(5).Ticks\n"
-            "$a2b = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 201 100 $t.AddSeconds(1)))) } -NowTicks $t.AddSeconds(-5).Ticks\n"
-            "$a2Skew = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 201 100 $t.AddSeconds(1)))) } -NowTicks $t.AddSeconds(-1).Ticks\n"
+            "$a2 = Wait-OnListing -Snapshot $s -Scan $scan -NowTicks $t.AddMinutes(-1).AddSeconds(30).Ticks\n"
+            "$a2Control = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 201 100 $t.AddSeconds(1)))) } -NowTicks $t.AddMinutes(5).Ticks\n"
+            "$a2b = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 201 100 $t.AddSeconds(1)))) } -NowTicks $t.AddSeconds(-5).Ticks\n"
+            "$a2Skew = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 201 100 $t.AddSeconds(1)))) } -NowTicks $t.AddSeconds(-1).Ticks\n"
             "$getter = [pscustomobject]@{ rootProcessId = 100; rootCreationTicks = 1; members = @(); error = $null }\n"
             "Add-Member -InputObject $getter -MemberType ScriptProperty -Name ok -Value { throw 'snapshot getter failed' }\n"
             "$a4 = Wait-AttrCudaProcessTreeGone -Snapshot $getter -WaitMs 1200 -Scan { @() }\n"
@@ -5026,8 +5126,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         got = self.snapshot_and_wait(
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)), (Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 400 4 $t), (Row 600 999 $t.AddHours(-1)))\n"
             "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
-            "$reuse = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 201 100 $t.AddSeconds(5)))) }\n"
-            "$grand = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 201 100 $t.AddSeconds(5)), (Row 300 201 $t.AddSeconds(6)))) }\n"
+            "$reuse = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 201 100 $t.AddSeconds(5)))) }\n"
+            "$grand = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 201 100 $t.AddSeconds(5)), (Row 300 201 $t.AddSeconds(6)))) }\n"
             "[ordered]@{ reuse = $reuse.confirmed; reuseSurvivors = @($reuse.survivors); grand = $grand.confirmed; grandSurvivors = @($grand.survivors) } | ConvertTo-Json -Compress")
         self.assertFalse(got["reuse"], f"a new child of the root on a reused member pid is a survivor: {got}")
         self.assertEqual(got["reuseSurvivors"], [201], got)
@@ -5073,13 +5173,13 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         got = self.snapshot_and_wait(
             "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
             "$eq = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 203 202 $t)))\n"
-            "$eqWait = Wait-AttrCudaProcessTreeGone -Snapshot $eq -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t))) }\n"
+            "$eqWait = Wait-OnListing -Snapshot $eq -Scan { @($sys + @((Row 203 202 $t))) }\n"
             "$reuse = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 203 202 $t.AddSeconds(5)), (Row 202 4 $t.AddSeconds(5))))\n"
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1))))\n"
-            "$reuseWait = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t.AddSeconds(5)), (Row 202 4 $t.AddSeconds(5)))) }\n"
+            "$reuseWait = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 203 202 $t.AddSeconds(5)), (Row 202 4 $t.AddSeconds(5)))) }\n"
             # r2 (sol r1 A1): "strictly older" is no longer enough: an outsider is older than the root by MORE than the 2 s clock-ambiguity band (see the r2 A1 test)
             "$old = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 203 202 $t.AddSeconds(-5))))\n"
-            "$oldWait = Wait-AttrCudaProcessTreeGone -Snapshot $old -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t.AddSeconds(-5)))) }\n"
+            "$oldWait = Wait-OnListing -Snapshot $old -Scan { @($sys + @((Row 203 202 $t.AddSeconds(-5)))) }\n"
             "[ordered]@{ eqMembers = @($eq.members | ForEach-Object { $_.processId }); eqOthers = @($eq.others.Keys | Sort-Object); eqWait = $eqWait.confirmed;\n"
             "            eqSurvivors = @($eqWait.survivors); reuseMembers = @($reuse.members | ForEach-Object { $_.processId }); reuseWait = $reuseWait.confirmed;\n"
             "            reuseSurvivors = @($reuseWait.survivors); oldMembers = @($old.members | ForEach-Object { $_.processId }); oldOthers = @($old.others.Keys | Sort-Object);\n"
@@ -5102,10 +5202,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         got = self.snapshot_and_wait(
             "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 400 4 $t.AddSeconds(-5))))\n"
-            "$member = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row $null 201 $t.AddSeconds(5)))) }\n"
-            "$root = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row $null 100 $t.AddSeconds(5)))) }\n"
-            "$late = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 202 201 $t.AddSeconds(4)), (Row $null 202 $t.AddSeconds(5)))) }\n"
-            "$other = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 400 4 $t.AddSeconds(-5)), (Row $null 400 $t.AddSeconds(5)))) }\n"
+            "$member = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row $null 201 $t.AddSeconds(5)))) }\n"
+            "$root = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row $null 100 $t.AddSeconds(5)))) }\n"
+            "$late = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 202 201 $t.AddSeconds(4)), (Row $null 202 $t.AddSeconds(5)))) }\n"
+            "$other = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 400 4 $t.AddSeconds(-5)), (Row $null 400 $t.AddSeconds(5)))) }\n"
             "[ordered]@{ member = $member.confirmed; memberWhy = $member.error; root = $root.confirmed; late = $late.confirmed; lateWhy = $late.error;\n"
             "            other = $other.confirmed; otherWhy = $other.error } | ConvertTo-Json -Compress")
         self.assertFalse(got["member"], f"a no-pid row under a recorded member is an unreadable descendant: {got}")
@@ -5232,14 +5332,14 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             self.CLOCK_FREE_PREAMBLE +
             # (1) rollback beyond the band: orphan 203 (parent 202 gone) reads 10 s older than the root
             "$a = Snap @($sys + $tree + @((Row 203 202 $t.AddSeconds(-10)))) $bl\n"
-            "$aWait = Wait-AttrCudaProcessTreeGone -Snapshot $a -WaitMs 1200 -Scan { @($sys + @((Row 203 202 $t.AddSeconds(-10)))) }\n"
+            "$aWait = Wait-OnListing -Snapshot $a -Scan { @($sys + @((Row 203 202 $t.AddSeconds(-10)))) }\n"
             # (2) recycled parent number: 202 is now a process with parent 4 reading older than 203, so a stamp climb 203 -> 202 -> 4 would end at an outsider
             "$b = Snap @($sys + $tree + @((Row 202 4 $t.AddSeconds(-20)), (Row 203 202 $t.AddSeconds(-10)))) $bl\n"
-            "$bWait = Wait-AttrCudaProcessTreeGone -Snapshot $b -WaitMs 1200 -Scan { @($sys + @((Row 202 4 $t.AddSeconds(-20)), (Row 203 202 $t.AddSeconds(-10)))) }\n"
+            "$bWait = Wait-OnListing -Snapshot $b -Scan { @($sys + @((Row 202 4 $t.AddSeconds(-20)), (Row 203 202 $t.AddSeconds(-10)))) }\n"
             # controls: a baseline process, and a new direct child of one (stamp after the root), are outsiders
             "$c = Snap @($sys + $tree + @((Row 700 4 $t.AddSeconds(5)))) $bl\n"
-            "$cWait = Wait-AttrCudaProcessTreeGone -Snapshot $c -WaitMs 1200 -Scan { @($sys + @((Row 700 4 $t.AddSeconds(5)), (Row 701 700 $t.AddSeconds(6)))) }\n"
-            "$c2Wait = Wait-AttrCudaProcessTreeGone -Snapshot $c -WaitMs 1200 -Scan { @($sys + @((Row 700 4 $t.AddSeconds(5)), (Row 702 600 $t.AddSeconds(6)))) }\n"
+            "$cWait = Wait-OnListing -Snapshot $c -Scan { @($sys + @((Row 700 4 $t.AddSeconds(5)), (Row 701 700 $t.AddSeconds(6)))) }\n"
+            "$c2Wait = Wait-OnListing -Snapshot $c -Scan { @($sys + @((Row 700 4 $t.AddSeconds(5)), (Row 702 600 $t.AddSeconds(6)))) }\n"
             "[ordered]@{ c2 = $c2Wait.confirmed; aMembers = @($a.members | ForEach-Object { $_.processId }); aOthers = @($a.others.Keys | Sort-Object); aWait = $aWait.confirmed; aSurvivors = @($aWait.survivors);\n"
             "            bMembers = @($b.members | ForEach-Object { $_.processId }); bOthers = @($b.others.Keys | Sort-Object); bWait = $bWait.confirmed; bSurvivors = @($bWait.survivors);\n"
             "            cMembers = @($c.members | ForEach-Object { $_.processId }); cOthers = @($c.others.Keys | Sort-Object); cWait = $cWait.confirmed; cSurvivors = @($cWait.survivors) } | ConvertTo-Json -Compress")
@@ -5273,9 +5373,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$rootIn = & $realSnapshot -RootProcessId 100 -Processes @($sys + $tree) -Baseline @{ 100 = $t.Ticks; 4 = $t.AddDays(-1).Ticks }\n"
             # baseline process 600 holds member 201's number is impossible; here baseline 500 has parent 201 (a reused number): not adopted, an outsider
             "$s = & $realSnapshot -RootProcessId 100 -Processes @($sys + $tree + @((Row 500 201 $t.AddHours(-2)))) -Baseline @{ 0 = $t.AddDays(-1).Ticks; 4 = $t.AddDays(-1).Ticks; 600 = $t.AddHours(-1).Ticks; 500 = $t.AddHours(-2).Ticks }\n"
-            "$sWait = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 500 201 $t.AddHours(-2)))) }\n"
+            "$sWait = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 500 201 $t.AddHours(-2)))) }\n"
             # a baseline pid holding ANOTHER stamp is a new process: under member 201 it is a survivor
-            "$diff = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys + @((Row 500 201 $t.AddHours(-1)))) }\n"
+            "$diff = Wait-OnListing -Snapshot $s -Scan { @($sys + @((Row 500 201 $t.AddHours(-1)))) }\n"
             "[ordered]@{ blKeys = @($bl.Keys | Sort-Object); blTicks = $bl[[int64]600][0]; blParent = $bl[[int64]600][1]; blWant = $t.AddHours(-1).Ticks; none = ($null -eq $none); noBase = $noBase.ok; noBaseWhy = $noBase.error; emptyBase = $emptyBase.ok;\n"
             "            rootIn = $rootIn.ok; rootInWhy = $rootIn.error; sOk = $s.ok; sMembers = @($s.members | ForEach-Object { $_.processId }); sOthers = @($s.others.Keys | Sort-Object);\n"
             "            sWait = $sWait.confirmed; diff = $diff.confirmed; diffSurvivors = @($diff.survivors) } | ConvertTo-Json -Compress")
@@ -5326,9 +5426,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$tree = @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)))\n"
             "$bl = & $realSnapshot -BaselineOnly -Processes @($sys0 + @((Row 600 999 $t.AddHours(-1))))\n"
             "$a = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 600 201 $t.AddHours(-1)))) -Baseline $bl\n"
-            "$aWait = Wait-AttrCudaProcessTreeGone -Snapshot $a -WaitMs 1200 -Scan { @($sys0 + @((Row 600 201 $t.AddHours(-1)))) }\n"
+            "$aWait = Wait-OnListing -Snapshot $a -Scan { @($sys0 + @((Row 600 201 $t.AddHours(-1)))) }\n"
             "$b = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 600 999 $t.AddHours(-1)))) -Baseline $bl\n"
-            "$bWait = Wait-AttrCudaProcessTreeGone -Snapshot $b -WaitMs 1200 -Scan { @($sys0 + @((Row 600 999 $t.AddHours(-1)))) }\n"
+            "$bWait = Wait-OnListing -Snapshot $b -Scan { @($sys0 + @((Row 600 999 $t.AddHours(-1)))) }\n"
             "[ordered]@{ aMembers = @($a.members | ForEach-Object { $_.processId }); aOthers = @($a.others.Keys | Sort-Object); aWait = $aWait.confirmed; aSurvivors = @($aWait.survivors);\n"
             "            bMembers = @($b.members | ForEach-Object { $_.processId }); bOthers = @($b.others.Keys | Sort-Object); bWait = $bWait.confirmed } | ConvertTo-Json -Compress")
         self.assertIn(600, got["aMembers"], f"a pid + stamp repeat under a member is a member: {got}")
@@ -5395,14 +5495,14 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "  $st = $case[1]\n"
             "  $bl = @{ 0 = $t.AddDays(-1).Ticks; 4 = $t.AddDays(-1).Ticks; 600 = [int64[]]@($st.Ticks, 999) }\n"
             "  $s = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 600 999 $st))) -Baseline $bl\n"
-            "  $w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0 + @((Row 600 999 $st))) }\n"
+            "  $w = Wait-OnListing -Snapshot $s -Scan { @($sys0 + @((Row 600 999 $st))) }\n"
             # the wait on its own: a snapshot (hand-made, as an older one) whose baseline holds that tuple
             "  $hand = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; members = @(); others = @{}; baseline = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($st.Ticks, 999) } }\n"
-            "  $hw = Wait-AttrCudaProcessTreeGone -Snapshot $hand -WaitMs 1200 -Scan { @($sys0 + @((Row 600 999 $st))) }\n"
+            "  $hw = Wait-OnListing -Snapshot $hand -Scan { @($sys0 + @((Row 600 999 $st))) }\n"
             # the direct-parent path: a new child 700 of baseline process 500 (stamp as above)
             "  $bl2 = @{ 0 = $t.AddDays(-1).Ticks; 4 = $t.AddDays(-1).Ticks; 500 = [int64[]]@($st.Ticks, 4) }\n"
             "  $s2 = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 500 4 $st), (Row 700 500 $t.AddSeconds(5)))) -Baseline $bl2\n"
-            "  $w2 = Wait-AttrCudaProcessTreeGone -Snapshot $s2 -WaitMs 1200 -Scan { @($sys0 + @((Row 500 4 $st), (Row 700 500 $t.AddSeconds(5)))) }\n"
+            "  $w2 = Wait-OnListing -Snapshot $s2 -Scan { @($sys0 + @((Row 500 4 $st), (Row 700 500 $t.AddSeconds(5)))) }\n"
             "  $o[$case[0]] = [ordered]@{ members = @($s.members | ForEach-Object { $_.processId } | Sort-Object); others = @($s.others.Keys | Sort-Object); confirmed = $w.confirmed; survivors = @($w.survivors);\n"
             "                              handConfirmed = $hw.confirmed; handSurvivors = @($hw.survivors); parentOthers = @($s2.others.Keys | Sort-Object); parentConfirmed = $w2.confirmed }\n"
             "}\n"
@@ -5477,9 +5577,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$bl = & $realSnapshot -BaselineOnly -Processes $sys0\n"
             "$s = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + @((Row 100 4 $t))) -Baseline $bl\n"
             "$noPid = [pscustomobject]@{ ProcessId = $null; ParentProcessId = 900; CreationDate = $t.AddSeconds(1) }\n"
-            "$w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0 + @($noPid)) }\n"
+            "$w = Wait-OnListing -Snapshot $s -Scan { @($sys0 + @($noPid)) }\n"
             "$snap = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + @((Row 100 4 $t), $noPid)) -Baseline $bl\n"
-            "$ctl = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0) }\n"
+            "$ctl = Wait-OnListing -Snapshot $s -Scan { @($sys0) }\n"
             "[ordered]@{ sOk = $s.ok; confirmed = $w.confirmed; why = $w.error; snapOk = $snap.ok; snapWhy = $snap.error; ctl = $ctl.confirmed } | ConvertTo-Json -Compress")
         self.assertIs(got["sOk"], True, got)
         self.assertIs(got["confirmed"], False, f"a no-pid row under an absent, unrecorded parent must not confirm the kill: {got}")
@@ -5498,13 +5598,13 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$sys0 = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
             "$bl = & $realSnapshot -BaselineOnly -Processes @($sys0 + @((Row 100 4 $t.AddHours(-1)), (Row 600 100 $t.AddSeconds(-30))))\n"
             "$a = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + @((Row 100 4 $t), (Row 600 100 $t.AddSeconds(-30)))) -Baseline $bl\n"
-            "$aWait = Wait-AttrCudaProcessTreeGone -Snapshot $a -WaitMs 1200 -Scan { @($sys0 + @((Row 600 100 $t.AddSeconds(-30)))) }\n"
+            "$aWait = Wait-OnListing -Snapshot $a -Scan { @($sys0 + @((Row 600 100 $t.AddSeconds(-30)))) }\n"
             "$bl2 = & $realSnapshot -BaselineOnly -Processes $sys0\n"
             "$s = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)), (Row 700 4 $t.AddSeconds(2)))) -Baseline $bl2\n"
-            "$sameWait = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0 + @((Row 700 4 $t.AddSeconds(2)))) }\n"
-            "$replWait = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0 + @((Row 700 202 $t.AddSeconds(2)))) }\n"
-            "$blind = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0 + @([pscustomobject]@{ ProcessId = $null; ParentProcessId = $null; CreationDate = $null })) }\n"
-            "$empty = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0) }\n"
+            "$sameWait = Wait-OnListing -Snapshot $s -Scan { @($sys0 + @((Row 700 4 $t.AddSeconds(2)))) }\n"
+            "$replWait = Wait-OnListing -Snapshot $s -Scan { @($sys0 + @((Row 700 202 $t.AddSeconds(2)))) }\n"
+            "$blind = Wait-OnListing -Snapshot $s -Scan { @($sys0 + @([pscustomobject]@{ ProcessId = $null; ParentProcessId = $null; CreationDate = $null })) }\n"
+            "$empty = Wait-OnListing -Snapshot $s -Scan { @($sys0) }\n"
             "$nullMembers = Wait-AttrCudaProcessTreeGone -Snapshot ([pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = 1; members = $null }) -WaitMs 1200 -Scan { @() }\n"
             "[ordered]@{ nullMembers = $nullMembers.confirmed; aMembers = @($a.members | ForEach-Object { $_.processId }); aWait = $aWait.confirmed; aSurvivors = @($aWait.survivors); sOthers = @($s.others.Keys | Sort-Object);\n"
             "            sameWait = $sameWait.confirmed; replWait = $replWait.confirmed; replSurvivors = @($replWait.survivors); blind = $blind.confirmed; blindWhy = $blind.error; empty = $empty.confirmed } | ConvertTo-Json -Compress")
