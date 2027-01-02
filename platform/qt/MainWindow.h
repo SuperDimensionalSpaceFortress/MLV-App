@@ -1360,6 +1360,11 @@ private:
     llrawproc_runtime_state_t m_privateLookRawState{};   // the Dual ISO match on screen in that same read
     void bindPrivateLookToGradeOnScreen();
     bool m_waitingForAutomatedLook = false;
+    // GUI-SMOKE-EARLY-PLAY-SWITCH-1 (measurement, default off): Play while the curve is still being sampled, and the
+    // look state sampled right before that Play.
+    bool m_smokeEarlyPlay = false;
+    look_assist_lifecycle::AutomatedLook m_smokeEarlyPlayLook;
+    bool m_smokeEarlyPlaySampling = false;
     int m_profileLookStartFrame = -1;
     QElapsedTimer m_automatedLookWaitTimer;
     QElapsedTimer m_startupLookWaitTimer;

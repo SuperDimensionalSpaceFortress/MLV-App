@@ -376,6 +376,10 @@ DEBAYER_UNPACED_LEGS = {f"legs/m16-1243-debayer-{arm}-unpaced-fullscreen-s1.json
                         for arm in ("cpu-bilinear", "cpu-amaze", "cuda-amaze")}
 DEBAYER_LEGS = {**{rel.replace("-unpaced-", "-paced-"): "legs/m16-1243-pace-cinematic-fullscreen-s1.json" for rel in DEBAYER_UNPACED_LEGS}, **DEBAYER_UNPACED_LEGS}
 SHIPPED_LEGS = (*SHIPPED_LEGS, *DEBAYER_LEGS)
+# GUI-SMOKE-EARLY-PLAY-SWITCH-1 r4: the early-Play twin of the fullscreen s1 display cell (generatorArgs.earlyPlay true), keyed to that cell. It differs from
+# it only in legId and that key, carries its own name so its results are never read as the ordinary cell's, and is in no leg set (a special measurement).
+EARLY_PLAY_LEGS = {"legs/m16-1243-display-fullscreen-s1-earlyplay.json": "legs/m16-1243-display-fullscreen-s1.json"}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *EARLY_PLAY_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -1414,6 +1418,55 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertIn(anchor, arm, "the toggle arm's own anchor, the one the throw below guards")
         self.assertIn("if ($windowToggleEnvAnchor.Matches($text).Count -ne 1) { throw 'DUAL_VENUE_MID_PLAY_WINDOW_TOGGLES_ANCHOR_MISSING", arm)
         self.assertLess(arm.index("DUAL_VENUE_MID_PLAY_WINDOW_TOGGLES_ANCHOR_MISSING"), arm.index("$windowToggleEnvAnchor.Replace($text"), "the throw comes before the edit")
+
+    def test_early_play_reaches_the_apps_env_and_drops_the_settle_only_when_asked(self) -> None:
+        """GUI-SMOKE-EARLY-PLAY-SWITCH-1 A6: -EarlyPlay adds MLVAPP_GUI_SMOKE_EARLY_PLAY=1 to the app's env list and turns the smoke's settle off, once each; those two
+        edits are the only difference from the plain job. The runner maps generatorArgs.earlyPlay true for any leg (outside the forceLookAssist branch)."""
+        line = "    'MLVAPP_GUI_SMOKE_EARLY_PLAY=1',\n"
+        kept, dropped = " -SettleMs 2500 ", " -SettleMs 0 -SettleCpuPercent -1 "
+        for name, extra in (("plain", []), ("pace", ["-ForceLookAssist", "-LookPaceLeg", "-LookFlavor", "cinematic"])):
+            with self.subTest(name):
+                plain = self.generate(GENERATOR, f"ep-{name}.job.ps1", extra).read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertNotIn("MLVAPP_GUI_SMOKE_EARLY_PLAY", plain)
+                self.assertEqual((plain.count(kept), plain.count(dropped)), (1, 0))
+                job = self.generate(GENERATOR, f"ep-{name}-on.job.ps1", [*extra, "-EarlyPlay"])
+                self.assertEqual(self.parse_errors(job), 0)
+                text = job.read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertEqual(text.count("MLVAPP_GUI_SMOKE_EARLY_PLAY"), 1)
+                self.assertIn("'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=1',\n" + line, text)
+                self.assertEqual((text.count(kept), text.count(dropped)), (0, 1))
+                self.assertEqual(text.replace(line, "").replace(dropped, kept), plain, "the env line and the settle edit are the only differences from the plain job")
+        runner = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        mapping = ("if ($spec.generatorArgs.PSObject.Properties['earlyPlay'] -and $spec.generatorArgs.earlyPlay -is [bool] "
+                   "-and $spec.generatorArgs.earlyPlay) { $gen['EarlyPlay'] = $true }")
+        self.assertEqual(runner.count(mapping), 1)
+        self.assertLess(runner.index("$gen['MidPlayWindowToggles'] = $true"), runner.index(mapping))
+        self.assertLess(runner.index(mapping), runner.index("if (-not $isLook -and $spec.generatorArgs.PSObject.Properties['forceLookAssist']"),
+                        "the mapping must sit outside the forceLookAssist branch")
+
+    def test_early_play_with_look_assist_disabled_is_refused(self) -> None:
+        """Adversary pass 1 on 5fce5154, A5: with Look Assist off nothing is sampled, so the job would play the ordinary way under an early name."""
+        out = self.tmp / "ep-no-look.job.ps1"
+        proc = run_pwsh(self.generator_command(GENERATOR, out, ["-EarlyPlay", "-DisableLookAssist"]))
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("DUAL_VENUE_EARLY_PLAY_NEEDS_LOOK_ASSIST", proc.stdout + proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_a_job_template_without_an_early_play_anchor_is_refused(self) -> None:
+        """GUI-SMOKE-EARLY-PLAY-SWITCH-1 A6: the env site and the settle text must each be there exactly once, or the generator throws and writes no job."""
+        source = GENERATOR.read_text(encoding="utf-8")
+        env_site = "    'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=1',\n"   # its first occurrence is the job template's own env list
+        for name, old, new in (("no env site", env_site, "    'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=0',\n"), ("two env sites", env_site, env_site * 2),
+                               ("another settle", " -SettleMs 2500 ", " -SettleMs 2600 ")):
+            with self.subTest(name):
+                script = self.repo / "tools" / "profiling" / "bachelor" / f"early-play-{name.replace(' ', '-')}.ps1"
+                script.write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
+                out = self.tmp / f"ep-{name.replace(' ', '-')}.job.ps1"
+                proc = run_pwsh(self.generator_command(script, out, ["-EarlyPlay"]))
+                script.unlink()
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("DUAL_VENUE_EARLY_PLAY_ANCHOR_MISSING", proc.stdout + proc.stderr)
+                self.assertFalse(out.exists())
 
     def test_the_team_partition_reaches_the_apps_env_only_when_asked(self) -> None:
         """CPU-S1-FS-SPIKE-TEAM-PARTITION-1: -ReconOmpThreads r -PrepOmpThreads p add MLVAPP_PLAYBACK_RECON_OMP_THREADS=r and MLVAPP_PLAYBACK_PREP_OMP_THREADS=p
@@ -6548,6 +6601,220 @@ class UnpacedEvidenceTests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+class EarlyPlayEvidenceTests(unittest.TestCase):
+    """GUI-SMOKE-EARLY-PLAY-SWITCH-1 A3 / A4, FAIL CLOSED: an early-play leg counts only when the measured session's own playback_smoke.early_play record says Play
+    began with the first grade in and the curve still being sampled, and the order of the log's records says the same."""
+
+    EARLY = {"generatorArgs": {"earlyPlay": True}}
+    PREFIX = "[2026-12-26T15:00:00.000Z] [INFO] [0x1a2b] "
+    SAMPLE_START = "interaction_trace event=look_assist.dynamic.sample_start cut_in=0 cut_out=599 anchor=0 exp=0 temp=5600 tint=0"
+    SAMPLE_COMPLETE = "interaction_trace event=look_assist.dynamic.sample_complete keyframes=2 dynamic=1 curve_source=measured keys=0:1:5600:0;599:2:5600:0"
+    START = "playback_smoke.start session=3 position=0 cut_in=1 cut_out=600 worker_threads=12"
+    MARKER = "playback_smoke.measured_session id=3"
+    SUMMARY = "playback_smoke.summary session=3 reason=reached presented_frames=600"
+
+    @staticmethod
+    def record(session: int = 3, requested: int = 1, grade: int = 1, sampling: int = 1, curve: int = 0, ready: int = 0) -> str:
+        return (f"playback_smoke.early_play session={session} requested={requested} grade_landed={grade} sampling_in_flight={sampling} "
+                f"curve_applied={curve} ready={ready} look_wait_ms=812")
+
+    def log(self, *records: str, before: tuple = (SAMPLE_START,), during: tuple = (), after: tuple = ()) -> str:
+        lines = [*before, self.START, self.MARKER, *records, *during, self.SUMMARY, *after]
+        return "\n".join(self.PREFIX + line for line in lines) + "\n"
+
+    def verdicts(self, cases: list[tuple[str, dict, str]]) -> dict[str, dict]:
+        proc, out = run_pwsh_evidence_cases("Get-DvEarlyPlayEvidence", [(spec, log) for _name, spec, log in cases])
+        self.assertIsNotNone(out, proc.stderr)
+        self.assertEqual(len(out), len(cases), proc.stderr)
+        return {name: v for (name, _spec, _log), v in zip(cases, out)}
+
+    def test_honoured_and_where_the_curve_landed(self) -> None:
+        good = self.record()
+        out = self.verdicts([("landed during the Play", self.EARLY, self.log(good, during=(self.SAMPLE_COMPLETE,))),
+                             ("never landed", self.EARLY, self.log(good)),
+                             ("landed after the Play", self.EARLY, self.log(good, after=(self.SAMPLE_COMPLETE,))),
+                             ("an earlier sampling finished first", self.EARLY, self.log(good, before=(self.SAMPLE_START, self.SAMPLE_COMPLETE, self.SAMPLE_START))),
+                             ("another session's record beside it", self.EARLY, self.log(self.record(session=2, ready=1), good))])
+        want = {"landed during the Play": "during-play"}
+        for name, v in out.items():
+            with self.subTest(name):
+                self.assertEqual((v["requested"], v["verdict"], v["blocks"], v["reason"]), (True, "HONOURED", False, None))
+                self.assertEqual(v["curveLanded"], want.get(name, "not-during-play"))
+        self.assertEqual(out["never landed"]["observed"],
+                         {"requested": 1, "gradeLanded": 1, "samplingInFlight": 1, "curveApplied": 0, "ready": 0, "lookWaitMs": 812})
+
+    def test_anything_else_blocks_a_leg_that_asked(self) -> None:
+        good = self.record()
+        no_start = self.log(good).replace(self.PREFIX + self.START + "\n", "")
+        out = self.verdicts([("no record", self.EARLY, self.log()),
+                             ("an empty log", self.EARLY, ""),
+                             ("requested=0", self.EARLY, self.log(self.record(requested=0))),
+                             ("the first grade had not landed", self.EARLY, self.log(self.record(grade=0))),
+                             ("the sampler was not running", self.EARLY, self.log(self.record(sampling=0))),
+                             ("the curve was applied", self.EARLY, self.log(self.record(curve=1))),
+                             ("the look was ready", self.EARLY, self.log(self.record(ready=1))),
+                             ("two records", self.EARLY, self.log(good, good)),
+                             ("another session's record only", self.EARLY, self.log(self.record(session=2))),
+                             ("a repeated key", self.EARLY, self.log(good + " ready=1")),
+                             ("a record cut before ready=", self.EARLY, self.log(good.split(" ready=")[0])),
+                             ("a quoted value", self.EARLY, self.log(good.replace("ready=0", 'ready="0"'))),
+                             ("a value that is no plain digit", self.EARLY, self.log(good.replace("ready=0", "ready=00"))),
+                             ("sample_complete before the start", self.EARLY, self.log(good, before=(self.SAMPLE_START, self.SAMPLE_COMPLETE))),
+                             ("no sample_start", self.EARLY, self.log(good, before=())),
+                             ("sample_start only after the start", self.EARLY, self.log(good, before=(), during=(self.SAMPLE_START,))),
+                             ("no playback_smoke.start", self.EARLY, no_start)])
+        for name, v in out.items():
+            with self.subTest(name):
+                self.assertEqual((v["requested"], v["verdict"], v["blocks"]), (True, "NOT_HONOURED", True))
+                self.assertTrue(v["reason"].startswith("EARLY_PLAY_NOT_HONOURED: "), v["reason"])
+
+    def test_the_sampling_and_the_record_must_be_the_measured_plays_own(self) -> None:
+        """Adversary pass 1 on 5fce5154: A2 (the sampler ran on another cut than the Play), A3 (a cut or look-alike sample_start, a displaced early record), A10 (a wait
+        the app cannot have measured)."""
+        good, start = self.record(), self.SAMPLE_START
+        recut = self.log(good).replace("cut_out=600", "cut_out=550")
+        ahead = self.log(before=(start, good))
+        out = self.verdicts([("A2 the cut changed after the sampling began", self.EARLY, recut),
+                             ("A2 the cut-in changed", self.EARLY, self.log(good).replace("cut_in=1 ", "cut_in=5 ")),
+                             ("A2 a start without its cut", self.EARLY, self.log(good).replace(" cut_in=1 cut_out=600", "")),
+                             ("A3 a bare sample_start", self.EARLY, self.log(good, before=("interaction_trace event=look_assist.dynamic.sample_start",))),
+                             ("A3 sample_start.fake", self.EARLY, self.log(good, before=(start.replace("sample_start ", "sample_start.fake "),))),
+                             ("A3 the record ahead of the start", self.EARLY, ahead),
+                             ("A3 the record after the summary", self.EARLY, self.log(after=(good,))),
+                             ("A10 past the 180 s budget", self.EARLY, self.log(good.replace("=812", "=180001"))),
+                             ("A10 past a 32-bit count", self.EARLY, self.log(good.replace("=812", "=2147483648"))),
+                             ("A10 past a 64-bit count", self.EARLY, self.log(good.replace("=812", "=9223372036854775808")))])
+        for name, v in out.items():
+            with self.subTest(name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True))
+        out = self.verdicts([("A3 sample_complete.fake is another event", self.EARLY, self.log(good, before=(start, self.SAMPLE_COMPLETE.replace("sample_complete ", "sample_complete.fake ")))),
+                             ("A10 the whole budget", self.EARLY, self.log(good.replace("=812", "=180000")))])
+        for name, v in out.items():
+            with self.subTest(name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v["reason"])
+
+    def test_the_curve_landed_during_the_play_only_up_to_that_sessions_own_summary(self) -> None:
+        """Adversary pass 1 on 5fce5154, A9: `session=3x` ends no interval, and without the session's summary the end of the Play is unknown."""
+        good, done = self.record(), self.SAMPLE_COMPLETE
+        no_end = self.log(good, during=(done,)).replace(self.PREFIX + self.SUMMARY + "\n", "")
+        out = self.verdicts([("a look-alike summary first", self.EARLY, self.log(good, during=("playback_smoke.summary session=3x reason=reached", done))),
+                             ("no summary", self.EARLY, no_end)])
+        self.assertEqual({name: v["curveLanded"] for name, v in out.items()}, {"a look-alike summary first": "during-play", "no summary": "not-during-play"})
+
+    def test_a_leg_that_did_not_ask_blocks_only_on_a_record(self) -> None:
+        plain = ({}, {"generatorArgs": {"unpaced": True}}, {"generatorArgs": {"earlyPlay": False}})
+        out = self.verdicts([(f"clean {n}", spec, self.log()) for n, spec in enumerate(plain)] +
+                            [(f"record {n}", spec, self.log(self.record())) for n, spec in enumerate(plain)] +
+                            [("record of another session", {}, self.log(self.record(session=2))), ("a cut record", {}, self.log("playback_smoke.early_play"))])
+        for name, v in out.items():
+            with self.subTest(name):
+                self.assertEqual((v["requested"], v["curveLanded"]), (False, None))
+                if name.startswith("clean"):
+                    self.assertEqual((v["verdict"], v["blocks"], v["reason"]), ("NOT_REQUESTED", False, None))
+                else:
+                    self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED", True))
+                    self.assertTrue(v["reason"].startswith("EARLY_PLAY_INHERITED: "), v["reason"])
+
+    def test_the_leg_runner_gates_on_it_and_the_validator_re_derives_it(self) -> None:
+        module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("$earlyPlayVerdict = Get-DvEarlyPlayEvidence -Spec $spec -LogText $ev.logText\n"
+                      "            if ($earlyPlayVerdict.blocks) { $invalid.Add($earlyPlayVerdict.reason) }", module)
+        self.assertIn("Get-DvEarlyPlayEvidence", module.split("Export-ModuleMember", 1)[1])
+        self.assertIn("$earlyPlayVerdict = Get-DvEarlyPlayEvidence -Spec $spec -LogText $runLogText\n"
+                      "if ($outcome -in @('PASS', 'FAIL') -and $earlyPlayVerdict.blocks) {\n"
+                      '    $detail = "INVALID: the job result was $outcome ($detail) but $($earlyPlayVerdict.reason)"\n'
+                      "    $outcome = 'INVALID'\n}", leg)
+        body = module[module.index("function Get-DvEarlyPlayEvidence {"):]
+        body = body[:body.index("\n}\n")]
+        for code in ("EARLY_PLAY_NOT_HONOURED: ", "EARLY_PLAY_INHERITED: "):
+            self.assertIn(code, body)
+
+
+@requires_windows_pwsh
+class EarlyPlayLegSpecTests(unittest.TestCase):
+    """GUI-SMOKE-EARLY-PLAY-SWITCH-1 A5: generatorArgs.earlyPlay is a JSON boolean, and true needs Look Assist on. The schema and the live shape refusal agree."""
+
+    def setUp(self) -> None:
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema is required")
+        schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
+        self.validator = jsonschema.validators.validator_for(schema)(schema)
+
+    @staticmethod
+    def with_args(rel: str, drop: tuple = (), **args) -> dict:
+        spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+        spec["generatorArgs"] = {k: v for k, v in {**(spec.get("generatorArgs") or {}), **args}.items() if k not in drop}
+        return spec
+
+    def test_the_schema_and_the_shape_refusal_agree(self) -> None:
+        look, pace = "legs/m16-1457-conform-fullscreen-s1.json", "legs/m16-1457-native-fullscreen-s1.json"
+        no_look = ("forceLookAssist", "lookFlavor")
+        cases = [("true on a look leg", self.with_args(look, drop=("forceLookAssist",), earlyPlay=True), None),
+                 ("false on a look leg", self.with_args(look, drop=("forceLookAssist",), earlyPlay=False), None),
+                 ("true on a forced-look speed leg", self.with_args(pace, earlyPlay=True), None),
+                 ("false on a leg with no look", self.with_args(pace, drop=no_look, earlyPlay=False), None),
+                 ("true on a leg with no look", self.with_args(pace, drop=no_look, earlyPlay=True), "needs Look Assist on"),
+                 ("true with forceLookAssist false", self.with_args(pace, forceLookAssist=False, earlyPlay=True), "needs Look Assist on"),
+                 ("true with Look Assist disabled", self.with_args(pace, disableLookAssist=True, earlyPlay=True), "needs Look Assist on"),
+                 ("true on a look leg with Look Assist disabled", self.with_args(look, disableLookAssist=True, earlyPlay=True), "needs Look Assist on")]
+        # adversary pass 1 on 5fce5154, A7: PowerShell finds a member in any case, the schema does not
+        cases += [(f"{key} spelled another way", self.with_args(pace, **{key: True}), f"generatorArgs.{key} must be spelled earlyPlay") for key in ("EarlyPlay", "earlyplay")]
+        cases += [(f"{bad!r} on a look leg", self.with_args(look, earlyPlay=bad), "generatorArgs.earlyPlay must be JSON true or false") for bad in ("true", "", 1, 0, None)]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "specs.json"
+            path.write_text(json.dumps([spec for _name, spec, _want in cases]), encoding="utf-8")
+            proc, out = run_pwsh_json("$specs = Get-Content -Raw -LiteralPath $env:DVE_SPECS -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($specs | ForEach-Object { [string](Get-DvLegSpecShapeRefusal -Spec $_) }) | ConvertTo-Json -Compress -AsArray", DVE_SPECS=str(path))
+        self.assertIsNotNone(out, proc.stderr)
+        self.assertEqual(len(out), len(cases), proc.stderr)
+        for (name, spec, want), refusal in zip(cases, out):
+            with self.subTest(name):
+                self.assertEqual(self.validator.is_valid(spec), want is None, "the schema")
+                if want is None:
+                    self.assertEqual(refusal, "", "the shape refusal")
+                else:
+                    self.assertIn(want, refusal, "the shape refusal")
+
+    def test_the_boolean_list_names_every_boolean_of_the_schema(self) -> None:
+        props = self.validator.schema["properties"]["generatorArgs"]["properties"]
+        self.assertEqual(props["earlyPlay"]["type"], "boolean")
+        module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        listed = re.findall(r"'([A-Za-z]+)'", re.search(r"(?m)^\$script:GeneratorArgsBooleanSwitches = @\((.*)\)", module).group(1))
+        self.assertEqual(sorted(listed), sorted(k for k, v in props.items() if v.get("type") == "boolean" or isinstance(v.get("const"), bool)))
+
+
+@requires_windows_pwsh
+class EarlyPlayReceiptTests(EvidenceFactory, ModuleMutationMixin, unittest.TestCase):
+    """GUI-SMOKE-EARLY-PLAY-SWITCH-1 A4 end to end: the leg runner and the receipt validator refuse the same runs with the same two codes."""
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    def test_the_leg_runner_refuses_an_inherited_early_play(self) -> None:
+        self.write_artifacts(extra_log_lines=[EarlyPlayEvidenceTests.record()])
+        _, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("EARLY_PLAY_INHERITED", receipt["outcomeDetail"])
+        self.assertNotIn("EarlyPlay", self.generator_calls()[-1])
+
+    def test_the_validator_re_derives_it_and_refuses_a_spec_the_runner_refuses(self) -> None:
+        """Adversary pass 1 on 5fce5154, A6: a committed earlyPlay of "true" was read as not requested, so an ordinary run stayed ADVISORY."""
+        look = {"forceLookAssist": True, "lookFlavor": "classic"}
+        for name, args, lines, needle in (("asked and never early", {**look, "earlyPlay": True}, [], "EARLY_PLAY_NOT_HONOURED"),
+                                          ("inherited", None, [EarlyPlayEvidenceTests.record()], "EARLY_PLAY_INHERITED"),
+                                          ("a string", {**look, "earlyPlay": "true"}, [], "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs.earlyPlay"),
+                                          ("another spelling", {**look, "EarlyPlay": True}, [], "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs.EarlyPlay"),
+                                          ("no look", {"earlyPlay": True}, [], "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs.earlyPlay needs Look Assist on")):
+            with self.subTest(name):
+                repo = self.prod_repo(spec=self.write_spec(generator_args=args))
+                ev = self.evidence("ep-" + name.replace(" ", "-"), backend="cuda", extra_log_lines=lines)
+                self.expect(self.status_batch(repo, [(self.receipt_for(repo, ev, backend="cuda"), ev)])[0], "INVALID", name, needle=needle)
+
+
+@requires_windows_pwsh
 class LookLabelEvidenceTests(unittest.TestCase):
     """LOOK-FULLSCREEN-PARITY-1: the receipt's lookLabel block is read from the app's own gui_smoke.look_label line; lookLabelShown only when a surface shows the
     expected, non-empty text."""
@@ -9538,6 +9805,26 @@ class LegSpecSchemaTests(unittest.TestCase):
             self.assertEqual(arm["criteria"], expected_criteria, rel)
             self.assertEqual(dict(arm, legId=twin["legId"], scaleFactor=twin["scaleFactor"], backends=twin["backends"], criteria=twin["criteria"]), twin, rel)
 
+    def test_the_early_play_leg_is_its_cell_with_the_switch_on(self) -> None:
+        """GUI-SMOKE-EARLY-PLAY-SWITCH-1 r4: the early-Play leg differs from its display cell only in its legId and generatorArgs.earlyPlay true, on both
+        backends. No other leg sets the key, and the standing display matrix does not name it."""
+        self.assertEqual(EARLY_PLAY_LEGS, {"legs/m16-1243-display-fullscreen-s1-earlyplay.json": "legs/m16-1243-display-fullscreen-s1.json"})
+        for rel, twin_rel in EARLY_PLAY_LEGS.items():
+            arm = json.loads((DV / rel).read_text(encoding="utf-8"))
+            self.jsonschema.validate(arm, self.schema)
+            twin = json.loads((DV / twin_rel).read_text(encoding="utf-8"))
+            self.assertNotIn("earlyPlay", twin["generatorArgs"], twin_rel)
+            self.assertEqual(arm["legId"], twin["legId"] + "-earlyplay", rel)
+            self.assertEqual(arm["legId"], Path(rel).stem, rel)
+            self.assertEqual(arm["backends"], ["cuda", "cpu"], rel)
+            self.assertIs(arm["generatorArgs"].pop("earlyPlay"), True, rel)
+            self.assertEqual(dict(arm, legId=twin["legId"]), twin, rel)
+        for path in sorted((DV / "legs").glob("*.json")):
+            if "legs/" + path.name not in EARLY_PLAY_LEGS:
+                self.assertNotIn("earlyPlay", json.loads(path.read_text(encoding="utf-8")).get("generatorArgs") or {}, path.name)
+        for path in sorted((DV / "legsets").glob("*.json")):
+            self.assertFalse(set(json.loads(path.read_text(encoding="utf-8"))["legs"]) & set(EARLY_PLAY_LEGS), path.name)
+
     def test_the_identity_legs_are_their_twins_with_the_capture_on(self) -> None:
         """PLAYBACK-STARTUP-WAIT-PREWARM-1: an identity leg differs from its twin only in its legId and generatorArgs.firstPresentCapture true."""
         self.assertEqual(self.schema["properties"]["generatorArgs"]["properties"]["firstPresentCapture"]["type"], "boolean")
@@ -9682,8 +9969,9 @@ class LegSpecSchemaTests(unittest.TestCase):
             if spec["card"] == "DUAL-VENUE-DISPLAY-MATRIX-1":   # the display-matrix legs are cinematic look legs named by their cell (display mode and scale)
                 self.assertEqual(spec["legId"], path.stem, path.name)   # (-ptrace: the cell with the present trace on, PTRACE_LEGS;
                 # -identity: the cell with the first-present identity capture on, IDENTITY_LEGS; -missdump: the warm-reuse miss dump on,
-                # MISSDUMP_LEGS; -teampart: the OpenMP team partition on, TEAMPART_LEGS, CPU-S1-FS-SPIKE-TEAM-PARTITION-1)
-                self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s[124](-ptrace|-identity|-missdump|-teampart)?$", path.name)
+                # MISSDUMP_LEGS; -teampart: the OpenMP team partition on, TEAMPART_LEGS, CPU-S1-FS-SPIKE-TEAM-PARTITION-1;
+                # -earlyplay: Play pressed while the Look Assist curve is still being sampled, EARLY_PLAY_LEGS, GUI-SMOKE-EARLY-PLAY-SWITCH-1)
+                self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s[124](-ptrace|-identity|-missdump|-teampart|-earlyplay)?$", path.name)
                 self.assertNotIn("prepConflatedMove", spec.get("generatorArgs") or {}, path.name)
                 self.assertEqual("reconOmpThreads" in (spec.get("generatorArgs") or {}), spec["legId"].endswith("-teampart"), path.name)
             elif spec["card"] == "PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1":   # the OpenMP team-size sweep and LIGHT util twins of the s1 -teampart legs, named by arm
@@ -10133,6 +10421,8 @@ NO_PACE_TWIN_BY_DESIGN = {
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
+    # GUI-SMOKE-EARLY-PLAY-SWITCH-1 r4: the early-Play arm of the fullscreen s1 display cell.
+    "m16-1243-display-fullscreen-s1-earlyplay": "early-Play arm of its display cell, asking what happens right after Play; no merged PR cites an absolute figure from it, so a capture-free twin waits for the first PR that does",
 }
 
 
