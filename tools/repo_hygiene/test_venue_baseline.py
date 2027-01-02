@@ -747,6 +747,17 @@ class VenueBaselineTests(unittest.TestCase):
         user = os.environ.get("USERNAME", "")
         if not user:
             self.skipTest("no USERNAME to build a deny entry for")
+        trend = marker / "child" / "trend.jsonl"
+        # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 r10 (hosted CI on 5f61a475, heavy shard 17/23): since ADV-A2 r6 (adversary pass 4 A2) the locality helper itself fails closed on a component whose attributes
+        # cannot be read, so the refusal of this input now comes from Test-DvLocalReceiptRoot (the -TrendFile LOCAL-path refusal) before the script's own shape walk runs. The script's own "cannot be
+        # judged" branch stays pinned with a stubbed attribute read (test_lease_batch_receipt_root_1_adv_a1_r6_a_drive_that_is_not_ready_is_absence_other_unreadable_answers_refuse, access-denied).
+        # CONTROL, before any deny: the same input with a readable marker is refused by the shape walk as an ordinary-file ancestor, so the LOCAL-path refusal below is caused by the deny alone.
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = str(trend)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+        self.assertIn("ordinary FILE for an ancestor", p.stdout)
+        self.assertNotIn("BASELINE_PLAN", p.stdout)
         # the marker FILE gets its own deny entry (attribute read) and stops inheriting, and its directory is denied a listing: the two routes to its attributes are both closed
         # (cleanups run last-in first-out: the directory's deny is lifted first, so the marker can be reached to lift its own)
         self.addCleanup(lambda: subprocess.run(["icacls", str(marker), "/remove:d", user], capture_output=True, text=True))
@@ -762,11 +773,17 @@ class VenueBaselineTests(unittest.TestCase):
                                capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
         if probe.stdout.strip() != "UnauthorizedAccessException":
             self.skipTest("the deny entry does not make the marker unreadable on this host: " + probe.stdout.strip())
+        # the locality helper, on its own, refuses the path (it is never certified as if the unreadable marker were absent)
+        helper = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                 f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force; $c = Test-DvLocalReceiptRoot -Path '{psq(trend)}'; if ($null -eq $c) {{ 'REFUSED' }} else {{ 'CERTIFIED ' + $c }}"],
+                                capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(helper.stdout.strip(), "REFUSED", helper.stdout + helper.stderr)
         a = self.args("-WhatIf")
-        a[a.index("-TrendFile") + 1] = str(marker / "child" / "trend.jsonl")
+        a[a.index("-TrendFile") + 1] = str(trend)
         p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
         self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
-        self.assertIn("cannot be judged", p.stdout)
+        self.assertIn("-TrendFile must be a LOCAL path", p.stdout)
+        self.assertNotIn("ordinary FILE for an ancestor", p.stdout)
         self.assertNotIn("BASELINE_PLAN", p.stdout)
 
     def trend_admission(self, a_dir: Path, answers: dict, on_call: dict | None = None) -> subprocess.CompletedProcess:

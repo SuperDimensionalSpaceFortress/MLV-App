@@ -798,6 +798,16 @@ function Resolve-DvAdmissionSources {
 # that must hold on every host builds its regex with this option instead (IgnoreCase + CultureInvariant).
 $script:DvCultureFreeIgnoreCase = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase,CultureInvariant'
 
+# LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2: a TEST SEAM only. $null (always, outside a test) reads a drive letter's target with QueryDosDeviceW; a test assigns a scriptblock `{ param($letter) <target string or $null> }`
+# in this module's scope so a SUBST-style or network-mapped letter can be injected without ever running `subst` or `net use` on the host. $null is an unreadable mapping (refused); the string
+# 'NO_SUCH_DOS_DEVICE' is a letter with no DOS device at all (QueryDosDeviceW ERROR_FILE_NOT_FOUND), judged on its spelling (ADV-A2 r2) when the path is SPELLED on it; a link or SUBST hop onto it is refused (r7).
+$script:DvDosDeviceQuery = $null
+
+# LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 r6 (adversary pass 4 A2): a TEST SEAM only. $null (always, outside a test) leaves every attribute and long-name lookup of Test-DvLocalReceiptRoot to the OS; a test
+# assigns `{ param($kind, $path) <$true when that lookup must fail> }` in this module's scope: 'long' makes GetLongPathNameW fail for that path, 'exists' makes GetFileAttributesW fail with an
+# error that is not "not found". It lets a property test fault any prefix without changing an ACL.
+$script:DvLookupFault = $null
+
 function Test-DvUnderClaudeState {
     # Owner footage (a contact sheet, a receipt that names it) is only ever written where it stays local: a path with a
     # `.claude-state` segment (gitignored; never committed, PR-attached, bus-published or published as an artifact).
@@ -904,7 +914,60 @@ function Test-DvLocalReceiptRoot {
             $doc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'venues.json')) | ConvertFrom-Json
             $AgentShares = @($doc.venues.PSObject.Properties | ForEach-Object { [string]$_.Value.agentShare } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         }
-        $norm = { param($x) ([IO.Path]::GetFullPath(($x -replace '/', '\'))).TrimEnd('\') }
+        # ADV-A2 r2 (adversary pass 3 A1): GetFullPath expands a short name only when the spelling holds '~', and only through a letter that exists, but NTFS short aliases need not contain '~'
+        # (SetFileShortName). $longOf long-normalises the longest EXISTING prefix of `X:\...` with GetLongPathNameW (the rest does not exist yet and is kept as spelled); used for COMPARISON keys only.
+        # r6 (adversary pass 4 A2): GetFileAttributesW is declared too, so an attribute lookup that FAILS is told apart from a path that is absent. A path of 248 characters or more is passed with the
+        # `\\?\` prefix (what .NET does), so a long path is looked up, never misread as an error.
+        $dvNative = {
+            if (-not ('DvA2DosR6.Native' -as [type])) {
+                Add-Type -Namespace DvA2DosR6 -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max); [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder l, uint n); [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint GetFileAttributesW(string p); static string Ext(string p) { return (p.Length >= 248 && !p.StartsWith(@"\\?\")) ? @"\\?\" + p : p; } public static string Target(string name, out int err) { var sb = new System.Text.StringBuilder(4096); uint n = QueryDosDeviceW(name, sb, 4096); err = n == 0 ? System.Runtime.InteropServices.Marshal.GetLastWin32Error() : 0; return n == 0 ? null : sb.ToString(); } public static string Long(string p) { var sb = new System.Text.StringBuilder(32768); uint n = GetLongPathNameW(Ext(p), sb, 32768); if (n == 0 || n >= 32768) { return null; } var s = sb.ToString(); return s.StartsWith(@"\\?\") ? s.Substring(4) : s; } public static long Attr(string p, out int err) { uint a = GetFileAttributesW(Ext(p)); if (a == 0xFFFFFFFF) { err = System.Runtime.InteropServices.Marshal.GetLastWin32Error(); return -1; } err = 0; return (long)a; }'
+            }
+        }
+        # r6 (adversary pass 4 A2 sibling, same class "a lookup failure read as a usable answer"): [IO.Directory]::Exists answered $false for ACCESS_DENIED, so a path that exists but cannot be
+        # read was treated as absent. $attrOf returns the attributes of an existing path, -1 for an ABSENT one (ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3, ERROR_INVALID_DRIVE 15,
+        # ERROR_NOT_READY 21), and THROWS for any other failure: the judgement's catch then refuses (fail closed).
+        $attrOf = {
+            param($p)
+            if ($null -ne $script:DvLookupFault -and (& $script:DvLookupFault 'exists' $p)) { throw "the attributes of $p cannot be read (test fault)" }
+            & $dvNative
+            $err = 0
+            $a = [DvA2DosR6.Native]::Attr($p, [ref]$err)
+            if ($a -ge 0) { return $a }
+            if ($err -in 2, 3, 15, 21) { return -1 }
+            throw "the attributes of $p cannot be read (Win32 error $err)"
+        }
+        $longOf = {
+            param($p)
+            $whole = $p.TrimEnd('\')
+            if ($whole -notmatch '^[A-Za-z]:\\.') { return $whole }
+            # r10 (adversary pass 8 A1): the existing prefix is found FORWARD from the root, one component at a time, and the search stops AT the first link (judged as an entry, the way $walk
+            # judges it: an attribute or long-name lookup of a link's own path does not follow it). Probing the whole path first and shortening it made Windows traverse every link on the way
+            # (a link to a UNC share: a network wait outside every caller's budget) before $walk could refuse the hop. Beyond a link the rest is kept as spelled; the link-resolved path is long-normalised
+            # in its own right when $settle hands it back.
+            $parts = @($whole.Substring(3).Split([char]92))
+            $head = $whole.Substring(0, 2); $rest = ''
+            for ($pi = 0; $pi -lt $parts.Count; $pi++) {
+                $next = $head + '\' + $parts[$pi]
+                $na = & $attrOf $next
+                if ($na -lt 0) { $rest = '\' + ($parts[$pi..($parts.Count - 1)] -join '\'); break }
+                $head = $next
+                if (($na -band [long][IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $li = $(if (($na -band [long][IO.FileAttributes]::Directory) -ne 0) { [IO.DirectoryInfo]::new($head) } else { [IO.FileInfo]::new($head) })
+                    if ($null -ne $li.ResolveLinkTarget($false)) {
+                        if ($pi + 1 -lt $parts.Count) { $rest = '\' + ($parts[($pi + 1)..($parts.Count - 1)] -join '\') }
+                        break
+                    }
+                }
+            }
+            if ($head.Length -le 3) { return $whole }
+            $l = $null
+            if (-not ($null -ne $script:DvLookupFault -and (& $script:DvLookupFault 'long' $head))) { & $dvNative; $l = [DvA2DosR6.Native]::Long($head) }
+            # r6 (adversary pass 4 A2): an EXISTING prefix whose long name cannot be read (GetLongPathNameW fails, for example ERROR_ACCESS_DENIED under a parent that allows traversal but not
+            # listing) leaves the comparison key UNKNOWN: a short alias would compare unequal to the share's long form. It throws, so the judgement refuses (fail closed), never certifies.
+            if ([string]::IsNullOrEmpty($l) -or $l -notmatch '^[A-Za-z]:\\') { throw "the long name of $head cannot be read" }
+            return ($l.TrimEnd('\') + $rest)
+        }
+        $norm = { param($x) & $longOf ([IO.Path]::GetFullPath(($x -replace '/', '\'))) }
         # a share is judged in the SAME canonical form as the candidate: extended prefix removed (\\?\UNC\h\s -> \\h\s, \\?\C:\x -> C:\x), slashes folded, full-path normalised
         $shareForm = {
             param($x)
@@ -917,7 +980,10 @@ function Test-DvLocalReceiptRoot {
         # cannot be read, or a chain of more than 16 LINKS, is a refusal (returns $null). r8 A3: ONE link is resolved per hop (ResolveLinkTarget($false)), so $hop counts links, not outer rewrites:
         # 16 links settle, a 17th is refused. With $judge, each hop is also judged by $isLocal (UNC / agentShare / network drive).
         $walk = {
-            param($start, $judge)
+            param($start, $judge, $state)
+            # ADV-A2 r1 pass 2 (sol A2): the 16-link budget is ONE budget for a whole judgement. $state (a hashtable, mutated in place) carries the count of links followed so far across every walk of a $settle,
+            # so links on either side of a drive substitution add up; a caller that passes none gets a fresh budget for this walk alone.
+            if ($null -eq $state) { $state = @{ n = 0 } }
             $cur = $start
             for ($hop = 0; ; $hop++) {
                 $parts = @($cur.Substring(3).Split([char[]]@('\'), [StringSplitOptions]::RemoveEmptyEntries))
@@ -925,9 +991,11 @@ function Test-DvLocalReceiptRoot {
                 $moved = $false
                 for ($i = 0; $i -lt $parts.Count; $i++) {
                     $acc = $acc + '\' + $parts[$i]
-                    if (-not [IO.Directory]::Exists($acc) -and -not [IO.File]::Exists($acc)) { break }
-                    if (([IO.File]::GetAttributes($acc) -band [IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
-                    $info = $(if ([IO.Directory]::Exists($acc)) { [IO.DirectoryInfo]::new($acc) } else { [IO.FileInfo]::new($acc) })
+                    # r6: an absent component ends the existing part; an existing one that cannot be read throws ($attrOf), so the walk never passes over it as absent
+                    $attr = & $attrOf $acc
+                    if ($attr -lt 0) { break }
+                    if (($attr -band [long][IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
+                    $info = $(if (($attr -band [long][IO.FileAttributes]::Directory) -ne 0) { [IO.DirectoryInfo]::new($acc) } else { [IO.FileInfo]::new($acc) })
                     $target = $info.ResolveLinkTarget($false)
                     if ($null -eq $target) { continue }   # a reparse point that is not a link (a cloud placeholder, a dedup stub): not a redirect
                     $tail = @($(if ($i + 1 -lt $parts.Count) { $parts[($i + 1)..($parts.Count - 1)] } else { @() }))
@@ -937,24 +1005,136 @@ function Test-DvLocalReceiptRoot {
                         $t = $t.Substring(4)
                     }
                     if ($t -match '^[\\/]{2}') { return $null }
+                    # r6 (adversary pass 5 A5 / pass 6 A2): Join-Path stays. On a letter with no DOS device and no PowerShell drive it throws DriveNotFound, so a link onto such a letter is REFUSED
+                    # (fail closed) here; certifying it would hand every caller a certificate whose own Join-Path (the evidence sibling, the leg, the strip preflight) throws raw instead of typed.
                     $cur = [IO.Path]::GetFullPath($(if ($tail.Count -gt 0) { Join-Path $t ($tail -join '\') } else { $t }))
+                    # r7 (adversary pass 7 A1): a TERMINAL link (no tail) skips Join-Path, so the throw above never refused it and `receipt-link -> Q:\...` was certified as `Q:\...`. Whatever the tail,
+                    # a rewrite that lands on a letter with NO DOS device is refused here: Windows itself cannot follow such a link, so it names no location (only the ORIGINAL spelling's letter is judged on its spelling, ADV-A1).
+                    if ([string]::Equals([string](& $dosTarget $cur.Substring(0, 1)), 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { return $null }
                     $moved = $true
                     break
                 }
                 if (-not $moved) { return $cur }
-                if ($hop -ge 16) { return $null }   # this was the 17th link on the way
+                $state.n = $state.n + 1
+                if ($state.n -gt 16) { return $null }   # this was the 17th link on the way (across every walk of the same judgement)
                 if ($judge -and -not (& $isLocal $cur)) { return $null }
+                # r6 (adversary pass 4 A1): a rewrite can land on a SUBST letter spelling (`head -> Q:\exit`). Windows follows the links inside that letter's target out of sight, so walking on
+                # through `Q:\...` counted none of them. The walk hands such a spelling back to $settle at once; $settle settles the letter and walks the PHYSICAL path with the same $state, so
+                # every link on the route is counted. An unreadable mapping is a refusal.
+                $phNow = & $physicalOf $cur
+                if ($null -eq $phNow) { return $null }
+                if (-not [string]::Equals($phNow, $cur, [StringComparison]::OrdinalIgnoreCase)) { return $cur }
             }
         }
+        # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 (#729 r11 adversary A2): a drive letter is a SPELLING. `subst Q: D:\agent-share` (DriveInfo says Fixed), a letter mapped to a network location, and a letter whose mapping cannot be read
+        # all passed a judgement made on `Q:\...`. $physicalOf follows the letter's QueryDosDevice target to the FINAL physical `<letter>:\...` path (a SUBST letter is rewritten to the path it stands for, again for as many
+        # substitutions as are chained, at most 8) and returns $null -- a REFUSAL, fail closed -- for a network target (\Device\LanmanRedirector, \Device\Mup, \??\UNC\...), a target that is not a local disk volume, an
+        # unreadable mapping, or a cycle. Only a real local volume (\Device\HarddiskVolumeN, \Device\HarddiskN\PartitionM) ends the walk. The result is judged against the shares and the drive type by $isLocal.
+        # The target comes from QueryDosDeviceW (declared here, like GetVolumeInformationW above, so this function stays self-contained); a test injects it through $script:DvDosDeviceQuery.
+        # ADV-A2 r2 (hosted CI, ADV-A1 rows of #1117): a letter with NO DOS device at all (QueryDosDeviceW fails with ERROR_FILE_NOT_FOUND) is answered 'NO_SUCH_DOS_DEVICE', distinct from an unreadable mapping ($null).
+        # Such a letter names no location in the namespace every later write resolves through (a write to it fails: DriveNotFound / path not found), so nothing stands behind it that could be a share: it is judged on its
+        # spelling and the plan goes on, as ADV-A1 requires. Every other failure stays a refusal. r7 (adversary pass 7 A1): that holds for the letter the path is SPELLED on only; a link ($walk) or a
+        # SUBST hop ($physicalOf, $sub > 0) that lands on such a letter is refused, since Windows cannot follow it and every caller's own Join-Path would throw DriveNotFound raw on the certificate.
+        $dosTarget = {
+            param($letter)
+            if ($null -ne $script:DvDosDeviceQuery) { return (& $script:DvDosDeviceQuery $letter) }
+            try {
+                & $dvNative
+                $err = 0
+                $t = [DvA2DosR6.Native]::Target(([string]$letter).ToUpperInvariant() + ':', [ref]$err)
+                if ($null -eq $t -and $err -eq 2) { return 'NO_SUCH_DOS_DEVICE' }
+                return $t
+            } catch { return $null }
+        }
+        $physicalOf = {
+            param($p)
+            $cur = $p
+            for ($sub = 0; $sub -le 8; $sub++) {
+                $t = & $dosTarget $cur.Substring(0, 1)
+                if ([string]::IsNullOrEmpty($t)) { return $null }
+                # r2: no device behind the letter; the spelling is the location. r7 (adversary pass 7 A1 sibling): only for the letter the path was SPELLED on; a SUBST hop onto a letter with no DOS device
+                # (`Q: -> \??\R:\a`, R unmapped) reaches no location, so it is refused like a link onto one ($walk), never certified as `R:\a\...`.
+                if ([string]::Equals($t, 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { if ($sub -gt 0) { return $null }; return $cur }
+                # r2 (adversary pass 3 A4, A6): \Device\HarddiskN\PartitionM is an object-manager ALIAS of a HarddiskVolume device, so two letters of one volume would key differently: it is refused (fail closed;
+                # Windows names every mounted disk letter by its HarddiskVolume device). A local floppy or optical drive (\Device\FloppyN, \Device\CdRomN) is a plain local device, as it was before this card.
+                if ($t -cmatch '^\\Device\\(?:HarddiskVolume\d+|Floppy\d+|CdRom\d+)$') { return $cur }
+                if ($t -cmatch '^\\\?\?\\([A-Za-z]):(\\.*)?$') {
+                    $rest = $(if ($null -ne $Matches[2]) { $Matches[2].TrimEnd('\') } else { '' })
+                    $cur = [IO.Path]::GetFullPath($Matches[1].ToUpperInvariant() + ':' + $rest + '\' + $cur.Substring(3).TrimStart('\'))
+                    continue
+                }
+                return $null   # \Device\LanmanRedirector, \Device\Mup, \??\UNC\..., any other device: not a plain local disk
+            }
+            return $null   # more than 8 substitutions: a cycle or a chain nobody wrote on purpose
+        }
+        # ADV-A2 r1 pass 1 (sol A1, A2): (A2) two letters can name ONE volume (C: and Q: both \Device\HarddiskVolume3), so the letter of a physical path is still a spelling. $deviceKey turns `X:\tail` into the VOLUME's own
+        # name plus the tail (`\Device\HarddiskVolume3\tail`) after the letter is settled; shares and candidates are compared in that form too. (A1) links and substitutions COMPOSE: a SUBST target can be a junction,
+        # and a link target can be spelled through a SUBST letter. $settle alternates the link walk and the letter resolution until the path stops moving (at most 19 rounds since r6; a path that is still moving is a refusal).
+        $deviceKey = {
+            param($p)
+            if ($p.Length -eq 2) { $p = $p + '\' }   # ADV-A2 r1 pass 2 (sol A1): `D:` is what a normalised volume root trims to; it is the drive root `D:\` (a whole-volume share), not a malformed path
+            $ph = & $physicalOf $p
+            if ($null -eq $ph) { return $null }
+            if ($ph.Length -lt 3) { return $null }
+            $t = & $dosTarget $ph.Substring(0, 1)
+            if ([string]::IsNullOrEmpty($t)) { return $null }
+            $tail = $ph.Substring(3).TrimEnd('\')
+            if ([string]::Equals($t, 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { return (& $norm $ph) }   # r2: no volume to name; the key is the spelling (already held to the spelled shares)
+            # ADV-A2 r2 (hosted CI: the runner's temp root is C:\Users\RUNNER~1\...): GetFullPath expands an 8.3 component only through a letter that EXISTS, so `Q:\Users\RUNNER~1\x` (Q another letter of the volume)
+            # and the share `C:\Users\runneradmin\x` gave two device keys for ONE directory. The tail is long-normalised through every letter whose target is this same volume device (each is a plain local
+            # letter of it); the first expansion that changes the tail is the key. A tail no letter can expand (nothing on it exists yet) is kept as spelled.
+            # pass 3 A1: long-normalised with GetLongPathNameW ($longOf), whether or not the spelling holds '~' (a short alias need not).
+            if ($tail.Length -gt 0) {
+                foreach ($c in [char[]]'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+                    if (-not [string]::Equals([string](& $dosTarget ([string]$c)), [string]$t, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $long = (& $longOf (([string]$c) + ':\' + $tail))
+                    if ($long.Length -lt 3) { continue }
+                    $long = $long.Substring(3).TrimEnd('\')
+                    if (-not [string]::Equals($long, $tail, [StringComparison]::OrdinalIgnoreCase)) { $tail = $long; break }
+                }
+            }
+            return (([string]$t) + '\' + $tail).TrimEnd('\')
+        }
+        # pass 3 A3: the LETTER is settled before the links are walked, every round. Windows follows the links inside a SUBST target transparently, so a walk over the `Q:\...` spelling never saw them
+        # and the 16-link budget missed them; walking the physical path counts every link on the route.
+        # r6 (pass 4 A1): the walk now stops at every letter change, so a round follows at least one link except the last two (a letter settled with no link behind it, then the fixed point):
+        # 16 links (the budget) + 2 settle-only rounds + 1 spare = 19 rounds at most; a path still moving after them is a refusal.
+        $settle = {
+            param($start, $judge)
+            $cur = $start
+            $linkState = @{ n = 0 }
+            for ($round = 0; $round -le 18; $round++) {
+                $ph = & $physicalOf $cur
+                if ($null -eq $ph) { return $null }
+                if ($judge -and -not [string]::Equals($ph, $cur, [StringComparison]::OrdinalIgnoreCase) -and -not (& $isLocal $ph)) { return $null }
+                $w = & $walk $ph $judge $linkState
+                if ($null -eq $w) { return $null }
+                if ([string]::Equals($w, $cur, [StringComparison]::OrdinalIgnoreCase)) { return $w }
+                $cur = $w
+            }
+            return $null
+        }
         # the share keys: each share as spelled (canonical form) AND, for a drive-letter share, after its own links are followed (a share reached through a link is the same share)
+        # AND after its links and its drive letters are settled together, AND in each of those forms as a volume-device path (a share spelled through a SUBST letter, or through another letter of the same volume, is the same share)
         $shareKeys = @()
         foreach ($s in @($AgentShares)) {
             $k = & $shareForm $s
             $shareKeys += $k
+            # pass 3 A2: a whole-volume share `C:\` normalises to `C:`; it is the drive root, so it takes the drive-letter branch too (its other letters are keyed by device below)
+            if ($k -match '^[A-Za-z]:$') { $k = $k + '\' }
             if ($k -match '^[A-Za-z]:\\') {
                 $kr = & $walk $k $false
                 if ($null -eq $kr) { return $null }
                 $shareKeys += (& $norm $kr)
+                $ks = & $settle $k $false
+                # pass 3 A5: a share whose letters and links cannot be settled (unreadable mapping, more than 16 links, a cycle) leaves the share's physical location unknown: the WHOLE judgement refuses (fail closed)
+                if ($null -eq $ks) { return $null }
+                $forms = @($k, $kr, $ks)
+                $shareKeys += (& $norm $ks)
+                foreach ($f in $forms) {
+                    $dk = & $deviceKey (& $norm $f)
+                    if ($null -ne $dk) { $shareKeys += $dk }
+                }
             }
         }
         $isLocal = {
@@ -977,15 +1157,28 @@ function Test-DvLocalReceiptRoot {
                 if ($k.Equals($s, [StringComparison]::OrdinalIgnoreCase) -or $k.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
             }
             if ([IO.DriveInfo]::new($p.Substring(0, 1)).DriveType -eq [IO.DriveType]::Network) { return $false }
+            # ADV-A2: the FINAL physical location of the letter, as a volume-device path. A refusal ($null) is a network / non-disk / unreadable / cyclic mapping; a SUBST letter, or another letter of the same
+            # volume, yields the same device path as the share it reaches, which is held to the same share rule (its own drive letter, a plain volume by construction, is not a network drive).
+            $pk = & $deviceKey $p
+            if ($null -eq $pk) { return $false }
+            foreach ($s in $shareKeys) {
+                if ($pk.Equals($s, [StringComparison]::OrdinalIgnoreCase) -or $pk.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+            }
             return $true
         }
         if (-not (& $isLocal $plain)) { return $null }
-        $final = & $walk $plain $true
+        # links and drive substitutions settle TOGETHER ($settle): the certificate is the final physical, link-resolved path
+        $final = & $settle $plain $true
         if ($null -eq $final) { return $null }
         # G5: the path that was judged is the path that is returned (the link-resolved one; $plain itself when no component is a link).
         # r6 G7 / Dot 6546717175 / ADV-A3: the FINAL path is judged by the WHOLE rule again -- the `.claude-state` marker too, not only locality -- so a `.claude-state` component that is a
         # junction onto a directory outside every `.claude-state` is refused, and the certificate re-judges to itself (idempotent). A drive root is never a certificate.
         $final = $final.TrimEnd([char]92)
+        # r6 (adversary pass 5 A1): the certificate is the LONG form of the settled path: no 8.3 alias survives in its existing prefix. A SUBST target or a link target can spell an existing directory
+        # through a short alias without '~', which GetFullPath keeps; $longOf expands it with GetLongPathNameW (an existing prefix that cannot be read throws: refused). It is NOT a case
+        # canonicaliser (pass 6 A3): GetLongPathNameW looks up only components that could be 8.3 names, so a longer component keeps the caller's case; NTFS compares names case-insensitively, so
+        # both spellings name one directory, and each certificate re-judges to itself.
+        $final = & $longOf $final
         if ($final -notmatch '^[A-Za-z]:\\.') { return $null }
         if (-not (Test-DvUnderClaudeState -Path $final)) { return $null }
         if (-not (& $isLocal $final)) { return $null }
