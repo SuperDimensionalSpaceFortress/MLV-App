@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include "AutomationSettings.h"
+#include "TranscodeOutputNames.h"
 
 //Constructor
 TranscodeDialog::TranscodeDialog(QWidget *parent) :
@@ -176,8 +177,26 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
                                                       QFileDialog::ShowDirsOnly
                                                       | QFileDialog::DontResolveSymlinks);
     if( folderName.length() == 0 ) return;
+
+    //Without the list of its files a clip in there could be overwritten. No state is changed yet
+    const TranscodeFolderListing listing = listTranscodeFolder( folderName );
+    if( !listing.listed )
+    {
+        QMessageBox::warning( this, tr( "Transcode" ),
+                              tr( "The folder cannot be read, so nothing was started:\n%1" ).arg( QDir::toNativeSeparators( folderName ) ) );
+        return;
+    }
+
     m_lastTargetPath = folderName;
     m_importList.clear();
+
+    //Settle every output path before the first task starts
+    QStringList wantedNames;
+    for( int i = 0; i < ui->treeWidget->topLevelItemCount(); i++ )
+    {
+        wantedNames << ui->treeWidget->topLevelItem(i)->text(2);
+    }
+    const QStringList outPaths = transcodeOutputPaths( folderName, listing, wantedNames );
 
     QList<TranscodeTask> tasks;
     //For all clips
@@ -207,7 +226,8 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
         }
 
         //Output
-        const QString outPath = folderName + "/" + ui->treeWidget->topLevelItem(i)->text(2);
+        const QString outPath = outPaths.at( i );
+        ui->treeWidget->topLevelItem(i)->setText( 2, outPath.mid( folderName.length() + 1 ) );
         args << "-o" << outPath;
 
         //Compress
