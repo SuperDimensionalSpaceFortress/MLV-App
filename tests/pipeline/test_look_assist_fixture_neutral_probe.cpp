@@ -297,7 +297,7 @@ void runScenario( Probe *p, const char *clip, Scenario scenario, int frame )
     receipt.setLookAssistEnabled( true );
     receipt.setLookAssistBaselineValid( false );
     receipt.setExposure( 0 );
-    receipt.setTemperature( -1 );
+    receipt.setTemperature( scenario == Scenario::S2 ? 6000 : -1 );   // with -1 the solve writes the camera's balance over the stale one
     receipt.setTint( 0 );
     if( scenario == Scenario::S2 ) processingSetWhiteBalance( p->fixture.processing(), 3000, 0.0 );
     p->entryKelvin = processingGetWhiteBalanceKelvin( p->fixture.processing() );

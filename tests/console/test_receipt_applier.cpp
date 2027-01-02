@@ -131,10 +131,37 @@ TEST(ReceiptApplier, FirstManualDualIsoSolveCapturesViewerWhiteBalance)
     ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
     ASSERT_EQ(4910, grade.temperature());
     ASSERT_EQ(-13, grade.tint());
+    // BATCH-LOOK-ASSIST-AS-SHOT-BALANCE-1: the same for a clip that is not manual Dual ISO; it was left at -1, solved as 6000 K.
     video->LENS.aperture = 280;
-    grade.setTemperature(-1);
+    ASSERT_FALSE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+    const int presets[][2] = { { 9, 4300 }, { 1, 5200 }, { 3, 3200 }, { 4, 4000 }, { 8, 7000 }, { 0, 6000 } };
+    for (const auto &preset : presets)
+    {
+        video->WBAL.wb_mode = preset[0];
+        grade.setTemperature(-1);
+        grade.setTint(42);
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+        ASSERT_EQ(preset[1], grade.temperature());
+        ASSERT_EQ(0, grade.tint());
+        ASSERT_FALSE(grade.lookAssistBaselineValid());
+    }
+    // A camera Kelvin outside 2000..10000 K is limited: this is where the solve starts.
+    video->WBAL.wb_mode = 9;
+    const int written[][2] = { { 12000, 10000 }, { 10000, 10000 }, { 2000, 2000 }, { 1200, 2000 }, { -1, 2000 } };
+    for (const auto &limit : written)
+    {
+        video->WBAL.kelvin = static_cast<uint32_t>(limit[0]);
+        grade.setTemperature(-1);
+        grade.setTint(42);
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+        ASSERT_EQ(limit[1], grade.temperature());
+        ASSERT_EQ(0, grade.tint());
+    }
+    grade.setTemperature(4910);
+    grade.setTint(-13);
     ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
-    ASSERT_EQ(-1, grade.temperature());
+    ASSERT_EQ(4910, grade.temperature());
+    ASSERT_EQ(-13, grade.tint());
 }
 
 TEST(ReceiptApplier, RestoredLookResolvesAsShotBaselineBeforeFallback)

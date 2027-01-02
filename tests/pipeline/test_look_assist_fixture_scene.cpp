@@ -661,7 +661,7 @@ TEST(LookAssistFixtureScene, HeadlessBalancesDaylightFromTheRenderedPictureWhenN
         receipt.setLookAssistEnabled( true );
         receipt.setLookAssistBaselineValid( false );
         receipt.setExposure( 0 );
-        receipt.setTemperature( -1 );
+        receipt.setTemperature( 6000 );   // explicit: with -1 the solve writes the camera's balance over the stale one
         receipt.setTint( 0 );
         // The stale blue balance the processing object holds when Look Assist runs (the analysis render
         // inherits it): this is what leaves the picture with no neutral samples.
@@ -764,8 +764,11 @@ bool runHeadlessLookAssist( const char *clipFile, bool noExposureMetadata, QStri
     r.setLookAssistEnabled( true );
     r.setLookAssistBaselineValid( false );
     r.setExposure( 0 );
-    r.setTemperature( existingTemperature );
-    r.setTint( existingTint );
+    // With -1 the solve writes the camera's balance over the live one. A run that enters at another live balance asks for the
+    // same base, 6000 K / 0, by its value, so that its pictures are rendered at the live balance.
+    const bool sameBaseByValue = existingTemperature == -1 && ( staleWhiteBalance || entryKelvin > 0 );
+    r.setTemperature( sameBaseByValue ? 6000 : existingTemperature );
+    r.setTint( sameBaseByValue ? 0 : existingTint );
     if( asShotKelvin > 0 )
     {
         fixture.video()->WBAL.wb_mode = 9;   // WB_KELVIN: the kelvin field is the as-shot balance
@@ -800,13 +803,256 @@ struct ScopedEnv
     const char *m_name;
 };
 
+// What one solve left behind: the receipt, its baseline, the live balance, what it started from, and the two kinds of log line
+// that carry what the solve measured on its pictures: every meter record, in order, and the last applied line.
+struct SolveRecord
+{
+    bool applied = false, mastersPass = false;
+    QString receipt, live, meter, line;
+    int baselineTemperature = 0, baselineTint = 0, startTemperature = 0;
+};
+
+SolveRecord recordHeadlessSolve( ReceiptSettings &grade, mlvObject_t *video, processingObject_t *processing )
+{
+    SolveRecord out;
+    QTemporaryDir dir;
+    const QString path = dir.filePath( QStringLiteral("solve.log") );
+    BatchLogger::init( path );
+    ReceiptApplier::AnalysisResult result;
+    out.applied = ReceiptApplier::applyHeadlessLookAssist( &grade, video, processing, 0, false, &result );
+    BatchLogger::shutdown();
+    out.startTemperature = result.baseTemperature;
+    QFile file( path );
+    if( file.open( QIODevice::ReadOnly | QIODevice::Text ) )
+        for( const QByteArray &candidate : file.readAll().split( '\n' ) )
+        {
+            if( candidate.contains( "LOOK_ASSIST display_meter" ) ) out.meter += QString::fromUtf8( candidate ) + QLatin1Char( '\n' );
+            if( candidate.contains( "LOOK_ASSIST applied" ) ) out.line = QString::fromUtf8( candidate );
+            if( candidate.contains( "LOOK_ASSIST daylight_fallback_to_master" ) ) out.mastersPass = true;
+        }
+    out.receipt = receiptLine( grade );
+    out.live = QStringLiteral("%1/%2").arg( processingGetWhiteBalanceKelvin( processing ), 0, 'f', 3 )
+                                      .arg( processingGetWhiteBalanceTint( processing ), 0, 'f', 9 );
+    out.baselineTemperature = grade.lookAssistBaselineTemperature();
+    out.baselineTint = grade.lookAssistBaselineTint();
+    return out;
+}
+
+// BATCH-LOOK-ASSIST-AS-SHOT-BALANCE-1, a clip that is NOT manual Dual ISO. The viewer has the camera balance in the receipt and
+// in the processing object when Look Assist starts; a batch job has temperature -1 and the balance the object was opened with.
+// Both have to analyse the same pictures and reach the same look. Two solves, one balance per test: its own shard.
+void expectBatchSolvesLikeTheViewer( int mode, int kelvin, int cameraTemperature )
+{
+    SolveRecord viewer, batch;
+    for( const bool isBatch : { false, true } )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openClipFile( repo_file_path( QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv") ), &error ) );
+        ASSERT_TRUE( fixture.applyReceipt( &error ) );
+        mlvObject_t *video = fixture.video();
+        video->WBAL.wb_mode = mode;
+        video->WBAL.kelvin = kelvin;
+        ASSERT_FALSE( ReceiptApplier::useManualDualIsoAnchor( video ) );
+        int temperature = 0, tint = -1;
+        ASSERT_TRUE( ReceiptApplier::asShotWhiteBalanceControls( video, &temperature, &tint ) );
+        ASSERT_EQ( cameraTemperature, temperature );
+        ASSERT_EQ( 0, tint );
+        ASSERT_TRUE( processingGetWhiteBalanceKelvin( fixture.processing() ) == 6000.0 );
+        ASSERT_TRUE( processingGetWhiteBalanceTint( fixture.processing() ) == 0.0 );
+
+        ReceiptSettings &grade = fixture.receipt();
+        grade.setLookAssistEnabled( true );
+        grade.setLookAssistBaselineValid( false );
+        grade.setTemperature( isBatch ? -1 : cameraTemperature );
+        grade.setTint( isBatch ? 42 : 0 );
+        if( !isBatch ) processingSetWhiteBalance( fixture.processing(), cameraTemperature, 0.0 );
+        ( isBatch ? batch : viewer ) = recordHeadlessSolve( grade, video, fixture.processing() );
+    }
+    std::fprintf( stderr, "AS-SHOT-PARITY camera=%d viewer: %s live=%s | %s\nAS-SHOT-PARITY camera=%d batch: %s live=%s | %s\n",
+                  cameraTemperature, qPrintable( viewer.receipt ), qPrintable( viewer.live ), qPrintable( viewer.meter ),
+                  cameraTemperature, qPrintable( batch.receipt ), qPrintable( batch.live ), qPrintable( batch.meter ) );
+    ASSERT_TRUE( viewer.applied && batch.applied );
+    ASSERT_FALSE( viewer.meter.isEmpty() || viewer.line.isEmpty() );
+    ASSERT_EQ( cameraTemperature, viewer.baselineTemperature );
+    ASSERT_TRUE( batch.meter == viewer.meter );        // rendered at the camera balance, before the first balance write
+    ASSERT_EQ( cameraTemperature, batch.baselineTemperature );
+    ASSERT_EQ( 0, viewer.baselineTint );
+    ASSERT_EQ( 0, batch.baselineTint );
+    ASSERT_TRUE( batch.line == viewer.line );
+    ASSERT_TRUE( batch.receipt == viewer.receipt );
+    ASSERT_TRUE( batch.live == viewer.live );
+}
+
 } // namespace
+
+TEST(LookAssistFixtureScene, ABatchSolveAtAKelvinCameraBalanceEqualsTheViewers)
+{
+    expectBatchSolvesLikeTheViewer( 9, 4300, 4300 );
+}
+
+TEST(LookAssistFixtureScene, ABatchSolveAtATungstenCameraBalanceEqualsTheViewers)
+{
+    expectBatchSolvesLikeTheViewer( 3, 0, 3200 );
+}
+
+TEST(LookAssistFixtureScene, ABatchSolveAtAShadeCameraBalanceEqualsTheViewers)
+{
+    expectBatchSolvesLikeTheViewer( 8, 0, 7000 );
+}
+
+// The daylight pass gives up, and master's pass solves the clip again. A camera Kelvin above the range is limited there too, for
+// the start and for the baseline that master's pass captures.
+TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheLimitedKelvinToo)
+{
+    const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+    ASSERT_TRUE( fixture.applyReceipt( &error ) );
+    mlvObject_t *video = fixture.video();
+    video->WBAL.wb_mode = 9;
+    video->WBAL.kelvin = 12000;
+    ASSERT_FALSE( ReceiptApplier::useManualDualIsoAnchor( video ) );
+    ReceiptSettings &grade = fixture.receipt();
+    grade.setLookAssistEnabled( true );
+    grade.setLookAssistBaselineValid( false );
+    grade.setTemperature( -1 );
+    grade.setTint( 42 );
+    const int chromaSmooth = grade.chromaSmooth(), rawBlack = grade.rawBlack(), rawWhite = grade.rawWhite();
+    const SolveRecord solve = recordHeadlessSolve( grade, video, fixture.processing() );
+    std::fprintf( stderr, "AS-SHOT-PARITY masters pass: start=%d baseline=%d/%d chroma=%d raw=%d/%d %s live=%s | %s\n", solve.startTemperature,
+                  solve.baselineTemperature, solve.baselineTint, grade.lookAssistBaselineChromaSmooth(), rawBlack, rawWhite,
+                  qPrintable( solve.receipt ), qPrintable( solve.live ), qPrintable( solve.line ) );
+    ASSERT_TRUE( solve.applied );
+    ASSERT_TRUE( solve.mastersPass && solve.line.contains( QStringLiteral("masterScenePass=true") ) );
+    ASSERT_EQ( 10000, solve.startTemperature );
+    ASSERT_TRUE( grade.lookAssistBaselineValid() );
+    ASSERT_EQ( 10000, solve.baselineTemperature );
+    ASSERT_EQ( 0, solve.baselineTint );
+    const int entryChromaSmooth = qBound( 0, chromaSmooth, 3 );   // held: qBound returns a reference to its temporary
+    ASSERT_EQ( entryChromaSmooth, grade.lookAssistBaselineChromaSmooth() );   // not the daylight pass's own smoothing
+    if( rawBlack != -1 ) ASSERT_EQ( rawBlack, grade.lookAssistBaselineRawBlack() );
+    if( rawWhite != -1 ) ASSERT_EQ( rawWhite, grade.lookAssistBaselineRawWhite() );
+    ASSERT_TRUE( grade.temperature() >= 2000 && grade.temperature() <= 10000 );
+}
+
+// The same hand-over from a caller whose live object stands at 4300 K, with the camera at 6000 K / 0. Both passes meter at the
+// camera's balance, as from an object that stands at it already, and end on the same look.
+TEST(LookAssistFixtureScene, MastersPassNeverMetersAtTheBalanceOfTheCaller)
+{
+    const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
+    SolveRecord opened, moved;
+    for( const bool isMoved : { false, true } )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+        ASSERT_TRUE( fixture.applyReceipt( &error ) );
+        mlvObject_t *video = fixture.video();
+        video->WBAL.wb_mode = 2;
+        ASSERT_FALSE( ReceiptApplier::useManualDualIsoAnchor( video ) );
+        ASSERT_TRUE( processingGetWhiteBalanceKelvin( fixture.processing() ) == 6000.0 );
+        ASSERT_TRUE( processingGetWhiteBalanceTint( fixture.processing() ) == 0.0 );
+        ReceiptSettings &grade = fixture.receipt();
+        grade.setLookAssistEnabled( true );
+        grade.setLookAssistBaselineValid( false );
+        grade.setTemperature( -1 );
+        grade.setTint( 42 );
+        if( isMoved ) processingSetWhiteBalance( fixture.processing(), 4300, 0.0 );
+        ( isMoved ? moved : opened ) = recordHeadlessSolve( grade, video, fixture.processing() );
+    }
+    std::fprintf( stderr, "AS-SHOT-PARITY handed over: opened %s live=%s | %s\nAS-SHOT-PARITY handed over: moved %s live=%s | %s\n",
+                  qPrintable( opened.receipt ), qPrintable( opened.live ), qPrintable( opened.meter ),
+                  qPrintable( moved.receipt ), qPrintable( moved.live ), qPrintable( moved.meter ) );
+    ASSERT_TRUE( opened.applied && opened.mastersPass && moved.applied && moved.mastersPass );
+    const QChar end = QLatin1Char( '\n' );
+    ASSERT_EQ( 2, static_cast<int>( opened.meter.count( end ) ) );   // one record of each pass
+    ASSERT_TRUE( moved.meter.section( end, 1, 1 ) == opened.meter.section( end, 1, 1 ) );   // master's pass
+    ASSERT_TRUE( moved.meter == opened.meter );
+    ASSERT_TRUE( moved.line == opened.line );
+    ASSERT_TRUE( moved.receipt == opened.receipt );
+    ASSERT_TRUE( moved.live == opened.live );
+}
+
+// The daylight pass gives up, and then master's pass skips (the raw width is taken away as it begins). The skip gives back what
+// the caller handed in: the receipt's balance and the live one, whether the camera's Kelvin is inside the range or not. The same
+// holds when the time runs out once a pass has put the camera's balance into the receipt, in master's pass and in the first one,
+// and when it runs out after the first pass switched the chroma smoothing on: that is off again, live and in the receipt.
+TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
+{
+    const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
+    struct Case { int recorded; bool inMastersPass, deadline, smoothed; };
+    const Case cases[] = { { 4300, true, false, false }, { 12000, true, false, false }, { 12000, true, true, false },
+                           { 4300, false, true, false }, { 4300, false, true, true } };
+    int kept = 0;
+    for( const Case &c : cases )
+    {
+        const int recorded = c.recorded;
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+        ASSERT_TRUE( fixture.applyReceipt( &error ) );
+        mlvObject_t *video = fixture.video();
+        processingObject_t *processing = fixture.processing();
+        video->WBAL.wb_mode = 9;
+        video->WBAL.kelvin = static_cast<uint32_t>( recorded );
+        ASSERT_FALSE( ReceiptApplier::useManualDualIsoAnchor( video ) );
+        ReceiptSettings &grade = fixture.receipt();
+        grade.setLookAssistEnabled( true );
+        grade.setLookAssistBaselineValid( false );
+        grade.setTemperature( -1 );
+        grade.setTint( 42 );
+        processingSetWhiteBalance( processing, 5600, -3.0 );
+        const double kelvin = processing->kelvin, tint = processing->wb_tint;
+        ASSERT_EQ( 0, grade.chromaSmooth() );
+        ASSERT_EQ( 0, llrpGetChromaSmoothMode( video ) );
+
+        QTemporaryDir dir;
+        const QString path = dir.filePath( QStringLiteral("solve.log") );
+        const auto logText = [&path]() {
+            QFile file( path );
+            return file.open( QIODevice::ReadOnly ) ? file.readAll() : QByteArray();
+        };
+        const auto rawWidth = video->RAWI.xRes;
+        // Asked at the start of each pass and between its steps; the log is written through, so it says which pass this is.
+        bool reached = false;
+        const std::function<bool()> stopThePass = [&]() {
+            if( !reached && ( !c.deadline || grade.temperature() != -1 ) && ( !c.smoothed || llrpGetChromaSmoothMode( video ) == 1 ) )
+                reached = !c.inMastersPass || logText().contains( "LOOK_ASSIST daylight_fallback_state " );
+            if( reached && !c.deadline ) video->RAWI.xRes = 0;
+            return reached && c.deadline;
+        };
+        BatchLogger::init( path );
+        const bool applied = ReceiptApplier::applyHeadlessLookAssist( &grade, video, processing, 0, false, nullptr, QString(),
+                                                                      stopThePass );
+        BatchLogger::shutdown();
+        video->RAWI.xRes = rawWidth;
+        const bool givenBack = grade.temperature() == -1 && grade.tint() == 42 && !grade.lookAssistBaselineValid()
+                            && processing->kelvin == kelvin && processing->wb_tint == tint
+                            && grade.chromaSmooth() == 0 && llrpGetChromaSmoothMode( video ) == 0;
+        std::fprintf( stderr, "AS-SHOT-PARITY failed solve: recorded=%d masters=%d deadline=%d smoothed=%d reached=%d given_back=%d "
+                              "receipt=%d/%d baseline=%d live=%.3f/%.9f chroma=%d/%d\n", recorded, c.inMastersPass ? 1 : 0, c.deadline ? 1 : 0,
+                      c.smoothed ? 1 : 0, reached ? 1 : 0, givenBack ? 1 : 0, grade.temperature(), grade.tint(),
+                      grade.lookAssistBaselineValid() ? 1 : 0, processing->kelvin, processing->wb_tint, grade.chromaSmooth(),
+                      llrpGetChromaSmoothMode( video ) );
+        ASSERT_TRUE( reached );
+        ASSERT_FALSE( applied );
+        ASSERT_TRUE( logText().contains( "LOOK_ASSIST daylight_fallback_state " ) == c.inMastersPass );
+        ASSERT_TRUE( logText().contains( "LOOK_ASSIST skipped: invalid raw size" ) == !c.deadline );
+        if( !givenBack ) ++kept;
+    }
+    ASSERT_EQ( 0, kept );
+}
 
 TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
 {
-    QString viewer;
-    for (int initial : {4300, -1})
+    QString viewer, viewerMeter, viewerLine;
+    // The last case: the camera's Kelvin is above the range. A manual Dual ISO solve starts from the limited value too.
+    const int cases[][3] = { { 4300, 4300, 4300 }, { 4300, -1, 4300 }, { 12000, -1, 10000 } };
+    for (const auto &c : cases)
     {
+        const int recorded = c[0], initial = c[1], start = c[2];
         MlvPipelineFixture fixture;
         QString error;
         ASSERT_TRUE(fixture.openClipFile(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")), &error));
@@ -815,19 +1061,27 @@ TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
         video->LENS.aperture = 0;
         video->llrawproc->diso_validity = DISO_VALID;
         video->WBAL.wb_mode = 9;
-        video->WBAL.kelvin = 4300;
+        video->WBAL.kelvin = recorded;
         ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(video));
         auto &grade = fixture.receipt();
         grade.setLookAssistEnabled(true);
         grade.setLookAssistBaselineValid(false);
         grade.setTemperature(initial);
         grade.setTint(initial == -1 ? 42 : 0);
-        ASSERT_TRUE(ReceiptApplier::applyHeadlessLookAssist(&grade, video, fixture.processing(), 0));
+        const SolveRecord solve = recordHeadlessSolve(grade, video, fixture.processing());
+        ASSERT_TRUE(solve.applied);
         ASSERT_TRUE(grade.lookAssistBaselineValid());
-        ASSERT_EQ(4300, grade.lookAssistBaselineTemperature());
+        ASSERT_EQ(start, solve.startTemperature);
+        ASSERT_EQ(start, grade.lookAssistBaselineTemperature());
         ASSERT_EQ(0, grade.lookAssistBaselineTint());
-        if (initial == 4300) viewer = receiptLine(grade);
-        else ASSERT_TRUE(!viewer.isEmpty() && viewer == receiptLine(grade));
+        // BATCH-LOOK-ASSIST-AS-SHOT-BALANCE-1: every picture of a manual Dual ISO clip is still rendered at the opened balance.
+        if (initial == 4300) { viewer = receiptLine(grade); viewerMeter = solve.meter; viewerLine = solve.line; }
+        const QChar end = QLatin1Char('\n');
+        ASSERT_TRUE(!viewerMeter.isEmpty() && viewerMeter.section(end, 0, 0) == solve.meter.section(end, 0, 0));
+        if (recorded != 4300) continue; // another start: only the first picture is the same
+        ASSERT_TRUE(viewerMeter == solve.meter);
+        ASSERT_TRUE(!viewer.isEmpty() && viewer == receiptLine(grade));
+        ASSERT_TRUE(!viewerLine.isEmpty() && viewerLine == solve.line);
     }
 }
 

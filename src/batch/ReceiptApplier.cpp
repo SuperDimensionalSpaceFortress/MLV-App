@@ -21,6 +21,7 @@ extern "C" {
 #include <QJsonObject>
 #include "LookAssistRecoveryModel.h"
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -1232,14 +1233,15 @@ int ReceiptApplier::lookAssistRecoveryIso(mlvObject_t *mlvObject)
     return mlvObject->llrawproc->diso2;
 }
 
-// Resolve the as-shot sentinel before capture as well as restoration. A
-// first batch solve on a manual Dual ISO clip has no setSliders() pass.
+// Resolve the as-shot sentinel before capture as well as restoration, for every
+// clip. A first batch solve has no setSliders() pass that resolved it before.
 void ReceiptApplier::resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip)
 {
     if( !receipt || !clip ) return;
     if( !receipt->lookAssistBaselineValid() )
     {
-        if( receipt->temperature() == -1 && useManualDualIsoAnchor( clip ) )
+        // Temperature and tint are the camera's together: with -1 the receipt's tint has no balance to belong to.
+        if( receipt->temperature() == -1 )
         {
             int temperature = 6000, tint = 0;
             asShotWhiteBalanceControls( clip, &temperature, &tint );
@@ -1684,6 +1686,15 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         return false;
     }
 
+    // The balance is written to the given object, but the first pictures are rendered from the one attached to the clip. Two
+    // different objects are refused before anything is changed.
+    if( mlvObject->processing && mlvObject->processing != processingObject )
+    {
+        BatchLogger::err( QStringLiteral(
+            "[BATCH] WARNING LOOK_ASSIST skipped: the processing object is not the one attached to the clip\n" ) );
+        return false;
+    }
+
     const int totalFrames = static_cast<int>( getMlvFrames( mlvObject ) );
     if( totalFrames <= 0 )
     {
@@ -1700,7 +1711,65 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int entryReceiptRawBlack = receipt->rawBlack();
     const int entryReceiptRawWhite = receipt->rawWhite();
 
+    // Temperature -1 on a first solve: the camera's balance goes into the processing object too, before the first analysis
+    // picture is rendered, because the viewer has it there. A camera Kelvin outside 2000..10000 has two values, as on a normal
+    // open in the viewer: the solve starts from the limited one, because restoring the baseline limits the receipt, but the
+    // processing object still holds the recorded one, because the slider stands at its limit already and does not move. It is
+    // written whatever the object holds: the caller's own balance never reaches a picture. Where it stands there already, the
+    // write changes nothing. A manual Dual ISO clip keeps its pictures at the opened balance.
+    const ReceiptSettings entryReceipt = *receipt;
+    const int entryReceiptTemperature = receipt->temperature();
+    const int entryReceiptTint = receipt->tint();
+    const int liveChromaSmoothOnEntry = mlvObject->llrawproc ? llrpGetChromaSmoothMode( mlvObject ) : 0;
+    const bool cameraBalance = !receipt->lookAssistBaselineValid() && entryReceiptTemperature == -1
+                            && !useManualDualIsoAnchor( mlvObject );
     resolveLookAssistBaselineWhiteBalance( receipt, mlvObject );
+    // Read only with cameraBalance. No camera records a Kelvin of 0 or less: a damaged clip's pictures get the limited one.
+    int cameraKelvin = 0, cameraTint = 0;
+    if( cameraBalance ) asShotWhiteBalanceControls( mlvObject, &cameraKelvin, &cameraTint );
+    if( cameraKelvin <= 0 ) cameraKelvin = receipt->temperature();
+    const double liveKelvinOnEntry = processingGetWhiteBalanceKelvin( processingObject );
+    const double liveTintOnEntry = processingGetWhiteBalanceTint( processingObject );
+    if( cameraBalance )
+    {
+        // The setter takes a tint equal to the stored one for the stored render tint and does not convert it.
+        processingObject->wb_tint = NAN;
+        processingSetWhiteBalance( processingObject, cameraKelvin, receipt->tint() / 10.0 );
+    }
+    // The stored tint is set first, so the setter keeps it to the last bit. Always: a comparison takes -0.0 for 0.0.
+    const auto giveBackEntryBalance = [&]()
+    {
+        receipt->setTemperature( entryReceiptTemperature );
+        receipt->setTint( entryReceiptTint );
+        processingObject->wb_tint = liveTintOnEntry;
+        processingSetWhiteBalance( processingObject, liveKelvinOnEntry, liveTintOnEntry );
+    };
+    // Every return of false below, a skip or a deadline: a solve at the camera's balance gives back the entry balance and leaves
+    // no valid baseline. A skip has cleared the baseline, and what else the capture below wrote stays, as on master: when the
+    // receipt held a laid Film curve and no valid baseline, the saved curve is back in its place and its record is gone. A
+    // deadline that leaves the first analysis picture empty ends as a skip. Any other solve that is cut short gives the whole
+    // receipt back, or the next one would take what this one wrote for the user's look, and its chroma smoothing. Raw levels:
+    // only the skips give them back, themselves. Nothing in here can throw: it also runs while an exception leaves the solve.
+    auto giveBackOnFailure = qScopeGuard( [&]()
+    {
+        if( !cameraBalance ) return;
+        if( receipt->lookAssistBaselineValid() )
+        {
+            const int rawBlack = receipt->rawBlack(), rawWhite = receipt->rawWhite();
+            *receipt = entryReceipt;
+            receipt->setRawBlack( rawBlack );
+            receipt->setRawWhite( rawWhite );
+            if( mlvObject->llrawproc && llrpGetChromaSmoothMode( mlvObject ) != liveChromaSmoothOnEntry )
+            {
+                llrpSetChromaSmoothMode( mlvObject, liveChromaSmoothOnEntry );
+                llrpResetFpmStatus( mlvObject );
+                llrpResetBpmStatus( mlvObject );
+                resetMlvCache( mlvObject );
+                resetMlvCachedFrame( mlvObject );
+            }
+        }
+        giveBackEntryBalance();
+    } );
     if( receipt->lookAssistBaselineValid() )
         restoreHeadlessLookAssistBaseline( receipt );
     else
@@ -1933,8 +2002,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                               ? 6000
                               : qBound( 2000, receipt->temperature(), 10000 );
     const int baseTint = qBound( -100, receipt->tint(), 100 );
-    // The balance the live processing object held on entry. This is the first write to it; a fallback to master's pass
-    // puts it back, so that pass renders its picture at the balance master renders it at, not at the receipt's.
+    // The balance the live processing object held for the pictures above: the entry balance, or the camera's when it was
+    // written at the top. A fallback to master's pass puts it back, so that pass renders its picture at the balance master
+    // renders it at, not at the receipt's.
     const double entryKelvin = processingGetWhiteBalanceKelvin( processingObject );
     const double entryRenderTint = processingGetWhiteBalanceTint( processingObject );
     processingSetWhiteBalance( processingObject, baseTemperature, baseTint / 10.0 );
@@ -2088,12 +2158,16 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         // passed back unchanged, so the stored tint is set first; the multipliers and matrices rebuild from it.
         processingObject->wb_tint = entryRenderTint;
         processingSetWhiteBalance( processingObject, entryKelvin, entryRenderTint );
+        // From the camera's balance, master's pass is a first solve again: it sets that balance itself, captures the same
+        // baseline, and gives the entry balance back itself when it fails.
+        if( cameraBalance ) { *receipt = entryReceipt; giveBackEntryBalance(); }
+        giveBackOnFailure.dismiss();
         // The daylight pass's solver and analysis renders leave the single cached debayered frame behind; master's pass
         // debayers its own.
         const int cachedFrameBefore = mlvObject->current_cached_frame_active;
         resetMlvCachedFrame( mlvObject );
         meterExr.restore();
-        // What master's pass starts from, read back from the object (the tests pin it against the entry state).
+        // What master's pass is handed, read back from the object (the tests pin it against the entry state).
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST daylight_fallback_state kelvin=%1 renderTint=%2 cachedFrameBefore=%3 cachedFrameAfter=%4\n" )
             .arg( processingGetWhiteBalanceKelvin( processingObject ), 0, 'f', 3 )
@@ -2527,9 +2601,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         }
     }
 
+    // The last question for the time, whether or not the caller takes a result: the sampling above may have run past it.
+    if( timedOut() ) return false;
     if( result )
     {
-        if( timedOut() ) return false;
         result->raw = stats;
         result->processed = useProcessedColorStats;
         result->balance = useProcessedColorStats ? processedColorStats : stats;
@@ -2618,6 +2693,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( lookAssistDecisionLogFields( stats, decisionTrace ) )
         .arg( lookAssistFlavorName( flavor ) ) );
 
+    giveBackOnFailure.dismiss();
     return true;
 }
 

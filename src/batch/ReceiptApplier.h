@@ -116,6 +116,8 @@ public:
     /* Batch/headless equivalent of Auto Look Assist.
      * Generates fresh clip-local DNG defaults from the currently opened MLV
      * instead of reusing a GUI receipt baseline captured from another clip.
+     * processingObject has to be the one attached to the clip (setMlvProcessing). With Look Assist on and another one
+     * attached, the call returns false with a WARNING line and changes nothing.
      * masterScenePass is internal: a corroborated daylight clip that neither an accepted patch nor a
      * verified surface backs re-runs itself with the recorded-exposure daylight hypothesis off, i.e. exactly
      * as master analysed it. Callers leave it false. */
@@ -156,12 +158,17 @@ public:
     static bool applyLookAssistGradeToProcessing(ReceiptSettings *receipt,
                                                  processingObject_t *processingObject);
 
+    /* Replaces temperature -1 ("the camera's balance") in what a solve starts from, for every clip: in the receipt when no
+     * Look Assist baseline is valid, otherwise in the baseline. The camera's balance and a saved baseline are limited to
+     * 2000..10000 K and tint -100..100, and the solve starts from the limited value. An explicit temperature in the receipt
+     * keeps its value and its tint. */
+    static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
     /* The clip's recorded (as-shot) white balance as the app's temperature / tint controls
      * (tint in receipt units), decoded by WBAL.wb_mode: kelvin only in WB_KELVIN, the wbgain_* neutral
      * only in WB_CUSTOM (DNG sequences), presets mapped to their kelvin, default 6000 K. The ONE
      * decoder: MainWindow::setWhiteBalanceFromMlv calls it, and Look Assist (GUI and headless) uses it
-     * as the fallback prior when no neutral patch can be trusted. */
-    static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
+     * as the balance a batch solve starts from (temperature -1) and as the fallback prior when no neutral
+     * patch can be trusted. Batch input is MLV files; batch never opens a DNG sequence. */
     static bool asShotWhiteBalanceControls(mlvObject_t *mlvObject,
                                            int *temperature,
                                            int *tint);
