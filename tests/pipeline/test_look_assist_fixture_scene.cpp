@@ -567,10 +567,12 @@ TEST(LookAssistFixtureScene, AFailedReadOfADngHeaderIsNotAStop)
         EngineFiles files;
         bool failed = false;
         files.insteadOfRead = [&](void *dst, FILE *stream) -> long {
-            const size_t got = fread(dst, 1, 24, stream);
+            char whole[4096];   // the whole file: with read-ahead left in the stream fputc writes there and is not refused
+            const size_t got = fread(whole, 1, sizeof(whole), stream);
             fputc(0, stream);   // refused, the stream is open for reading: this sets its error mark
-            failed = got == 24 && ferror(stream) != 0;
-            return long(got);
+            failed = got == sizeof(whole) && ferror(stream) != 0;
+            memcpy(dst, whole, 24);
+            return 24;
         };
         const std::function<bool()> afterTheRead = [&] { return failed; };
         ReceiptApplier::AnalysisIoScope budget(budgeted ? afterTheRead : std::function<bool()>());
@@ -1354,13 +1356,18 @@ TEST(LookAssistFixtureScene, AStopAtAnyAskOfTheOpenOfADarkFrameDoesNotRejectTheF
     ASSERT_TRUE(check(0, true) != 0);
     ASSERT_FALSE(text.empty());
     const int boundaries = asks;
+    // The clip is one file, so each check that gets that far says that a next file is "not existing". Only that line is usual.
+    std::vector<std::string> usual;
+    for (const std::string &line : lines)
+        if (line.find("not existing") != std::string::npos) usual.push_back(line);
+    ASSERT_EQ(size_t(1), usual.size());
     int accepted = 0, texts = 0, faults = 0, leaks = 0;
     for (const bool once : { true, false })
         for (int at = 1; at <= boundaries; ++at)
         {
             accepted += check(at, once) == 0;
             texts += !text.empty();
-            faults += !newFaultLine(lines, {}).empty();
+            faults += !newFaultLine(lines, usual).empty();
             leaks += filesLeft != 0;
         }
     std::fprintf(stderr, "[STOP-SWEEP] dark frame asks=%d accepted=%d with_text=%d with_fault_line=%d leaks=%d\n", boundaries,
