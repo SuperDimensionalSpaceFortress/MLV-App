@@ -353,21 +353,25 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     //Build input sets
     float *pXin = (float*)malloc( sizeof(float) * line.size() );
     float *pYin = (float*)malloc( sizeof(float) * line.size() );
-    //Data into input sets
-    for( int i = 0; i < line.size(); i++ )
-    {
-        pXin[i] = line.at(i).x();
-        pYin[i] = line.at(i).y();
-    }
     //Build output sets
     float *pXout = (float*)malloc( sizeof(float) * SIZEW );
     float *pYout = (float*)malloc( sizeof(float) * SIZEW );
+    //Without memory for the points nothing is drawn or installed, without memory for the line only the line is missing
+    const bool havePoints = pXin != NULL && pYin != NULL;
+    const bool haveLine = havePoints && pXout != NULL && pYout != NULL;
 
     int numIn = line.size();
     int numOut = SIZEW;
 
+    //Data into input sets
+    for( int i = 0; havePoints && i < line.size(); i++ )
+    {
+        pXin[i] = line.at(i).x();
+        pYin[i] = line.at(i).y();
+    }
+
     //Data into x of output sets
-    for( int i = 0; i < numOut; i++ )
+    for( int i = 0; haveLine && i < numOut; i++ )
     {
         pXout[i] = i / (float)SIZEW;
     }
@@ -376,7 +380,8 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     // The processing engine resets zero- and one-point channels to
     // identity. A spline needs at least two points, even for display.
     int ret = 0;
-    if( numIn < 2 )
+    if( !haveLine ) ret = 1;
+    else if( numIn < 2 )
     {
         for( int i = 0; i < numOut; ++i ) pYout[i] = pXout[i];
     }
@@ -398,7 +403,7 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     }
 
     //Draw Points
-    if( active )
+    if( active && havePoints )
     {
         pPainter->setPen( QPen( QBrush( color ), 1 ) );
         pPainter->setBrush( color );
@@ -413,9 +418,13 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     {
         // The engine keeps its table when an install fails. A default that fails must not leave the curve of the clip
         // before, so that channel then goes to the straight line, which needs no memory. Never before the install: a
-        // render that runs at the same time would read it.
-        if( m_pProcessing != NULL && processingSetGCurve( m_pProcessing, numIn, pXin, pYin, channel ) != 0 && m_loadDefault )
-            processingSetGCurve( m_pProcessing, 0, NULL, NULL, channel );
+        // render that runs at the same time would read it. Without memory for the points there is no install to try. A
+        // line with fewer than two points is the straight line by itself and needs none.
+        if( m_pProcessing != NULL )
+        {
+            const bool installed = havePoints && processingSetGCurve( m_pProcessing, numIn, pXin, pYin, channel ) == 0;
+            if( !installed && ( m_loadDefault || numIn < 2 ) ) processingSetGCurve( m_pProcessing, 0, NULL, NULL, channel );
+        }
         if( m_pFrameChanged != NULL ) *m_pFrameChanged = true;
     }
 

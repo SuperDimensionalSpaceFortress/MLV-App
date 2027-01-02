@@ -88,16 +88,18 @@ static bool splineTakesLine( const std::vector<float> &xsIn, const std::vector<f
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A4): a channel with fewer than two points goes to the native
  * setter too, which resets it (identity gradation, unused hue curve), as Curves / HueVsDiagram do when they clear the
  * line and paint it. Skipping it kept whatever curve a processing object graded before still had. The native setters
- * read no point when num < 2; the pointers still name real storage. */
-static void setGradationChannel( processingObject_t *processing, std::vector<float> &xs, std::vector<float> &ys,
+ * read no point when num < 2; the pointers still name real storage. False: the engine kept the table it had. */
+static bool setGradationChannel( processingObject_t *processing, std::vector<float> &xs, std::vector<float> &ys,
                                  uint8_t channel )
 {
     float none = 0.0f;
-    processingSetGCurve( processing, static_cast<int>( xs.size() ), xs.empty() ? &none : xs.data(),
-                         ys.empty() ? &none : ys.data(), channel );
+    return processingSetGCurve( processing, static_cast<int>( xs.size() ), xs.empty() ? &none : xs.data(),
+                                ys.empty() ? &none : ys.data(), channel ) == 0;
 }
 
-static void applyGradationCurve( processingObject_t *processing, const QString &config )
+/* CURVE-DEFAULT-POST-MERGE-FAULTS-1: the engine keeps its table when an install fails (no memory), so the picture would
+ * not have the grade of the receipt. Each such channel is the typed refusal gradation-curve-install-failed:<channel>. */
+static void applyGradationCurve( processingObject_t *processing, const QString &config, QStringList *unsupported )
 {
     /* Curves.cpp: white, red, green, blue -> LINENR_W 0, LINENR_R 1, LINENR_G 2, LINENR_B 3. */
     const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 4 );
@@ -105,7 +107,8 @@ static void applyGradationCurve( processingObject_t *processing, const QString &
     for( int channel = 0; channel < lines.size(); channel++ )
     {
         splitPoints( lines.at( channel ), &xs, &ys );
-        setGradationChannel( processing, xs, ys, static_cast<uint8_t>( channel ) );
+        if( !setGradationChannel( processing, xs, ys, static_cast<uint8_t>( channel ) ) )
+            *unsupported << QStringLiteral("gradation-curve-install-failed:%1").arg( channel );
     }
 }
 
@@ -114,12 +117,15 @@ static void applyHueVsCurve( processingObject_t *processing, const QString &conf
     /* HueVsDiagram.cpp: HueVsHue 0, HueVsSaturation 1, HueVsLuminance 2, LuminanceVsSaturation 3.
      * Only a text that ReceiptSettings::usableHueCurve took reaches here, so the line has two points or more, as in
      * the widget. The flat default goes without points: the same table, and the engine resets the channel (r2,
-     * adversary a423ff7f A4) without an allocation that could fail and keep an earlier curve. */
+     * adversary a423ff7f A4) without an allocation that could fail and keep an earlier curve. Its points decide, not
+     * its text: "0.0;0.0;1.0;0.0;" is the flat default too. */
     std::vector<float> xs, ys;
-    if( config != ReceiptSettings::defaultHueCurve() )
+    const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
+    if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
+    if( xs.size() == 2 && xs[0] == 0.0f && ys[0] == 0.0f && xs[1] == 1.0f && ys[1] == 0.0f )
     {
-        const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
-        if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
+        xs.clear();
+        ys.clear();
     }
     float none = 0.0f;
     processingSetHueVsCurves( processing, static_cast<int>( xs.size() ), xs.empty() ? &none : xs.data(),
@@ -323,7 +329,7 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         QString curve = receipt->gradationCurve();
         if( invalid.isEmpty() && !ReceiptSettings::normalizeGradation( curve ) )
             invalid << QStringLiteral("gradation-curve-invalid:structure");
-        if( invalid.isEmpty() ) applyGradationCurve( processing, receipt->gradationCurve() );
+        if( invalid.isEmpty() ) applyGradationCurve( processing, receipt->gradationCurve(), &result.unsupported );
         else result.unsupported << invalid;
     }
     /* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: the same check as HueVsDiagram::setConfiguration. The widget shows the
