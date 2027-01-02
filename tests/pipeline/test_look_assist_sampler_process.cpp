@@ -2759,9 +2759,9 @@ struct ScopedOwnClass
 struct ClassWatch
 {
     DWORD launchClass = 0;                         // given to the child directly after its launch; 0: it keeps what it has
-    // Called at the seventh question, with a clock that was started at the fifth: just after the one of run().
-    std::function<void(const QElapsedTimer &)> beforeFirstWait = [](const QElapsedTimer &) {};
+    QByteArray childMode = "own class";            // or "next sample": one more when the log asks for it, and then a line in the log
     std::function<void()> onSample = [] {};
+    std::function<void(DWORD)> onNextSample = [](DWORD) {};   // that one more, with the class when the caller is told of it
     std::function<bool(DWORD)> pass;
 
     DWORD beforeRequest = 0;                        // at the seventh question: the request is sent, and no pass has done anything yet
@@ -2775,7 +2775,7 @@ struct ClassWatch
     {
         QTemporaryDir dir;
         const QString log = dir.filePath(QStringLiteral("children.txt"));
-        const ScopedEnv mode(childModeName, "own class");
+        const ScopedEnv mode(childModeName, childMode);
         const ScopedEnv logName(childLogName, log.toLocal8Bit());
         struct Child
         {
@@ -2795,26 +2795,20 @@ struct ClassWatch
         const auto classNow = [&]() -> DWORD { return child.handle ? GetPriorityClass(child.handle) : 0; };
         int questions = 0, passes = 0;
         bool sampled = false;
-        QElapsedTimer clock;
         const auto sampler = childFor(path, options);
         const QByteArray text = stderrOf([&] {
             outcome = outcomeOf(sampler, clipJob(path, 2, 1),
                 [&] {
                     ++questions;
-                    if (questions == 5) clock.start();
                     if (questions == 6) open();
                     if (questions == 6 && launchClass) SetPriorityClass(child.handle, launchClass);
-                    if (questions == 7)
-                    {
-                        beforeRequest = classNow();
-                        beforeFirstWait(clock);
-                    }
+                    if (questions == 7) beforeRequest = classNow();
                     if (!sampled) return false;
                     enough = pass(classNow());
                     return enough || ++passes >= 500;
                 },
                 [&](int, int) {
-                    if (sampled) return;
+                    if (sampled) return onNextSample(classNow());
                     sampled = true;
                     atSample = classNow();
                     const QList<QByteArray> logged = contentOf(log).split('\n');
@@ -2851,6 +2845,16 @@ BOOL WINAPI lateClass(HANDLE process, DWORD wanted)
     const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
     for (int i = 0; i < 150 && contentOf(log).count('\n') < 2; ++i) QThread::msleep(20);
     return countedClass(process, wanted);
+}
+
+// Called once, at the next way down, before the class is set. The look that asked for it has read its clock by then, and waits for this.
+std::function<void()> holdTheLook;
+
+BOOL WINAPI holdingClass(HANDLE process, DWORD wanted)
+{
+    if (wanted == BELOW_NORMAL_PRIORITY_CLASS)
+        if (const auto hold = std::exchange(holdTheLook, {})) hold();
+    return SetPriorityClass(process, wanted);
 }
 
 // Lets the child go down, and refuses the way back as often as refusalsLeft says.
@@ -3277,27 +3281,43 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
     }
 }
 
-/* The same through a real child, whose sample is there long before the player looks, 5 ms before half of the limit. It is read when the wait
- * ends, at the half, and the child has its own class by the time the caller is told. A sample or a look that is later than that proves
- * nothing and does not fail. */
+/* The same through a real child, between two samples. What comes first is a matter of order here, not of the speed of the host. Play begins
+ * with the first sample, so the next look takes the class down. Once that look has read its clock, it is held until the child has sent its
+ * next sample and then until half of the limit has passed. So the look came before the half and the sample is read after it, and the child
+ * has its own class by the time the caller is told. Each half is 5 s, and only a host that stands still for one of them fails the row. */
 TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBackFirst)
 {
     const QString path = tinyClip();
     if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
     const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
     ASSERT_TRUE(own.set);
-    Process::Options options = Process::yieldingTo(playFlag(true));
-    options.firstSampleMs = 10000;
+    const PlayFlag playing = playFlag(false);
+    Process::Options options = Process::yieldingTo(playing);
+    options.noProgressMs = 10000;
+    options.setPriorityClass = holdingClass;
+    QElapsedTimer sinceSample;   // started after run() read the time that the limit counts from, so the half is never early on it
+    bool sentInTheHold = false;
+    DWORD atNextSample = 0;
     ClassWatch watch;
-    watch.beforeFirstWait = [&](const QElapsedTimer &launched) {
-        const qint64 until = options.firstSampleMs / 2 - 5;
-        while (launched.elapsed() < until - 40) QThread::msleep(10);
-        while (launched.elapsed() < until) {}
+    watch.childMode = "next sample";
+    watch.onSample = [&] {
+        sinceSample.start();
+        playing->store(true);
     };
-    watch.pass = [](DWORD now) { return now == BELOW_NORMAL_PRIORITY_CLASS; };
+    holdTheLook = [&] {
+        const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
+        writeFile(log, "next\n", QIODevice::Append);
+        for (int i = 0; i < 1500 && !contentOf(log).endsWith("sent\n"); ++i) QThread::msleep(20);
+        sentInTheHold = contentOf(log).endsWith("sent\n");
+        while (sinceSample.elapsed() < options.noProgressMs / 2) QThread::msleep(10);
+    };
+    watch.onNextSample = [&](DWORD now) { atNextSample = now; };
+    watch.pass = [&](DWORD now) { return atNextSample && now == BELOW_NORMAL_PRIORITY_CLASS; };
     watch.run(path, options);
-    ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.beforeRequest);
+    holdTheLook = {};
     ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.atSample);
+    ASSERT_TRUE(sentInTheHold);
+    ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), atNextSample);
     ASSERT_TRUE(watch.enough);   // and the sample lets it give way again
     ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N\npriority=normal at_ms=N reason=silence\n"
                           "priority=below_normal from=normal at_ms=N"), watch.lines);
@@ -4055,7 +4075,8 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     if (mode == "nothing") return 0;
     if (mode == "garbage") { send("not a reply"); return 0; }
     if (mode == "crash") TerminateProcess(GetCurrentProcess(), 0xC0000005u);
-    if (mode == "own class")   // logs its class once it has the whole request, and goes on as a stalled one
+    const bool nextSample = mode == "next sample", ownClass = mode == "own class" || nextSample;
+    if (ownClass)   // logs its class once it has the whole request, and goes on as a stalled one
     {
         const QCoreApplication app(argc, argv);
         const QString clip = app.arguments().value(2);
@@ -4068,8 +4089,15 @@ int lookAssistSamplerTestChild(int argc, char **argv)
         writeFile(QString::fromLocal8Bit(qgetenv(childLogName)),
                   QByteArray::number(qulonglong(GetPriorityClass(GetCurrentProcess()))) + '\n', QIODevice::Append);
     }
-    if (mode == "stall" || mode == "own class") send(Frames::progress(1, 5));
-    if (mode == "stall" || mode == "own class" || mode == "silent") { Sleep(60000); return 0; }
+    if (mode == "stall" || ownClass) send(Frames::progress(1, 5));
+    if (nextSample)   // when the player's side has asked for it in the log
+    {
+        const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
+        while (!contentOf(log).endsWith("next\n")) Sleep(10);
+        send(Frames::progress(2, 5));
+        writeFile(log, "sent\n", QIODevice::Append);
+    }
+    if (mode == "stall" || ownClass || mode == "silent") { Sleep(60000); return 0; }
     // This executable's main() switched the dialogs off; MLVApp's does not.
     if (mode == "fault" || mode == "abort" || mode == "no dialogs") SetErrorMode(0);
     // From here on as in MLVApp's main().
