@@ -571,6 +571,7 @@ inline void baselineCaptured( Receipt &r )
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
 // grade lands, a stored baseline would make the file read as a graded one, so it says that there is none: when it is opened, those
 // sliders are the baseline and the clip is graded. At any other moment, or with a slider moved since, the receipt goes in as it is.
+// The one exception is the cut: a cut that the app shortened because the clip opened short goes in as it was saved.
 template<class Receipt, class Owned>
 inline Receipt sessionReceipt( Receipt r, const Owned &owned )
 {
@@ -583,6 +584,7 @@ inline Receipt sessionReceipt( Receipt r, const Owned &owned )
      && ( owned.white || r.rawWhite() == r.lookAssistBaselineRawWhite() )
      && r.chromaSmooth() == qBound( 0, r.lookAssistBaselineChromaSmooth(), 3 ) )
         r.setLookAssistBaselineValid( false );
+    r.restoreSavedCut();
     return r;
 }
 

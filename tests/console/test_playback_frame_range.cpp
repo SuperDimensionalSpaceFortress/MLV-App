@@ -1,13 +1,19 @@
 #include "../common/minitest.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/PlaybackFrameRange.h"
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
 #include "../../platform/qt/PlaybackSourceAdvanceTracker.h"
+#include "../../platform/qt/ReceiptCut.h"
+#include "../../platform/qt/ReceiptSettings.h"
 
 #include "../common/repo_paths.h"
 
 #include <QFile>
 #include <QString>
+#include <QStringList>
 #include <QTextStream>
+#include <QXmlStreamReader>
+#include <QXmlStreamWriter>
 #include <QtCore/qnumeric.h>
 // Qt's keyword macro `forever` (qforeach.h, pulled in by QString) would rewrite this file's own `forever` identifiers.
 #undef forever
@@ -6340,13 +6346,9 @@ TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
     ASSERT_TRUE( fnEnd > fnAt );
     const QString body = source.mid( fnAt, fnEnd - fnAt );
 
-    // Must verify ACTIVE_RECEIPT ownership against loadedFileName, use initialCutRangeForLoadedClip with
-    // ACTIVE_RECEIPT->wasNeverLoaded(), never read stale UI spinBox values, and apply coupled bounds cleanly under QSignalBlocker.
-    ASSERT_TRUE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->fileName() == loadedFileName" ) ) );
-    ASSERT_TRUE( body.contains( QStringLiteral( "ACTIVE_CLIP->getPath() == loadedFileName" ) ) );
-    ASSERT_TRUE( body.contains( QStringLiteral( "QFileInfo( loadedFileName )" ) ) );
-    ASSERT_TRUE( body.contains( QStringLiteral( "playback_frame_range::initialCutRangeForLoadedClip(" ) ) );
-    ASSERT_TRUE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->wasNeverLoaded()" ) ) );
+    // Must take the range from receipt_cut::initialRange, never read stale UI spinBox values, and apply coupled bounds cleanly
+    // under QSignalBlocker. Which receipt owns the file, and wasNeverLoaded(), are run by ShortOpenSavedCut row 7a.
+    ASSERT_TRUE( body.contains( QStringLiteral( "receipt_cut::initialRange(" ) ) );
     ASSERT_FALSE( body.contains( QStringLiteral( "ui->spinBoxCutIn->value()" ) ) );
     ASSERT_FALSE( body.contains( QStringLiteral( "ui->spinBoxCutOut->value()" ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral( "plan.logRepairDisabled" ) ) );
@@ -6370,7 +6372,7 @@ TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
     ASSERT_TRUE( cutEndAt > cutApplyAt );
     const QString cutBlock = source.mid( cutBlockAt, cutApplyAt - cutBlockAt );
     const QString cutSection = source.mid( cutBlockAt, cutEndAt - cutBlockAt );
-    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "if( totalFrames > 0 && normalized.valid && ( !repairDisabled || !normalized.changed ) )" ) ) );
+    ASSERT_TRUE( cutBlock.contains( QStringLiteral( "if( opened.setsBoxes )" ) ) );   // decided by receipt_cut::openFor, run by row 7b
     ASSERT_TRUE( cutBlock.contains( QStringLiteral( "QSignalBlocker blockIn( ui->spinBoxCutIn );" ) ) );
     ASSERT_TRUE( cutBlock.contains( QStringLiteral( "QSignalBlocker blockOut( ui->spinBoxCutOut );" ) ) );
     ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutIn->setMaximum( totalFrames );" ) ) );
@@ -6379,4 +6381,578 @@ TEST( SessionClipCutOutReset, MainWindowInitCutInOutAndSetSlidersWiring )
     ASSERT_TRUE( cutBlock.contains( QStringLiteral( "ui->spinBoxCutIn->setMaximum( targetCutOut );" ) ) );
     ASSERT_TRUE( cutSection.contains( QStringLiteral( "on_spinBoxCutIn_valueChanged( receipt->cutIn() );" ) ) );
     ASSERT_TRUE( cutSection.contains( QStringLiteral( "on_spinBoxCutOut_valueChanged( receipt->cutOut() );" ) ) );
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// SHORT-OPEN-SHORTENS-SAVED-CUT-1: a clip can open with fewer frames than it has (a companion file is missing). The cut that the
+// app shortens for such an open is shown, played and exported, and the saved cut stays until the user moves it.
+// ---------------------------------------------------------------------------------------------------------
+namespace
+{
+struct CutPair
+{
+    uint32_t in;
+    uint32_t out;
+    bool operator==( const CutPair &o ) const { return in == o.in && out == o.out; }
+};
+
+std::ostream &operator<<( std::ostream &os, const CutPair &c ) { return os << c.in << ".." << c.out; }
+
+ReceiptSettings receiptWithCut( uint32_t in, uint32_t out )
+{
+    ReceiptSettings r;
+    r.setCutIn( in );
+    r.setCutOut( out );
+    return r;
+}
+
+// The window cannot be run here. Each step below calls the function that the window calls for it, and the rows 7a to 7g say that the
+// window does. What is a MODEL is the order of the steps, and that the boxes hold what the window sets in them.
+// open: initCutInOut fills the boxes, showFileInEditor marks the receipt as loaded, setSliders repairs the cut and sets the boxes.
+CutPair openShown( ReceiptSettings &r, int frames, bool repairDisabled = false )
+{
+    const bool firstOpen = r.wasNeverLoaded();
+    const playback_frame_range::InitialCutRangePlan plan = receipt_cut::initialRange( &r, QString(), QString(), frames, repairDisabled );
+    // Without frames initCutInOut sets both boxes to 0, and setSliders leaves them.
+    const CutPair first = { static_cast<uint32_t>( plan.normalized.cutIn ), static_cast<uint32_t>( plan.normalized.cutOut ) };
+    ASSERT_EQ( frames > 0 && !plan.logRepairDisabled, plan.applyRange );
+
+    r.setLoaded();
+    const receipt_cut::OpenedCut opened = receipt_cut::openFor( r, frames, repairDisabled );
+    if( !opened.setsBoxes ) return first;
+    const CutPair boxes = { r.cutIn(), r.cutOut() };
+    // The two places that set the boxes agree. On the first open initCutInOut shows the whole clip and does not read the receipt.
+    ASSERT_EQ( first, ( firstOpen ? CutPair{ 1, static_cast<uint32_t>( frames ) } : boxes ) );
+    return boxes;
+}
+
+void captureBoxes( ReceiptSettings &r, const CutPair &boxes )
+{
+    receipt_cut::capture( r, static_cast<int>( boxes.in ), static_cast<int>( boxes.out ) );
+}
+
+// The cut elements of a receipt file, in order, as "name=text".
+QStringList fileCutElements( ReceiptSettings &r )
+{
+    QByteArray bytes;
+    {
+        QXmlStreamWriter xml( &bytes );
+        xml.writeStartElement( QStringLiteral( "receipt" ) );
+        receipt_cut::writeXml( xml, r );
+        xml.writeEndElement();
+    }
+    QStringList found;
+    QXmlStreamReader reader( bytes );
+    ASSERT_TRUE( reader.readNextStartElement() );
+    while( reader.readNextStartElement() )
+    {
+        const QString name = reader.name().toString();
+        found << name + QLatin1Char( '=' ) + reader.readElementText();
+    }
+    ASSERT_FALSE( reader.hasError() );
+    return found;
+}
+
+// The text of a cut end in a file, by 64-bit arithmetic: the signed number that the readers take.
+QString fileNumber( uint32_t value )
+{
+    return QString::number( value > 2147483647u ? static_cast<qint64>( value ) - Q_INT64_C( 4294967296 ) : static_cast<qint64>( value ) );
+}
+
+// What the two readers of a receipt (the window and the batch) make of such a text.
+uint32_t readNumber( const QString &text ) { return static_cast<uint32_t>( text.toInt() ); }
+
+// The cut that a save writes: saveSession and Export Receipt write the same one, and the file holds both of its ends.
+CutPair savedCut( const ReceiptSettings &r )
+{
+    struct { bool black = false; bool white = false; } owned;
+    ReceiptSettings session = look_assist_lifecycle::sessionReceipt( r, owned );
+    ReceiptSettings exported = receipt_cut::savedCopy( r );
+    const CutPair saved = { session.cutIn(), session.cutOut() };
+    const QStringList elements = { QStringLiteral( "cutIn=" ) + fileNumber( saved.in ), QStringLiteral( "cutOut=" ) + fileNumber( saved.out ) };
+    ASSERT_TRUE( elements == fileCutElements( session ) );
+    ASSERT_TRUE( elements == fileCutElements( exported ) );
+    return saved;
+}
+
+// Opens the clip short and lets the window write the boxes back, as it does before a save.
+CutPair openAndCapture( ReceiptSettings &r, int frames )
+{
+    const CutPair boxes = openShown( r, frames );
+    captureBoxes( r, boxes );
+    return boxes;
+}
+
+CutPair reopened( const CutPair &saved, int frames )
+{
+    ReceiptSettings next = receiptWithCut( saved.in, saved.out );
+    return openShown( next, frames );
+}
+
+// The body of one function of a source file, without its line comments and with single blanks.
+QString functionText( const QString &file, const QString &signature )
+{
+    QFile f( repo_file_path( file ) );
+    ASSERT_TRUE( f.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QTextStream( &f ).readAll();
+    const int from = source.indexOf( signature );
+    ASSERT_TRUE( from >= 0 );
+    const int to = source.indexOf( QStringLiteral( "\n}\n" ), from );
+    ASSERT_TRUE( to > from );
+    QString text;
+    for( const QString &line : source.mid( from, to - from ).split( QLatin1Char( '\n' ) ) )
+        text += line.section( QStringLiteral( "//" ), 0, 0 ) + QLatin1Char( '\n' );
+    return text.simplified();
+}
+} // namespace
+
+// Row 1.
+TEST( ShortOpenSavedCut, WholeClipCutSurvivesAShortOpen )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    ASSERT_EQ( ( CutPair{ 1, 700 } ), openAndCapture( r, 700 ) );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), reopened( savedCut( r ), 1000 ) );
+}
+
+// Row 2.
+TEST( ShortOpenSavedCut, CutThatStartsPastTheShortClipSurvives )
+{
+    ReceiptSettings r = receiptWithCut( 800, 900 );
+    ASSERT_EQ( ( CutPair{ 700, 700 } ), openAndCapture( r, 700 ) );
+    ASSERT_EQ( ( CutPair{ 800, 900 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 800, 900 } ), reopened( savedCut( r ), 1000 ) );
+}
+
+// Row 3a (guard).
+TEST( ShortOpenSavedCut, CutOutThatTheUserMovesIsSaved )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    openAndCapture( r, 700 );
+    captureBoxes( r, { 1, 500 } );
+    ASSERT_EQ( ( CutPair{ 1, 500 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 1, 500 } ), openAndCapture( r, 700 ) );   // and it stays, whatever the next length is
+    ASSERT_EQ( ( CutPair{ 1, 500 } ), openAndCapture( r, 1000 ) );
+    ASSERT_EQ( ( CutPair{ 1, 500 } ), savedCut( r ) );
+}
+
+// Row 3b. The last frame of the short clip is also where the app put the cut-out, so the saved cut is meant.
+TEST( ShortOpenSavedCut, CutOutMovedAwayAndBackIsTheSavedCut )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    openAndCapture( r, 700 );
+    captureBoxes( r, { 1, 500 } );
+    captureBoxes( r, { 1, 700 } );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), savedCut( r ) );
+}
+
+// Row 3c.
+TEST( ShortOpenSavedCut, CutInThatTheUserMovesKeepsTheSavedCutOut )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    openAndCapture( r, 700 );
+    captureBoxes( r, { 100, 700 } );
+    ASSERT_EQ( ( CutPair{ 100, 1000 } ), savedCut( r ) );
+}
+
+// Row 3d. Once the clip has opened in full, a cut at the length of the earlier short open is the user's own.
+TEST( ShortOpenSavedCut, CutAtTheOldShortLengthAfterAFullOpenIsSaved )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    openAndCapture( r, 700 );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), openAndCapture( r, 1000 ) );
+    captureBoxes( r, { 1, 700 } );
+    ASSERT_EQ( ( CutPair{ 1, 700 } ), savedCut( r ) );
+}
+
+// Row 3e. Play widens a cut of one frame to the end of the open clip. The end that the app sets there is the one of row 3b, so the
+// saved cut-out is meant again; the cut-in is the user's.
+TEST( ShortOpenSavedCut, PlayWideningAOneFrameCutEndsAtTheSavedCutOut )
+{
+    ReceiptSettings r = receiptWithCut( 1, 900 );
+    openAndCapture( r, 700 );
+    const playback_frame_range::CutRange widened = receipt_cut::forPlay( 500, 500, 700 );
+    captureBoxes( r, { static_cast<uint32_t>( widened.cutIn ), static_cast<uint32_t>( widened.cutOut ) } );
+    ASSERT_EQ( ( CutPair{ 500, 700 } ), ( CutPair{ r.cutIn(), r.cutOut() } ) );
+    ASSERT_EQ( ( CutPair{ 500, 900 } ), savedCut( r ) );
+}
+
+// Row 4.
+TEST( ShortOpenSavedCut, SecondShorterOpenKeepsTheFirstCut )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    ASSERT_EQ( ( CutPair{ 1, 700 } ), openAndCapture( r, 700 ) );
+    ASSERT_EQ( ( CutPair{ 1, 400 } ), openAndCapture( r, 400 ) );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), openAndCapture( r, 1000 ) );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), savedCut( r ) );
+}
+
+// Row 5a (guard): what an export job copies.
+TEST( ShortOpenSavedCut, ShownCutIsTheShortClip )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    openAndCapture( r, 700 );
+    ASSERT_EQ( 1u, r.cutIn() );
+    ASSERT_EQ( 700u, r.cutOut() );
+}
+
+// Row 5b (guard).
+TEST( ShortOpenSavedCut, CutInsideTheShortClipIsUntouched )
+{
+    ReceiptSettings r = receiptWithCut( 1, 650 );
+    ASSERT_EQ( ( CutPair{ 1, 650 } ), openAndCapture( r, 700 ) );
+    ASSERT_EQ( ( CutPair{ 1, 650 } ), savedCut( r ) );
+}
+
+// Row 5c (guard).
+TEST( ShortOpenSavedCut, FullOpenChangesNothing )
+{
+    ReceiptSettings r = receiptWithCut( 1, 1000 );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), openAndCapture( r, 1000 ) );
+    ASSERT_EQ( ( CutPair{ 1, 1000 } ), savedCut( r ) );
+    ASSERT_EQ( r.cutIn(), r.savedCutIn() );
+    ASSERT_EQ( r.cutOut(), r.savedCutOut() );
+}
+
+// Row 5d (guard): a cut that is no cut is repaired, and the repaired one is saved.
+TEST( ShortOpenSavedCut, EmptyAndInvertedCutsAreRepairedAndSaved )
+{
+    ReceiptSettings empty = receiptWithCut( 0, 0 );
+    ASSERT_EQ( ( CutPair{ 1, 700 } ), openAndCapture( empty, 700 ) );
+    ASSERT_EQ( ( CutPair{ 1, 700 } ), savedCut( empty ) );
+
+    ReceiptSettings inverted = receiptWithCut( 600, 200 );
+    ASSERT_EQ( ( CutPair{ 600, 700 } ), openAndCapture( inverted, 700 ) );
+    ASSERT_EQ( ( CutPair{ 600, 700 } ), savedCut( inverted ) );
+}
+
+// Row 5d, second part (guard): a stored -1 is read as 4294967295. Written back, the reader could not read it, so it is repaired too.
+TEST( ShortOpenSavedCut, CutOutAboveTheIntRangeIsRepairedAndSaved )
+{
+    for( const uint32_t out : { 4294967295u, 2147483648u } )
+    {
+        ReceiptSettings r = receiptWithCut( 1, out );
+        ASSERT_EQ( ( CutPair{ 1, 700 } ), openAndCapture( r, 700 ) );
+        ASSERT_EQ( ( CutPair{ 1, 700 } ), savedCut( r ) );
+    }
+}
+
+// Row 6: "to the end" stays "to the end".
+TEST( ShortOpenSavedCut, CutToTheEndStaysToTheEnd )
+{
+    ReceiptSettings r = receiptWithCut( 1, INT32_MAX );
+    ASSERT_EQ( ( CutPair{ 1, 700 } ), openAndCapture( r, 700 ) );
+    ASSERT_EQ( ( CutPair{ 1, static_cast<uint32_t>( INT32_MAX ) } ), savedCut( r ) );
+}
+
+// Row 9. A clip can open with no frames at all (a damaged index is accepted). The boxes are then 0..0.
+TEST( ShortOpenSavedCut, OpenWithNoFramesKeepsTheSavedCut )
+{
+    ReceiptSettings r = receiptWithCut( 100, 900 );
+    ASSERT_EQ( ( CutPair{ 0, 0 } ), openAndCapture( r, 0 ) );
+    ASSERT_EQ( ( CutPair{ 0, 0 } ), ( CutPair{ r.cutIn(), r.cutOut() } ) );   // what an export job copies: no frame
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), reopened( savedCut( r ), 1000 ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), openAndCapture( r, 1000 ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), savedCut( r ) );
+}
+
+// Row 9b.
+TEST( ShortOpenSavedCut, TwoOpensWithNoFramesKeepTheSavedCut )
+{
+    ReceiptSettings r = receiptWithCut( 100, 900 );
+    openAndCapture( r, 0 );
+    ASSERT_EQ( ( CutPair{ 0, 0 } ), openAndCapture( r, 0 ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), openAndCapture( r, 1000 ) );
+}
+
+// Row 9c: no frames and then a short open, and the other way round.
+TEST( ShortOpenSavedCut, NoFramesAndAShortOpenKeepTheSavedCut )
+{
+    ReceiptSettings r = receiptWithCut( 100, 900 );
+    openAndCapture( r, 0 );
+    ASSERT_EQ( ( CutPair{ 100, 700 } ), openAndCapture( r, 700 ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 0, 0 } ), openAndCapture( r, 0 ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), openAndCapture( r, 1000 ) );
+}
+
+// Row 9d: with no frames a box can still be pushed off 0 (the button that clears the cut-in sets the minimum of the cut-out to 1).
+// There is no frame that the user could have meant.
+TEST( ShortOpenSavedCut, BoxesOfAClipWithNoFramesAreNotACut )
+{
+    for( const CutPair &boxes : { CutPair{ 0, 1 }, CutPair{ 1, 1 } } )
+    {
+        ReceiptSettings r = receiptWithCut( 100, 900 );
+        openAndCapture( r, 0 );
+        captureBoxes( r, boxes );
+        ASSERT_EQ( ( CutPair{ 100, 900 } ), savedCut( r ) );
+        ASSERT_EQ( ( CutPair{ 100, 900 } ), openAndCapture( r, 1000 ) );
+    }
+}
+
+// Row 9e: MLVAPP_F3_DISABLE_CUT_RANGE_REPAIR turns off a repair, and with no frames nothing is repaired.
+TEST( ShortOpenSavedCut, OpenWithNoFramesKeepsTheSavedCutWithTheRepairOff )
+{
+    ReceiptSettings r = receiptWithCut( 100, 900 );
+    captureBoxes( r, openShown( r, 0, true ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), savedCut( r ) );
+    ASSERT_EQ( ( CutPair{ 100, 900 } ), openShown( r, 1000, true ) );
+}
+
+// Row 9f: what an open with no frames keeps, a file gives back, also when it is no valid cut. The batch refuses -1..900 and takes 0..900.
+TEST( ShortOpenSavedCut, AnInvalidCutKeptWithNoFramesIsReadBackAsItWas )
+{
+    for( const QString &in : { QStringLiteral( "-1" ), QStringLiteral( "0" ), QStringLiteral( "-2147483648" ), QStringLiteral( "950" ) } )
+        for( const QString &out : { QStringLiteral( "900" ), QStringLiteral( "-1" ), QStringLiteral( "0" ) } )
+        {
+            ReceiptSettings r = receiptWithCut( readNumber( in ), readNumber( out ) );
+            openAndCapture( r, 0 );
+            ReceiptSettings saved = receipt_cut::savedCopy( r );
+            ASSERT_TRUE( ( QStringList{ QStringLiteral( "cutIn=" ) + in, QStringLiteral( "cutOut=" ) + out } ) == fileCutElements( saved ) );
+        }
+}
+
+// Row 7e, property: for any pair that a receipt can hold, the text is the signed number, and reading it gives the pair again.
+TEST( ShortOpenSavedCut, EveryCutIsReadBackFromItsText )
+{
+    std::vector<uint32_t> values = { 0u, 1u, 900u, 2147483646u, 2147483647u, 2147483648u, 2147483649u, 4294967294u, 4294967295u };
+    uint32_t state = 20270102u;
+    while( values.size() < 2000 ) values.push_back( state = state * 1664525u + 1013904223u );
+    for( size_t i = 0; i < values.size(); ++i )
+    {
+        const CutPair cut = { values[i], values[values.size() - 1 - i] };
+        ReceiptSettings r = receiptWithCut( cut.in, cut.out );
+        const QStringList elements = fileCutElements( r );
+        ASSERT_TRUE( ( QStringList{ QStringLiteral( "cutIn=" ) + fileNumber( cut.in ),
+                                    QStringLiteral( "cutOut=" ) + fileNumber( cut.out ) } ) == elements );
+        ASSERT_EQ( cut, ( CutPair{ readNumber( elements.at( 0 ).section( QLatin1Char( '=' ), 1 ) ),
+                                   readNumber( elements.at( 1 ).section( QLatin1Char( '=' ), 1 ) ) } ) );
+    }
+}
+
+// Row 8: every pair of a grid over the edges, through several lengths. The rule: a valid cut is saved as it is, any other one as
+// normalizeCutRange makes it for the clip that is open, and the boxes always show the saved cut clamped to the open clip. An open
+// with no frames shows 0..0 and changes no saved cut, valid or not.
+TEST( ShortOpenSavedCut, EveryCutOfAGridFollowsTheRule )
+{
+    const uint32_t edges[] = { 0u, 1u, 2u, 399u, 400u, 401u, 699u, 700u, 701u, 999u, 1000u, 1001u, 2147483646u, 2147483647u,
+                               2147483648u, 4294967295u };
+    const std::vector<std::vector<int>> openings = { { 700 }, { 1000 }, { 700, 1000 }, { 700, 400 }, { 400, 700, 1000 }, { 1 },
+                                                     { 0 }, { 0, 0 }, { 0, 700 }, { 700, 0, 1000 } };
+    int checked = 0;
+    for( const uint32_t in : edges )
+        for( const uint32_t out : edges )
+            for( const std::vector<int> &lengths : openings )
+            {
+                CutPair expected = { in, out };
+                ReceiptSettings r = receiptWithCut( in, out );
+                for( const int frames : lengths )
+                {
+                    const bool valid = expected.in >= 1u && expected.in <= expected.out && expected.out <= 2147483647u;
+                    const playback_frame_range::CutRange shown = playback_frame_range::normalizeCutRange(
+                        static_cast<int>( expected.in ), static_cast<int>( expected.out ), frames );
+                    const CutPair shownPair = { static_cast<uint32_t>( shown.cutIn ), static_cast<uint32_t>( shown.cutOut ) };
+                    if( !valid && frames > 0 ) expected = shownPair;
+                    ASSERT_EQ( shownPair, openAndCapture( r, frames ) );
+                    ASSERT_EQ( shownPair, ( CutPair{ r.cutIn(), r.cutOut() } ) );
+                    ASSERT_EQ( expected, savedCut( r ) );
+                    ++checked;
+                }
+            }
+    ASSERT_EQ( 16 * 16 * 18, checked );
+}
+
+// Row 7a: the boxes start from the saved cut of the receipt that owns the opened file, and from the whole clip without one. The two
+// names are fixtures of this repository, and no clip is opened. They have to exist: QFileInfo calls two missing files equal.
+TEST( ShortOpenSavedCut, InitialRangeIsTheSavedCutOfTheReceiptThatOwnsTheFile )
+{
+    const QString opened = repo_file_path( QStringLiteral( "tests/fixtures/clips/large_dual_iso.mlv" ) );
+    const QString other = repo_file_path( QStringLiteral( "tests/fixtures/clips/tiny_dual_iso.mlv" ) );
+    ASSERT_TRUE( QFile::exists( opened ) && QFile::exists( other ) );
+    const CutPair saved = { 100, 900 };
+    const CutPair whole = { 1, 1000 };
+    const struct { QString receiptName; QString clipPath; QString openedName; CutPair expected; } rows[] = {
+        { opened, other, opened, saved },           // by the file name of the receipt
+        { other, opened, opened, saved },           // by the path of the clip
+        { opened, opened, opened, saved },
+        { other, other, opened, whole },            // an export job opens another file under the active row
+        { QString(), QString(), opened, whole },
+        { QString(), other, opened, whole },
+        { other, other, QString(), saved },         // no name to compare
+    };
+    for( const auto &row : rows )
+    {
+        ReceiptSettings r = receiptWithCut( saved.in, saved.out );
+        r.setFileName( row.receiptName );
+        ASSERT_TRUE( r.wasNeverLoaded() );          // a receipt that was not loaded yet has no say, owner or not
+        const auto first = receipt_cut::initialRange( &r, row.clipPath, row.openedName, 1000, false );
+        ASSERT_EQ( whole, ( CutPair{ static_cast<uint32_t>( first.normalized.cutIn ), static_cast<uint32_t>( first.normalized.cutOut ) } ) );
+        r.setLoaded();
+        receipt_cut::openFor( r, 700, false );      // and an earlier short open does not count: 100..700 is shown
+        ASSERT_EQ( 700u, r.cutOut() );
+        for( const bool repairDisabled : { false, true } )
+        {
+            const auto plan = receipt_cut::initialRange( &r, row.clipPath, row.openedName, 1000, repairDisabled );
+            ASSERT_TRUE( plan.applyRange );
+            ASSERT_EQ( row.expected, ( CutPair{ static_cast<uint32_t>( plan.normalized.cutIn ), static_cast<uint32_t>( plan.normalized.cutOut ) } ) );
+        }
+    }
+    const auto none = receipt_cut::initialRange( nullptr, opened, opened, 1000, false );
+    ASSERT_TRUE( none.applyRange );
+    ASSERT_EQ( whole, ( CutPair{ static_cast<uint32_t>( none.normalized.cutIn ), static_cast<uint32_t>( none.normalized.cutOut ) } ) );
+}
+
+// Row 7a, the call: nothing stands between the range and its use.
+TEST( ShortOpenSavedCut, PinInitCutInOutTakesTheInitialRange )
+{
+    const QString body = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "bool MainWindow::initCutInOut(int frames, const QString &loadedFileName)\n{" ) );
+    ASSERT_TRUE( body.contains( QStringLiteral(     // no frames: both boxes stand at 0
+        "{ if( frames <= 0 ) { const QSignalBlocker blockIn( ui->spinBoxCutIn ); const QSignalBlocker blockOut( ui->spinBoxCutOut ); "
+        "ui->spinBoxCutIn->setMinimum( 0 ); ui->spinBoxCutIn->setMaximum( 0 ); ui->spinBoxCutIn->setValue( 0 ); "
+        "ui->spinBoxCutOut->setMinimum( 0 ); ui->spinBoxCutOut->setMaximum( 0 ); ui->spinBoxCutOut->setValue( 0 ); "
+        "m_newPosDropMode = 0.0; return false; }" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment(); "
+        "const bool hasActiveRow = ( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 "
+        "&& SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT && ACTIVE_RECEIPT != nullptr ); "
+        "const playback_frame_range::InitialCutRangePlan plan = receipt_cut::initialRange( "
+        "hasActiveRow ? ACTIVE_RECEIPT : nullptr, "
+        "hasActiveRow && ACTIVE_CLIP != nullptr ? ACTIVE_CLIP->getPath() : QString(), "
+        "loadedFileName, frames, repairDisabled ); if( plan.logRepairDisabled )" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "ui->spinBoxCutIn->setValue( plan.normalized.cutIn ); ui->spinBoxCutOut->setValue( plan.normalized.cutOut );" ) ) );
+    ASSERT_FALSE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->" ) ) );
+}
+
+// Row 7b: what one open does to the receipt, with and without the repair. {in, out, frames, repair off} and what comes out.
+TEST( ShortOpenSavedCut, OpenForClampsTheSavedCutToTheOpenedClip )
+{
+    const struct { CutPair cut; int frames; bool repairDisabled; CutPair shown; CutPair saved; bool repaired, repairSkipped, setsBoxes; } rows[] = {
+        { { 100, 650 }, 700, false, { 100, 650 }, { 100, 650 }, false, false, true },   // fits
+        { { 100, 650 }, 700, true, { 100, 650 }, { 100, 650 }, false, false, true },
+        { { 100, 900 }, 700, false, { 100, 700 }, { 100, 900 }, true, false, true },    // ends past the clip
+        { { 100, 900 }, 700, true, { 100, 900 }, { 100, 900 }, false, true, false },
+        { { 800, 900 }, 700, false, { 700, 700 }, { 800, 900 }, true, false, true },    // starts past it
+        { { 0, 0 }, 700, false, { 1, 700 }, { 1, 700 }, true, false, true },            // no cut
+        { { 0, 0 }, 700, true, { 0, 0 }, { 0, 0 }, false, true, false },
+        { { 100, 900 }, 0, false, { 0, 0 }, { 100, 900 }, false, false, false },        // no frames
+        { { 100, 900 }, 0, true, { 0, 0 }, { 100, 900 }, false, false, false },
+    };
+    for( const auto &row : rows )
+        for( const bool openedShortBefore : { false, true } )
+        {
+            // Without the repair a cut that an earlier open shortened cannot exist, and a cut of 0..0 is repaired by that open.
+            if( openedShortBefore && ( row.repairDisabled || row.cut.in == 0 ) ) continue;
+            ReceiptSettings r = receiptWithCut( row.cut.in, row.cut.out );
+            if( openedShortBefore ) receipt_cut::openFor( r, 400, false );
+            const receipt_cut::OpenedCut opened = receipt_cut::openFor( r, row.frames, row.repairDisabled );
+            ASSERT_EQ( row.cut, ( CutPair{ static_cast<uint32_t>( opened.beforeIn ), static_cast<uint32_t>( opened.beforeOut ) } ) );
+            ASSERT_EQ( row.shown, ( CutPair{ r.cutIn(), r.cutOut() } ) );
+            ASSERT_EQ( row.saved, savedCut( r ) );
+            ASSERT_EQ( row.repaired, opened.repaired );
+            ASSERT_EQ( row.repairSkipped, opened.repairSkipped );
+            ASSERT_EQ( row.setsBoxes, opened.setsBoxes );
+            ASSERT_EQ( row.frames > 0, opened.normalized.valid );
+        }
+}
+
+// Row 7b, the call.
+TEST( ShortOpenSavedCut, PinSetSlidersTakesTheCutFromOpenFor )
+{
+    const QString body = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)\n{" ) );
+    const int from = body.indexOf( QStringLiteral( "if( !paste && !receipt->wasNeverLoaded() )" ) );
+    ASSERT_TRUE( from > 0 );
+    const int to = body.indexOf( QStringLiteral( "setRawLevelSliders(" ), from );
+    ASSERT_TRUE( to > from );
+    const QString block = body.mid( from, to - from );
+    ASSERT_TRUE( block.contains( QStringLiteral(
+        "const int totalFrames = m_pMlvObject ? getMlvFrames( m_pMlvObject ) : 0; "
+        "const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment(); "
+        "const receipt_cut::OpenedCut opened = receipt_cut::openFor( *receipt, totalFrames, repairDisabled ); "
+        "if( opened.repairSkipped || opened.repaired ) { logInteractionEvent( "
+        "opened.repaired ? QStringLiteral(\"play.cut_range_repaired\") : QStringLiteral(\"play.cut_range_repair_disabled\"), "
+        "QStringLiteral(\"where=setSliders cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6\") "
+        ".arg( opened.beforeIn ) .arg( opened.beforeOut ) .arg( opened.normalized.cutIn ) .arg( opened.normalized.cutOut ) "
+        ".arg( totalFrames ) .arg( ui->horizontalSliderPosition->value() ) ); } if( opened.setsBoxes ) {" ) ) );
+    ASSERT_TRUE( block.contains( QStringLiteral(
+        "ui->spinBoxCutIn->setValue( receipt->cutIn() ); ui->spinBoxCutOut->setValue( receipt->cutOut() );" ) ) );
+    ASSERT_FALSE( block.contains( QStringLiteral( "receipt->setCut" ) ) );
+}
+
+// Row 7c. Every save row runs sessionReceipt; LookAssistScene pins that saveSession writes its result.
+TEST(ShortOpenSavedCut, PinSessionReceiptRestoresTheSavedCut )
+{
+    const QString body = functionText( QStringLiteral( "platform/qt/LookAssistLifecyclePolicy.h" ),
+        QStringLiteral( "inline Receipt sessionReceipt( Receipt r, const Owned &owned )\n{" ) );
+    ASSERT_TRUE( body.endsWith( QStringLiteral( "r.restoreSavedCut(); return r;" ) ) );
+}
+
+// Row 7d. Every save row runs savedCopy. Nothing stands between the copy and the write.
+TEST( ShortOpenSavedCut, PinExportReceiptWritesTheSavedCopy )
+{
+    const QString body = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "void MainWindow::on_actionExportReceipt_triggered()\n{" ) );
+    const int capture = body.indexOf( QStringLiteral( "setReceipt( ACTIVE_RECEIPT );" ) );
+    const int write = body.indexOf( QStringLiteral(
+        "ReceiptSettings saved = receipt_cut::savedCopy( *GET_RECEIPT( clipToExport ) ); writeXmlElementsToFile( &xmlWriter, &saved );" ) );
+    ASSERT_TRUE( capture > 0 );
+    ASSERT_TRUE( write > capture );
+    ASSERT_EQ( 1, body.count( QStringLiteral( "writeXmlElementsToFile(" ) ) );
+}
+
+// Row 7e: the text of a receipt holds the cut that the receipt shows, both ends, each under its own name.
+TEST( ShortOpenSavedCut, ReceiptTextHoldsBothEndsOfTheShownCut )
+{
+    ReceiptSettings r = receiptWithCut( 100, 900 );
+    openAndCapture( r, 700 );
+    ASSERT_TRUE( ( QStringList{ QStringLiteral( "cutIn=100" ), QStringLiteral( "cutOut=700" ) } ) == fileCutElements( r ) );
+}
+
+// An export job keeps the shown cut as well.
+TEST( ShortOpenSavedCut, PinExportJobsAndReceiptTextKeepTheShownCut )
+{
+    const QString job = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "bool MainWindow::addClipToExportQueue(int row, QString fileName)\n{" ) );
+    ASSERT_TRUE( job.contains( QStringLiteral( "receipt->setCutIn( GET_RECEIPT( row )->cutIn() );" ) ) );
+    ASSERT_TRUE( job.contains( QStringLiteral( "receipt->setCutOut( GET_RECEIPT( row )->cutOut() );" ) ) );
+    const QString text = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt)\n{" ) );
+    ASSERT_EQ( 1, text.count( QStringLiteral( "receipt_cut::writeXml( *xmlWriter, *receipt );" ) ) );
+    ASSERT_FALSE( text.contains( QStringLiteral( "\"cutIn\"" ) ) );
+    ASSERT_FALSE( text.contains( QStringLiteral( "\"cutOut\"" ) ) );
+}
+
+// Row 7f. Every save row runs capture. setReceipt calls captureReceiptControls before every save.
+TEST( ShortOpenSavedCut, PinTheBoxesGoIntoTheReceiptThroughCapture )
+{
+    const QString controls = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "void MainWindow::captureReceiptControls( ReceiptSettings *receipt )\n{" ) );
+    ASSERT_TRUE( controls.contains( QStringLiteral(
+        "receipt_cut::capture( *receipt, ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value() );" ) ) );
+    ASSERT_FALSE( controls.contains( QStringLiteral( "receipt->setCut" ) ) );
+    const QString set = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "void MainWindow::setReceipt( ReceiptSettings *receipt )\n{" ) );
+    ASSERT_TRUE( set.contains( QStringLiteral( "captureReceiptControls( receipt );" ) ) );
+}
+
+// Row 7g. Row 3e runs forPlay. Play writes the cut with two direct setters, because ClipOpenAbortR5Wiring finds and counts the
+// direct writes to the active receipt; so this row reads them, and does not run them.
+TEST( ShortOpenSavedCut, PinPlayTakesItsRangeFromForPlayAndWritesIt )
+{
+    const QString play = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
+        QStringLiteral( "bool MainWindow::normalizePlaybackCutRangeForLoadedClip( const char *where )\n{" ) );
+    ASSERT_TRUE( play.contains( QStringLiteral(
+        "const playback_frame_range::CutRange normalized = "
+        "receipt_cut::forPlay( ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), totalFrames );" ) ) );
+    ASSERT_TRUE( play.contains( QStringLiteral(
+        "ui->spinBoxCutIn->setValue( normalized.cutIn ); ui->spinBoxCutOut->setValue( normalized.cutOut ); "
+        "if( playbackCutRangeRepairWritesReceipt( normalized.changed, receiptOwnedByLoadedClip( \"play-cut-range-repair\" ) ) ) { "
+        "ACTIVE_RECEIPT->setCutIn( static_cast<uint32_t>( normalized.cutIn ) ); "
+        "ACTIVE_RECEIPT->setCutOut( static_cast<uint32_t>( normalized.cutOut ) ); }" ) ) );
 }

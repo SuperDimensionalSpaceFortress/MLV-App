@@ -222,6 +222,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ExportProcess.h \
     $$REPO_ROOT/platform/qt/DualIsoLevelSyncPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackFrameRange.h \
+    $$REPO_ROOT/platform/qt/ReceiptCut.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInput.h \
     $$REPO_ROOT/platform/qt/ViewerDoubleClickPolicy.h \
     $$REPO_ROOT/platform/qt/OutputDirIdentity.h \

@@ -341,6 +341,34 @@ public:
     int caRadius( void ){return m_caRadius;}
     uint32_t cutIn( void ) {return m_cutIn;}
     uint32_t cutOut( void ){return m_cutOut;}
+    // SHORT-OPEN-SHORTENS-SAVED-CUT-1: cutIn() and cutOut() are the cut that is shown, played and exported. A clip that opens
+    // shorter than its saved cut shows a shortened one. These give the cut to save: the one from before, until the user moves it.
+    // A clip that opened with no frames shows 0..0 and has no frame to move the cut to, so there it always stays.
+    uint32_t savedCutIn( void ) const  {return m_cutShortened && ( m_shownCutOut == 0 || m_cutIn  == m_shownCutIn )  ? m_keptCutIn  : m_cutIn;}
+    uint32_t savedCutOut( void ) const {return m_cutShortened && ( m_shownCutOut == 0 || m_cutOut == m_shownCutOut ) ? m_keptCutOut : m_cutOut;}
+    void restoreSavedCut( void )
+    {
+        const uint32_t in = savedCutIn();
+        const uint32_t out = savedCutOut();
+        m_cutIn = in;
+        m_cutOut = out;
+        m_cutShortened = false;
+    }
+    void takeCutForClip( uint32_t shownIn, uint32_t shownOut, uint32_t totalFrames )
+    {
+        // Only a valid cut that ends past the clip is kept. 0..0, an inverted cut, and a cut-out that no int holds (a saved -1) are
+        // repaired as before. A clip without frames repairs nothing, so there any cut is kept.
+        m_cutShortened = totalFrames == 0 || ( m_cutIn >= 1 && m_cutOut >= m_cutIn && m_cutOut > totalFrames && m_cutOut <= INT32_MAX );
+        if( m_cutShortened )
+        {
+            m_keptCutIn = m_cutIn;
+            m_keptCutOut = m_cutOut;
+            m_shownCutIn = shownIn;
+            m_shownCutOut = shownOut;
+        }
+        m_cutIn = shownIn;
+        m_cutOut = shownOut;
+    }
     uint8_t profile( void ){return m_profile;}
     int8_t tonemap( void ){return m_tonemap;}
     QString transferFunction( void ){return m_transferFunction;}
@@ -484,6 +512,11 @@ private:
     int m_filterStrength;
     uint32_t m_cutIn;
     uint32_t m_cutOut;
+    bool m_cutShortened = false;   // m_cutIn / m_cutOut were shortened to the opened clip; never saved
+    uint32_t m_keptCutIn = 0;      // the cut from before that, and the one that the app showed instead
+    uint32_t m_keptCutOut = 0;
+    uint32_t m_shownCutIn = 0;
+    uint32_t m_shownCutOut = 0;
     uint8_t m_profile;
     int8_t m_tonemap;
     QString m_transferFunction;
