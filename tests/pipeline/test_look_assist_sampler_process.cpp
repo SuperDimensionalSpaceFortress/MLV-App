@@ -3284,7 +3284,8 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
 /* The same through a real child, between two samples. What comes first is a matter of order here, not of the speed of the host. Play begins
  * with the first sample, so the next look takes the class down. Once that look has read its clock, it is held until the child has sent its
  * next sample and then until half of the limit has passed. So the look came before the half and the sample is read after it, and the child
- * has its own class by the time the caller is told. Each half is 5 s, and only a host that stands still for one of them fails the row. */
+ * has its own class by the time the caller is told. The limit itself is real time: on a host that is held up for the other half of it too,
+ * the sample is late, and then nobody may be told of it. */
 TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBackFirst)
 {
     const QString path = tinyClip();
@@ -3306,17 +3307,29 @@ TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBac
     };
     holdTheLook = [&] {
         const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
-        writeFile(log, "next\n", QIODevice::Append);
-        for (int i = 0; i < 1500 && !contentOf(log).endsWith("sent\n"); ++i) QThread::msleep(20);
-        sentInTheHold = contentOf(log).endsWith("sent\n");
+        bool asked = false;
+        for (int i = 0; i < 1500 && !sentInTheHold; ++i)
+        {
+            if (!asked) asked = writeFile(log, "next\n", QIODevice::Append);
+            QThread::msleep(20);
+            sentInTheHold = contentOf(log).endsWith("\nnext\nsent\n");
+        }
         while (sinceSample.elapsed() < options.noProgressMs / 2) QThread::msleep(10);
     };
     watch.onNextSample = [&](DWORD now) { atNextSample = now; };
     watch.pass = [&](DWORD now) { return atNextSample && now == BELOW_NORMAL_PRIORITY_CLASS; };
     watch.run(path, options);
+    const qint64 ended = sinceSample.isValid() ? sinceSample.elapsed() : 0;
     holdTheLook = {};
     ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.atSample);
     ASSERT_TRUE(sentInTheHold);
+    if (!watch.outcome.fallback.isEmpty())   // late
+    {
+        ASSERT_EQ(std::string("no_progress_timeout"), watch.outcome.fallback.toStdString());
+        ASSERT_TRUE(ended >= options.noProgressMs - 1000);   // this clock began a little after the one of run()
+        ASSERT_EQ(DWORD(0), atNextSample);
+        return;
+    }
     ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), atNextSample);
     ASSERT_TRUE(watch.enough);   // and the sample lets it give way again
     ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N\npriority=normal at_ms=N reason=silence\n"
@@ -4068,8 +4081,7 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     const QByteArray mode = qgetenv(childModeName);
     const auto send = [](const QByteArray &bytes) {
         _setmode(_fileno(stderr), _O_BINARY);
-        std::fwrite(bytes.constData(), 1, size_t(bytes.size()), stderr);
-        std::fflush(stderr);
+        return std::fwrite(bytes.constData(), 1, size_t(bytes.size()), stderr) == size_t(bytes.size()) && std::fflush(stderr) == 0;
     };
     if (mode == "exit") return 3;
     if (mode == "nothing") return 0;
@@ -4093,9 +4105,13 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     if (nextSample)   // when the player's side has asked for it in the log
     {
         const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
-        while (!contentOf(log).endsWith("next\n")) Sleep(10);
-        send(Frames::progress(2, 5));
-        writeFile(log, "sent\n", QIODevice::Append);
+        for (int i = 0; !contentOf(log).endsWith("\nnext\n"); ++i)
+        {
+            if (i == 6000) return 21;
+            Sleep(10);
+        }
+        if (!send(Frames::progress(2, 5))) return 22;
+        while (!writeFile(log, "sent\n", QIODevice::Append)) Sleep(10);   // the player's side gives up after a while, and ends this
     }
     if (mode == "stall" || ownClass || mode == "silent") { Sleep(60000); return 0; }
     // This executable's main() switched the dialogs off; MLVApp's does not.
