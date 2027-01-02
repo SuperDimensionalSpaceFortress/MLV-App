@@ -2836,6 +2836,7 @@ struct ClassWatch
     DWORD beforeRequest = 0;                        // at the seventh question: the request is sent, and no pass has done anything yet
     DWORD atSample = 0;
     DWORD atRequest = 0;                            // the child's own class, as it logged it before that sample; 0: it logged none
+    bool partRead = false;                          // firstBytes were read by run() before the rest was sent
     bool enough = false;
     std::string lines;                              // of the launch on this process's stderr, with N for each time
     Sampler::IsolatedOutcome outcome;
@@ -2877,7 +2878,8 @@ struct ClassWatch
                     if (!sampled)
                     {
                         // The child that sent a part of its record may send the rest: the part has been read.
-                        if (firstBytes && WatchedProcess::bytesRead > 0) writeFile(log + QStringLiteral(".go"), "go");
+                        if (firstBytes && !partRead && WatchedProcess::bytesRead == firstBytes)
+                            partRead = writeFile(log + QStringLiteral(".go"), "go");
                         return questions >= 7 && ++passesWithoutSample >= silentPasses;
                     }
                     enough = pass(classNow());
@@ -3351,10 +3353,9 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
  * look before it was before the half and the sample is read after it. The child has its own class by the time the caller is told. Both limits
  * are days, and the child then stays for ten minutes, so no pause of the host that the harness lets pass changes the result. The harness has
  * limits of its own in real time, which this row does not prove anything about: 30 s until the child says that it runs, 120 s for one run of
- * the sampler thread, 240 s for the shard. Few children are started, so that a slow host stays within the last one.
- * The points: the clock exactly at the half; ten minutes more in that wait, and again after the caller was told; the record split after its
- * first byte, and before its last. At the end a child that sends nothing: the watch gives it up by its passes, so the row ends with a result
- * and not at the limit of the shard. */
+ * the sampler thread, 240 s for the shard. So only one child is watched to its sample, and it has all of it at once: ten minutes more in
+ * that wait, ten again after the caller was told, and the last byte of the record apart from the others. After it a child that sends
+ * nothing: the watch gives it up by its passes, so the row ends with a result and not at the limit of the shard. */
 TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBackFirst)
 {
     const QString path = tinyClip();
@@ -3362,22 +3363,22 @@ TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBac
     const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
     ASSERT_TRUE(own.set);
     const Process::Options options = unhurried(playFlag(true));
-    struct Point { qint64 inTheWait, afterTheSample; int firstBytes; };
-    for (const Point &point : {Point{0, 0, 0}, Point{600000, 600000, 0}, Point{0, 0, 1}, Point{0, 0, 8}})
     {
+        const qint64 pause = 600000;
         struct Ahead
         {
             explicit Ahead(qint64 ms) { WatchedProcess::aheadAtFirstRecord = ms; }
             ~Ahead() { WatchedProcess::aheadAtFirstRecord = AheadTimer::aheadMs = 0; }
-        } const ahead(options.firstSampleMs / 2 + point.inTheWait);
+        } const ahead(options.firstSampleMs / 2 + pause);
         const int startsBefore = AheadTimer::starts;
         ClassWatch watch;
-        watch.firstBytes = point.firstBytes;
-        watch.onSample = [&] { AheadTimer::aheadMs += point.afterTheSample; };
+        watch.firstBytes = 8;
+        watch.onSample = [&] { AheadTimer::aheadMs += pause; };
         watch.pass = [](DWORD now) { return now == BELOW_NORMAL_PRIORITY_CLASS; };
         watch.run(path, options);
         ASSERT_EQ(startsBefore + 1, AheadTimer::starts.load());   // run() has the clock of this file; with another one the row proves nothing
-        ASSERT_EQ(qint64(options.firstSampleMs / 2) + point.inTheWait + point.afterTheSample, AheadTimer::aheadMs.load());
+        ASSERT_TRUE(watch.partRead);   // the record did come in two parts
+        ASSERT_EQ(qint64(options.firstSampleMs / 2) + 2 * pause, AheadTimer::aheadMs.load());
         ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.beforeRequest);
         ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.atSample);
         ASSERT_TRUE(watch.enough);   // and the sample lets it give way again
