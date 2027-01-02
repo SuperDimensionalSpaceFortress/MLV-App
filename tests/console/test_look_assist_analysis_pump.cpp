@@ -7,6 +7,8 @@
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/ReceiptParityPaths.h"
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/LookAssistAnalysis.h"
 
 #include <QTemporaryDir>
 
@@ -489,17 +491,20 @@ TEST(LookAssistAnalysisPump, TheProgressGoesAlsoWhenTheSettingsDoNotGoBack)
 }
 
 // A slider tells the clip about a value only when the value changes. Three of them go back, and telling the clip throws at every place
-// where it can, once and at each pair of two places. The clip never ends with another value than its slider shows, and after one throw
-// every setting is back.
+// where it can, once and at each pair of two places, also where it is told once more. The clip never ends with another value than its
+// slider shows, and every setting is back unless both tries of putting them back threw.
 TEST(LookAssistAnalysisPump, TheClipFollowsASliderThatMovedInATryThatThrew)
 {
     const int kSettings = 3, kBaseline = 2048, kMoved = 2040;
-    for( int first = 0; first <= kSettings; ++first )   // 0: nothing throws
+    const int kPlaces = 2 * kSettings + 2 * kSettings;   // two tries of putting all back, and two of telling each again
+    int thrownWhileToldAgain = 0;
+    for( int first = 0; first <= kPlaces; ++first )   // 0: nothing throws
     {
-        for( int second = first; second <= kSettings; ++second )   // the same place: only one throw
+        for( int second = first; second <= kPlaces; ++second )   // the same place: only one throw
         {
             std::vector<int> slider( kSettings, kMoved ), clip( kSettings, kMoved );
             int told = 0;
+            bool putBack = false;
             const auto tell = [&]( int i )
             {
                 ++told;
@@ -514,17 +519,73 @@ TEST(LookAssistAnalysisPump, TheClipFollowsASliderThatMovedInATryThatThrew)
                     slider[i] = kBaseline;
                     tell( i );
                 }
+                putBack = true;
             }, [&]()
             {
-                for( int i = 0; i < kSettings; ++i ) look_assist_lifecycle::deliver( [&]() { tell( i ); } );
+                const int before = told;
+                for( int i = 0; i < kSettings; ++i ) look_assist_lifecycle::deliverWithTwoTries( [&]() { tell( i ); } );
+                thrownWhileToldAgain += told - before - kSettings;
             } );
-            const bool twoThrows = first > 0 && second > first;
+            ASSERT_TRUE( putBack || second > first );   // one throw never ends both tries
             for( int i = 0; i < kSettings; ++i )
             {
                 ASSERT_EQ( slider[i], clip[i] );
-                ASSERT_TRUE( twoThrows || clip[i] == kBaseline );
+                ASSERT_TRUE( !putBack || clip[i] == kBaseline );
             }
         }
+    }
+    ASSERT_TRUE( thrownWhileToldAgain > 0 );
+}
+
+// The Film curve of a grade that failed goes back to the curve of before. The widget here stands in for Curves: it reads four lines, which
+// change together, and then gives each line to its channel of the engine, and every one of these steps can throw. After one throw the
+// widget, the engine and the receipt have the old curve.
+TEST(LookAssistAnalysisPump, TheCurveOfAFailedGradeGoesBackAfterOneThrow)
+{
+    struct Widget
+    {
+        QStringList lines, engine;
+        int step = 0, throwAt = 0;   // below 0: always
+        void mayThrow() { if( ++step == throwAt || throwAt < 0 ) throw std::bad_alloc(); }
+        void setConfiguration( const QString &text )
+        {
+            const QStringList read = text.split( QLatin1Char( '?' ) );
+            QStringList fresh;
+            for( int i = 0; i < 4; ++i ) { mayThrow(); fresh << read.value( i ); }
+            lines = fresh;
+            for( int i = 0; i < 4; ++i ) { mayThrow(); engine[i] = lines[i]; }
+        }
+    };
+    const QString base = ReceiptSettings().gradationCurve();
+    const QString film = lookAssistFilmGradationCurve( LookAssistScene::Night );
+    const QStringList baseLines = base.split( QLatin1Char( '?' ) ).mid( 0, 4 );
+    const QStringList filmLines = film.split( QLatin1Char( '?' ) ).mid( 0, 4 );
+    ASSERT_TRUE( baseLines.size() == 4 && filmLines.size() == 4 && baseLines != filmLines );
+    for( int throwAt = -1; throwAt <= 9; ++throwAt )   // 0 and 9: nothing throws
+    {
+        ReceiptSettings receipt;
+        receipt.setGradationCurve( film );
+        receipt.setLookAssistBaselineGradationCurve( base );
+        Widget widget;
+        widget.lines = widget.engine = filmLines;
+        widget.throwAt = throwAt;
+        look_assist_lifecycle::putBackWithTwoTries( [&]()
+        {
+            // As MainWindow::restoreLookAssistBaselineGradationCurve, whose text is compared by TheCurveGoesBackThroughTheHelper.
+            if( receipt.lookAssistBaselineGradationCurve().isEmpty() ) return;
+            const QString curve = lookAssistGradationCurveAfterFilmRestore( widget.lines.join( QLatin1Char( '?' ) ),
+                                                                            receipt.lookAssistBaselineGradationCurve() );
+            look_assist_lifecycle::putCurveBack( receipt, curve, [&]( const QString &shown ) { widget.setConfiguration( shown ); } );
+        }, []() {} );
+        if( throwAt < 0 )
+        {
+            ASSERT_TRUE( receipt.lookAssistBaselineGradationCurve() == base );   // not back, so what it takes to put it back stays
+            continue;
+        }
+        ASSERT_TRUE( lookAssistIsDefaultGradationCurve( widget.lines.join( QLatin1Char( '?' ) ) ) );
+        ASSERT_TRUE( widget.engine == widget.lines );
+        ASSERT_TRUE( lookAssistIsDefaultGradationCurve( receipt.gradationCurve() ) );
+        ASSERT_TRUE( receipt.lookAssistBaselineGradationCurve().isEmpty() );
     }
 }
 
@@ -2103,9 +2164,19 @@ TEST(LookAssistAnalysisPumpWiring, EverySettingThatGoesBackIsToldAgain)
 {
     const QString source = mainWindowSource();
     const QString tell = functionBody( source, QStringLiteral( "void MainWindow::tellBaselineSettingsAgain(" ) ).simplified();
-    ASSERT_TRUE( tell.contains( QStringLiteral( "ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );" ) ) );
-    ASSERT_TRUE( tell.contains( QStringLiteral( "deliver( [slider]() { emit slider->valueChanged( slider->value() ); } );" ) ) );
-    ASSERT_TRUE( tell.contains( QStringLiteral( "deliver( [this]() { toolButtonChromaSmoothChanged(); } );" ) ) );
+    // The whole body apart from the names, so nothing can stand in front of the loop or of a call.
+    const auto withoutNames = []( const QString &body )
+    {
+        const int from = body.indexOf( QStringLiteral( "{ ui->" ) ), to = body.indexOf( QStringLiteral( " };" ), from );
+        return from > 0 && to > from ? body.left( from ) + body.mid( to + 1 ) : QString();
+    };
+    const QString expected = QStringLiteral( "void MainWindow::tellBaselineSettingsAgain() { "
+        "look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth ); "
+        "const std::initializer_list<QAbstractSlider *> sliders = }; for( QAbstractSlider *slider : sliders ) "
+        "look_assist_lifecycle::deliverWithTwoTries( [slider]() { emit slider->valueChanged( slider->value() ); } ); "
+        "look_assist_lifecycle::deliverWithTwoTries( [this]() { toolButtonChromaSmoothChanged(); } );" );
+    ASSERT_TRUE( withoutNames( tell ) == expected );
+    ASSERT_FALSE( withoutNames( QString( tell ).replace( QStringLiteral( "for( QAbs" ), QStringLiteral( "if( false ) for( QAbs" ) ) ) == expected );
     int moved = 0;
     for( const char *signature : { "void MainWindow::restoreLookAssistBaseline(", "void MainWindow::setRawLevelSliders(" } )
     {
@@ -2120,6 +2191,17 @@ TEST(LookAssistAnalysisPumpWiring, EverySettingThatGoesBackIsToldAgain)
         }
     }
     ASSERT_EQ( 12, moved );   // eight of the grade, and black and white in both orders
+}
+
+// What TheCurveOfAFailedGradeGoesBackAfterOneThrow runs is what the window does.
+TEST(LookAssistAnalysisPumpWiring, TheCurveGoesBackThroughTheHelper)
+{
+    const QString restore = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::restoreLookAssistBaselineGradationCurve(" ) ).simplified();
+    ASSERT_TRUE( restore == QStringLiteral( "void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *receipt ) { "
+        "if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return; "
+        "const QString curve = lookAssistGradationCurveAfterFilmRestore( ui->labelCurves->configuration(), "
+        "receipt->lookAssistBaselineGradationCurve() ); "
+        "look_assist_lifecycle::putCurveBack( *receipt, curve, [this]( const QString &shown ) { ui->labelCurves->setConfiguration( shown ); } );" ) );
 }
 
 // The export of a clip with a moving look measures a curve when its apply left none. An apply that threw is over, so nothing is measured.
