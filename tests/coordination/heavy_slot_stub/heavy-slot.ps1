@@ -1,6 +1,8 @@
 # Test stub of the machine heavy-slot CLI (C:\ProgramData\HeavySlot\bin\heavy-slot.ps1), for test_build_guard.py.
 # It never touches a kernel mutex or the real state directory. STUB_HEAVY_SLOT_MODE picks the behaviour:
 #   run        print the ticket line, run the command after '--', return its exit code (the real run path)
+#   unguarded  as run, but export no HEAVY_SLOT_HELD / HEAVY_SLOT_HELD_START: heavy-slot's own fail-open (M6) that runs the holder
+#              without its slot, so the holder writes owner=none
 #   marked75   print the ticket line, write a marker that names this run to --exit-file, exit 75
 #   unmarked75 print the ticket line, exit 75 with no marker
 #   forged75   print the ticket line, write a marker with another nonce, exit 75
@@ -9,10 +11,15 @@
 #   bare       print the ticket line, exit STUB_HEAVY_SLOT_CODE before any admission, no marker
 #   readyexit  stands in for a holder that wrote its ready file and then ended: write the ready file named in the
 #              holder's -EncodedCommand, wait STUB_HEAVY_SLOT_HOLD_S seconds (default 0), exit STUB_HEAVY_SLOT_CODE (default 0)
+#   passthrough  heavy-slot's nested run under a verified ancestor slot: ticket passthrough-<pid>, inherited HEAVY_SLOT_HELD kept, then run
 #   pinwarn    print heavy-slot's own PIN MISMATCH warning, then behave as run
 #   queued     a scripted queue with NO real time passing: STUB_HEAVY_SLOT_QUEUE_MIN is how many minutes of other work stand ahead of this
 #              ticket. A --wait of at least that many minutes is admitted (behaves as run); a shorter one is the timed-out refusal (behaves
 #              as marked75). Each call is a NEW ticket, as in the real CLI, so a refused caller that retries starts at the back.
+#   slots      the real CLI's rule for a shared ticket, on plain files (no mutex): this run waits up to --wait for ANY ONE free slot k below
+#              its own HEAVY_SLOT_COUNT (unset or not a number: 1), a slot being the file STUB_HEAVY_SLOT_DIR\slot-<k>.lock held open with
+#              no sharing. Admitted, it behaves as run and gives the slot back when it ends (its log line names the slot); else marked75.
+#              The queue order of the real CLI is not modelled.
 #   readyorphan  a holder child writes the ready file and ends (after STUB_HEAVY_SLOT_CHILD_S seconds, default 0), while
 #              heavy-slot itself stays up STUB_HEAVY_SLOT_HOLD_S
 #              seconds (its release work after the child), then exits STUB_HEAVY_SLOT_CODE (default 0).
@@ -32,6 +39,9 @@
 $argv = @($args)
 $mode = if ($env:STUB_HEAVY_SLOT_MODE) { $env:STUB_HEAVY_SLOT_MODE } else { 'run' }
 $ticket = 'stub-{0}' -f $PID
+# passthrough: heavy-slot's own nested run (Test-HeldPassthrough verified an ancestor's slot): ticket passthrough-<pid>, the inherited
+# HEAVY_SLOT_HELD / _START left as they are, the class never looked at.
+if ($mode -eq 'passthrough') { $ticket = 'passthrough-{0}' -f $PID }
 $nonce = [Guid]::NewGuid().ToString('N')
 [Console]::Error.WriteLine("HEAVY-SLOT TICKET $ticket $nonce")
 $exitFile = $null
@@ -56,11 +66,27 @@ function Get-StubReadyPath {
     $holder = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
     if ($holder -match "(?m)^Set-Content -LiteralPath '((?:[^']|'')+)'") { return ($Matches[1] -replace "''", "'") }
 }
-if ($mode -eq 'queued') {
-    $waitMin = 0.0
-    for ($i = 0; $i -lt $argv.Count; $i++) {
-        if ($argv[$i] -eq '--wait' -and $argv[$i + 1] -match '^(\d+(\.\d+)?)m$') { $waitMin = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+$waitMin = 0.0
+for ($i = 0; $i -lt $argv.Count; $i++) {
+    if ($argv[$i] -eq '--') { break }
+    if ($argv[$i] -eq '--wait' -and $argv[$i + 1] -match '^(\d+(\.\d+)?)m$') { $waitMin = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+}
+$slotFile = $null
+if ($mode -eq 'slots') {
+    $slotCount = 0
+    if (-not [int]::TryParse([string]$env:HEAVY_SLOT_COUNT, [ref]$slotCount) -or $slotCount -lt 1) { $slotCount = 1 }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        for ($k = 0; $k -lt $slotCount -and -not $slotFile; $k++) {
+            try { $slotFile = [IO.File]::Open((Join-Path $env:STUB_HEAVY_SLOT_DIR "slot-$k.lock"), 'OpenOrCreate', 'ReadWrite', 'None'); $record.slot = $k } catch [IO.IOException] { }
+        }
+        if ($slotFile -or $clock.Elapsed.TotalMinutes -ge $waitMin) { break }
+        Start-Sleep -Milliseconds 100
     }
+    $mode = if ($slotFile) { 'run' } else { 'marked75' }
+    $record.mode = "slots->$mode"
+}
+if ($mode -eq 'queued') {
     $mode = if ($waitMin -ge [double]::Parse($env:STUB_HEAVY_SLOT_QUEUE_MIN, [Globalization.CultureInfo]::InvariantCulture)) { 'run' } else { 'marked75' }
     $record.mode = "queued->$mode"
 }
@@ -112,9 +138,16 @@ switch ($mode) {
     default {
         if ($env:STUB_HEAVY_SLOT_DELAY_S) { Start-Sleep -Seconds ([int]$env:STUB_HEAVY_SLOT_DELAY_S) }
         $record.childStart = [DateTime]::UtcNow.ToString('o')
-        $env:HEAVY_SLOT_HELD = "${ticket}:$PID"
-        # Like the real CLI, the owner's start time goes beside it; STUB_HEAVY_SLOT_HELD_START stands in for a reused pid.
-        $env:HEAVY_SLOT_HELD_START = if ($env:STUB_HEAVY_SLOT_HELD_START) { $env:STUB_HEAVY_SLOT_HELD_START } else { (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
+        if ($mode -eq 'passthrough') {
+            # nothing exported: the child inherits the ancestor's HEAVY_SLOT_HELD as the guard passed it
+        } elseif ($mode -eq 'unguarded') {
+            # heavy-slot's own fail-open (M6): the holder runs WITHOUT the slot, so nothing is exported and it writes owner=none.
+            $env:HEAVY_SLOT_HELD = $null; $env:HEAVY_SLOT_HELD_START = $null
+        } else {
+            $env:HEAVY_SLOT_HELD = "${ticket}:$PID"
+            # Like the real CLI, the owner's start time goes beside it; STUB_HEAVY_SLOT_HELD_START stands in for a reused pid.
+            $env:HEAVY_SLOT_HELD_START = if ($env:STUB_HEAVY_SLOT_HELD_START) { $env:STUB_HEAVY_SLOT_HELD_START } else { (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
+        }
         $exe = $command[0]
         $rest = @(if ($command.Count -gt 1) { $command[1..($command.Count - 1)] })
         & $exe @rest
@@ -122,5 +155,6 @@ switch ($mode) {
         $record.childEnd = [DateTime]::UtcNow.ToString('o')
     }
 }
+if ($slotFile) { $slotFile.Dispose() }
 if ($env:STUB_HEAVY_SLOT_LOG) { Add-Content -LiteralPath $env:STUB_HEAVY_SLOT_LOG -Value ($record | ConvertTo-Json -Compress) -Encoding ascii }
 exit $code

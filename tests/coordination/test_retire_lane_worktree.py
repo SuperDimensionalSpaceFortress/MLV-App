@@ -4411,6 +4411,14 @@ UNRESOLVED_EXECUTED_SITES = {
         ('[scriptblock]::Create("[CmdletBinding()] param()`n" + $fragment)',
          "the -Command build fragment its caller hands build-guard (mingw32-make / qmake lines), run in-process and waited on under the host "
          "memory guard; a tracked caller passes it as a literal, which rule S scans in the caller's own file"),
+        ("$r = & ([scriptblock]::Create($script:BuildGuardLockReadSource)) $Path $delayMs",
+         "BUILD-SLOT-SCALE-TO-HOST-1 r7 (the site is from r6, sol B4): Read-BuildGuardLockFile without a deadline runs $script:BuildGuardLockReadSource, the "
+         "single-quoted here-string assigned once at top level just above it (its only writer), in-process. It stats, opens and reads one slot file with .NET "
+         "calls and launches nothing; the path and the test stall are arguments, never part of the text "
+         "(test_launcher_census_build_guard_lock_read_script_is_one_literal_that_only_reads)"),
+        ("[void]$ps.AddScript($script:BuildGuardLockReadSource).AddArgument($Path).AddArgument($delayMs)",
+         "BUILD-SLOT-SCALE-TO-HOST-1 r7: the same single-quoted literal with an admission deadline, on a runspace of this process that is waited on for at most "
+         "what is left of that deadline; it only reads, and an abandoned worker holds no slot and deletes nothing"),
     ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
         ("& $command[0] -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '$ready'",
@@ -4687,6 +4695,21 @@ def test_launcher_census_build_guard_holder_is_its_one_encoded_launch_and_only_h
     for launch in ("Start-Process", "-File", "-Command", "-EncodedCommand", "Invoke-Expression", "Create(", "AddScript", "cmd", "& "):
         assert launch not in body, f"the encoded holder body now carries {launch!r}: it must only write the ready file and wait"
     assert "Set-Content -LiteralPath" in body and "Test-Path -LiteralPath" in body and "Start-Sleep -Milliseconds 500" in body
+
+
+def test_launcher_census_build_guard_lock_read_script_is_one_literal_that_only_reads():
+    """BUILD-SLOT-SCALE-TO-HOST-1 r7: the two classified lock-read sites run ONE literal with one writer, made of .NET reads only."""
+    t = (REPO / "tools/coordination/build-guard.ps1").read_text(encoding="ascii").replace("\r\n", "\n")
+    assert t.count("$script:BuildGuardLockReadSource = @'\n") == 1, "the lock-read script is a single-quoted here-string"
+    assert len(re.findall(r"BuildGuardLockReadSource\b", t)) == 3, "one writer and the two classified executions, nothing else"
+    body = t.split("$script:BuildGuardLockReadSource = @'\n", 1)[1].split("\n'@", 1)[0]
+    # Every type it calls is on this list, and it calls no command: no launch, no write, no delete can hide in it.
+    assert set(re.findall(r"\[([\w.]+)\]::", body)) == {"Threading.Thread", "IO.Directory", "IO.FileStream", "IO.FileMode", "IO.FileAccess",
+                                                        "IO.StreamReader", "DateTime", "IO.File"}
+    assert set(re.findall(r"\[IO\.(?:File|Directory)\]::(\w+)", body)) == {"Exists", "GetLastWriteTimeUtc"}
+    assert "[IO.FileMode]::Open," in body and "[IO.FileAccess]::Read," in body
+    for launch in ("&", "Start-", "Invoke-", "Remove-", "Set-", "New-", "iex", "Create(", "AddScript", "Delete(", "Process"):
+        assert launch not in body, f"the lock-read script now carries {launch!r}: it must only read"
 
 
 def test_launcher_census_not_a_launch_is_exact_so_a_real_launch_of_that_shape_still_counts():

@@ -6,11 +6,13 @@ do before anyone adopts it.
 
 ## What the A/B changes, and what it never changes
 
-* **Builds stay at count 1.** `tools/coordination/build-guard.ps1` strips `HEAVY_SLOT_COUNT` from every build's heavy-slot call and
-  accepts only a slot-0-of-1 inherited holder, and MLV builds also hold a one-slot MLV build lock. Two builds at once is out of scope
-  (a later card that widens that lock).
+* **Builds never take the switch's count.** `tools/coordination/build-guard.ps1` strips the inherited `HEAVY_SLOT_COUNT` from every
+  build's heavy-slot call and sets the canonical registry count instead (Machine, then User scope; 1 when absent or invalid), and it
+  accepts only an inherited holder of one slot of that canonical set (BUILD-SLOT-SCALE-TO-HOST-1 r2). With a registry count of 1 builds
+  stay serial; with a larger one up to that many guarded builds run at once, each in its own MLV build slot.
 * **In B blocks the fast-suites pytest ticket runs with `HEAVY_SLOT_COUNT=2`.** `hub-tools\fast-suites-for-diff.ps1` does not strip the
-  variable, so it inherits it. Possible overlaps: build + pytest, pytest + pytest. Never build + build.
+  variable, so it inherits it. Possible overlaps: build + pytest, pytest + pytest, and build + build only when the canonical registry
+  count is above 1 (the switch never adds one).
 * heavy-slot itself (`C:\ProgramData\HeavySlot\bin`, machine-owned, owner-only install) is never edited, installed or probed. This
   folder reads `C:\ProgramData\HeavySlot\{ledger.jsonl, receipts\, held\}` read-only. No file here calls heavy-slot's reporting verb
   (it sweeps live waiters), opens a slot mutex, or waits on one. A test pins that.
