@@ -6351,6 +6351,65 @@ static int llrawproc_worker_reduced_iso_notch(llrawprocWorkerState_t * worker,
     return 1;
 }
 
+static void undo_14bit(uint16_t * raw_image_buff, size_t raw_image_size, uint32_t bpp);
+
+static int llrawproc_buffer_has_nonzero_u16(const uint16_t * buf, size_t byte_size)
+{
+    if (!buf || byte_size < sizeof(uint16_t)) return 0;
+    const size_t count = byte_size / sizeof(uint16_t);
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (buf[i] != 0) return 1;
+    }
+    return 0;
+}
+
+static void llrawproc_rollback_dual_iso_failure(
+    const mlvObject_t * video,
+    llrawprocWorkerState_t * worker,
+    uint16_t * raw_image_buff,
+    size_t raw_image_size,
+    const uint16_t * dual_iso_failure_backup,
+    int original_bits_per_pixel,
+    const char * reason)
+{
+    if (dual_iso_failure_backup && raw_image_buff && raw_image_size > 0)
+    {
+        memcpy(raw_image_buff, dual_iso_failure_backup, raw_image_size);
+    }
+    if (original_bits_per_pixel > 0 && original_bits_per_pixel < 14
+        && raw_image_buff && raw_image_size > 0)
+    {
+        undo_14bit(raw_image_buff,
+                   raw_image_size,
+                   (uint32_t)original_bits_per_pixel);
+    }
+    if (worker)
+    {
+        llrawproc_restore_worker_runtime_state(
+            worker,
+            &worker->seeded_runtime_state);
+        if (video)
+        {
+            worker->dng_bit_depth = original_bits_per_pixel > 0
+                ? original_bits_per_pixel
+                : video->RAWI.raw_info.bits_per_pixel;
+            worker->dng_black_level = video->RAWI.raw_info.black_level;
+            worker->dng_white_level = video->RAWI.raw_info.white_level;
+        }
+        const llrawproc_runtime_state_t fallback_state =
+            llrawproc_capture_worker_runtime_state(worker);
+        llrawproc_note_output_levels(video, &fallback_state);
+    }
+    g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
+    fprintf(stderr,
+            "[DISO_BLACK_FRAME_GUARD] fallback reason=%s bpp=%d black=%d white=%d\n",
+            reason ? reason : "unknown",
+            video ? video->RAWI.raw_info.bits_per_pixel : original_bits_per_pixel,
+            video ? video->RAWI.raw_info.black_level : 0,
+            video ? video->RAWI.raw_info.white_level : 0);
+}
+
 static uint16_t * llrawproc_worker_capture_dual_iso_failure_backup(
     llrawprocWorkerState_t * worker,
     const uint16_t * source,
@@ -6981,10 +7040,32 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     int claimed_vertical_stripes_request = 0;
     int vertical_stripes_compute_succeeded = 0;
 
+    /* Sync raw_info geometry to the unpacked buffer dimensions (x_res x y_res)
+     * BEFORE make_14bit checks pixel extents, matching _with_dims. Note that
+     * raw_width / raw_height for focus/bad-pixel maps were saved above. */
+    raw_info.width = x_res;
+    raw_info.height = y_res;
+    raw_info.pitch = x_res;
+    raw_info.active_area.x1 = 0;
+    raw_info.active_area.y1 = 0;
+    raw_info.active_area.x2 = raw_info.width;
+    raw_info.active_area.y2 = raw_info.height;
+
     if (original_bits_per_pixel < 14)
     {
         if (!make_14bit(raw_image_buff, raw_image_size, &raw_info))
         {
+            if (video->llrawproc && video->llrawproc->diso_validity && video->llrawproc->dual_iso == 1)
+            {
+                llrawproc_rollback_dual_iso_failure(
+                    video,
+                    worker,
+                    NULL,
+                    0,
+                    NULL,
+                    original_bits_per_pixel,
+                    "make_14bit_failed");
+            }
             if (using_stack_worker) llrawproc_free_worker_state(worker);
             return;
         }
@@ -7379,6 +7460,28 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         int restricted_lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && raw_info.white_level < 15000;
         size_t restricted_pixel_count = 0;
 
+        if (dual_iso_mode == 1)
+        {
+            dual_iso_failure_backup =
+                llrawproc_worker_capture_dual_iso_failure_backup(
+                    worker,
+                    raw_image_buff,
+                    raw_image_size);
+            if (!dual_iso_failure_backup)
+            {
+                llrawproc_rollback_dual_iso_failure(
+                    video,
+                    worker,
+                    raw_image_buff,
+                    raw_image_size,
+                    NULL,
+                    original_bits_per_pixel,
+                    "backup_alloc_failed");
+                if (using_stack_worker) llrawproc_free_worker_state(worker);
+                return;
+            }
+        }
+
         if (restricted_lossless)
         {
             uint32_t restricted_frame_size = 0;
@@ -7389,33 +7492,16 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 || restricted_pixel_count > SIZE_MAX / sizeof(uint16_t)
                 || restricted_pixel_count * sizeof(uint16_t) != raw_image_size)
             {
-                if (original_bits_per_pixel < 14)
-                {
-                    undo_14bit(raw_image_buff,
-                               raw_image_size,
-                               original_bits_per_pixel);
-                }
+                llrawproc_rollback_dual_iso_failure(
+                    video,
+                    worker,
+                    raw_image_buff,
+                    raw_image_size,
+                    dual_iso_failure_backup,
+                    original_bits_per_pixel,
+                    "restricted_extents_failed");
                 if (using_stack_worker) llrawproc_free_worker_state(worker);
                 return;
-            }
-            if (dual_iso_mode == 1)
-            {
-                dual_iso_failure_backup =
-                    llrawproc_worker_capture_dual_iso_failure_backup(
-                        worker,
-                        raw_image_buff,
-                        raw_image_size);
-                if (!dual_iso_failure_backup)
-                {
-                    if (original_bits_per_pixel < 14)
-                    {
-                        undo_14bit(raw_image_buff,
-                                   raw_image_size,
-                                   original_bits_per_pixel);
-                    }
-                    if (using_stack_worker) llrawproc_free_worker_state(worker);
-                    return;
-                }
             }
             const double dual_iso_start = mlv_stage_timing_now();
 #ifndef STDOUT_SILENT
@@ -7430,12 +7516,14 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                         low_iso,
                                         high_iso))
             {
-                if (original_bits_per_pixel < 14)
-                {
-                    undo_14bit(raw_image_buff,
-                               raw_image_size,
-                               original_bits_per_pixel);
-                }
+                llrawproc_rollback_dual_iso_failure(
+                    video,
+                    worker,
+                    raw_image_buff,
+                    raw_image_size,
+                    dual_iso_failure_backup,
+                    original_bits_per_pixel,
+                    "scale_restricted_range_failed");
                 if (using_stack_worker) llrawproc_free_worker_state(worker);
                 return;
             }
@@ -7909,21 +7997,34 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 &g_llrawproc_last_dual_iso_full20bit_timing);
             dual_iso_ms += (mlv_stage_timing_now() - dual_iso_start) * 1000.0;
 
+            const char * diso_fail_reason = NULL;
             if (!dual_iso_recon_ok)
             {
-                if (dual_iso_failure_backup)
-                {
-                    memcpy(raw_image_buff, dual_iso_failure_backup, raw_image_size);
-                }
-                if (original_bits_per_pixel < 14)
-                {
-                    undo_14bit(raw_image_buff,
-                               raw_image_size,
-                               original_bits_per_pixel);
-                }
-                llrawproc_restore_worker_runtime_state(
+                diso_fail_reason = "diso_recon_failed";
+            }
+            else if (raw_info.white_level <= raw_info.black_level)
+            {
+                dual_iso_recon_ok = 0;
+                diso_fail_reason = "post_recon_invalid_bw_levels";
+            }
+            else if (!gpu_playback_prepare_only_used
+                     && llrawproc_buffer_has_nonzero_u16(dual_iso_failure_backup, raw_image_size)
+                     && !llrawproc_buffer_has_nonzero_u16(raw_image_buff, raw_image_size))
+            {
+                dual_iso_recon_ok = 0;
+                diso_fail_reason = "post_recon_all_zero_collapse";
+            }
+
+            if (!dual_iso_recon_ok)
+            {
+                llrawproc_rollback_dual_iso_failure(
+                    video,
                     worker,
-                    &worker->seeded_runtime_state);
+                    raw_image_buff,
+                    raw_image_size,
+                    dual_iso_failure_backup,
+                    original_bits_per_pixel,
+                    diso_fail_reason);
             }
             else
             {
@@ -8813,29 +8914,30 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
         /* Attempted: every early return below reports NOT_APPLIED. */
         g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
         int restricted_lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && raw_info.white_level < 15000;
-        uint16_t * dual_iso_failure_backup = NULL;
+        const double failure_backup_start = mlv_stage_timing_now();
+        uint16_t * dual_iso_failure_backup =
+            llrawproc_worker_capture_dual_iso_failure_backup(
+                worker,
+                raw_image_buff,
+                raw_image_size);
+        g_llrawproc_last_residual.failure_backup_ms =
+            (mlv_stage_timing_now() - failure_backup_start) * 1000.0;
+        if (!dual_iso_failure_backup)
+        {
+            llrawproc_rollback_dual_iso_failure(
+                video,
+                worker,
+                raw_image_buff,
+                raw_image_size,
+                NULL,
+                original_bits_per_pixel,
+                "with_dims_backup_alloc_failed");
+            if (using_stack_worker) llrawproc_free_worker_state(worker);
+            return 0;
+        }
         if (restricted_lossless)
         {
-            const double failure_backup_start = mlv_stage_timing_now();
-            dual_iso_failure_backup =
-                llrawproc_worker_capture_dual_iso_failure_backup(
-                    worker,
-                    raw_image_buff,
-                    raw_image_size);
-            if (!dual_iso_failure_backup)
-            {
-                if (original_bits_per_pixel < 14)
-                {
-                    undo_14bit(raw_image_buff,
-                               raw_image_size,
-                               original_bits_per_pixel);
-                }
-                if (using_stack_worker) llrawproc_free_worker_state(worker);
-                return 0;
-            }
             const double dual_iso_start = mlv_stage_timing_now();
-            g_llrawproc_last_residual.failure_backup_ms =
-                (dual_iso_start - failure_backup_start) * 1000.0;
             int low_iso = MIN(diso1, diso2);
             int high_iso = MAX(diso1, diso2);
             if (!scale_restricted_range(&raw_info,
@@ -8844,15 +8946,14 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                                         low_iso,
                                         high_iso))
             {
-                if (original_bits_per_pixel < 14)
-                {
-                    undo_14bit(raw_image_buff,
-                               raw_image_size,
-                               original_bits_per_pixel);
-                }
-                llrawproc_restore_worker_runtime_state(
+                llrawproc_rollback_dual_iso_failure(
+                    video,
                     worker,
-                    &worker->seeded_runtime_state);
+                    raw_image_buff,
+                    raw_image_size,
+                    dual_iso_failure_backup,
+                    original_bits_per_pixel,
+                    "with_dims_scale_restricted_range_failed");
                 if (using_stack_worker) llrawproc_free_worker_state(worker);
                 return 0;
             }
@@ -8948,23 +9049,35 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                                    (uint64_t)(notch_ms * 1000.0 + 0.5), __ATOMIC_RELAXED);
             }
         }
-        const int dual_iso_recon_ok = dual_iso_recon_core_ok && reduced_iso_notch_ok;
+        int dual_iso_recon_ok = dual_iso_recon_core_ok && reduced_iso_notch_ok;
+        const char * with_dims_fail_reason = NULL;
+        if (!dual_iso_recon_ok)
+        {
+            with_dims_fail_reason = "with_dims_diso_recon_failed";
+        }
+        else if (raw_info.white_level <= raw_info.black_level)
+        {
+            dual_iso_recon_ok = 0;
+            with_dims_fail_reason = "with_dims_post_recon_invalid_bw_levels";
+        }
+        else if (!(flags & LLRP_WITH_DIMS_GPU_PLAYBACK_TEXTURE)
+                 && llrawproc_buffer_has_nonzero_u16(dual_iso_failure_backup, raw_image_size)
+                 && !llrawproc_buffer_has_nonzero_u16(raw_image_buff, raw_image_size))
+        {
+            dual_iso_recon_ok = 0;
+            with_dims_fail_reason = "with_dims_post_recon_all_zero_collapse";
+        }
 
         if (!dual_iso_recon_ok)
         {
-            if (dual_iso_failure_backup)
-            {
-                memcpy(raw_image_buff, dual_iso_failure_backup, raw_image_size);
-            }
-            if (original_bits_per_pixel < 14)
-            {
-                undo_14bit(raw_image_buff,
-                           raw_image_size,
-                           original_bits_per_pixel);
-            }
-            llrawproc_restore_worker_runtime_state(
+            llrawproc_rollback_dual_iso_failure(
+                video,
                 worker,
-                &worker->seeded_runtime_state);
+                raw_image_buff,
+                raw_image_size,
+                dual_iso_failure_backup,
+                original_bits_per_pixel,
+                with_dims_fail_reason);
             g_llrawproc_last_dual_iso_ms = dual_iso_ms;
             g_llrawproc_last_total_ms =
                 (mlv_stage_timing_now() - apply_start) * 1000.0;
@@ -9577,6 +9690,21 @@ void llrpSetDualIsoValidity(mlvObject_t * video, int diso_force)
 int llrpHQDualIso(mlvObject_t * video)
 {
     return (video->llrawproc->dual_iso == 1) && video->llrawproc->diso_validity && (llrpGetFixRawMode(video));
+}
+
+int llrpHQDualIsoAppliedForCurrentThread(mlvObject_t * video)
+{
+    if (!video || !video->llrawproc || !llrpHQDualIso(video)) return 0;
+    const int outcome = llrpGetLastDualIsoOutcome();
+    return outcome != LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED
+        && outcome != LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED;
+}
+
+int llrpRawFrameBitShiftForCurrentThread(mlvObject_t * video)
+{
+    if (!video) return 0;
+    if (llrpHQDualIsoAppliedForCurrentThread(video)) return 0;
+    return 16 - video->RAWI.raw_info.bits_per_pixel;
 }
 
 /* Seed shared->diso_pattern from a FULL-RESOLUTION raw frame when it is still

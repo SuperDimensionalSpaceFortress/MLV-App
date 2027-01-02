@@ -87,6 +87,14 @@ int llrpHQDualIso(mlvObject_t * video)
 {
     return (video->llrawproc->dual_iso == 1) && video->llrawproc->diso_validity && video->llrawproc->fix_raw;
 }
+int llrpHQDualIsoAppliedForCurrentThread(mlvObject_t * video)
+{
+    return llrpHQDualIso(video);
+}
+int llrpRawFrameBitShiftForCurrentThread(mlvObject_t * video)
+{
+    return llrpHQDualIsoAppliedForCurrentThread(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+}
 void llrpResetDngBWLevels(mlvObject_t * video)
 {
     video->llrawproc->dng_black_level = getMlvBlackLevel(video);

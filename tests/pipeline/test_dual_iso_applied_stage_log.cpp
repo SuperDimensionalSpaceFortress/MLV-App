@@ -908,3 +908,83 @@ TEST(DualIsoAppliedStageLog, RecordsOfOneUnitStayWholeWhenTheLogOpensLateAndStde
             true, true);
     }
 }
+
+TEST(DualIsoAppliedOutcome, TwelveBitGeometryMismatchMake14BitStillAppliesDualIso)
+{
+    MlvPipelineFixture fixture;
+    open_dual_iso_outcome_fixture(fixture);
+    mlvObject_t * const video = fixture.video();
+    const std::vector<uint16_t> source14 = decode_dual_iso_outcome_frame(fixture);
+    std::vector<uint16_t> source12(source14.size());
+    for (std::size_t i = 0; i < source14.size(); ++i)
+    {
+        source12[i] = static_cast<uint16_t>(source14[i] >> 2);
+    }
+
+    video->MLVI.videoClass &= static_cast<uint16_t>(~MLV_VIDEO_CLASS_FLAG_LJ92);
+    video->RAWI.raw_info.bits_per_pixel = 12;
+    video->RAWI.raw_info.black_level = video->RAWI.raw_info.black_level >> 2;
+    video->RAWI.raw_info.white_level = 4095;
+    video->RAWI.raw_info.width = fixture.width() + 160;
+    video->RAWI.raw_info.height = fixture.height() + 1;
+    video->llrawproc->diso_pattern = 0;
+
+    std::vector<uint16_t> out;
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED),
+              run_dual_iso_outcome(fixture, false, source12, out));
+    ASSERT_EQ(1, llrpHQDualIsoAppliedForCurrentThread(video));
+    ASSERT_EQ(0, llrpRawFrameBitShiftForCurrentThread(video));
+
+    int bit_depth = -1, black_level = -1, white_level = -1;
+    ASSERT_EQ(1, llrpLastOutputLevelsForCurrentThread(video, &bit_depth, &black_level, &white_level));
+    ASSERT_EQ(16, bit_depth);
+    ASSERT_TRUE(white_level > black_level);
+    ASSERT_FALSE(out == source12);
+}
+
+TEST(DualIsoAppliedOutcome, FailedHqDualIsoRestoresBitDepthAndShiftInsteadOfCrushingToBlack)
+{
+    for (const bool twelve_bit : { false, true })
+    {
+        for (const bool with_dims : { false, true })
+        {
+            MlvPipelineFixture fixture;
+            open_dual_iso_outcome_fixture(fixture);
+            mlvObject_t * const video = fixture.video();
+            const std::vector<uint16_t> decoded = decode_dual_iso_outcome_frame(fixture);
+            std::vector<uint16_t> source(decoded.size());
+
+            if (twelve_bit)
+            {
+                video->MLVI.videoClass &= static_cast<uint16_t>(~MLV_VIDEO_CLASS_FLAG_LJ92);
+                video->RAWI.raw_info.bits_per_pixel = 12;
+                video->RAWI.raw_info.black_level = 512;
+                video->RAWI.raw_info.white_level = 4095;
+                video->RAWI.raw_info.width = fixture.width() + 160;
+                video->RAWI.raw_info.height = fixture.height() + 1;
+                std::fill(source.begin(), source.end(), static_cast<uint16_t>(620));
+            }
+            else
+            {
+                source = decoded;
+                llrpSetDualIsoInterpolationMethod(video, 2);
+            }
+
+            std::vector<uint16_t> out;
+            int with_dims_rc = -1;
+            const int outcome = run_dual_iso_outcome(fixture, with_dims, source, out, &with_dims_rc);
+            if (with_dims) ASSERT_EQ(0, with_dims_rc);
+            ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), outcome);
+            ASSERT_EQ(0, llrpHQDualIsoAppliedForCurrentThread(video));
+            const int expected_bpp = twelve_bit ? 12 : 14;
+            ASSERT_EQ(16 - expected_bpp, llrpRawFrameBitShiftForCurrentThread(video));
+            ASSERT_TRUE(out == source);
+
+            int bit_depth = -1, black_level = -1, white_level = -1;
+            ASSERT_EQ(1, llrpLastOutputLevelsForCurrentThread(video, &bit_depth, &black_level, &white_level));
+            ASSERT_EQ(expected_bpp, bit_depth);
+            ASSERT_EQ(video->RAWI.raw_info.black_level, black_level);
+            ASSERT_EQ(video->RAWI.raw_info.white_level, white_level);
+        }
+    }
+}
