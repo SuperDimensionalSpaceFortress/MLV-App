@@ -385,18 +385,18 @@ def render(data: dict) -> str:
     # therefore always fits here, with every resolved owner park either shown with its resolution or left out, never shown without it.
     owner_free = dict(data, rows=[r for r in data["rows"] if r.get("origin") != OWNER or r["state"] not in CLOSED_STATES])
     base_available = False
+    # Each candidate is tried as it is and then with its parked rows cut, before the next one shortens owner output further. A board
+    # with no parked row that may be cut has only the first form.
+    cuttable = any(r["state"] == "parked" and r["kind"] in KINDS and r.get("origin") != OWNER for r in data["rows"])
+    forms = (False, True) if cuttable else (False,)
     for candidate, omit_lines in ((data, False), (owner_free, False), (data, True)):
-        text = _render_base(candidate, omit_resolved_owner_lines=omit_lines)
-        if text is None:
-            continue
-        base_available = True
-        if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
-            return text
-    # The base lists every parked row too, so it gets the same cut, last: a board that fit one of the candidates above is unchanged.
-    if base_available:
-        text = _render_base(data, cut_parked=True)
-        if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
-            return text
+        for cut in forms:
+            text = _render_base(candidate, omit_resolved_owner_lines=omit_lines, cut_parked=cut)
+            if text is None:
+                break
+            base_available = True
+            if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
+                return text
     if not base_available:
         _die("this board is over the %d-byte budget in every owner-aware tier, and its generated_utc %r reads as a day whose %d-day window "
              "starts before 0001-01-01 as written, so the base file it would otherwise fall back to cannot be rendered" % (
@@ -411,7 +411,9 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False, cut_parked
     that fit the budget at the base always has a fitting candidate here. (r10 A2) Rows tied on
     priority, stamp and card end on _canonical, so input order never decides; master left them in input order. (r10 A3) None when the
     7-day window, read from generated_utc's text, starts before 0001-01-01 (the loader checks the UTC reading, which can be a day later).
-    (r11 A1) The one line it adds to master's: a parked owner ask closed with a resolution carries `owner ask, <resolution>` like the upper tiers."""
+    (r11 A1) The one line it adds to master's: a parked owner ask closed with a resolution carries `owner ask, <resolution>` like the upper tiers.
+    With cut_parked the parked list is cut to what fits (_cut_parked). That text is not master's file, so its stamps are read as UTC
+    instants, like the upper tiers read them: the newest intake is the one left out, and every day shown is the UTC day."""
     def day(stamp: str) -> date:
         return datetime.strptime(stamp[:10], "%Y-%m-%d").date()
 
@@ -427,6 +429,8 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False, cut_parked
     def sort_key(r: dict) -> tuple:
         return (r["priority"], r["source_ledger_stamp"], r["card"], _canonical(r))
 
+    if cut_parked:
+        day, landed_stamp, sort_key = _utc_day, _landed_stamp, _sort_key
     rows = [r for r in data["rows"] if r["kind"] in KINDS]
     open_rows = sorted((r for r in rows if r["state"] not in CLOSED_STATES), key=sort_key)
     parked = sorted((r for r in rows if r["state"] == "parked"), key=sort_key)
@@ -452,7 +456,7 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False, cut_parked
     out.append("|---|---|---|---|---|---|")
     for r in open_rows:
         out.append("| %s | %s | %s | %s | %s | %s |" % (
-            r["priority"], r["card"], r["kind"], r["state"], r["source_ledger_stamp"][:10], _chain(r)))
+            r["priority"], r["card"], r["kind"], r["state"], day(r["source_ledger_stamp"]).isoformat(), _chain(r)))
     if not open_rows:
         out.append("| - | (none open) | - | - | - | - |")
     out += ["", "## Drain", "", "product+playback open: %d" % len(open_rows),

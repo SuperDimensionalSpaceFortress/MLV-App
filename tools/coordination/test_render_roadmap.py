@@ -1935,6 +1935,73 @@ class ParkedCutTests(unittest.TestCase):
                     self.check_cut(text, 20)
         self.assertGreater(found, 0)
 
+    # adversary pass 1 (review-adversary-ROADMAP-TRACKED-REFRESH-20270102-r2-058d4642) A1-A5, each on its input.
+    def tight(self, scope: int, *extra: dict, generated: str = "2026-10-23T00:00:00Z") -> dict:
+        """290 queued product rows: a table so large that only the bare tier (shorter header, no owner section) has room."""
+        data = self.board(*self.products(290), *extra, scope=scope)
+        data["generated_utc"] = generated
+        return data
+
+    def closed_asks(self, n: int) -> list:
+        return [row("OWN-%03d" % i, "parked", self.STAMP, origin="owner", resolution="done", notes="n" * 100) for i in range(n)]
+
+    def test_a1_every_bare_candidate_gets_the_parked_cut(self) -> None:
+        text = render_roadmap.render(self.tight(811, *self.parked(20), *self.closed_asks(40)))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertEqual(len(table_cards(text)), 290)
+        self.check_cut(text, 20)
+
+    def test_a2_the_bare_tier_cuts_parked_rows_before_it_leaves_an_owner_ask_out(self) -> None:
+        ask = row("X", "parked", self.STAMP, origin="owner", resolution="done", notes="x")
+        text = render_roadmap.render(self.tight(809, *self.parked(1), ask))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("- X (P3, owner ask, done): x\n", text)
+        self.check_cut(text, 1)
+
+    def test_a1_a2_sweep_an_owner_ask_is_never_dropped_while_a_parked_row_is_listed(self) -> None:
+        ask = row("X", "parked", self.STAMP, origin="owner", resolution="done", notes="x")
+        seen = 0
+        for scope in range(500, 900, 3):
+            text = render_roadmap.render(self.tight(scope, *self.parked(3), ask))
+            if self.size(text) <= ROADMAP_BUDGET_BYTES and "- PARKED-" in text:
+                seen += 1
+                with self.subTest(scope=scope):
+                    self.assertIn("- X (P3, owner ask, done): x\n", text)
+        self.assertGreater(seen, 0)
+
+    def offset_pair(self) -> list:
+        return [row("EARLY", "parked", "2026-10-20T23:00:00+02:00", notes="p" * 80),
+                row("LATER", "parked", "2026-10-20T22:00:00Z", notes="p" * 80)]
+
+    def test_a3_the_bare_cut_leaves_out_the_newest_instant_not_the_last_stamp_text(self) -> None:
+        text = render_roadmap.render(self.tight(811, *self.offset_pair()))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("\n- EARLY (P3): ", text)
+        self.assertNotIn("\n- LATER (P3): ", text)
+        self.assertTrue(text.endswith("\n- ... and 1 more parked cards left out (card-queue.json)\n"))
+
+    def test_a4_the_bare_cut_reads_days_as_utc_instants(self) -> None:
+        data = self.tight(811, *self.offset_pair(), generated="2026-10-22T23:30:00-01:00")
+        data["rows"][0]["source_ledger_stamp"] = "2026-10-22T23:10:00-01:00"   # PRODUCT-000: 2026-10-23 00:10 UTC
+        data["rows"].append(row("MERGED", "merged", "2026-09-01T00:00:00Z", merged_utc="2026-10-23T00:05:00Z"))
+        text = render_roadmap.render(data)
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("Window: the 7 UTC days ending 2026-10-23 ", text)
+        self.assertIn("| 3 | PRODUCT-000 | product | queued | 2026-10-23 | - |", text)
+        self.assertIn("| 2026-10-23 | 1 | 1 |", text)
+
+    def test_a5_priority_then_intake_decides_which_parked_rows_are_left_out(self) -> None:
+        rows = self.parked(200)
+        rows[0].update(priority=1, source_ledger_stamp="2026-10-22T00:00:00Z")   # newest, but highest priority: kept
+        rows[199].update(priority=6, source_ledger_stamp="2026-09-01T00:00:00Z")   # oldest, but lowest priority: left out
+        rows[1].update(source_ledger_stamp="2026-10-21T00:00:00Z")   # newest of its priority: left out
+        text = render_roadmap.render(self.board(*self.products(100), *rows))
+        section = text.split("## Parked with reason")[1]
+        self.assertIn("\n- PARKED-000 (P1): ", section)
+        self.assertNotIn("PARKED-199", section)
+        self.assertNotIn("PARKED-001 ", section)
+        self.assertIn("\n- PARKED-002 (P3): ", section)
+
     def test_a_small_queue_renders_byte_for_byte_as_before(self) -> None:
         data = self.board(row("OPEN-1", "queued", self.STAMP), row("PARKED-000", "parked", self.STAMP, notes="why"))
         expected = render_roadmap.HEADER + "\n" + "\n".join([
