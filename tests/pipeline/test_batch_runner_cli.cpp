@@ -4821,6 +4821,7 @@ TEST(BatchRunnerCli, RawcAspectAnomalyDoesNotDependOnTheReceiptOrTheSize)
         ASSERT_EQ(1, static_cast<int>(r.lines.size()));
         ASSERT_EQ(std::string(kAnomalyLine), r.lines.first().toStdString());
         ASSERT_EQ(std::string(kAnomalyLine), r.errLines.join(QLatin1Char('\n')).toStdString());
+        ASSERT_EQ(0, static_cast<int>(r.outLines.size()));
     }
 }
 
@@ -4838,4 +4839,5 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
                           " ratio=1.667 header_shape=0.480 (from the clip header; the export size can differ)"),
               withSize.first().toStdString());
     ASSERT_EQ(withSize.first().toStdString(), r.errLines.filter(QStringLiteral(" raw=48x60 ")).join(QLatin1Char('\n')).toStdString());
+    ASSERT_EQ(0, static_cast<int>(r.outLines.filter(QStringLiteral(" raw=48x60 ")).size()));
 }
