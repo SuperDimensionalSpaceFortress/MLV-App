@@ -8,8 +8,53 @@
 #include <QTimer>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <new>
+
+// The memory of this program. One row at a time may watch it: on its own thread, one request is refused, once. Nothing else changes.
+namespace
+{
+std::atomic<bool> memoryIsWatched{false};
+thread_local bool watchedThread = false;
+thread_local int requestsBeforeTheRefusal = 0;
+thread_local std::size_t refusedSize = 0;
+
+void *requestMemory(std::size_t size)
+{
+    if (memoryIsWatched.load(std::memory_order_relaxed) && watchedThread && requestsBeforeTheRefusal-- == 0)
+    {
+        watchedThread = false;
+        refusedSize = size;
+        throw std::bad_alloc();
+    }
+    if (void *memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+
+// Runs the step and refuses its memory request with that number (0: the first one). The size of the refused request, or 0 when the step
+// asked for fewer and so has run to its end. A refused request must come out of the step as an exception.
+template <class Step> std::size_t refuseRequest(int number, const Step &step)
+{
+    bool thrown = false;
+    refusedSize = 0;
+    requestsBeforeTheRefusal = number;
+    watchedThread = true;
+    memoryIsWatched = true;
+    try { step(); }
+    catch (const std::bad_alloc &) { thrown = true; }
+    memoryIsWatched = false;
+    watchedThread = false;
+    ASSERT_EQ(refusedSize != 0, thrown);
+    return refusedSize;
+}
+}
+void *operator new(std::size_t size) { return requestMemory(size); }
+void *operator new[](std::size_t size) { return requestMemory(size); }
+void operator delete(void *memory) noexcept { std::free(memory); }
+void operator delete[](void *memory) noexcept { std::free(memory); }
+void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
 
 // The queue of the worker takes its memory from here. A thread that has set the flag is refused once.
 namespace
@@ -1310,6 +1355,95 @@ TEST(ThumbnailStaleResult, LandingWithoutMemoryForItsJobKeepsTheIconOwed)
     ASSERT_EQ(1, kept.session.delivered);
     ASSERT_EQ(2, kept.clip().icon);
     ASSERT_FALSE(kept.session.graded.owed(key));
+}
+
+// The memory for the debt itself is refused, apart from the retry token and the queue of the rows above: every request of noting it, one
+// after the other, while the table of debts grows several times. The clip is then as it was before the landing: the mark of its icon, its
+// place in the count, and no debt that is only half there. The debts of the other clips stay too.
+TEST(ThumbnailStaleResult, LandingWithoutMemoryForTheDebtLeavesTheMarks)
+{
+    using Clips = look_assist_lifecycle::GradedThumbnailClips;
+    // A clip that owes an icon already has its entry: noting the next debt asks for the retry token only. So its size tells the two apart.
+    Clips owing;
+    owing.notRendered(1, 3);
+    const auto firstTry = owing.secondTryUsed(1);
+    const std::size_t tokenSize = refuseRequest(0, [&]() { owing.notRendered(1, 7); });
+    ASSERT_TRUE(tokenSize != 0);
+    ASSERT_EQ(3, owing.owedFrame(1));
+    ASSERT_TRUE(firstTry && owing.secondTryUsed(1) == firstTry);
+    ASSERT_EQ(std::size_t(0), refuseRequest(1, [&]() { owing.notRendered(1, 7); }));
+    ASSERT_EQ(7, owing.owedFrame(1));
+    ASSERT_TRUE(owing.secondTryUsed(1) && owing.secondTryUsed(1) != firstTry);
+
+    Clips clips;
+    int tokens = 0, insertions = 0, insertionsOfTheFirst = 0;
+    const int count = 300;
+    for (int clip = 1; clip <= count; ++clip)
+    {
+        const quintptr key = quintptr(clip) * 64;
+        clips.painted(key);
+        for (int request = 0;; ++request)
+        {
+            const std::size_t refused = refuseRequest(request, [&]() { clips.notRendered(key, clip); });
+            if (refused == 0) break;
+            ++(refused == tokenSize ? tokens : insertions);
+            ASSERT_TRUE(clips.counts(key));
+            ASSERT_FALSE(clips.owed(key));
+            Clips later = clips;   // another default look, and then a dropped result: only the mark of the icon counts the clip again
+            later.countAgain();
+            later.dropped(key);
+            ASSERT_TRUE(later.counts(key));
+            for (int other = 1; other < clip; ++other) ASSERT_EQ(other, clips.owedFrame(quintptr(other) * 64));
+        }
+        if (clip == 1) insertionsOfTheFirst = insertions;
+        ASSERT_FALSE(clips.counts(key));
+        ASSERT_EQ(clip, clips.owedFrame(key));
+        ASSERT_TRUE(clips.secondTryUsed(key) != nullptr);
+    }
+    ASSERT_EQ(count, tokens);
+    ASSERT_TRUE(insertionsOfTheFirst > 0);
+    ASSERT_TRUE(insertions > insertionsOfTheFirst);   // the table has grown on the way
+
+    // What the session shows: the icon from before stays and its clip still counts, no job is queued, and the next landing pays.
+    KeptSession kept;
+    IconClip &clip = kept.clip();
+    const quintptr key = reinterpret_cast<quintptr>(&clip);
+    kept.pool.runJob = [](const Pool::Job &task, const std::function<bool()> &) { return iconResult(task); };
+    kept.session.deliver(iconResult(iconJob(clip, 9)));
+    ASSERT_TRUE(refuseRequest(0, [&]() { kept.landWithFailedRender(); }) != 0);
+    ASSERT_EQ(0, kept.queued);
+    ASSERT_EQ(9, clip.icon);
+    ASSERT_TRUE(kept.session.counts(clip) && !kept.session.graded.owed(key));
+    kept.landWithFailedRender();
+    ASSERT_TRUE(kept.session.graded.owed(key));
+    ASSERT_TRUE(kept.session.waitForDelivered(2));
+    ASSERT_EQ(1, clip.icon);
+    ASSERT_TRUE(kept.session.counts(clip) && !kept.session.graded.owed(key));
+}
+
+// The window hands its callback to the worker once, and a landing without memory is caught. So the callback counts as handed over only
+// behind that call: else the app would go on, and no icon job would ever reach the window again. The first part reads source text. The
+// second part refuses the worker each memory request of that call, and the same call later does all of it.
+TEST(ThumbnailStaleResult, CallbackThatFoundNoMemoryIsHandedOverLater)
+{
+    const QString wire = codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("if( !m_sessionThumbnailLookAssistCallbackWired )"), QStringLiteral("SessionThumbnailLookAssistWorker::Job job;"));
+    ASSERT_TRUE(wire.startsWith(QStringLiteral(
+        "if( !m_sessionThumbnailLookAssistCallbackWired ) { m_sessionThumbnailLookAssistWorker.setCallback( this, ")));
+    ASSERT_TRUE(wire.endsWith(QStringLiteral("viewport()->update(); } ); m_sessionThumbnailLookAssistCallbackWired = true; }")));
+    ASSERT_EQ(1, wire.count(QStringLiteral("m_sessionThumbnailLookAssistCallbackWired = true;")));
+
+    QObject receiver;
+    IconSession session;
+    const Pool::CompletionCallback callback = [&session](const Pool::Result &result) { session.deliver(result); };
+    Pool pool;
+    pool.runJob = [](const Pool::Job &task, const std::function<bool()> &) { return iconResult(task); };
+    int refusals = 0;
+    while (refuseRequest(refusals, [&]() { pool.setCallback(&receiver, callback); }) != 0) ++refusals;
+    ASSERT_TRUE(refusals > 0);
+    pool.enqueue(iconJob(*session.clips.front(), 1));
+    ASSERT_TRUE(session.waitForDelivered(1));
+    ASSERT_EQ(1, session.clips.front()->icon);
 }
 
 // The console suite does not link the raw stage. Its count for this thread is kept here, and the renderers of the row below move it.
