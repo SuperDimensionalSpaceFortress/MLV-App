@@ -79,6 +79,13 @@ HARD_LINK_ALLOWED = {
         "temp file THIS call just created (mkstemp, beside the output, holding only the record's own JSON) "
         "onto the output name, then the temp name is unlinked. It operates only on the ledger record under "
         ".claude-state; it never reads, names or is handed a footage path.",
+    "tools/coordination/render_roadmap.py":
+        "no-overwrite install of a NEW rendered roadmap file on POSIX: os.link(name, target) in _install_new, whose one "
+        "caller is _put. `name` (the file that gets a second name) is only ever the temp file that same _put call made with "
+        "mkstemp in target's folder and filled with the rendered Markdown, never a path the caller gave; the temp name is "
+        "then unlinked. `target` is the resolved --out / --parked-out (or the companion the main file names), and os.link "
+        "refuses a name that exists, so no existing file is linked, replaced or written through. Windows takes os.rename "
+        "instead. test_the_roadmap_renderer_links_only_the_temp_file_it_just_made pins the call and where `name` comes from.",
     "tools/release/windows_cuda_dll_package.py":
         "release-packaging validator. The only hit is the text of SYSTEM_IMPORT_BASELINE, a table of "
         "Windows API NAMES that the MSVC runtime redistributables import (msvcp140.dll imports kernel32's "
@@ -241,6 +248,42 @@ def _check_cuda_validator_hardlink_pin(source: str) -> None:
         raise AssertionError(f"hard_link_hits {sorted(hit_lines)} != table_lines {sorted(table_lines)}")
 
 
+def _check_roadmap_renderer_hardlink_pin(source: str) -> None:
+    """render_roadmap.py's allowance covers one os.link(name, target), in _install_new, called once, from _put, where every
+    binding of `name` is the temp file a tempfile.mkstemp call just made."""
+    hits = _python_hard_link_hits(source)
+    if hits is None or [text for _, text in hits] != ["os.link", "os.link(name, target)"]:
+        raise AssertionError(f"expected exactly one os.link(name, target) call, got {hits}")
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    install, put = functions.get("_install_new"), functions.get("_put")
+    if install is None or put is None:
+        raise AssertionError("_install_new and _put must both be module-level functions")
+
+    def links(scope: ast.AST) -> int:
+        return sum(isinstance(node, ast.Call) and ast.unparse(node) == "os.link(name, target)" for node in ast.walk(scope))
+
+    if links(tree) != 1 or links(install) != 1:
+        raise AssertionError("the one os.link(name, target) call must be inside _install_new")
+    if [arg.arg for arg in install.args.args] != ["name", "target"] or any(
+            isinstance(node, ast.Name) and node.id in {"name", "target"} and not isinstance(node.ctx, ast.Load)
+            for node in ast.walk(install)):
+        raise AssertionError("_install_new must link its own two parameters, never rebound")
+
+    def uses(scope: ast.AST) -> list[int]:
+        return [node.lineno for node in ast.walk(scope) if isinstance(node, ast.Name) and node.id == "_install_new"]
+
+    calls = [node for node in ast.walk(put) if isinstance(node, ast.Call) and ast.unparse(node) == "_install_new(name, target)"]
+    if len(calls) != 1 or len(uses(tree)) != 1:
+        raise AssertionError(f"_install_new must be used once, as _install_new(name, target) in _put: lines {uses(tree)}")
+    made = [node for node in ast.walk(put) if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) == "tempfile.mkstemp" and [ast.unparse(t) for t in node.targets] in (["(fd, name)"], ["fd, name"])]
+    bound = [node.lineno for node in ast.walk(put)
+             if isinstance(node, ast.Name) and node.id == "name" and not isinstance(node.ctx, ast.Load)]
+    if not made or len(bound) != len(made) or any(isinstance(node, ast.arg) and node.arg == "name" for node in ast.walk(put)):
+        raise AssertionError(f"every binding of `name` in _put must be a tempfile.mkstemp result: bound at lines {bound}")
+
+
 def hard_link_hits(path: Path) -> list[tuple[int, str]]:
     text = path.read_text(encoding="utf-8", errors="ignore")
     if path.suffix.lower() == ".py":
@@ -275,6 +318,34 @@ class NoHardLinkCreationTests(unittest.TestCase):
         # HARD_LINK_ALLOWED is keyed by file; a SECOND call in that file must not ride the allowance.
         ledger = ROOT / "tools" / "coordination" / "record_workstream_completion.py"
         self.assertEqual(len({number for number, _ in hard_link_hits(ledger)}), 1, hard_link_hits(ledger))
+
+    def test_the_roadmap_renderer_links_only_the_temp_file_it_just_made(self) -> None:
+        # HARD_LINK_ALLOWED is keyed by file; a second call, or a link whose source is not _put's own temp, must not ride it.
+        renderer = ROOT / "tools" / "coordination" / "render_roadmap.py"
+        _check_roadmap_renderer_hardlink_pin(renderer.read_text(encoding="utf-8"))
+
+    def test_the_roadmap_renderer_pin_refuses_other_calls_and_other_sources(self) -> None:
+        base = (
+            "def _install_new(name, target):\n    os.link(name, target)\n"
+            "def _put(target, data):\n    fd, name = tempfile.mkstemp(dir=str(target.parent))\n    _install_new(name, target)\n")
+        _check_roadmap_renderer_hardlink_pin(base)
+        for bad in (
+            base + "os.link(a, b)\n",
+            base + "Path(a).hardlink_to(b)\n",
+            base + "API = 'CreateHardLinkW'\n",
+            base + "_install_new(footage, target)\n",
+            base + "install = _install_new\n",
+            base.replace("os.link(name, target)", "os.link(name, target); os.link(target, name)"),
+            base.replace("os.link(name, target)", "name = target; os.link(name, target)"),
+            base.replace("    _install_new(name", "    name = str(target)\n    _install_new(name"),
+            base.replace("    _install_new(name", "    for name in data:\n        pass\n    _install_new(name"),
+            base.replace("tempfile.mkstemp(dir=str(target.parent))", "0, str(target)"),
+            base.replace("_put(target, data)", "_put(target, data, name)"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(bad, base)
+                with self.assertRaises(AssertionError):
+                    _check_roadmap_renderer_hardlink_pin(bad)
 
     def test_the_cuda_package_validator_names_the_api_only_inside_its_symbol_table(self) -> None:
         # HARD_LINK_ALLOWED is keyed by file; a real call or extra string in that file must not ride the allowance.
