@@ -18163,11 +18163,58 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
                 lines.insert(chance.randrange(len(lines) + 1), chance.choice(others))
             kept = [line for line in lines if line not in others]
             followed = "".join(lines[max([i for i, line in enumerate(lines) if line == sound[-1]], default=0) + 1:])
+            # the adversary pass on 6e1af572, A2: a batch or summary that ends the log may be cut, whichever Play it is of
+            whole = not [line for line in lines if line][-1].startswith(("playback_smoke.handoff_batch ", "playback_smoke.summary "))
             logs.append("\n".join(lines) + chance.choice(("", "\n")))
-            want.append("RECORDED" if kept == sound and followed else "NOT_RECORDED")
+            want.append("RECORDED" if kept == sound and followed and whole else "NOT_RECORDED")
         self.assertGreater(min(want.count("RECORDED"), want.count("NOT_RECORDED")), 100)
         got = [verdict["verdict"] for verdict in self.judged(logs)[0]]
         self.assertEqual([(w, log) for w, g, log in zip(want, got, logs) if w != g], [])
+
+    def test_only_a_line_the_app_can_have_written_whole_is_another_plays(self) -> None:
+        """The adversary pass on 6e1af572, A1, A2, A3 and A5: one line of another Play beside a sound record, made from its parts. The oracle comes from the writer: its
+        loop over the rows (MainWindow.cpp, with the sizes of PlaybackFrameHandoff.h), its session counter, and its source location, the last thing on a line. It knows
+        what the line was made from and never reads the line."""
+        source = (ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8")
+        self.assertIn('for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )\n'
+                      '            qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )', source)
+        self.assertIn("    ++m_playbackSmokeSessionId;\n    if( m_playbackSmokeSessionId == 0 ) ++m_playbackSmokeSessionId;\n", source)
+        self.assertRegex((ROOT / "platform" / "qt" / "MainWindow.h").read_text(encoding="utf-8"), r"(?:quint64|uint64_t) m_playbackSmokeSessionId = 0;")
+        header = (ROOT / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
+        limit, size = (int(re.search(rf"std::size_t {name} = ([0-9]+);", header)[1]) for name in ("limit", "batchSize"))
+        batches = {(first, min(size, kept - first)) for kept in range(1, limit + 1) for first in range(0, kept, size)}
+        sessions = {**{str(n): True for n in (1, 2, 33, 2**63, 2**64 - 2, 2**64 - 1)}, **{text: False for text in ("0", "02", "+2", "-1", "", str(2**64), str(2**64 + 1), "1" + "0" * 20)}}
+        # a location with a second " (" in its path may be one, but it cannot be told from a line that lost its tail, so it does not count either
+        places = {"": True, " (C:/a b/MainWindow.cpp:41289)": True, " (..\\qt\\MainWindow.cpp:7)": True, " (C:/Build !/a(x)/MainWindow.cpp:41289)": True,
+                  " (data (C:/Build !/MainWindow.cpp:41289)": False, " (presented_frames (C:/Build !/MainWindow.cpp:40677)": False, " ( (C:/a b/MainWindow.cpp:1)": False,
+                  " (C:/a b/MainWindow.cpp:": False, " (C:/a b/MainWindow.cpp:41289": False, " (C:/a b/MainWindow.cpp)": False, " (session=3:7)": False, " (": False}
+        starts = (0, 1, 4, 7, 8, 9, 16, 4080, 4087, 4088, 4089, 4095, 4096, 4104)
+        spots = ("first", "before the header", "between the rows", "after the rows", "last", "last, with a line end", "last, with empty lines")
+        sound, row = [self.MARK, self.summary(17), *handoff_lines(17)], "1,1,1,1,1,1,0,0,1,0,1,0"
+        plain = {"kind": "batch", "session": "2", "first": 0, "rows": 1, "place": "", "spot": "between the rows"}
+        made = [dict(plain, kind=kind, spot=spot) for kind in ("batch", "summary") for spot in spots]
+        made += [dict(plain, kind=kind, **{part: value}) for kind in ("batch", "summary") for part, values in (("session", sessions), ("place", places)) for value in values]
+        made += [dict(plain, first=first, rows=rows) for first in starts for rows in (0, 1, 7, 8, 9)]
+        chance = random.Random(20270103)
+        good_sessions, good_places = [text for text, ok in sessions.items() if ok], [text for text, ok in places.items() if ok]
+        for _ in range(300):   # two lines in three are made of good parts only, apart from where they start
+            sure = chance.random() < 0.67
+            made.append({"kind": chance.choice(("batch", "batch", "summary")), "session": chance.choice(good_sessions if sure else [*sessions]),
+                         "first": chance.choice((size * chance.randrange(limit // size), chance.randrange(limit + 20))), "rows": chance.randrange(1, size + 1) if sure else chance.randrange(size + 2),
+                         "place": chance.choice(good_places if sure else [*places]), "spot": chance.choice(spots[:4] if sure else spots)})
+        logs, want = [], []
+        for line in made:
+            text = (f"playback_smoke.handoff_batch session={line['session']} first={line['first']} data={';'.join([row] * line['rows'])}" if line["kind"] == "batch"
+                    else self.summary(9).replace("session=3", f"session={line['session']}")) + line["place"]
+            at = {"first": 0, "before the header": 2, "between the rows": 4, "after the rows": len(sound)}.get(line["spot"], len(sound) + 1)
+            lines = [*sound, self.AFTER]
+            lines.insert(at, text)
+            logs.append("\n".join(lines) + {"last": "", "last, with empty lines": "\n\n \n"}.get(line["spot"], "\n"))
+            written = sessions[line["session"]] and places[line["place"]] and (line["kind"] == "summary" or (line["first"], line["rows"]) in batches)
+            want.append("RECORDED" if written and not line["spot"].startswith("last") else "NOT_RECORDED")
+        self.assertGreater(min(want.count("RECORDED"), want.count("NOT_RECORDED")), 100)
+        got = [verdict["verdict"] for verdict in self.judged(logs)[0]]
+        self.assertEqual([(w, line) for w, g, line in zip(want, got, made, strict=True) if w != g], [])
 
     def test_only_a_whole_record_of_the_measured_play_counts(self) -> None:
         good, two = handoff_lines(17), handoff_lines(2)
@@ -18227,7 +18274,21 @@ class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
                  "another Play's batch past the rows the app keeps": (log([two[0], handoff_lines(1, session=2)[1].replace("first=0", "first=4096"), two[1]], 2), False),
                  "another Play's lines, framed": (log([f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] {line} (C:/a b/MainWindow.cpp:41313)"
                                                        for line in (self.summary(9, session=2), *handoff_lines(9, session=2))] + two, 2), True),
-                 "another Play's batch between": (log([two[0], *handoff_lines(1, session=2), two[1]], 2), True)}
+                 "another Play's batch between": (log([two[0], *handoff_lines(1, session=2), two[1]], 2), True),
+                 # the adversary pass on 6e1af572, its own inputs: A1, A2, A3, A5
+                 "another Play's batch that starts at row 1": (log([two[0], handoff_lines(1, session=2)[1].replace("first=0", "first=1"), two[1]], 2), False),
+                 "another Play's batch that starts at row 4095": (log([two[0], handoff_lines(1, session=2)[1].replace("first=0", "first=4095"), two[1]], 2), False),
+                 "another Play's batch cut before its second row": (log(two, 2, after=(self.AFTER, handoff_lines(2, session=2)[0], handoff_lines(1, session=2)[1])), False),
+                 "another Play's batch cut before its second row, without a line end":
+                     (log(two, 2, after=(self.AFTER, handoff_lines(2, session=2)[0], handoff_lines(1, session=2)[1]), end=""), False),
+                 "another Play's summary at the end": (log(two, 2, after=(self.AFTER, self.summary(9, session=2))), False),
+                 "another Play's batch whose data was cut at a parenthesis": (log([two[0], handoff_lines(1, session=2)[1] + " (data (C:/Build !/MainWindow.cpp:41289)", two[1]], 2), False),
+                 "another Play's summary that was cut at a parenthesis": (log([self.summary(9, session=2) + " (presented_frames (C:/Build !/MainWindow.cpp:40677)", *two], 2), False),
+                 "a batch of a Play past 64 bits": (log([two[0], handoff_lines(1, session=2**64)[1], two[1]], 2), False),
+                 "a summary of a Play past 64 bits": (log([self.summary(9, session=2**64), *two], 2), False),
+                 # the same class: the app counts its Plays from 1, and a measured Play has such a number too
+                 "the largest number of a measured Play": (log(handoff_lines(2, session=2**64 - 1), 2).replace("id=3", f"id={2**64 - 1}").replace("session=3", f"session={2**64 - 1}"), True),
+                 **{f"a measured Play with the number {n}": (log(two, 2).replace("id=3", f"id={n}").replace("session=3", f"session={n}"), False) for n in ("0", "03", str(2**64))}}
         got, no_log, unasked = self.judged([text for text, _ in cases.values()])
         reasons = {name: v["reason"] for name, v in zip(cases, got)}
         for name, word in (("the marker after the rows", "order"), ("a last summary that was cut", "order"), ("more rows than the app keeps", "4096"),
