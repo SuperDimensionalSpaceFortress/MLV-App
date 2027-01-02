@@ -205,7 +205,8 @@ SELF_HOSTED_SELECTOR = (
     "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && "
     "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}"
 )
-WINDOW_OPEN = "github.run_attempt == '1' && needs.windows-dispatch-order.outputs.mini_window == 'open'"
+WINDOW_OPEN = ("github.run_attempt == '1' && needs.windows-dispatch-order.result == 'success' && "
+               "needs.windows-dispatch-order.outputs.mini_window == 'open'")
 BATCH_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", WINDOW_OPEN)
 COORDINATION_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", f"matrix.part == 1 && {WINDOW_OPEN}")
 # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6 and CI-MQ-RUNNER-CAPACITY-1: key each measured time by the job and
@@ -308,7 +309,8 @@ def windows_runner_problems(workflow_text: str) -> list[str]:
     return problems
 
 
-def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int], window: str, attempt: str):
+def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int], window: str,
+                     attempt: str, dispatch: str = "success"):
     """GitHub's result for a runs-on scalar: a plain label, or a ``${{ }}`` with the operators and names the selector uses.
 
     ``&&`` and ``||`` return an operand and stop early, strings compare without regard to case, an unset
@@ -344,6 +346,8 @@ def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: 
             return lambda: event
         if token == "github.run_attempt":
             return lambda: attempt
+        if token == "needs.windows-dispatch-order.result":
+            return lambda: dispatch
         if token == "needs.windows-dispatch-order.outputs.mini_window":
             return lambda: window
         if token.startswith("vars."):
@@ -646,6 +650,12 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
                             moved.add((job, *matrix.values()))
                         self.assertEqual(got, want, "contract: `on` in any letter case moves the listed jobs of a merge_group run, and nothing else")
         self.assertEqual(moved, set(SELF_HOSTED_SECONDS))
+        for job, matrix in (("batch-compile", {}), (COORDINATION_JOB, {"part": 1})):
+            for result in ("failure", "cancelled", "skipped", ""):
+                with self.subTest(job=job, result=result):
+                    got = evaluate_runs_on(runners[job][0], "merge_group", {"CI_MQ_SELF_HOSTED": "on"},
+                                           matrix, "open", "1", result)
+                    self.assertEqual(got, "windows-latest")
         # A ninth part that the list of parts does not show (review of 2c04ecf7, A4).
         parts = "        part: [1, 2, 3, 4, 5, 6, 7, 8]\n"
         self.assertEqual(self.workflow.count(parts), 1)
@@ -691,8 +701,11 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
         def instant(clock):
             return "2027-01-02T" + clock + "Z"
 
+        working = dict(number=3, name="Build", status="in_progress", conclusion=None)
+
         def progress(clock):
-            return [dict(number=1, status="completed", conclusion="success", completed_at=instant(clock))]
+            return [dict(number=1, name="Checkout", status="completed", conclusion="success",
+                         completed_at=instant(clock)), working]
 
         jobs = [
             dict(name=f"Windows Product Oracles part {part}/8", runner_name=f"PC-MINI{pc}-mlvapp",
@@ -705,6 +718,13 @@ date() { echo 1800000000; }
 sleep() { test "$1" = 10; }
 sample=before
 curl() {
+    if [[ "$*" == *workflows/tests.yml/runs* ]]; then
+        local prefix="https://api.github.com/repos/test/repo/actions/workflows/tests.yml/runs?event=merge_group&per_page=2&status="
+        local states=("$prefix"{requested,waiting,pending,queued,in_progress})
+        [[ "$*" == "--disable --fail-early --fail --silent --show-error --max-time 3 --max-filesize 1048576 --write-out "?" ${states[*]}" ]] || return 22
+        cat "$sample.runs"
+        return 0
+    fi
     [[ "$*" == "--disable --fail --silent --show-error --max-time 6 --max-filesize 1048576 https://api.github.com/repos/test/repo/actions/runs/42/attempts/1/jobs?per_page=100" ]] || return 22
     cat "$sample.json"
     sample=after
@@ -714,13 +734,22 @@ python3() { "$TEST_PYTHON" "$@"; }
 """
         with tempfile.TemporaryDirectory() as td:
             def probe(expected, rows=jobs, *, stamp="00:10:00", result="success", error=0, enabled="true",
-                      writable=True, count=None, prior=None):
+                      writable=True, count=None, prior=None, overlap=None):
                 with self.subTest(rows=rows, result=result, stamp=stamp, error=error, enabled=enabled):
                     gate = dict(name="Windows Dispatch Order", status="in_progress", run_id=42,
                                 head_sha="a" * 40, created_at=instant(stamp), started_at=instant("00:25:00"))
                     data = rows if isinstance(rows, str) else json.dumps({
                         "total_count": len(rows) + 1 if count is None else count, "jobs": [gate, *rows]})
-                    first = [j | dict(steps=[]) for j in jobs] if prior is None else prior
+                    first = [j | dict(steps=[working]) for j in jobs] if prior is None else prior
+                    for sample in ("before", "after"):
+                        records = []
+                        for state in ("requested", "waiting", "pending", "queued", "in_progress"):
+                            ids = [42] if state == "in_progress" else []
+                            if overlap == (sample, state):
+                                ids.append(43)
+                            runs = [dict(id=i, event="merge_group", status=state) for i in ids]
+                            records.append(json.dumps(dict(total_count=len(runs), workflow_runs=runs)))
+                        (Path(td) / (sample + ".runs")).write_text(chr(30).join(records) + chr(30), encoding="utf-8")
                     (Path(td) / "before.json").write_text(json.dumps({
                         "total_count": 1 + len(first), "jobs": [gate, *first]}), encoding="utf-8")
                     (Path(td) / "after.json").write_text(data, encoding="utf-8")
@@ -738,16 +767,28 @@ python3() { "$TEST_PYTHON" "$@"; }
                     self.assertEqual(output.read_text(encoding="utf-8"), "mini_window=open\n" if expected else "")
 
             probe(True)
+            for sample in ("before", "after"):
+                for state in ("requested", "waiting", "pending", "queued", "in_progress"):
+                    with self.subTest(sample=sample, state=state):
+                        probe(False, overlap=(sample, state))
+            for name in ("Complete job", "Post Checkout"):
+                terminal = [dict(jobs[2]["steps"][0], name=name)]
+                probe(False, jobs[:2] + [jobs[2] | dict(steps=terminal)])
+                probe(False, jobs[:2] + [jobs[2] | dict(steps=terminal + [dict(working, name=name)])])
+            null_id = jobs[:2] + [jobs[2] | dict(id=None)]
+            probe(False, null_id, prior=[j | dict(steps=[working]) for j in null_id])
+            typed = [dict(jobs[2]["steps"][0], number="1"), working]
+            probe(False, jobs[:2] + [jobs[2] | dict(steps=typed)])
             # A five-second clock lead can date an old completion after the gate started.
-            probe(False, prior=[jobs[0] | dict(steps=[]), jobs[1] | dict(steps=[]), jobs[2]])
+            probe(False, prior=[jobs[0] | dict(steps=[working]), jobs[1] | dict(steps=[working]), jobs[2]])
             probe(False, prior=jobs)
             probe(False, prior=[j | dict(steps=[], runner_id=99) for j in jobs])
             probe(False, prior=[j | dict(steps=[], status="queued") for j in jobs])
             probe(False, prior=[j | dict(steps=[], id=j["id"] + 10) for j in jobs])
             probe(False, prior=[])
             offset = dict(jobs[2]["steps"][0], completed_at="2027-01-01T16:25:03.000-08:00")
-            probe(True, jobs[:2] + [jobs[2] | dict(steps=[offset])])
-            probe(True, jobs[:2] + [jobs[2] | dict(steps=[dict(offset, number=2, completed_at=None), offset])])
+            probe(True, jobs[:2] + [jobs[2] | dict(steps=[offset, working])])
+            probe(True, jobs[:2] + [jobs[2] | dict(steps=[dict(offset, number=2, completed_at=None), offset, working])])
             probe(True, stamp="00:24:59")
             probe(False, writable=False)
             for stamp in ("00:09:59", "00:04:59", "00:25:01", "", "invalid"):

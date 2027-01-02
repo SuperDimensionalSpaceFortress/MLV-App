@@ -105,16 +105,38 @@ jobs:
           # Compare two bounded public snapshots. An assignment or a clock reading alone
           # is insufficient. No token, checkout, reservation or persistent state is needed.
           set -o pipefail
-          read_jobs() {
+          read_sample() {
+            # Check all nonterminal run states, including queued groups behind this one.
+            # A second run, truncated page or unreadable state keeps the pair hosted.
+            curl --disable --fail-early --fail --silent --show-error --max-time 3 --max-filesize 1048576 \
+              --write-out $'\036' "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=merge_group&per_page=2&status="{requested,waiting,pending,queued,in_progress} &&
             curl --disable --fail --silent --show-error --max-time 6 --max-filesize 1048576 \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100"
           }
           three_minis_active() {
-            { read_jobs && sleep 10 && printf '\036' && read_jobs; } |
+            { read_sample && sleep 10 && printf '\036' && read_sample; } |
             python3 -I -c '
           import json, os, sys
           from datetime import datetime, timezone
-          before, after = map(json.loads, sys.stdin.read().split(chr(30)))
+          def sample(pages):
+              states = ("requested", "waiting", "pending", "queued", "in_progress")
+              if len(pages) != len(states) + 1:
+                  sys.exit(1)
+              groups = []
+              for status, page in zip(states, pages):
+                  runs = page["workflow_runs"]
+                  if type(page["total_count"]) is not int or page["total_count"] != len(runs):
+                      sys.exit(1)
+                  for run in runs:
+                      if run["event"] != "merge_group" or run["status"] != status:
+                          sys.exit(1)
+                      groups.append(run["id"])
+              if groups != [int(os.environ["GITHUB_RUN_ID"])]:
+                  sys.exit(1)
+              return pages[-1]
+
+          pages = list(map(json.loads, sys.stdin.read().split(chr(30))))
+          before, after = sample(pages[:6]), sample(pages[6:])
           def stamp(value):
               t = datetime.fromisoformat(value.replace("Z", "+00:00"))
               if t.tzinfo is None:
@@ -137,13 +159,23 @@ jobs:
           gate, = [j for j in jobs if j["name"] == "Windows Dispatch Order" and same_run(j)]
           start = stamp(gate["started_at"])
           wait = (start - stamp(gate["created_at"])).total_seconds()
+          def working(job):
+              ids = [job["id"], job["runner_id"]] + [s["number"] for s in job["steps"]]
+              if not all(type(n) is int and n > 0 for n in ids):
+                  return False
+              return (job["status"] == "in_progress" and job["conclusion"] is None
+                      and any(s["status"] == "in_progress" and s["conclusion"] is None
+                              and not s["name"].startswith(("Post ", "Complete job")) for s in job["steps"]))
+
           def progressed(j):
               prior, = [p for p in before["jobs"] if p["name"] == j["name"] and same_run(p)]
-              if (prior["id"], prior["runner_id"], prior["runner_name"], prior["status"]) != (
-                      j["id"], j["runner_id"], j["runner_name"], "in_progress"):
+              if not working(prior) or not working(j):
+                  return False
+              if any(prior[k] != j[k] for k in ("id", "runner_id", "runner_name")):
                   return False
               done = {s["number"] for s in prior["steps"] if s["status"] == "completed"}
               return any(s["number"] not in done and s["status"] == "completed"
+                         and not s["name"].startswith(("Post ", "Complete job"))
                          and s["conclusion"] == "success" and s.get("completed_at")
                          and 0 < (stamp(s["completed_at"]) - start).total_seconds() <= 300 for s in j["steps"])
 
@@ -151,9 +183,8 @@ jobs:
           pool = {"PC-MINI1-mlvapp", "PC-MINI2-mlvapp", "PC-MINI4-mlvapp"}
           labels = {"self-hosted", "Windows", "X64", "mlv-win-fast"}
           active = [j for j in jobs if j["name"] in names and j["status"] == "in_progress"
-                    and j["conclusion"] is None and same_run(j) and progressed(j)
-                    and type(j["labels"]) is list and len(j["labels"]) == 4 and set(j["labels"]) == labels
-                    and type(j["runner_id"]) is int and j["runner_id"] > 0]
+                    and same_run(j) and progressed(j)
+                    and type(j["labels"]) is list and len(j["labels"]) == 4 and set(j["labels"]) == labels]
           ready = (gate["status"] == "in_progress" and 0 <= wait <= 900
                    and len(active) == 3 and len({j["id"] for j in active}) == 3
                    and {j["runner_name"] for j in active} == pool
@@ -443,7 +474,7 @@ jobs:
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     # CI-MQ-RUNNER-CAPACITY-1: part 1 took 374 s and part 2 took 861 s. Prefer the shorter job for the last wave.
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part == 1 && github.run_attempt == '1' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part == 1 && github.run_attempt == '1' && needs.windows-dispatch-order.result == 'success' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
     # r5: see the shard job.
@@ -1572,7 +1603,7 @@ jobs:
     # gate leaves it red, never skipped).
     needs: windows-dispatch-order
     if: ${{ always() }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && github.run_attempt == '1' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && github.run_attempt == '1' && needs.windows-dispatch-order.result == 'success' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     timeout-minutes: 30
 
     defaults:
