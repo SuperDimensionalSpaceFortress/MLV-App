@@ -978,6 +978,15 @@ inline bool curveOfAnotherDarkFrame( Receipt &r, bool savedUse, const QString &s
         && !before.isEmpty() && !now.isEmpty() && before != now;
 }
 
+/*! The digest that a paste of the dark frame leaves in the target. replaceReceipt() does not ask it yet: this is what it writes now. */
+template<class Receipt>
+inline QString darkFrameDigestAfterPaste( Receipt &target, Receipt &source, bool keysStay )
+{
+    Q_UNUSED( target );
+    Q_UNUSED( keysStay );
+    return source.darkFrameDigest();
+}
+
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
  *  - Empty flavor (ungraded clip tracking the global default) is omitted.
  *  - Graded Classic (flavor == "classic" && baselineValid == true) is omitted

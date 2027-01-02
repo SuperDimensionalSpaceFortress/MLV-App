@@ -1999,6 +1999,62 @@ TEST(LookAssistSamplerProcess, ASaveAfterARefusedOpenLeavesNoCurveOfTheOldDarkFr
     ASSERT_TRUE(curve.isEmpty());
 }
 
+/* Another receipt that names the picture before is pasted over a receipt whose keys were measured with the present one, the dark frame only.
+ * The window is not run: the paste and the save are models of it. The clip, both pictures and the checks of batch are real. */
+TEST(LookAssistSamplerProcess, APastedDarkFrameKeepsTheKeysOfThePictureOnScreen)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString dark = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("dark frame"))));
+    QByteArray name = dark.toLatin1();
+    const auto loadDark = [&name](mlvObject_t *clip) {
+        llrpSetFixRawMode(clip, 1);
+        llrpInitDarkFrameExtFileName(clip, name.data());
+        llrpSetDarkFrameMode(clip, 1);
+        return df_init(clip) == 0;
+    };
+    const PlayerClip clips[] = {PlayerClip(tinyClip()), PlayerClip(tinyClip())};
+    QString digests[2];
+    for (int picture = 0; picture < 2; ++picture)
+    {
+        ASSERT_TRUE(clips[picture].clip != nullptr);
+        ASSERT_TRUE(writeDarkFrame(dark, clips[picture].clip, picture));   // another picture under the one name
+        ASSERT_TRUE(loadDark(clips[picture].clip));
+        digests[picture] = QString::fromLatin1(ReceiptApplier::loadedDarkFrameDigest(clips[picture].clip).toHex());
+    }
+    ASSERT_FALSE(digests[0].isEmpty() || digests[1].isEmpty() || digests[0] == digests[1]);
+
+    ReceiptSettings source;
+    source.setRawFixesEnabled(true);
+    source.setDarkFrameEnabled(1);
+    source.setDarkFrameFileName(dark);
+    source.setDarkFrameDigest(digests[0]);
+    ReceiptSettings target = source;
+    target.setDarkFrameDigest(digests[1]);
+    target.setLookAssistEnabled(true);
+    target.setLookAssistDynamic(true);
+    target.setLookAssistKeyframes(QStringLiteral("0:20:5400:0;2:80:6000:4"));
+    target.setLookAssistGradeLanded(false);
+
+    target.setDarkFrameDigest(look_assist_lifecycle::darkFrameDigestAfterPaste(target, source, true));
+    target.setDarkFrameFileName(source.darkFrameFileName());
+    target.setDarkFrameEnabled(source.darkFrameEnabled());
+
+    for (int live : {1, 0})
+    {
+        const bool fits = live == 1;
+        ASSERT_EQ(fits, ReceiptApplier::matchesDarkFrame(target, clips[live].clip));
+        ReceiptSettings saved = target;
+        saved.setDarkFrameDigest(digests[live]);
+        if (look_assist_lifecycle::curveOfAnotherDarkFrame(saved, true, dark, target.darkFrameDigest()))
+            saved.setLookAssistKeyframes(QString());
+        LookAssistKeyframeCurve curve;
+        ASSERT_EQ(fits, ReceiptApplier::resolveBatchDynamicLookAssistCurve(true, &saved, &curve));
+        ASSERT_EQ(fits, !curve.isEmpty());
+    }
+}
+
 /* The child gets the time that the job has left, so it ends by itself too. Here nobody else ends it. */
 TEST(LookAssistSamplerProcess, TheChildStopsAtTheDeadlineOfTheJob)
 {
