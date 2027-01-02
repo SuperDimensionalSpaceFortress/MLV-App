@@ -410,7 +410,7 @@ int readMlvAudioData(mlvObject_t * video)
             /* Read to location of audio */
             mlvAnalysisReadEnd(mlv_audio_buffer + mlv_audio_size, hdr_item.size, 1, video->file[0], &end);
 
-            if (i == 0 && end != MLV_IO_STOPPED)   /* a stop left the file inside the payload: nothing more is read */
+            if (i == 0 && end == MLV_IO_WHOLE)   /* else the file is not behind the payload: nothing more is read */
             {
                 /* The timestamp is optional, so a short read of it is no error; a stop is passed on. */
                 mlvIoEnd_t metadata_end = MLV_IO_WHOLE;
@@ -421,7 +421,7 @@ int readMlvAudioData(mlvObject_t * video)
                         video->audio_index[i].frame_time = metadata.timestampNs / 1000000;
                     }
                 }
-                else if (metadata_end == MLV_IO_STOPPED && end == MLV_IO_WHOLE) end = MLV_IO_STOPPED;
+                else if (metadata_end == MLV_IO_STOPPED) end = MLV_IO_STOPPED;
             }
 
             pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);

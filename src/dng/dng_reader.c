@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 
@@ -170,9 +171,8 @@ int dng_reader_parse_file(const char * path, dng_frame_info_t * out)
     const int read_failed = ferror(f) != 0; /* a file under 64 KiB ends short here without it, and is whole */
     fclose(f);
     if(end == MLV_IO_STOPPED) { free(buf); return DNG_STOPPED; }
-    if(got < 16) { free(buf); return 1; }
-    /* After a failed read a stop is not asked for: the bytes that came decide, as on a thread without a budget. */
-    if(!read_failed && mlvAnalysisStopped()) { free(buf); return DNG_STOPPED; }
+    if(read_failed || got < 16) { free(buf); return 1; } /* before a stop is asked for: it does not hide the failure */
+    if(mlvAnalysisStopped()) { free(buf); return DNG_STOPPED; }
 
     /* TIFF header: byte order, magic 42, IFD0 offset. */
     uint16_t byte_order = rd_u16(buf + 0);
@@ -907,6 +907,7 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
         intptr_t h = mlvAnalysisStop(&end) ? -1 : _findfirst(pattern, &fd);
         free(pattern);
         if(h == -1) return end == MLV_IO_STOPPED ? DNG_STOPPED : 1;
+        int next = 0;
         do {
             if(fd.attrib & _A_SUBDIR) continue;
             if(!has_dng_ext(fd.name)) continue;
@@ -924,7 +925,8 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
             char * p = join_path(dirPath, fd.name);
             if(!p) { enumeration_failed = 1; break; }
             paths[count++] = p;
-        } while(!mlvAnalysisStop(&end) && _findnext(h, &fd) == 0);
+        } while(!mlvAnalysisStop(&end) && (next = _findnext(h, &fd)) == 0);
+        if(next != 0 && errno != ENOENT) enumeration_failed = 1; /* ENOENT is the end of the folder */
         _findclose(h);
     }
 #else
@@ -932,8 +934,11 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
         DIR * d = mlvAnalysisStop(&end) ? NULL : opendir(dirPath);
         if(!d) return end == MLV_IO_STOPPED ? DNG_STOPPED : 1;
         struct dirent * de;
-        while(!mlvAnalysisStop(&end) && (de = readdir(d)) != NULL)
+        while(!mlvAnalysisStop(&end))
         {
+            errno = 0;
+            de = readdir(d);
+            if(!de) { enumeration_failed = errno != 0; break; } /* without errno it is the end of the folder */
             if(!has_dng_ext(de->d_name)) continue;
             if(count >= cap)
             {

@@ -150,6 +150,8 @@ struct EngineFiles
     bool endSeen = false;       // kept: a later seek takes the mark off the file
     std::function<long(void *, FILE *)> insteadOfRead;   // what a read returns without being done, or -1: it is done
     int lj92Open = 0;           // what the open of an LJ92 strip of a DNG returns without being done, or 0: it is done
+    int listed = 0;             // entries of a folder asked for after its first
+    int listingFailsAt = 0;     // the one of them that is not given, as when the drive is lost, or 0: none
     mlvObject_t *nested = nullptr;      // the clip that the load of a dark frame has open
     void *nestedCurve = nullptr;        // its curve table until it is freed
     int nestedCurves = 0;               // such tables seen
@@ -194,7 +196,7 @@ std::string newFaultLine(const std::vector<std::string> &lines, const std::vecto
         std::string low;
         for (const char c : line) low += char(std::tolower(static_cast<unsigned char>(c)));
         for (const char *word : { "error", "could not", "too short", "invalid", "missing", "failed", "wrong", "corrupt", "not a valid",
-                                  "nothing valid", "no readable", "no video frames" })
+                                  "nothing valid", "no readable", "no video frames", "not existing" })
             if (low.find(word) != std::string::npos) return line;
     }
     return {};
@@ -449,6 +451,59 @@ TEST(LookAssistFixtureScene, SingleDngExportKeepsLookAssistSourceIdentity)
     std::fprintf(stderr, "[STOP-SWEEP] decoder without memory: printed=%d with a budget=%d\n", printed[0], printed[1]);
     ASSERT_EQ(1, printed[0]);
     ASSERT_EQ(1, printed[1]);
+
+    // A header that came whole, in 4 KiB, before its stream got the error mark is a failed read all the same.
+    int header[3] = {};
+    for (const int kind : { 0, 1, 2 })   // no error mark; the mark; the mark and then a stop
+    {
+        EngineFiles files;
+        bool failed = false;
+        files.insteadOfRead = [&](void *dst, FILE *stream) -> long {
+            const size_t got = fread(dst, 1, 4096, stream);
+            if (kind) fputc(0, stream);   // refused, the stream is open for reading
+            failed = ferror(stream) != 0;
+            return long(got);
+        };
+        const std::function<bool()> behind = [&] { return failed; };
+        ReceiptApplier::AnalysisIoScope budget(kind == 2 ? behind : std::function<bool()>());
+        dng_frame_info_t info{};
+        header[kind] = dng_reader_parse_file(target.constData(), &info);
+    }
+
+    // A listing that breaks off, at whichever entry, is a failed listing: no shorter clip, and no stop if one comes behind it.
+    QTemporaryDir pair;
+    ASSERT_TRUE(pair.isValid());
+    for (const char *copy : { "frame0001.dng", "frame0002.dng" })
+        ASSERT_TRUE(QFile::copy(QFile::decodeName(target), pair.filePath(QString::fromLatin1(copy))));
+    const auto pairPath = QFile::encodeName(pair.path());
+    int listed = 0;
+    const auto list = [&](int failsAt, bool stopBehind) {
+        EngineFiles files;
+        files.listingFailsAt = failsAt;
+        const std::function<bool()> behind = [&] { return files.listed >= failsAt; };
+        ReceiptApplier::AnalysisIoScope budget(stopBehind ? behind : std::function<bool()>());
+        dng_sequence_t two{};
+        const int result = dng_sequence_open(pairPath.constData(), &two);
+        dng_sequence_free(&two);
+        listed = files.listed;
+        return result;
+    };
+    ASSERT_EQ(0, list(0, false));
+    const int entries = listed;
+    int shorter = 0, stopped = 0;
+    for (int at = 1; at <= entries; ++at)
+    {
+        shorter += list(at, false) != 1;
+        stopped += list(at, true) != 1;
+    }
+    std::fprintf(stderr, "[STOP-SWEEP] DNG header whole=%d marked=%d marked and stopped=%d; listing entries=%d taken as whole=%d "
+                 "as a stop=%d\n", header[0], header[1], header[2], entries, shorter, stopped);
+    ASSERT_EQ(0, header[0]);
+    ASSERT_EQ(1, header[1]);
+    ASSERT_EQ(1, header[2]);
+    ASSERT_TRUE(entries >= 2);
+    ASSERT_EQ(0, shorter);
+    ASSERT_EQ(0, stopped);
 }
 
 // A read that failed by itself keeps its outcome when a stop comes right after it. For a clip: the first read into each block
@@ -670,7 +725,26 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
         ASSERT_EQ(0, withFaultLine);
         // The whole open, with the sound: a stop in its index or in its packets is not a clip without sound.
         if (variant == Intact)
+        {
             ASSERT_EQ(0, opensThatTookAStopForAFault("motion-cam", openMcrawClip, path.toStdString(), MLV_OPEN_FULL));
+            // The first packet cannot be read: a clip without sound, and nothing is read from the place where that read ended.
+            EngineFiles files;
+            EnginePrints prints;
+            int readsThen = -1;
+            files.insteadOfRead = [&](void *, FILE *stream) -> long {
+                if (readsThen >= 0 || ftell(stream) != long(audioOffset) + long(sizeof(mr_item_t))) return -1;
+                readsThen = files.reads;
+                return 0;
+            };
+            auto name = path;
+            char error[1024] = {};
+            std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+            disableMlvCaching(video.get());
+            ASSERT_EQ(MLV_ERR_NONE, openMcrawClip(video.get(), name.data(), MLV_OPEN_FULL, error));
+            std::fprintf(stderr, "[STOP-SWEEP] failed sound packet reads_after=%d\n", files.reads - readsThen);
+            ASSERT_TRUE(readsThen > 0);
+            ASSERT_EQ(readsThen, files.reads);
+        }
         ctx.reset(mr_decoder_new(0));
         ASSERT_TRUE(bool(ctx));
         ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
@@ -1023,6 +1097,11 @@ extern "C" size_t engineReadForTest(void *dst, size_t size, size_t count, FILE *
     return instead < 0 ? fread(dst, size, count, file) : size_t(instead);
 }
 
+extern "C" int engineListingFailsForTest(void)
+{
+    return EngineFiles::current && ++EngineFiles::current->listed == EngineFiles::current->listingFailsAt;
+}
+
 extern "C" int engineLj92OpenForTest(lj92 *decoder, uint8_t *data, int length, int *width, int *height, int *bits, int *components)
 {
     if (EngineFiles::current && EngineFiles::current->lj92Open) return EngineFiles::current->lj92Open;
@@ -1208,7 +1287,7 @@ TEST(LookAssistFixtureScene, AStopAtAnyAskOfARecoveryReadClosesTheFile)
 }
 
 // The index comes from the map file. A stop while it is read is not a broken map, and a map that is really cut is still
-// printed once when the stop comes at the first, second or third ask after the short read.
+// printed once when the stop comes at the first, second or third ask after the short read, and that stop still ends the open.
 TEST(LookAssistFixtureScene, AStopAtAnyAskOfAMapIsNotABrokenMap)
 {
     corrupt_clip::Workspace ws;
@@ -1225,16 +1304,19 @@ TEST(LookAssistFixtureScene, AStopAtAnyAskOfAMapIsNotABrokenMap)
     const uint64_t size = cut;
     memcpy(map.data() + offsetof(mapp_header_t, mapp_size), &size, sizeof(size));
     ASSERT_TRUE(corrupt_clip::writeFile(mapPath, map, cut));
+    for (const bool once : { false, true })
     for (const int from : { 0, 1, 2, 3 })   // 0: never
     {
         int asksAfterTheEnd = 0;
         const OpenedOnce run = openOnce(openMlvClip, ws.cleanPath(), MLV_OPEN_FULL, [&] {
-            return EngineFiles::current->atEnd() && ++asksAfterTheEnd >= from && from > 0;
+            if (!from || !EngineFiles::current->atEnd()) return false;
+            ++asksAfterTheEnd;
+            return once ? asksAfterTheEnd == from : asksAfterTheEnd >= from;
         });
         const auto printed = std::count_if(run.lines.begin(), run.lines.end(), [](const std::string &line) {
             return line.find("could not read metadata") != std::string::npos;
         });
-        std::fprintf(stderr, "[STOP-SWEEP] cut map from=%d result=%d printed=%d\n", from, run.result, int(printed));
+        std::fprintf(stderr, "[STOP-SWEEP] cut map once=%d from=%d result=%d printed=%d\n", int(once), from, run.result, int(printed));
         ASSERT_EQ(1, int(printed));
         ASSERT_EQ(int(from ? MLV_ERR_IO : MLV_ERR_NONE), run.result);
         ASSERT_TRUE(run.text.empty());

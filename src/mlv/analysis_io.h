@@ -33,13 +33,14 @@ typedef enum {
     MLV_IO_STOPPED  /* the budget ended it: says nothing about the file */
 } mlvIoEnd_t;
 
-/* Asks the budget once and keeps a stop in *end. After a kept stop it answers 1
- * without asking, so no later step with the same *end is started. */
+/* Asks the budget once and keeps a stop in *end. After a kept end of either kind
+ * it answers 1 without asking: no later step with the same *end is started, and
+ * no stop is taken from the budget that the first end would hide. */
 static inline int mlvAnalysisStop(mlvIoEnd_t *end)
 {
-    if (*end == MLV_IO_STOPPED) return 1;
+    if (*end != MLV_IO_WHOLE) return 1;
     if (!mlvAnalysisStopped()) return 0;
-    if (*end == MLV_IO_WHOLE) *end = MLV_IO_STOPPED;
+    *end = MLV_IO_STOPPED;
     return 1;
 }
 

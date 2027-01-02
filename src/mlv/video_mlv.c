@@ -3451,9 +3451,11 @@ static int mlv_walk_read_take_failure_for_testing(void)
 /* r8 (sol A1 on 9272f19b): every read the walk's validators make is of bytes the measured file_size says exist, so a
  * short read there (a stream error, or the file shrank during the open) is an I/O failure, never damage: it sets
  * *io_failed (sticky; NULL = not recorded) and returns 0. Moves the file position.
- * *io_failed holds how the first failed read ended (mlvIoEnd_t): MLV_IO_STOPPED when the analysis budget ended it. */
+ * *io_failed holds how the first failed read ended (mlvIoEnd_t): MLV_IO_STOPPED when the analysis budget ended it.
+ * After that no read with the same io_failed is started. */
 static int mlv_walk_read(FILE * file, uint64_t pos, void * buf, size_t want, int * io_failed)
 {
+    if (io_failed && *io_failed) return 0;
     mlvIoEnd_t end = MLV_IO_WHOLE;
     file_set_pos_end(file, pos, SEEK_SET, &end);
     if (!mlv_walk_read_take_failure_for_testing() && mlvAnalysisReadEnd(buf, 1, want, file, &end) == want) return 1;
@@ -3790,7 +3792,7 @@ static FILE **load_all_chunks(char *base_filename, int *entries, mlvIoEnd_t *end
         }
         else
         {
-            DEBUG( printf("File %s not existing\n\n", filename); )
+            DEBUG_READ_ERROR( *end == MLV_IO_STOPPED, printf("File %s not existing\n\n", filename); )
             break;
         }
     }
