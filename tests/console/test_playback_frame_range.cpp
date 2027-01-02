@@ -6727,11 +6727,12 @@ TEST( ShortOpenSavedCut, EveryCutOfAGridFollowsTheRule )
 }
 
 // Row 7a: the boxes start from the saved cut of the receipt that owns the opened file, and from the whole clip without one. The two
-// names are fixtures of this repository; they are compared as text and no file is opened.
+// names are fixtures of this repository, and no clip is opened. They have to exist: QFileInfo calls two missing files equal.
 TEST( ShortOpenSavedCut, InitialRangeIsTheSavedCutOfTheReceiptThatOwnsTheFile )
 {
-    const QString opened = QStringLiteral( "tests/fixtures/clips/large_dual_iso.mlv" );
-    const QString other = QStringLiteral( "tests/fixtures/clips/tiny_dual_iso.mlv" );
+    const QString opened = repo_file_path( QStringLiteral( "tests/fixtures/clips/large_dual_iso.mlv" ) );
+    const QString other = repo_file_path( QStringLiteral( "tests/fixtures/clips/tiny_dual_iso.mlv" ) );
+    ASSERT_TRUE( QFile::exists( opened ) && QFile::exists( other ) );
     const CutPair saved = { 100, 900 };
     const CutPair whole = { 1, 1000 };
     const struct { QString receiptName; QString clipPath; QString openedName; CutPair expected; } rows[] = {
