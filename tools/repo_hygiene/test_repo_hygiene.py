@@ -205,8 +205,9 @@ SELF_HOSTED_SELECTOR = (
     "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && "
     "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}"
 )
-BATCH_SELECTOR = SELF_HOSTED_SELECTOR.replace(" && matrix.part != 1", "")
-COORDINATION_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", "matrix.part == 1")
+WINDOW_OPEN = "needs.windows-dispatch-order.outputs.mini_window == 'open'"
+BATCH_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", WINDOW_OPEN)
+COORDINATION_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", f"matrix.part == 1 && {WINDOW_OPEN}")
 # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6 and CI-MQ-RUNNER-CAPACITY-1: key each measured time by the job and
 # its matrix values. An addition must have passed on a mini and fit the same 45 minutes in any order.
 # All nine passed in merge group 52813042528, including jobs 163486910105 and 163486910150 on PC-MINI1.
@@ -252,12 +253,15 @@ def windows_matrix(workflow_text: str) -> list[tuple[str, dict[str, int]]]:
     started: list[tuple[str, dict[str, int]]] = []
     for job in sorted(WINDOWS_RUNNER_JOBS):
         block = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow_text[workflow_text.index(f"\n  {job}:\n") + 1 :])[1]
-        if not re.search(r"(?m)^    [\"']?strategy\b", block):
+        split_pair = job in (COORDINATION_JOB, "repo-hygiene-python-windows-guardrails-heavy")
+        if not split_pair and not re.search(r"(?m)^    [\"']?strategy\b", block):
             started.append((job, {}))
             continue
         axis = re.fullmatch(r"strategy:\nfail-fast: false\nmatrix:\n(\w+): \[([0-9, ]+)\]", "\n".join(_strategy_block(block)))
         if not axis:
             raise AssertionError(f"{job}: its strategy is not one plain list of numbers")
+        if split_pair and (axis[1] != "part" or sorted(n.strip() for n in axis[2].split(",")) != ["1", "2"]):
+            raise AssertionError(f"{job}: expected parts 1 and 2 exactly once each")
         started += [(job, {axis[1]: int(n)}) for n in axis[2].split(",")]
     return started
 
@@ -293,7 +297,7 @@ def windows_runner_problems(workflow_text: str) -> list[str]:
     return problems
 
 
-def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int]):
+def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int], window: str):
     """GitHub's result for a runs-on scalar: a plain label, or a ``${{ }}`` with the operators and names the selector uses.
 
     ``&&`` and ``||`` return an operand and stop early, strings compare without regard to case, an unset
@@ -327,6 +331,8 @@ def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: 
             return lambda: json.loads(inner())
         if token == "github.event_name":
             return lambda: event
+        if token == "needs.windows-dispatch-order.outputs.mini_window":
+            return lambda: window
         if token.startswith("vars."):
             return lambda: variables.get(token.removeprefix("vars."), "")
         if token.startswith("matrix."):
@@ -612,13 +618,15 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
         moved = set()
         for job, matrix in started:
             for event in ("merge_group", "pull_request", "workflow_dispatch"):
-                for value, switched_on in self.SWITCH_VALUES:
-                    with self.subTest(job=job, matrix=matrix, event=event, value=value):
+                for (value, switched_on), window in itertools.product(self.SWITCH_VALUES, ("open", "", "closed")):
+                    with self.subTest(job=job, matrix=matrix, event=event, value=value, window=window):
                         # Both names: the row is about what a value of the workflow's own variable can do.
                         variables = {} if value is None else {"CI_MQ_SELF_HOSTED": value, "CI_RUNS_ON": value}
                         listed = (job, *matrix.values()) in SELF_HOSTED_SECONDS
+                        if job != SELF_HOSTED_JOB and window != "open":
+                            listed = False
                         want = SELF_HOSTED_LABELS if listed and switched_on and event == "merge_group" else "windows-latest"
-                        got = evaluate_runs_on(runners[job][0], event, variables, matrix)
+                        got = evaluate_runs_on(runners[job][0], event, variables, matrix, window)
                         if got != "windows-latest":
                             moved.add((job, *matrix.values()))
                         self.assertEqual(got, want, "contract: `on` in any letter case moves the listed jobs of a merge_group run, and nothing else")
@@ -630,8 +638,56 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
             with self.subTest(beside_the_parts=extra), self.assertRaisesRegex(AssertionError, SELF_HOSTED_JOB):
                 windows_matrix(self.workflow.replace(parts, parts + extra))
 
+    def test_both_parts_of_each_two_way_split_run_once(self) -> None:
+        for job in (COORDINATION_JOB, "repo-hygiene-python-windows-guardrails-heavy"):
+            start = self.workflow.index(f"\n  {job}:\n")
+            for axis in ("part: [1, 1]", "part: [1, 3]", "part: [2]", "other: [1, 2]"):
+                with self.subTest(job=job, axis=axis), self.assertRaisesRegex(AssertionError, job):
+                    windows_matrix(self.workflow[:start] + self.workflow[start:].replace("part: [1, 2]", axis, 1))
+
+    def test_dispatch_only_opens_the_mini_window_before_the_last_wave(self) -> None:
+        route, dispatch = self.workflow.split("\n  windows-dispatch-order:\n")
+        dispatch = dispatch.split("\n  repo-hygiene-python-ubuntu-shard:\n")[0]
+        self.assertIn("      route_epoch: ${{ steps.clock.outputs.epoch }}\n", route)
+        self.assertIn("        if: github.event_name == 'merge_group'\n        id: clock\n"
+                      '        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"\n', route)
+        self.assertIn("      mini_window: ${{ steps.dispatch.outputs.mini_window }}\n", dispatch)
+        self.assertIn("        id: dispatch\n        env:\n"
+                      "          ROUTE_RESULT: ${{ needs.protected-check-route.result }}\n"
+                      "          ROUTE_EPOCH: ${{ needs.protected-check-route.outputs.route_epoch }}\n", dispatch)
+        body = textwrap.dedent(dispatch.split("        run: |\n", 1)[1])
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git = shutil.which("git")
+            self.assertIsNotNone(git)
+            bash = str(Path(git).resolve().parents[1] / "bin/bash.exe")
+        self.assertIsNotNone(bash)
+        # Run the gate with a fixed clock. Wrong, missing and future stamps cannot enable the pool.
+        with tempfile.TemporaryDirectory() as td:
+            for result, stamp, expected in (
+                ("success", "1800000000", True), ("success", "1799998800", True),
+                ("success", "1799998799", False), ("success", "1799997497", False),
+                ("success", "1800000001", False), ("success", "", False),
+                ("success", "invalid", False), ("failure", "1800000000", False),
+            ):
+                with self.subTest(result=result, stamp=stamp):
+                    output = Path(td) / "output"
+                    output.write_text("", encoding="utf-8")
+                    subprocess.run(
+                        [bash, "--noprofile", "--norc", "-e", "-c", "date() { echo 1800000000; }\n" + body],
+                        env={**os.environ, "ROUTE_RESULT": result, "ROUTE_EPOCH": stamp, "GITHUB_OUTPUT": output.name},
+                        cwd=td, check=True, capture_output=True, timeout=30,
+                    )
+                    self.assertEqual(output.read_text(encoding="utf-8"), "mini_window=open\n" if expected else "")
+
     def test_the_listed_jobs_fit_on_three_runners_in_45_minutes_in_any_order(self) -> None:
         seconds = SELF_HOSTED_SECONDS.values()
+        # Until two waves of the original seven finish, no machine can go idle waiting for
+        # the two later releases. Thus any schedule with both available by then is one of
+        # the orders below. This is a per-group work bound on three free runners.
+        oracles = [s for (job, *_), s in SELF_HOSTED_SECONDS.items() if job == SELF_HOSTED_JOB]
+        self.assertGreaterEqual(len(oracles), 2 * SELF_HOSTED_RUNNERS)
+        self.assertLess(1200, 2 * min(oracles))
         # The last job to end starts when every runner is busy, so at the latest after a third of all the other work.
         latest_end = max((sum(seconds) - last) / SELF_HOSTED_RUNNERS + last for last in seconds)
         self.assertLessEqual(latest_end, SELF_HOSTED_LIMIT_SECONDS)
@@ -659,6 +715,8 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
             wrong_scope = selector if job == "batch-compile" else f"    runs-on: {BATCH_SELECTOR}\n"
             current = selector if line == hosted else line
             for label, changed in (
+                ("missing or extra dispatch window", current.replace(f" && {WINDOW_OPEN}", "")
+                 if WINDOW_OPEN in current else current.replace(" && fromJSON", f" && {WINDOW_OPEN} && fromJSON")),
                 ("hosted where the selector belongs, or the other way round", selector if line == hosted else hosted),
                 ("missing or unexpected part filter", wrong_scope),
                 ("the selector for other parts", selector.replace("!= 1", "== 2" if job == COORDINATION_JOB else "!= 2")),

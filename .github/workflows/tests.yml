@@ -25,6 +25,7 @@ jobs:
       head: ${{ steps.route.outputs.head }}
       tree: ${{ steps.route.outputs.tree }}
       diff_sha256: ${{ steps.route.outputs.diff_sha256 }}
+      route_epoch: ${{ steps.clock.outputs.epoch }}
     env:
       ROUTER_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || '')) }}
       ROUTER_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -69,6 +70,11 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Mark the earliest release of the mini PC jobs
+        if: github.event_name == 'merge_group'
+        id: clock
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+
   windows-dispatch-order:
     # CI-TESTS-WALL-TIME-1. Hosted Windows runners are one pool shared by every pull_request and
     # merge_group run in flight, and queued jobs are dispatched roughly first in, first out. The
@@ -92,12 +98,22 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      mini_window: ${{ steps.dispatch.outputs.mini_window }}
     steps:
       - name: Release the Windows hygiene jobs after the oracle parts are queued
+        id: dispatch
         env:
           ROUTE_RESULT: ${{ needs.protected-check-route.result }}
+          ROUTE_EPOCH: ${{ needs.protected-check-route.outputs.route_epoch }}
         run: |
           echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
+          # A queued dispatch job can start late. Allow the two short jobs only within 20 minutes,
+          # before even two waves of the shortest measured oracle can finish. Otherwise stay hosted.
+          if [[ "$ROUTE_RESULT" == success && "$ROUTE_EPOCH" =~ ^[1-9][0-9]{9}$ ]] &&
+             now=$(date +%s) && (( now >= ROUTE_EPOCH && now - ROUTE_EPOCH <= 1200 )); then
+            echo "mini_window=open" >> "$GITHUB_OUTPUT"
+          fi
 
   repo-hygiene-python-ubuntu-shard:
     name: Repo Hygiene Python ubuntu shard ${{ matrix.shard }}/7
@@ -187,8 +203,8 @@ jobs:
           test "$SHARDS_RESULT" = "success"
 
   repo-hygiene-python-windows-shard:
-    # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: hosted in every event. Only parts 2-8 of windows-product-oracles-part can move
-    # to our own runners; its runs-on says why. The nine Windows jobs all keep what a run there needs, so that one can
+    # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: this shard job stays hosted. See windows-product-oracles-part
+    # for the list of eligible jobs. The nine Windows jobs all keep what a run there needs, so that one can
     # move with a change of its runs-on alone: the step that unpacks a pinned Python (setup-python runs an installer,
     # which failed under the service account of our own runners) and the env values below.
     name: Repo Hygiene Python windows shard ${{ matrix.shard }}/8
@@ -371,8 +387,8 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    # CI-MQ-RUNNER-CAPACITY-1: only part 1 fits alongside the oracle parts and Batch Compile.
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part == 1 && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    # CI-MQ-RUNNER-CAPACITY-1: part 1 took 374 s and part 2 took 861 s. Prefer the shorter job for the last wave.
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part == 1 && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
     # r5: see the shard job.
@@ -680,7 +696,8 @@ jobs:
     if: ${{ always() && !cancelled() }}
     # The repository variable CI_MQ_SELF_HOSTED (CI-MQ-SELF-HOSTED-RUNNERS-1) is a
     # switch, not a label list. The value `on`, in any letter case (GitHub compares strings without case, so `ON` too),
-    # sends merge_group runs of parts 2-8, Batch Compile and coordination heavy 1/2 to the fixed labels.
+    # sends merge_group runs of parts 2-8 to the fixed labels. Batch Compile and coordination heavy 1/2
+    # join them only when windows-dispatch-order opens the 20-minute window.
     # Every other value, event and Windows job stays hosted, including oracle part 1.
     # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
     # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: a job belongs here only when it passed on our own runners and all of them
@@ -1498,7 +1515,7 @@ jobs:
     # gate leaves it red, never skipped).
     needs: windows-dispatch-order
     if: ${{ always() }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     timeout-minutes: 30
 
     defaults:
