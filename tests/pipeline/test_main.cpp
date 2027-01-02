@@ -175,143 +175,15 @@ static bool compare_against_golden(const QString & golden_path, std::string * er
     return missing_keys.empty() && mismatched_keys.empty() && unexpected_keys.empty();
 }
 
-struct ParsedTestFilter {
-    std::vector<std::string> include;
-    std::vector<std::string> exclude;
-};
-
-static std::vector<std::string> split_filter_patterns(const std::string & value)
+static int run_all_with_playback_path_reset()
 {
-    std::vector<std::string> patterns;
-    std::size_t start = 0;
-    while (start <= value.size()) {
-        const std::size_t end = value.find(':', start);
-        const std::string pattern =
-            value.substr(start, end == std::string::npos ? std::string::npos : end - start);
-        if (!pattern.empty()) {
-            patterns.push_back(pattern);
-        }
-        if (end == std::string::npos) {
-            break;
-        }
-        start = end + 1;
-    }
-    return patterns;
-}
-
-static ParsedTestFilter parse_test_filter(const std::string & value)
-{
-    ParsedTestFilter filter;
-    const std::size_t negative_separator = value.find('-');
-    const std::string include_part = negative_separator == std::string::npos
-        ? value
-        : value.substr(0, negative_separator);
-    const std::string exclude_part = negative_separator == std::string::npos
-        ? std::string()
-        : value.substr(negative_separator + 1);
-
-    filter.include = split_filter_patterns(include_part);
-    if (filter.include.empty()) {
-        filter.include.push_back("*");
-    }
-    filter.exclude = split_filter_patterns(exclude_part);
-    return filter;
-}
-
-static bool pattern_matches_test_name(const std::string & test_name,
-                                      const std::string & pattern)
-{
-    if (pattern == "*") {
-        return true;
-    }
-    const bool suffix_wildcard =
-        !pattern.empty() && pattern[pattern.size() - 1] == '*';
-    if (!suffix_wildcard) {
-        return test_name == pattern;
-    }
-
-    const std::string prefix = pattern.substr(0, pattern.size() - 1);
-    bool matches = test_name.compare(0, prefix.size(), prefix) == 0;
-    if (!matches && !prefix.empty() && prefix[prefix.size() - 1] == '_') {
-        std::string dotted_prefix = prefix;
-        dotted_prefix[dotted_prefix.size() - 1] = '.';
-        matches = test_name.compare(0, dotted_prefix.size(), dotted_prefix) == 0;
-    }
-    return matches;
-}
-
-static bool test_matches_filter(const minitest::TestCase & test,
-                                const ParsedTestFilter & filter)
-{
-    const std::string test_name =
-        std::string(test.suite) + "." + std::string(test.name);
-    const bool included =
-        std::any_of(filter.include.begin(),
-                    filter.include.end(),
-                    [&](const std::string & pattern) {
-                        return pattern_matches_test_name(test_name, pattern);
-                    });
-    if (!included) {
-        return false;
-    }
-    return std::none_of(filter.exclude.begin(),
-                        filter.exclude.end(),
-                        [&](const std::string & pattern) {
-                            return pattern_matches_test_name(test_name, pattern);
-                        });
-}
-
-static void keep_in_registry(const ParsedTestFilter & filter)
-{
-    std::vector<minitest::TestCase> selected;
-    for (const minitest::TestCase & test : minitest::registry()) {
-        if (test_matches_filter(test, filter)) {
-            selected.push_back(test);
-        }
-    }
-    minitest::registry() = selected;
-}
-
-static bool apply_complex_filter_to_registry(const std::string & value)
-{
-    const ParsedTestFilter filter = parse_test_filter(value);
-    const bool needs_registry_filter =
-        !filter.exclude.empty() || filter.include.size() > 1;
-    if (!needs_registry_filter) {
-        return false;
-    }
-    keep_in_registry(filter);
-    return true;
-}
-
-static int run_all_with_playback_path_reset(int * selected)
-{
+    int selected = 0;
     int failed = 0;
     for (const minitest::TestCase & test : minitest::registry()) {
-        const std::string test_name =
-            std::string(test.suite) + "." + std::string(test.name);
-        if (!minitest::active_filter().empty()) {
-            const std::string & filter = minitest::active_filter();
-            const bool suffix_wildcard =
-                !filter.empty() && filter[filter.size() - 1] == '*';
-            const std::string prefix =
-                suffix_wildcard ? filter.substr(0, filter.size() - 1) : filter;
-            if (suffix_wildcard) {
-                bool matches = test_name.compare(0, prefix.size(), prefix) == 0;
-                if (!matches && !prefix.empty() && prefix[prefix.size() - 1] == '_') {
-                    std::string dotted_prefix = prefix;
-                    dotted_prefix[dotted_prefix.size() - 1] = '.';
-                    matches = test_name.compare(0, dotted_prefix.size(), dotted_prefix) == 0;
-                }
-                if (!matches) {
-                    continue;
-                }
-            } else if (test_name != filter) {
-                continue;
-            }
+        if (!minitest::is_selected(test)) {
+            continue;
         }
-
-        *selected += 1;
+        selected += 1;
         ScopedPlaybackPathTestState::resetProcessStateForTest();
         try {
             test.fn();
@@ -336,10 +208,7 @@ static int run_all_with_playback_path_reset(int * selected)
         ScopedPlaybackPathTestState::resetProcessStateForTest();
     }
 
-    std::cout << "[SUMMARY] tests=" << minitest::registry().size()
-              << " assertions=" << minitest::assertion_count()
-              << " skipped=" << minitest::skip_count()
-              << " failed=" << failed << "\n";
+    minitest::print_summary(selected, failed);
     return failed;
 }
 
@@ -391,11 +260,14 @@ int main(int argc, char ** argv)
 
     std::string hash_output_path;
     std::string stage_csv_path;
-    std::string test_filter;
+    minitest::SelectionOptions selection;
     QString golden_input_path;
     bool check_golden_requested = false;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        if (minitest::take_selection_option(argc, argv, &index, &selection)) {
+            continue;
+        }
         if (argument == "--hash-output" && (index + 1) < argc) {
             hash_output_path = argv[++index];
         } else if (argument == "--profile-stages-to-csv" && (index + 1) < argc) {
@@ -409,25 +281,35 @@ int main(int argc, char ** argv)
             } else {
                 golden_input_path = repo_file_path(QStringLiteral("tests/fixtures/golden/pipeline_hashes.json"));
             }
-        } else if (argument == "--gtest_filter" && (index + 1) < argc) {
-            test_filter = argv[++index];
-        } else if (argument.rfind("--gtest_filter=", 0) == 0) {
-            test_filter = argument.substr(std::string("--gtest_filter=").size());
         }
+    }
+    const std::string test_filter = selection.filter();
+
+    // Before the filter of the parent test: a wrong value is wrong in a narrowed run too.
+    const int wrong_value_exit = minitest::check_selection_values(selection);
+    if (wrong_value_exit != 0) {
+        return wrong_value_exit;
     }
 
     const std::string parent_filter = renderFailureFilterFromTheParentTest();
     if (!parent_filter.empty()) {
-        keep_in_registry(parse_test_filter(parent_filter));
-        std::cout << "[NARROWED] by the test that started this run: " << parent_filter << "\n";
+        minitest::keep_in_registry(minitest::parse_test_filter(parent_filter));
+        std::cout << "[NARROWED] by the test that started this run: " << minitest::in_one_line(parent_filter) << "\n";
     }
 
-    if (!test_filter.empty() && !apply_complex_filter_to_registry(test_filter)) {
-        minitest::set_filter(test_filter);
-    }
+    minitest::apply_filter(test_filter);
 
     if (!test_filter.empty()) {
-        std::cerr << "[RECEIVED-FILTER] " << test_filter << "\n";
+        std::cerr << "[RECEIVED-FILTER] " << minitest::in_one_line(test_filter) << "\n";
+    }
+
+    if (!parent_filter.empty() && minitest::selected_count() == 0) {
+        std::cerr << "[ERROR] The narrowed run selected no test\n";
+        return 6;
+    }
+    const int selection_exit = minitest::check_selection(selection);
+    if (selection_exit != 0) {
+        return selection_exit;
     }
 
     if (check_golden_requested) {
@@ -449,14 +331,8 @@ int main(int argc, char ** argv)
         return 4;
     }
 
-    int selected = 0;
-    const int failed = run_all_with_playback_path_reset(&selected);
+    const int failed = run_all_with_playback_path_reset();
     stage_timing_csv_sink_close();
-
-    if (!parent_filter.empty() && selected == 0) {
-        std::cerr << "[ERROR] The narrowed run selected no test\n";
-        return 6;
-    }
 
     if (!hash_output_path.empty()) {
         std::string error_message;

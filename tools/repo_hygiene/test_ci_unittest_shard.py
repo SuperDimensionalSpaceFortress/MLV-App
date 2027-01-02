@@ -292,6 +292,16 @@ def _windows_count_problems(light_job: str, heavy_job: str, heavy_parts: int) ->
 
 
 class ShardDurationBudgetTests(unittest.TestCase):
+    def test_windows_heavy_part_does_not_repeat_the_leg_plan_and_heat_overload(self) -> None:
+        # Both landed on 10/23 at 669.3 s combined. In five successful merge groups
+        # even their fastest pair took 1261.5 s before setup. Keep them apart.
+        pair = {
+            "tools.repo_hygiene.test_venue_lease_batch.VenueLeaseBatchLegPlanEarlyRoundTests",
+            "tools.repo_hygiene.test_venue_thermal_gate_unpaced_cpu.UnpacedCpuStartHeatRunnerTests",
+        }
+        _, heavy = shard.plan_buckets(_COUNTS, "windows", WINDOWS_LIGHT_SHARDS)
+        self.assertEqual(sum(bool(pair.intersection(part)) for part in heavy), 2)
+
     def test_every_windows_unittest_shard_is_expected_within_the_cap_share(self) -> None:
         job = _windows_shard_job()
         cap = re.search(r"(?m)^    timeout-minutes: (\d+)$", job)
