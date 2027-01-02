@@ -3832,6 +3832,30 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(got["status"], "INVALID", got)
         self.assertTrue(any("METRICS_NOT_FROM_EVIDENCE" in r for r in got["reasons"]), got)
 
+    def test_scale_pool_hoist_r8_a_receipt_from_before_the_hoist_still_rederives(self) -> None:
+        """BATCH-SCALE-POOL-HOIST-1 r8 (sol r7 blocker 1): the hoist added the start of a scaled clip's pool to the `untimed` text of the stage table, and a receipt is compared
+        with the whole table, so every pipe-timed ProRes receipt written before it, scaled or not, re-derived METRICS_NOT_FROM_EVIDENCE: INVALID over unchanged evidence. The
+        oracle is what the reader before the hoist (5aab98a01) wrote for the evidence published here: a change of any value in its metrics or stage table is red."""
+        oracle = json.loads((ROOT / "tools" / "repo_hygiene" / "fixtures" / "export_prores_prehoist_5aab98a01_evidence.json").read_text(encoding="utf-8"))
+        spec = self.export_spec(EXPORT_LEGS[1], maxframes=30)
+        for name, scale_ms in (("unscaled", None), ("scaled", 6.0)):
+            with self.subTest(export=name):
+                self.write_export_artifacts(30, fmt="prores", stage=piped_stage_log(30, scale_ms=scale_ms))
+                (self.artifacts / "batch.log").write_text(batch_log(30, verified=30, scaled=scale_ms is not None), encoding="utf-8")
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["export"]["stages"]["rows"]["export_scale"]["samples"], 0 if scale_ms is None else 30)
+                old = json.loads(json.dumps(receipt))
+                old["metrics"] = oracle[name]["metrics"]
+                old["export"]["stages"] = oracle[name]["stages"]
+                got = self.validate(old, spec)
+                self.assertEqual(got["status"], "VERIFIED_OFFLINE_TEST", got)
+                # control: the text is part of the comparison, so another one is still refused
+                old["export"]["stages"]["untimed"] += " "
+                got = self.validate(old, spec)
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertTrue(any("METRICS_NOT_FROM_EVIDENCE" in r for r in got["reasons"]), got)
+
     def test_i5_the_llrawproc_total_is_held_inside_producer_frame_and_its_children_at_write_and_in_the_receipt_rederivation(self) -> None:
         """Dot I5-EXPORT-CDNG-TOTAL-CONTAINMENT (#838 ask 6967301971) through the WRITER (Invoke-VenueLeg) and the receipt VALIDATOR (Test-DvReceiptValid), each mutating ONLY the
         llrawproc total (or one frame's): a typed INVALID at write time (never PASS), and a good receipt whose hashed export-profile.json is rewritten to that profile (every sha256

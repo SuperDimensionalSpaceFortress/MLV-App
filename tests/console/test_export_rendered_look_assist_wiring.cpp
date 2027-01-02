@@ -125,7 +125,8 @@ TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachP
     const int pipe = body.indexOf(QStringLiteral("pipeline.writeAll("));
     const int writeCheck = body.indexOf(QStringLiteral("if(!written){writeFailed=true;break;}"));
     const int warnAfterWrite = body.indexOf(QStringLiteral("if(warnUnreadableFrame){BatchLogger::err(QStringLiteral(\"[BATCH]WARNING:RENDER_DUAL_ISO_UNREADABLE_FRAME"));
-    const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)pipeline.cancel();"));
+    // BATCH-SCALE-POOL-HOIST-1 r11: ending the encoder also collects its last output, which needs memory; that does not end the exit
+    const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)failedExitStep([&](){pipeline.cancel();});"));
     ASSERT_TRUE(request >= 0 && request < forceEqual && forceEqual < apply && apply < prepare && prepare < look);
     ASSERT_TRUE(look < loop && loop < reset && reset < render && render < check);
     ASSERT_TRUE(check < warnFlag && warnFlag < stopCheck && stopCheck < stop && stop < pipe);
@@ -649,7 +650,13 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     // No exit helper receives a removal result (8ce2e6ee). Both post-encoder exits that name a removal must
     // sample it immediately before their own receipt line, never before a potentially blocking failure line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
-    ASSERT_EQ(2, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    // BATCH-SCALE-POOL-HOIST-1 r7: the third call is the exit of a scale pool that cannot start. It names no removal: its
+    // answer is dropped, and a file that stays is named by the helper's own warning. r11: the removal and the exit's line run as
+    // steps of a failed exit, so a line that cannot be made does not keep the clip from exit 4.
+    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
+        "if(scalePoolFailed)failedExitStep([&](){removeRenderedPartial(partialPath);});elseQFile::remove(partialPath);"
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed.")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
         "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
@@ -1030,6 +1037,21 @@ TEST(ExportRenderFailureWiring, ReceiptParityIsNotAPassAfterAFailedRender)
     ASSERT_TRUE(body.indexOf(QStringLiteral("if(renderFailed)err<<")) > lastRender);
     ASSERT_EQ(1, countOccurrences(body, QStringLiteral("report.insert(QStringLiteral(\"renderFailed\"),renderFailed);")));
     ASSERT_TRUE(body.indexOf(QStringLiteral("report.insert(QStringLiteral(\"renderFailed\"),renderFailed);")) > lastRender);
+}
+
+// GUI-HDR-PROBE-RENDER-STATUS-1 R9: the pipe export asks the shared HDR probe (test_hdr_clip_probe.cpp runs it) once, only
+// with HDR blending on, and renders nothing of its own before the first encoder.
+TEST(ExportRenderFailureWiring, ThePipeExportAsksTheHdrProbeOnce)
+{
+    const QString pipe = exportPipeBody();
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("hdr_clip_probe::clipIsHdr(")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("isHdrClip="))); // no second answer beside a disabled call
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral(
+        "constboolisHdrClip=m_hdrExport&&hdr_clip_probe::clipIsHdr(m_pMlvObject,*m_pRenderThread,QThread::idealThreadCount());")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("if(m_hdrExport&&isHdrClip)hdrString=QString(\",tblend=all_mode=average\");")));
+    const int firstEncoder = pipe.indexOf(QStringLiteral("stabPipeline.start("));
+    ASSERT_TRUE(firstEncoder > pipe.indexOf(QStringLiteral("hdr_clip_probe::clipIsHdr(")));
+    ASSERT_EQ(0, countOccurrences(pipe.left(firstEncoder), QStringLiteral("getMlvProcessedFrame16(")));
 }
 
 // (5)

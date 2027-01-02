@@ -224,6 +224,20 @@ public:
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
 
+    // The start of the sampler: the external dark frame of the open clip, which its job needs. path: the file that is selected for it. The
+    // digest stays empty, and the worker refuses the job, when it is not known or is not the one that the receipt was saved with.
+    static void fillDarkFrame( Job &job, mlvObject_t *clip, const QString &path )
+    {
+        job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, clip, path );
+        if( job.requireDarkFrame )
+        {
+            job.expectedDarkFrame = darkFrameDigest( clip );
+            if( !job.receipt.darkFrameDigest().isEmpty()
+                && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
+                job.expectedDarkFrame.clear();
+        }
+    }
+
     // Positive methods bypass automatic matching, so neither component
     // may still be asking the decoder to compute a value.
     static bool usableCalibration( const llrawproc_runtime_state_t &state )
@@ -333,6 +347,10 @@ public:
                           curve.serialize().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) );
         }
     };
+
+    // Null. Only a test sets it, while no task runs: it is told, on the worker of that sampler, of each job that got as far as the open of its clip.
+    using JobWatch = void ( * )( const DynamicLookAssistSampler &, const Job & );
+    static JobWatch &jobWatchForTest() { static JobWatch watch = nullptr; return watch; }
 
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
@@ -841,6 +859,7 @@ private:
             return;
         }
         mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores, &graded, isCancelled );
+        if( const auto watch = jobWatchForTest() ) watch( *this, task.job );
         if( !privateMlv )
         {
             // An open that the deadline ended is an expiry, not a failed clip.

@@ -100,6 +100,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_pre_dualiso_telemetry_reset_wiring.cpp \
     $$REPO_ROOT/tests/console/test_llrawproc_residual_telemetry_wiring.cpp \
     $$REPO_ROOT/tests/console/test_export_render_pipe_timing_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_avir_scale_pool_reuse.cpp \
     $$REPO_ROOT/tests/console/test_dualiso_gpu_split_telemetry_wiring.cpp \
     $$REPO_ROOT/tests/console/test_debayered16_recon_provenance_wiring.cpp \
     $$REPO_ROOT/tests/console/test_debayered16_honour_scale_wiring.cpp \
@@ -187,6 +188,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_cuda_reduced_recon_fallback_tex_nr.cpp \
     $$REPO_ROOT/tests/console/test_main_window_gpu_preview_policy.cpp \
     $$REPO_ROOT/tests/console/test_cpu_gl_upload_and_lut.cpp \
+    $$REPO_ROOT/tests/console/test_wrong_test_selection.cpp \
     $$REPO_ROOT/src/processing/cube_lut.c
 
 HEADERS += \
@@ -204,6 +206,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
     $$REPO_ROOT/platform/qt/BatchManager.h \
     $$REPO_ROOT/tests/common/minitest.h \
+    $$REPO_ROOT/tests/common/selection_rows.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \
     $$REPO_ROOT/tests/common/frame_compare.h \
