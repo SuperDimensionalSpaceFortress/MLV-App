@@ -6,6 +6,7 @@
 #include "../common/repo_paths.h"
 #include "../../platform/qt/BadPixelMapFile.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -660,3 +661,95 @@ TEST(BadPixelMapFile, R15_HeldMapIsReportedAsNotRead)
     ASSERT_EQ(show(map), show(bytes));
 }
 #endif
+
+// ---- 16: a lock file that was left behind stops an edit for 30 s at most. An edit takes some milliseconds.
+
+TEST(BadPixelMapFile, R16_LeftOverLockFreesTheMapAfterThirtySeconds)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QString lockFile = path + ".lock";
+    QByteArray liveOwner;
+    {
+        QLockFile lock(lockFile);
+        ASSERT_TRUE(lock.tryLock(0));
+        liveOwner = readFile(lockFile);
+    }
+    ASSERT_FALSE(liveOwner.isEmpty());
+    // Empty: its process died before it wrote its name. With a live owner: the delete at its end failed.
+    // The ages keep 5 s to the bound on the side that the running clock moves to it. Negative: the clock was set back.
+    for (const QByteArray &owner : { QByteArray(), liveOwner })
+        for (const int seconds : { 0, 1, 5, 10, 15, 20, 25, 31, 32, 35, 45, 60, 3600, -20, -40, -3600 })
+            for (const bool add : { true, false }) {
+                writeFile(path, "50 60\n12 34\n");
+                writeFile(lockFile, owner);
+                {
+                    QFile file(lockFile);
+                    ASSERT_TRUE(file.open(QIODevice::ReadWrite));
+                    ASSERT_TRUE(file.setFileTime(QDateTime::currentDateTimeUtc().addSecs(-seconds), QFileDevice::FileModificationTime));
+                }
+                const bool saved = add ? append(path, "70 80\n") : bad_pixel_map_file::removePixel(path, kPick);
+                const bool free = seconds > 30 || seconds < -30;
+                const std::string input = std::to_string(seconds) + (owner.isEmpty() ? " s, empty, " : " s, live owner, ") + (add ? "add: " : "remove: ");
+                const QByteArray expected(!free ? "50 60\n12 34\n" : add ? "50 60\n12 34\n70 80\n" : "50 60\n");
+                ASSERT_EQ(input + show(expected), input + show(readFile(path)));
+                ASSERT_TRUE(saved == free);
+                ASSERT_TRUE(entries(dir) == (free ? QStringList{ "map.bpm" } : QStringList({ "map.bpm", "map.bpm.lock" })));
+            }
+}
+
+#ifdef Q_OS_WIN
+// A full disk: Qt makes the lock file, cannot write its name into it, and keeps it open until the app ends
+TEST(BadPixelMapFile, R16_LockFileThatNobodyCanDelete)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    writeFile(path, "50 60\n12 34\n");
+    const HANDLE handle = CreateFileW(QDir::toNativeSeparators(path + ".lock").toStdWString().c_str(), GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_TRUE(handle != INVALID_HANDLE_VALUE);
+    const bool savedWhileNew = append(path, "70 80\n");
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const quint64 minuteAgo = ((quint64(now.dwHighDateTime) << 32) | now.dwLowDateTime) - 600000000ull;
+    const FILETIME old = { static_cast<DWORD>(minuteAgo), static_cast<DWORD>(minuteAgo >> 32) };
+    const bool aged = SetFileTime(handle, nullptr, nullptr, &old) != 0;
+    const bool added = append(path, "70 80\n");
+    const bool removed = bad_pixel_map_file::removePixel(path, kPick);
+    CloseHandle(handle);
+    ASSERT_TRUE(aged);
+    ASSERT_FALSE(savedWhileNew);
+    ASSERT_EQ(show(QByteArray("50 60\n70 80\n")), show(readFile(path)));
+    ASSERT_TRUE(added);
+    ASSERT_TRUE(removed);
+}
+#endif
+
+// ---- 17: two paths to one map have one lock
+
+TEST(BadPixelMapFile, R17_LinkToTheMapHasTheSameLock)
+{
+    QTemporaryDir dir;
+    QTemporaryDir otherDir;
+    ASSERT_TRUE(dir.isValid() && otherDir.isValid());
+    const QString path = dir.filePath("map.bpm");
+    const QString link = otherDir.filePath("map.bpm");
+    const QByteArray map("50 60\n12 34\n");
+    writeFile(path, map);
+    std::error_code error;
+    std::filesystem::create_symlink(std::filesystem::path(path.toStdWString()), std::filesystem::path(link.toStdWString()), error);
+    if (error) SKIP_TEST("no symbolic link for this user: " + error.message());
+    QLockFile other(path + ".lock");
+    ASSERT_TRUE(other.tryLock(0));
+    const bool added = append(link, "70 80\n");
+    const bool removed = bad_pixel_map_file::removePixel(link, kPick);
+    const QByteArray whileHeld = readFile(path);
+    other.unlock();
+    ASSERT_EQ(show(map), show(whileHeld));
+    ASSERT_FALSE(added);
+    ASSERT_FALSE(removed);
+    ASSERT_TRUE(append(link, "70 80\n"));
+    ASSERT_EQ(show(map + "70 80\n"), show(readFile(path)));
+}
