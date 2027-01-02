@@ -94,10 +94,11 @@ inline ReceiptSettings savedCopy( const ReceiptSettings &receipt )
 }
 
 // The two elements of the cut in a receipt file. Every writer of a receipt uses them, and the caller says which cut it is.
+// Every reader takes a signed number, so a -1 that was read has to go back as -1: 4294967295 would be read as 0.
 inline void writeXml( QXmlStreamWriter &xml, ReceiptSettings &receipt )
 {
-    xml.writeTextElement( QStringLiteral( "cutIn" ), QString::number( receipt.cutIn() ) );
-    xml.writeTextElement( QStringLiteral( "cutOut" ), QString::number( receipt.cutOut() ) );
+    xml.writeTextElement( QStringLiteral( "cutIn" ), QString::number( static_cast<int32_t>( receipt.cutIn() ) ) );
+    xml.writeTextElement( QStringLiteral( "cutOut" ), QString::number( static_cast<int32_t>( receipt.cutOut() ) ) );
 }
 
 } // namespace receipt_cut

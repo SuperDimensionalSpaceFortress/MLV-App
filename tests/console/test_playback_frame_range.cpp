@@ -6453,6 +6453,15 @@ QStringList fileCutElements( ReceiptSettings &r )
     return found;
 }
 
+// The text of a cut end in a file, by 64-bit arithmetic: the signed number that the readers take.
+QString fileNumber( uint32_t value )
+{
+    return QString::number( value > 2147483647u ? static_cast<qint64>( value ) - Q_INT64_C( 4294967296 ) : static_cast<qint64>( value ) );
+}
+
+// What the two readers of a receipt (the window and the batch) make of such a text.
+uint32_t readNumber( const QString &text ) { return static_cast<uint32_t>( text.toInt() ); }
+
 // The cut that a save writes: saveSession and Export Receipt write the same one, and the file holds both of its ends.
 CutPair savedCut( const ReceiptSettings &r )
 {
@@ -6460,7 +6469,7 @@ CutPair savedCut( const ReceiptSettings &r )
     ReceiptSettings session = look_assist_lifecycle::sessionReceipt( r, owned );
     ReceiptSettings exported = receipt_cut::savedCopy( r );
     const CutPair saved = { session.cutIn(), session.cutOut() };
-    const QStringList elements = { QStringLiteral( "cutIn=%1" ).arg( saved.in ), QStringLiteral( "cutOut=%1" ).arg( saved.out ) };
+    const QStringList elements = { QStringLiteral( "cutIn=" ) + fileNumber( saved.in ), QStringLiteral( "cutOut=" ) + fileNumber( saved.out ) };
     ASSERT_TRUE( elements == fileCutElements( session ) );
     ASSERT_TRUE( elements == fileCutElements( exported ) );
     return saved;
@@ -6694,6 +6703,37 @@ TEST( ShortOpenSavedCut, OpenWithNoFramesKeepsTheSavedCutWithTheRepairOff )
     ASSERT_EQ( ( CutPair{ 100, 900 } ), openShown( r, 1000, true ) );
 }
 
+// Row 9f: what an open with no frames keeps, a file gives back, also when it is no valid cut. The batch refuses -1..900 and takes 0..900.
+TEST( ShortOpenSavedCut, AnInvalidCutKeptWithNoFramesIsReadBackAsItWas )
+{
+    for( const QString &in : { QStringLiteral( "-1" ), QStringLiteral( "0" ), QStringLiteral( "-2147483648" ), QStringLiteral( "950" ) } )
+        for( const QString &out : { QStringLiteral( "900" ), QStringLiteral( "-1" ), QStringLiteral( "0" ) } )
+        {
+            ReceiptSettings r = receiptWithCut( readNumber( in ), readNumber( out ) );
+            openAndCapture( r, 0 );
+            ReceiptSettings saved = receipt_cut::savedCopy( r );
+            ASSERT_TRUE( ( QStringList{ QStringLiteral( "cutIn=" ) + in, QStringLiteral( "cutOut=" ) + out } ) == fileCutElements( saved ) );
+        }
+}
+
+// Row 7e, property: for any pair that a receipt can hold, the text is the signed number, and reading it gives the pair again.
+TEST( ShortOpenSavedCut, EveryCutIsReadBackFromItsText )
+{
+    std::vector<uint32_t> values = { 0u, 1u, 900u, 2147483646u, 2147483647u, 2147483648u, 2147483649u, 4294967294u, 4294967295u };
+    uint32_t state = 20270102u;
+    while( values.size() < 2000 ) values.push_back( state = state * 1664525u + 1013904223u );
+    for( size_t i = 0; i < values.size(); ++i )
+    {
+        const CutPair cut = { values[i], values[values.size() - 1 - i] };
+        ReceiptSettings r = receiptWithCut( cut.in, cut.out );
+        const QStringList elements = fileCutElements( r );
+        ASSERT_TRUE( ( QStringList{ QStringLiteral( "cutIn=" ) + fileNumber( cut.in ),
+                                    QStringLiteral( "cutOut=" ) + fileNumber( cut.out ) } ) == elements );
+        ASSERT_EQ( cut, ( CutPair{ readNumber( elements.at( 0 ).section( QLatin1Char( '=' ), 1 ) ),
+                                   readNumber( elements.at( 1 ).section( QLatin1Char( '=' ), 1 ) ) } ) );
+    }
+}
+
 // Row 8: every pair of a grid over the edges, through several lengths. The rule: a valid cut is saved as it is, any other one as
 // normalizeCutRange makes it for the clip that is open, and the boxes always show the saved cut clamped to the open clip. An open
 // with no frames shows 0..0 and changes no saved cut, valid or not.
@@ -6771,9 +6811,14 @@ TEST( ShortOpenSavedCut, PinInitCutInOutTakesTheInitialRange )
 {
     const QString body = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
         QStringLiteral( "bool MainWindow::initCutInOut(int frames, const QString &loadedFileName)\n{" ) );
+    ASSERT_TRUE( body.contains( QStringLiteral(     // no frames: both boxes stand at 0
+        "{ if( frames <= 0 ) { const QSignalBlocker blockIn( ui->spinBoxCutIn ); const QSignalBlocker blockOut( ui->spinBoxCutOut ); "
+        "ui->spinBoxCutIn->setMinimum( 0 ); ui->spinBoxCutIn->setMaximum( 0 ); ui->spinBoxCutIn->setValue( 0 ); "
+        "ui->spinBoxCutOut->setMinimum( 0 ); ui->spinBoxCutOut->setMaximum( 0 ); ui->spinBoxCutOut->setValue( 0 ); "
+        "m_newPosDropMode = 0.0; return false; }" ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral(
         "const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment(); "
-        "const bool hasActiveRow = ( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 "
+        "const bool hasActiveRow =( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 "
         "&& SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT && ACTIVE_RECEIPT != nullptr ); "
         "const playback_frame_range::InitialCutRangePlan plan = receipt_cut::initialRange( "
         "hasActiveRow ? ACTIVE_RECEIPT : nullptr, "
@@ -6830,8 +6875,11 @@ TEST( ShortOpenSavedCut, PinSetSlidersTakesTheCutFromOpenFor )
         "const int totalFrames = m_pMlvObject ? getMlvFrames( m_pMlvObject ) : 0; "
         "const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment(); "
         "const receipt_cut::OpenedCut opened = receipt_cut::openFor( *receipt, totalFrames, repairDisabled ); "
-        "if( opened.repairSkipped || opened.repaired ) {" ) ) );
-    ASSERT_TRUE( block.contains( QStringLiteral( "} if( opened.setsBoxes ) {" ) ) );
+        "if( opened.repairSkipped || opened.repaired ) { logInteractionEvent( "
+        "opened.repaired ? QStringLiteral(\"play.cut_range_repaired\") : QStringLiteral(\"play.cut_range_repair_disabled\"), "
+        "QStringLiteral(\"where=setSliders cut_in_before=%1 cut_out_before=%2 cut_in_after=%3 cut_out_after=%4 total_frames=%5 position=%6\") "
+        ".arg( opened.beforeIn ) .arg( opened.beforeOut ) .arg( opened.normalized.cutIn ) .arg( opened.normalized.cutOut ) "
+        ".arg( totalFrames ) .arg( ui->horizontalSliderPosition->value() ) ); } if( opened.setsBoxes ) {" ) ) );
     ASSERT_TRUE( block.contains( QStringLiteral(
         "ui->spinBoxCutIn->setValue( receipt->cutIn() ); ui->spinBoxCutOut->setValue( receipt->cutOut() );" ) ) );
     ASSERT_FALSE( block.contains( QStringLiteral( "receipt->setCut" ) ) );
