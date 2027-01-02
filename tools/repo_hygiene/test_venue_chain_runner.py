@@ -3034,10 +3034,11 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         """A chain whose supplementary cap passes when the ultra-magnus child has written `marker` (cap_starts_at_marker), never because its start was slow. Each later offer's cap waits for
         its own new bytes, so a child that ends without writing any is never cut. The chain's deadline and this call's limit are past the fixture's hang guard."""
         runner = self.mutated_runner(CHAIN_MODULE_READY, CHAIN_MODULE_READY + cap_starts_at_marker(marker), 1)
-        args = self.chain_args(run_dir, specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "5", runner=runner, deadline_sec=900)
+        # r3 (adversary 1e8a312c A2): room for the fixture's 60 s job-proof wait, two launched offers of the 240 s guard plus the 15 s cleanup each (570 s), and the chain around them
+        args = self.chain_args(run_dir, specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "5", runner=runner, deadline_sec=1200)
         if leg_script is not None:
             args[args.index("-LegScript") + 1] = str(leg_script)
-        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=env)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=900, env=env)
         self.assertTrue(marker.exists() and marker.stat().st_size > 0, f"the ultra-magnus child never reached its marker, so the cap cut nothing this row is about:\n{r.stdout}{r.stderr}")
         return r
 
@@ -3155,6 +3156,13 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines(), ["ready=True", f"threw TEST_CAP_KILL_UNCONFIRMED the child was cut at its marker and the product could not confirm the kill: {marker}", "gone=True"], r.stdout + r.stderr)
 
+    def test_the_marker_clock_starts_no_child_without_the_job_proof(self) -> None:
+        """r3 (adversary 1e8a312c A3): a job proof that cannot be had is named as itself before anything runs, never read later as a kill that was not confirmed."""
+        script = (f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n& (Get-Module VenueChain) {{ $script:VenueBoundedJobType = $false }}\n"
+                  "try {\n" + cap_starts_at_marker(self.case / "noproof.marker") + "'installed'\n} catch { \"threw $(($_.Exception.Message -split ' ')[0])\" }\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.stdout.splitlines(), ["threw TEST_CAP_NO_JOB_PROOF"], r.stdout + r.stderr)
+
     def _latch_row_script(self) -> str:
         """The PowerShell of the latch row, as the row itself hands it to subprocess.run."""
         class Captured(Exception):
@@ -3175,7 +3183,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         helper it started gone."""
         script = self._latch_row_script()
         first, second, limit = "$alive = Child 'Start-Sleep 600'", "$over = Child 'exit 3'", "$helperMs = 60000"
-        say = "; [Console]::Out.WriteLine(\"pid=$(${0}.Id)\"); [Console]::Out.Flush()"
+        say = self.HELPER_SAYS
         cases = (("launch-throws", "$over = $(throw 'TEST_SECOND_LAUNCH_FAILED')", "TEST_SECOND_LAUNCH_FAILED"),
                  ("launch-stalls", "$over = Child 'Start-Sleep 600'" + say.replace("{0}", "over"), "TEST_HELPER_STUCK"))
         for name, replacement, said in cases:
@@ -3183,24 +3191,71 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertEqual((script.count(first), script.count(second)), (1, 1), script)
                 mutated = script.replace(first, first + say.replace("{0}", "alive")).replace(second, replacement).replace(limit, "$helperMs = 3000")
                 out = self.case / f"latch-{name}.out.txt"
-                began = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                hung = False
-                with out.open("w", encoding="utf-8") as sink:   # a file, not a pipe: a helper that is left running must not hold this call open
-                    proc = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", mutated], stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-                    try:
-                        proc.wait(timeout=150)
-                    except subprocess.TimeoutExpired:
-                        hung = True
-                        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=60)
-                        proc.wait(timeout=60)
+                hung, left = self._run_latch_script(mutated, out)
                 text = out.read_text(encoding="utf-8", errors="replace")
-                pids = re.findall(r"^pid=(\d+)\s*$", text, re.MULTILINE)
-                self.assertTrue(pids, text)
-                reap = (f"@(Get-Process -Id {','.join(pids)} -ErrorAction SilentlyContinue) | Where-Object {{ $_.StartTime.ToUniversalTime() -ge ([datetime]'{began}').ToUniversalTime() }} | "
-                        "ForEach-Object { $_.Id; Stop-Process -Id $_.Id -Force }")
-                left = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", reap], capture_output=True, text=True, timeout=120).stdout.split()
+                self.assertTrue(self.HELPER_SAID.findall(text), text)
                 self.assertEqual((hung, left), (False, []), text)
                 self.assertIn(said, text)
+
+    # a helper says who it is by pid AND creation time: a pid alone can be another process by the time it is looked up
+    HELPER_SAYS = "; [Console]::Out.WriteLine(\"helper=$(${0}.Id):$(${0}.StartTime.ToUniversalTime().Ticks)\"); [Console]::Out.Flush()"
+    HELPER_SAID = re.compile(r"^helper=(\d+:\d+)\s*$", re.MULTILINE)
+
+    def _reap_helpers(self, identities: list[str]) -> list[str]:
+        """End each "pid:creationTicks" process that is still that process; returns the pids of those that were still running."""
+        if not identities:
+            return []
+        reap = ("foreach ($h in " + ",".join(f"'{i}'" for i in identities) + ") { $id, $ticks = $h -split ':'; $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if (-not $p) { continue }\n"
+                "  $null = $p.Handle; if (-not $p.HasExited -and $p.StartTime.ToUniversalTime().Ticks -eq [long]$ticks) { $id; $p.Kill() } }\n")   # the held handle keeps the pid this process's
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", reap], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        return r.stdout.split()
+
+    def _run_latch_script(self, script: str, out: Path, limit_sec: int = 150) -> tuple[bool, list[str]]:
+        """Run `script` with its output in `out` (a file, not a pipe: a helper left running must not hold the call open). Returns (hung, helpers still running). Whatever stalls or throws
+        here, every helper that said who it is gets reaped."""
+        hung, left = False, []
+        with out.open("w", encoding="utf-8") as sink:
+            proc = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            try:
+                try:
+                    proc.wait(timeout=limit_sec)
+                except subprocess.TimeoutExpired:
+                    hung = True
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=60)
+            finally:
+                proc.kill()   # nothing to do for a process that has ended
+                proc.wait(timeout=60)
+                left = self._reap_helpers(self.HELPER_SAID.findall(out.read_text(encoding="utf-8", errors="replace")))
+        return hung, left
+
+    def test_the_latch_rows_reaper_ends_only_the_process_it_was_told_of_and_runs_when_the_tree_kill_stalls(self) -> None:
+        """r3 (adversary 1e8a312c A1, A5): a pid that now names another process (same pid, other creation time) is left alone; and a taskkill that itself times out still ends in the reap."""
+        start = ("$i = [Diagnostics.ProcessStartInfo]::new('" + str(PWSH) + "'); foreach ($a in '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep 120') { $i.ArgumentList.Add($a) }\n"
+                 "$i.CreateNoWindow = $true; $helper = [Diagnostics.Process]::Start($i)" + self.HELPER_SAYS.replace("{0}", "helper") + "\n")
+        out = self.case / "reaper.out.txt"
+        with out.open("w", encoding="utf-8") as sink:
+            subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", start], stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=120)
+        [identity] = self.HELPER_SAID.findall(out.read_text(encoding="utf-8"))
+        pid, ticks = identity.split(":")
+        try:
+            self.assertEqual(self._reap_helpers([f"{pid}:{int(ticks) - 1}"]), [], "another process under a helper's pid was ended")
+        finally:
+            ended = self._reap_helpers([identity])
+        self.assertEqual(ended, [pid], "the helper itself was not running or was not ended")
+
+        real_run = subprocess.run
+
+        def stalling_taskkill(args, **kwargs):
+            if args[0] == "taskkill":
+                raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+            return real_run(args, **kwargs)
+
+        left_out = self.case / "reaper-stall.out.txt"
+        with unittest.mock.patch.object(subprocess, "run", stalling_taskkill), self.assertRaises(subprocess.TimeoutExpired):
+            self._run_latch_script(start + "Start-Sleep 120\n", left_out, limit_sec=30)
+        said = self.HELPER_SAID.findall(left_out.read_text(encoding="utf-8"))
+        self.assertTrue(said, "the helper never said who it is")
+        self.assertEqual(self._reap_helpers(said), [], "the stalled tree kill left the helper running")
 
     def hang_env(self, **extra: str) -> dict:
         return self.env(FAKE_UM_HANG_LEAF="sp-a.json", FAKE_UM_SHARE=str(self.um_share), FAKE_UM_HANG_MARKER=str(self.case / "um-hang.marker"), **extra)

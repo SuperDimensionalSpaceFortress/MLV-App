@@ -7147,13 +7147,13 @@ exit 0
             env.update({"DVT_SWAP_TO": str(target), "DVT_SWAP_FROM": str(source or target), "DVT_SWAP_MODE": mode, "DVT_SWAP_VENUE": venue})
         return {"quiet": quiet, "leg": leg, "env": env}
 
-    def run_fixture_chain(self, dv: Path, fx: dict, legs: list[str], *extra: str, sha: str | None = None) -> subprocess.CompletedProcess:
+    def run_fixture_chain(self, dv: Path, fx: dict, legs: list[str], *extra: str, sha: str | None = None, deadline_sec: int = 300, limit_sec: int = 420) -> subprocess.CompletedProcess:
         from datetime import datetime, timedelta, timezone
-        deadline = (datetime.now(timezone.utc) + timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        deadline = (datetime.now(timezone.utc) + timedelta(seconds=deadline_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.chain_run = self.tmp / "chain-run"
         return run_pwsh(["-File", str(dv / "Invoke-VenueChain.ps1"), "-Venue", "bachelor", *legs, "-RunDir", str(self.chain_run), "-SourceCommit", sha or self.sha,
                          "-BuildManifestSha256", self.build_sha, "-ClaimDir", str(self.tmp / "claims"), "-QuietScript", str(fx["quiet"]), "-LegScript", str(fx["leg"]),
-                         "-CooldownSec", "0", "-ClaimPollSec", "1", "-DeadlineUtc", deadline, *extra], env_extra=fx["env"], timeout=420)
+                         "-CooldownSec", "0", "-ClaimPollSec", "1", "-DeadlineUtc", deadline, *extra], env_extra=fx["env"], timeout=limit_sec)
 
     def fixture_legs(self) -> list[dict]:
         rows = []
@@ -7560,7 +7560,9 @@ exit 0
             fx["env"]["DVT_HANG_MARKER"] = str(marker)
         if squat:
             fx["env"]["DVT_SUPP_SQUAT"] = "1"
-        proc = self.run_fixture_chain(dv, fx, ["-LegSpec", str(spec), "-SupplementaryAgentShare", str(um_share), *extra])
+        # a hanging child's row has room for the marker clock's 60 s job-proof wait and 240 s guard before the chain's own 60 s admission floor (adversary 1e8a312c A2)
+        bounds = {"deadline_sec": 900, "limit_sec": 900} if hang else {}
+        proc = self.run_fixture_chain(dv, fx, ["-LegSpec", str(spec), "-SupplementaryAgentShare", str(um_share), *extra], **bounds)
         result = json.loads([l for l in proc.stdout.splitlines() if l.startswith("CHAIN_RESULT=")][-1][len("CHAIN_RESULT="):])
         return proc, result
 

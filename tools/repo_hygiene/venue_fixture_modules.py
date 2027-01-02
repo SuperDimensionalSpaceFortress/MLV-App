@@ -39,7 +39,8 @@ CAP_GUARD_SEC = 240
 CHAIN_MODULE_READY = "[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })\n"
 _CAP_AT_MARKER = r"""& (Get-Module VenueChain) { param($MarkerPath, $GuardSec)   # TEST FIXTURE: the cap passes when the child has written its marker
     $script:TestCapMarker = $MarkerPath; $script:TestCapGuardSec = $GuardSec
-    [void](Initialize-VenueBoundedJobType); if ($script:VenueBoundedJobCompile) { [void]$script:VenueBoundedJobCompile.async.AsyncWaitHandle.WaitOne(120000) }   # the job proof is ready before any call
+    [void](Initialize-VenueBoundedJobType); if ($script:VenueBoundedJobCompile) { [void]$script:VenueBoundedJobCompile.async.AsyncWaitHandle.WaitOne(60000) }   # the job proof is ready before any call
+    if (-not (Test-VenueBoundedJobReady)) { throw "TEST_CAP_NO_JOB_PROOF the product's job proof is not ready after 60 s: no child is started under the marker clock" }
     function script:Get-TestCapMarkerLength { $f = [IO.FileInfo]::new($script:TestCapMarker); if ($f.Exists) { $f.Length } else { 0 } }   # no handle is opened: the child's own append is never refused
     function script:New-VenueBoundedClock {
         $c = [pscustomobject]@{ nowMs = 0.0; before = (Get-TestCapMarkerLength); launched = [Diagnostics.Stopwatch]::StartNew(); spoke = $false; guardHit = $false; process = $null }
