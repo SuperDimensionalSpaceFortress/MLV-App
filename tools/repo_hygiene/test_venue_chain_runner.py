@@ -3073,9 +3073,18 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def test_the_marker_clock_keeps_what_it_saw_and_never_takes_an_event_after_its_guard(self) -> None:
         """Adversary pass 3 on e45e2e8f, the seam alone. A1: the marker seen once in the lead wait also ends the last wait, without a second look at the file. A2: a marker or an exit that is
         first seen when the guard has expired is the guard's, never the event's. No assertion here depends on a duration; each wait on a helper has a limit, and every helper started is reaped."""
+        out = self.case / "latch-row.out.txt"
+        hung, left = self._run_latch_script(self._latch_row_script(), out, limit_sec=600)
+        text = out.read_text(encoding="utf-8", errors="replace")
+        lines = [line for line in text.splitlines() if not line.startswith("helper=")]
+        self.assertEqual((hung, left, lines), (False, [], ["ended True 0 False", "lead False 3000 False", "last False 5000 False", "late marker False 5000 True", "late exit False 5000 True"]), text)
+
+    def _latch_row_script(self) -> str:
+        """The PowerShell of the latch row. Each helper it starts says who it is, for the reap."""
         marker = self.case / "seen.txt"
         step = ("function Step($p, $ms) { & (Get-Module VenueChain) { param($p, $ms) $e = Wait-VenueBoundedExit -Process $p -Clock { 0.0 } -BoundMs $ms; \"$e $($script:TestCapClock.nowMs) $($script:TestCapClock.guardHit)\" } $p $ms }\n"
-                "function Child($body) { $i = [Diagnostics.ProcessStartInfo]::new('" + str(PWSH) + "'); foreach ($a in '-NoProfile', '-NonInteractive', '-Command', $body) { $i.ArgumentList.Add($a) }; $i.CreateNoWindow = $true; [Diagnostics.Process]::Start($i) }\n"
+                "function Child($body) { $i = [Diagnostics.ProcessStartInfo]::new('" + str(PWSH) + "'); foreach ($a in '-NoProfile', '-NonInteractive', '-Command', $body) { $i.ArgumentList.Add($a) }; $i.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($i)"
+                + self.HELPER_SAYS.replace("{0}", "p") + "; $p }\n"
                 "$helperMs = 60000; $alive = $null; $over = $null\ntry {\n$alive = Child 'Start-Sleep 600'; $over = Child 'exit 3'\n"
                 "if (-not $over.WaitForExit($helperMs)) { throw 'TEST_HELPER_STUCK the second helper did not end' }\n")
         clock = "[void](& (Get-Module VenueChain) { New-VenueBoundedClock })\n"
@@ -3088,8 +3097,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         script += ("} finally { foreach ($h in $alive, $over) { if ($h) {\n"
                    "  try { if (-not $h.HasExited) { $h.Kill($true) } } catch { \"unkilled=$($h.Id) $($_.Exception.Message)\" }\n"
                    "  if (-not $h.WaitForExit($helperMs)) { \"unreaped=$($h.Id)\" } } } }\n")
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
-        self.assertEqual(r.stdout.splitlines(), ["ended True 0 False", "lead False 3000 False", "last False 5000 False", "late marker False 5000 True", "late exit False 5000 True"], r.stdout + r.stderr)
+        return script
 
     def test_the_marker_clock_watches_the_path_it_was_given(self) -> None:
         """Adversary A5: a path that holds the template's own guard token was rewritten, so the clock watched another file than the child writes. Pass 3 A5: PowerShell also ends a
@@ -3133,7 +3141,9 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     }
 } (ConvertFrom-Json $env:SWEEP_POINTS)
 """
-        asks = (1, 3, 4, 5, 6, 10, 60, 600)
+        # (adversary 603888ac A5: $true binds to a 1 s cap; and the wrapper shadows the unqualified name only, which is how the runner calls the product)
+        self.assertNotIn("VenueChain\\Invoke-VenueBoundedProcess", RUNNER.read_text(encoding="utf-8"))
+        asks = (1, 3, 4, 5, 6, 10, 60, 600, "$true")
         ask = (load + f"foreach ($ask in {','.join(map(str, asks))}) {{\n"
                "  try { $r = Invoke-VenueBoundedProcess -FilePath '" + str(PWSH) + "' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -TimeoutSec $ask; \"ask=$ask ran exit=$($r.exit)\" }\n"
                "  catch { \"ask=$ask refused $(($_.Exception.Message -split ' ')[0])\" }\n}\n")
@@ -3141,7 +3151,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                            env={**os.environ, "SWEEP_POINTS": json.dumps(points)})
         lines = r.stdout.splitlines()
         self.assertEqual(lines[:len(points)], [oracle(p) for p in points], r.stderr)
-        self.assertEqual(lines[len(points):], [f"ask={a} ran exit=0" if a == 5 else f"ask={a} refused TEST_CAP_ASKED" for a in asks], r.stderr)
+        self.assertEqual(lines[len(points):], [f"ask={a} ran exit=0" if a == 5 else f"ask={'True' if a == '$true' else a} refused TEST_CAP_ASKED" for a in asks], r.stderr)
 
     def test_the_marker_clock_never_passes_a_cut_child_whose_kill_is_unconfirmed(self) -> None:
         """r3 (sol r2 blocker 2): a row that asks for "the client was killed" may not pass on a client that may still run. The fixture has the job proof ready before any call (so a healthy
@@ -3163,33 +3173,17 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
         self.assertEqual(r.stdout.splitlines(), ["threw TEST_CAP_NO_JOB_PROOF"], r.stdout + r.stderr)
 
-    def _latch_row_script(self) -> str:
-        """The PowerShell of the latch row, as the row itself hands it to subprocess.run."""
-        class Captured(Exception):
-            pass
-
-        seen: list[str] = []
-
-        def capture(args, **_kwargs):
-            seen.append(args[-1])
-            raise Captured
-
-        with unittest.mock.patch.object(subprocess, "run", capture), self.assertRaises(Captured):
-            self.test_the_marker_clock_keeps_what_it_saw_and_never_takes_an_event_after_its_guard()
-        return seen[0]
-
     def test_the_latch_row_reaps_its_helpers_when_the_second_launch_fails_or_stalls(self) -> None:
         """r3 (sol r2 blocker 3): the latch row's own helpers. A second launch that throws, or a second helper that never gets to its exit, ends the row inside its own limit with every
         helper it started gone."""
         script = self._latch_row_script()
-        first, second, limit = "$alive = Child 'Start-Sleep 600'", "$over = Child 'exit 3'", "$helperMs = 60000"
-        say = self.HELPER_SAYS
+        second, limit = "$over = Child 'exit 3'", "$helperMs = 60000"
         cases = (("launch-throws", "$over = $(throw 'TEST_SECOND_LAUNCH_FAILED')", "TEST_SECOND_LAUNCH_FAILED"),
-                 ("launch-stalls", "$over = Child 'Start-Sleep 600'" + say.replace("{0}", "over"), "TEST_HELPER_STUCK"))
+                 ("launch-stalls", "$over = Child 'Start-Sleep 600'", "TEST_HELPER_STUCK"))
         for name, replacement, said in cases:
             with self.subTest(name):
-                self.assertEqual((script.count(first), script.count(second)), (1, 1), script)
-                mutated = script.replace(first, first + say.replace("{0}", "alive")).replace(second, replacement).replace(limit, "$helperMs = 3000")
+                self.assertEqual((script.count(second), script.count(limit)), (1, 1), script)
+                mutated = script.replace(second, replacement).replace(limit, "$helperMs = 3000")
                 out = self.case / f"latch-{name}.out.txt"
                 hung, left = self._run_latch_script(mutated, out)
                 text = out.read_text(encoding="utf-8", errors="replace")
@@ -3206,7 +3200,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         if not identities:
             return []
         reap = ("foreach ($h in " + ",".join(f"'{i}'" for i in identities) + ") { $id, $ticks = $h -split ':'; $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if (-not $p) { continue }\n"
-                "  $null = $p.Handle; if (-not $p.HasExited -and $p.StartTime.ToUniversalTime().Ticks -eq [long]$ticks) { $id; $p.Kill() } }\n")   # the held handle keeps the pid this process's
+                "  $null = $p.Handle; if ($p.HasExited -or $p.StartTime.ToUniversalTime().Ticks -ne [long]$ticks) { continue }\n"   # the held handle keeps the pid this process's
+                "  try { $p.Kill() } catch { }; if ($p.WaitForExit(30000)) { $id } else { \"unreaped=$id\" } }\n")
         r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", reap], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
         return r.stdout.split()
 
@@ -3223,9 +3218,11 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                     hung = True
                     subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=60)
             finally:
-                proc.kill()   # nothing to do for a process that has ended
-                proc.wait(timeout=60)
-                left = self._reap_helpers(self.HELPER_SAID.findall(out.read_text(encoding="utf-8", errors="replace")))
+                try:
+                    proc.kill()   # nothing to do for a process that has ended
+                    proc.wait(timeout=60)
+                finally:
+                    left = self._reap_helpers(self.HELPER_SAID.findall(out.read_text(encoding="utf-8", errors="replace")))
         return hung, left
 
     def test_the_latch_rows_reaper_ends_only_the_process_it_was_told_of_and_runs_when_the_tree_kill_stalls(self) -> None:
@@ -3256,6 +3253,14 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         said = self.HELPER_SAID.findall(left_out.read_text(encoding="utf-8"))
         self.assertTrue(said, "the helper never said who it is")
         self.assertEqual(self._reap_helpers(said), [], "the stalled tree kill left the helper running")
+
+        # (adversary 603888ac A2: the kill of the row's own pwsh throwing does not skip the reap)
+        kill_out = self.case / "reaper-kill.out.txt"
+        with unittest.mock.patch.object(subprocess.Popen, "kill", side_effect=OSError("TEST_KILL_FAILED")), self.assertRaises(OSError):
+            self._run_latch_script(start, kill_out)
+        said = self.HELPER_SAID.findall(kill_out.read_text(encoding="utf-8"))
+        self.assertTrue(said, "the helper never said who it is")
+        self.assertEqual(self._reap_helpers(said), [], "a failed kill left the helper running")
 
     def hang_env(self, **extra: str) -> dict:
         return self.env(FAKE_UM_HANG_LEAF="sp-a.json", FAKE_UM_SHARE=str(self.um_share), FAKE_UM_HANG_MARKER=str(self.case / "um-hang.marker"), **extra)

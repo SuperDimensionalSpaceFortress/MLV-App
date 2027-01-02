@@ -62,7 +62,7 @@ _CAP_AT_MARKER = r"""& (Get-Module VenueChain) { param($MarkerPath, $GuardSec)  
     }
 } '%s' %d
 function Invoke-VenueBoundedProcess {   # TEST FIXTURE: the product's call, for the row's own cap only, whose result is an error when the guard ended the child or a cut child's kill is unconfirmed
-    param($FilePath, $ArgumentList, $TimeoutSec, $CleanupWaitMs)
+    param($FilePath, $ArgumentList, [int]$TimeoutSec, $CleanupWaitMs)   # bound as the product binds it: $true is 1 s, not "equal to 5"
     if ($TimeoutSec -ne %d) { throw "TEST_CAP_ASKED the row's cap is %d s and the caller asked for $TimeoutSec s" }
     $r = VenueChain\Invoke-VenueBoundedProcess @PSBoundParameters
     & (Get-Module VenueChain) { param($r)
