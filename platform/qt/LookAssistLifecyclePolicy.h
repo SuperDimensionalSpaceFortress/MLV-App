@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <new>
 #include <utility>
 
 namespace look_assist_lifecycle
@@ -1087,10 +1088,13 @@ public:
     void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); m_owed.remove( clip ); }
     // The marks go last: without memory for the debt this throws, and everything here is as it was. Not m_owed.insert(): Qt makes a new
     // entry there without letting an exception out, so refused memory would end the app. operator[] throws and leaves the table alone.
+    // Without memory for the second try alone, the debt is noted without one: an older debt must not stand for this landing.
     void notRendered( quintptr clip, int frame )
     {
-        const auto secondTryUsed = std::make_shared<std::atomic<bool>>( false );
-        m_owed[clip] = { frame, secondTryUsed };
+        Debt debt = { frame, nullptr };
+        try { debt.secondTryUsed = std::make_shared<std::atomic<bool>>( false ); }
+        catch( const std::bad_alloc & ) {}
+        m_owed[clip] = debt;
         m_graded.remove( clip );
         m_counted.remove( clip );
     }

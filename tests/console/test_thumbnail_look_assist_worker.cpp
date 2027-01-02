@@ -1321,8 +1321,8 @@ TEST(ThumbnailStaleResult, JobThatCannotBeQueuedAgainEndsNoThread)
 }
 
 // A grade lands, its icon cannot be made, and there is no memory for the debt or for the job. The first part reads source text: the branch
-// of the landing is caught as a whole, the debt and its second try are there before a mark goes, and keeping a result stands in a catch.
-// The second part refuses the real queue: the icon stays owed, and the next job pays it. No memory for the debt itself: the next row.
+// of the landing is caught as a whole, the debt is there before a mark goes, and keeping a result stands in a catch. The second part
+// refuses the real queue: the icon stays owed, and the next job pays it. No memory for the second try or the debt itself: the next rows.
 TEST(ThumbnailStaleResult, LandingWithoutMemoryForItsJobKeepsTheIconOwed)
 {
     ASSERT_TRUE(codeBetween("platform/qt/MainWindow.cpp",
@@ -1333,8 +1333,8 @@ TEST(ThumbnailStaleResult, LandingWithoutMemoryForItsJobKeepsTheIconOwed)
         "enqueueSessionThumbnailLookAssist( activeClip ); } catch( ... ) { } }")));
     ASSERT_TRUE(codeBetween("platform/qt/LookAssistLifecyclePolicy.h",
         QStringLiteral("void notRendered("), QStringLiteral("void dropped(")).endsWith(QStringLiteral(
-        "{ const auto secondTryUsed = std::make_shared<std::atomic<bool>>( false ); m_owed[clip] = { frame, secondTryUsed }; "
-        "m_graded.remove( clip ); m_counted.remove( clip ); }")));
+        "{ Debt debt = { frame, nullptr }; try { debt.secondTryUsed = std::make_shared<std::atomic<bool>>( false ); } "
+        "catch( const std::bad_alloc & ) {} m_owed[clip] = debt; m_graded.remove( clip ); m_counted.remove( clip ); }")));
     ASSERT_TRUE(codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
         QStringLiteral("void keepForSwitch("), QStringLiteral("void forgetKept(")).endsWith(QStringLiteral(
         "{ try { m_kept.insert(result.clipPtrKey, result); } catch (...) {} }")));
@@ -1394,8 +1394,8 @@ TEST(ThumbnailStaleResult, LandingWithoutMemoryForTheSecondTryStillOwesItsIcon)
 // place in the count, and no debt that is only half there. The debts of the other clips stay too.
 TEST(ThumbnailStaleResult, LandingWithoutMemoryForTheDebtLeavesTheMarks)
 {
-    look_assist_lifecycle::GradedThumbnailClips clips;
     using Clips = look_assist_lifecycle::GradedThumbnailClips;
+    Clips clips;
     int insertions = 0, insertionsOfTheFirst = 0;
     const int count = 300;
     for (int clip = 1; clip <= count; ++clip)
