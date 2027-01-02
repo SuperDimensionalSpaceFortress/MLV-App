@@ -3625,12 +3625,30 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
     if ( !m_program ) return;
     // LOOK-LABEL-PLAYBACK-INFO-1: the info lines change at up to 4 Hz while playing; a same-size image is uploaded into
     // the existing texture. It is reallocated only on a size change or after a context loss (the texture was deleted).
+    // Guard against leaked PBO / unpack-row state from frame upload or compute passes so the label pixels are never corrupted.
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_UNPACK_ROW_LENGTH
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#endif
+    QOpenGLContext *overlayCtx = QOpenGLContext::currentContext();
+    QOpenGLExtraFunctions *overlayGl = overlayCtx ? overlayCtx->extraFunctions() : nullptr;
+    if ( overlayGl && m_lookLabelTextureDirty )
+    {
+        overlayGl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        overlayGl->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        overlayGl->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    }
+    QOpenGLPixelTransferOptions labelUploadOpts;
+    labelUploadOpts.setAlignment(4);
+    labelUploadOpts.setRowLength(0);
     if ( m_lookLabelTextureDirty && m_lookLabelTexture
          && m_lookLabelTexture->width() == m_lookLabelImage.width()
          && m_lookLabelTexture->height() == m_lookLabelImage.height() )
     {
         m_lookLabelTexture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8,
-                                    m_lookLabelImage.constBits());
+                                    m_lookLabelImage.constBits(), &labelUploadOpts);
         m_lookLabelTextureDirty = false;
     }
     if ( m_lookLabelTextureDirty || !m_lookLabelTexture )
@@ -3645,9 +3663,10 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
         // Drawn 1:1 on whole device pixels, so nearest is exact.
         m_lookLabelTexture->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
         m_lookLabelTexture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8,
-                                    m_lookLabelImage.constBits());
+                                    m_lookLabelImage.constBits(), &labelUploadOpts);
         m_lookLabelTextureDirty = false;
     }
+    if ( !m_lookLabelTexture || m_lookLabelTexture->textureId() == 0 ) return;
 
     // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: lifted above the shown bar, keyed on the same bool the bar's draw tests.
     const QRect rect = look_label::overlayRectAbove(QSize(fbw, fbh), m_lookLabelImage.size(),
@@ -3667,8 +3686,10 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
     };
 
     // Premultiplied "over" for colour; destination alpha is left alone (DWM composites it).
+    glDisable(GL_SCISSOR_TEST);
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    if ( overlayGl ) overlayGl->glActiveTexture(GL_TEXTURE0);
     m_program->bind();
     m_lookLabelTexture->bind(0);
     m_program->setUniformValue("frameTexture", 0);

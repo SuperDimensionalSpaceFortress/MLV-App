@@ -3090,3 +3090,21 @@ TEST(LookLabelWiring, FittedLabelIsRasterisedOnce)
     ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.h")).contains(QStringLiteral(
         "QSize lookLabelOverlaySize( const QString &text, int fontPx );")));
 }
+
+TEST(LookLabelWiring, DrawLookLabelGuardsGlUnpackScissorAndHeadlessOffscreen)
+{
+    const QString gpu = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString draw = functionBody(gpu, QStringLiteral("void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)"));
+    ASSERT_TRUE(draw.contains(QStringLiteral("glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("glPixelStorei(GL_UNPACK_ALIGNMENT, 4);")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("labelUploadOpts.setAlignment(4);")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("labelUploadOpts.setRowLength(0);")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("if ( !m_lookLabelTexture || m_lookLabelTexture->textureId() == 0 ) return;")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("glDisable(GL_SCISSOR_TEST);")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("glActiveTexture(GL_TEXTURE0);")));
+
+    const QString mainCpp = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
+    ASSERT_TRUE(mainCpp.contains(QStringLiteral("shouldForceOffscreenForHeadlessPlaybackProfile(argc, argv)")));
+    ASSERT_TRUE(mainCpp.contains(QStringLiteral("qputenv(\"QT_QPA_PLATFORM\", QByteArrayLiteral(\"offscreen\"));")));
+}

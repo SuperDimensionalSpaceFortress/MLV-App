@@ -75,6 +75,21 @@ static bool hasPlaybackProfileFlag(int argc, char *argv[])
     return false;
 }
 
+static bool shouldForceOffscreenForHeadlessPlaybackProfile(int argc, char *argv[])
+{
+    if (!hasPlaybackProfileFlag(argc, argv)) return false;
+    if (!qgetenv("QT_QPA_PLATFORM").trimmed().isEmpty()) return false;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--show-window") == 0
+            || std::strcmp(argv[i], "--wait-for-paint") == 0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* BATCH-RECEIPT-ENGINE-UNIFY-1: --receipt-parity renders one frame through the real GUI receipt path
  * (MainWindow::setSliders) and through the headless engine (ReceiptApplier + ReceiptGradeApplier) and compares
  * the pixels. It constructs a MainWindow, so it is an automation run and the hub-VM guard refuses it there.
@@ -2200,6 +2215,13 @@ int main(int argc, char *argv[])
         QTextStream(stderr) << "[GUI-SMOKE] ERROR: AUTOPLAY_REFUSED_IN_AUTOMATION "
                                "(MLVAPP_AUTOPLAY_SECONDS is set; the autoplay hook has no place in a smoke or profile run)\n";
         return 14;
+    }
+
+    // Prevent headless --profile-playback launches (without --show-window/--wait-for-paint)
+    // from flashing fullscreen GL surfaces onto interactive desktops (ULTRA-MAGNUS / bachelor).
+    if (shouldForceOffscreenForHeadlessPlaybackProfile(argc, argv))
+    {
+        qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
     }
 
     MyApplication a(argc, argv);
