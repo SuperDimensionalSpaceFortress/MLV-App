@@ -32,10 +32,14 @@ _SIBLING_DATA = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'([A-Za-z0-9_
 # end it, and the wrapper below turns that result into a THROW: the chain never records the TIMEOUT the row asks for. The guard is read AFTER each look at the marker or the exit, so an
 # event that is first seen past the guard is the guard's, never the row's (adversary A3; pass 3 A2, A3). What the clock has seen once it keeps for the rest of the call (pass 3 A1).
 # The marker means "cut me now": a child that writes it must then hang, and a child that is to end by itself must not write it.
+# r3 (sol r2 blockers 1, 2): real seconds are out of the cap, so the fixture pins the two things the real cap used to stand for. The caller must ask for the row's own cap on every call,
+# a later offer included (TEST_CAP_ASKED, before anything is launched); and a child the clock cut must be CONFIRMED killed by the product (TEST_CAP_KILL_UNCONFIRMED). So that a healthy
+# kill confirms on a loaded host too, the product's job proof is compiled before any call (without it the kill is proved from a process listing that a busy host cannot read in time).
 CAP_GUARD_SEC = 240
 CHAIN_MODULE_READY = "[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })\n"
 _CAP_AT_MARKER = r"""& (Get-Module VenueChain) { param($MarkerPath, $GuardSec)   # TEST FIXTURE: the cap passes when the child has written its marker
     $script:TestCapMarker = $MarkerPath; $script:TestCapGuardSec = $GuardSec
+    [void](Initialize-VenueBoundedJobType); if ($script:VenueBoundedJobCompile) { [void]$script:VenueBoundedJobCompile.async.AsyncWaitHandle.WaitOne(120000) }   # the job proof is ready before any call
     function script:Get-TestCapMarkerLength { $f = [IO.FileInfo]::new($script:TestCapMarker); if ($f.Exists) { $f.Length } else { 0 } }   # no handle is opened: the child's own append is never refused
     function script:New-VenueBoundedClock {
         $c = [pscustomobject]@{ nowMs = 0.0; before = (Get-TestCapMarkerLength); launched = [Diagnostics.Stopwatch]::StartNew(); spoke = $false; guardHit = $false; process = $null }
@@ -56,20 +60,26 @@ _CAP_AT_MARKER = r"""& (Get-Module VenueChain) { param($MarkerPath, $GuardSec)  
         }
     }
 } '%s' %d
-function Invoke-VenueBoundedProcess {   # TEST FIXTURE: the product's call, whose result is an error when the guard ended the child
-    $r = VenueChain\Invoke-VenueBoundedProcess @args
-    & (Get-Module VenueChain) { param($r) if ($script:TestCapClock.guardHit) { throw "TEST_CAP_GUARD the child neither wrote its marker nor ended in $($script:TestCapGuardSec) s (killConfirmed=$($r.killConfirmed)): $($script:TestCapMarker)" } } $r
+function Invoke-VenueBoundedProcess {   # TEST FIXTURE: the product's call, for the row's own cap only, whose result is an error when the guard ended the child or a cut child's kill is unconfirmed
+    param($FilePath, $ArgumentList, $TimeoutSec, $CleanupWaitMs)
+    if ($TimeoutSec -ne %d) { throw "TEST_CAP_ASKED the row's cap is %d s and the caller asked for $TimeoutSec s" }
+    $r = VenueChain\Invoke-VenueBoundedProcess @PSBoundParameters
+    & (Get-Module VenueChain) { param($r)
+        if ($script:TestCapClock.guardHit) { throw "TEST_CAP_GUARD the child neither wrote its marker nor ended in $($script:TestCapGuardSec) s (killConfirmed=$($r.killConfirmed)): $($script:TestCapMarker)" }
+        if ($script:TestCapClock.spoke -and $r.killConfirmed -ne $true) { throw "TEST_CAP_KILL_UNCONFIRMED the child was cut at its marker and the product could not confirm the kill: $($script:TestCapMarker)" }
+    } $r
     $r
 }
 """
 
 
-def cap_starts_at_marker(marker: Path) -> str:
+def cap_starts_at_marker(marker: Path, cap_sec: int = 5) -> str:
     """The PowerShell statements that put every later Invoke-VenueBoundedProcess call of their script on a clock that reaches the cap when `marker` grows (run them after VenueChain.psm1 is
-    imported, in the scope that makes the call). Use a cap of 5 s or more: under 5 s the product lists the processes before the kill, out of the same 15 s cleanup budget the child's output is read in."""
+    imported, in the scope that makes the call). `cap_sec` is the cap every such call must ask for. Use 5 s or more: under 5 s the product lists the processes before the kill, out of the same
+    15 s cleanup budget the child's output is read in, and it uses no job proof."""
     # each character PowerShell reads as a single quote is doubled
     quoted = str(marker).replace("'", "''").replace("\u2018", "\u2018\u2018").replace("\u2019", "\u2019\u2019").replace("\u201a", "\u201a\u201a").replace("\u201b", "\u201b\u201b")
-    return _CAP_AT_MARKER % (quoted, CAP_GUARD_SEC)
+    return _CAP_AT_MARKER % (quoted, CAP_GUARD_SEC, cap_sec, cap_sec)
 
 
 def edit_copy(copy: Path, old: str, new: str) -> Path:
