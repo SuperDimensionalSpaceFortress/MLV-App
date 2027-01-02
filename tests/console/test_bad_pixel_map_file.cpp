@@ -699,6 +699,14 @@ TEST(BadPixelMapFile, R16_LeftOverLockFreesTheMapAfterThirtySeconds)
             }
 }
 
+TEST(BadPixelMapFile, R16_TheBoundIsThirtySecondsOnBothSides)
+{
+    for (qint64 age = -60000; age <= 60000; age += 25)
+        if (bad_pixel_map_file::isLeftBehind(age) != (age < -30000 || age > 30000)) ASSERT_EQ(std::string("bound"), std::to_string(age));
+    for (const qint64 age : { -30001, -30000, 30000, 30001 })
+        ASSERT_TRUE(bad_pixel_map_file::isLeftBehind(age) == (age == -30001 || age == 30001));
+}
+
 #ifdef Q_OS_WIN
 // A full disk: Qt makes the lock file, cannot write its name into it, and keeps it open until the app ends
 TEST(BadPixelMapFile, R16_LockFileThatNobodyCanDelete)

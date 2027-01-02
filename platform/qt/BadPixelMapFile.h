@@ -9,7 +9,9 @@
 #include "AtomicFileReplace.h"
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QLockFile>
 #include <QString>
 #include <QVector>
@@ -114,18 +116,35 @@ inline bool readMap( const QString &path, QByteArray *bytes )
     return file.error() == QFileDevice::NoError;
 }
 
+//The lock file of a map. A link to the map leads to the same one.
+inline QString lockPath( const QString &path )
+{
+    const QString real = QFileInfo( path ).canonicalFilePath();
+    return ( real.isEmpty() ? path : real ) + QStringLiteral( ".lock" );
+}
+
+//An edit takes some milliseconds. A lock file that is older than this was left behind. Also when the clock was set back.
+constexpr int kLockLifeMs = 30000;
+inline bool isLeftBehind( qint64 ageMs )
+{
+    return qAbs( ageMs ) > kLockLifeMs;
+}
+
 //Take the lock that a copy of the app holds while it changes the map. It never waits. A lock whose process has died does not count.
+//An old lock file that the system lets nobody delete does not count either: the edit then goes on without a lock.
 inline bool lockMap( QLockFile *lock )
 {
-    lock->setStaleLockTime( 0 );
-    return lock->tryLock( 0 );
+    lock->setStaleLockTime( kLockLifeMs );
+    if( lock->tryLock( 0 ) ) return true;
+    const QFileInfo left( lock->fileName() );
+    return left.exists() && isLeftBehind( left.lastModified().msecsTo( QDateTime::currentDateTime() ) );
 }
 
 //Add a line to the map. False when it could not be saved; the file then holds its old bytes, unless the system allows neither to cut
 //it nor to replace it.
 inline bool appendLine( QFile &file, const QByteArray &line )
 {
-    QLockFile lock( file.fileName() + QStringLiteral( ".lock" ) );
+    QLockFile lock( lockPath( file.fileName() ) );
     if( !lockMap( &lock ) ) return false;
     const bool existed = file.exists();
     //ReadWrite does not empty an existing file. Append: where the system can, a program without our lock is not written over.
@@ -158,7 +177,7 @@ inline bool appendLine( QFile &file, const QByteArray &line )
 //Remove a pixel from the map file. False when it could not be saved; the file then holds its old bytes.
 inline bool removePixel( const QString &path, const Pixel &pixel )
 {
-    QLockFile lock( path + QStringLiteral( ".lock" ) );
+    QLockFile lock( lockPath( path ) );
     if( !lockMap( &lock ) ) return false;
     QFile file( path );
     if( !file.open( QIODevice::ReadOnly ) ) return false;
