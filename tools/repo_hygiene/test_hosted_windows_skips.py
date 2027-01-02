@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -76,6 +77,52 @@ NO_PWSH_SKIPS = (
     "the step's sort order is pinned on Windows, where it runs",
     "the venue stage chain stages Windows builds",
 )
+
+
+def _env_without_avx2_kill_switches() -> dict[str, str]:
+    """This process's environment without the per-kernel AVX2 switches, so a gate row sets its own."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("MLVAPP_DISABLE_AVX2_")}
+
+
+# The sorted list of (file, trimmed line) that route_writer_rows finds in the tracked and unignored files under tests,
+# src and platform. The self-hosted gate in tools/testing/check-expected-failures.ps1 reads the record that this line
+# prints. When the list changes, test_every_writer_of_a_route_record_is_pinned fails, and its message says what to do.
+# This is a plain text search, not a C++ reader: it is there for a writer that somebody adds without thinking of the
+# gate, and it can miss one that is put together from pieces or spelled with escapes.
+ROUTE_WRITERS = [
+    (
+        "tests/pipeline/test_dual_iso_pipeline.cpp",
+        r'std::fprintf(stderr, "[mix-chroma-routes] test=%s avx2=%d route1=RUN route2=%s\n",',
+    ),
+]
+NEW_WRITER = (
+    "a line that names a route state is new or changed. Teach tools/testing/check-expected-failures.ps1 the form and "
+    "test it here, then add the line to ROUTE_WRITERS"
+)
+# A backslash (in strict ISO modes also the trigraph ??/) at the end of a line carries it over; GCC allows blanks behind.
+CARRIED_LINE = re.compile(r"(?:\\|\?\?/)[ \t\v\f\0]*\n")
+# A tag counts only with a quote mark before it in its line, so `return costs[count-routes];` is not listed.
+ROUTE_STATE = re.compile(r"(?i)route(?:\d+|%[^=\n]*)\s*=|\".*-routes\]|route.*\bSKIPPED\b|\bSKIPPED\b.*route")
+
+
+def source_tree_files() -> list[str]:
+    """Every file under tests, src and platform that git tracks or would add, so no build output."""
+    done = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "tests", "src", "platform"],
+        env={k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}, check=True, capture_output=True, timeout=120,
+    )
+    return [name for name in done.stdout.decode("utf-8").split("\0") if name and (ROOT / name).is_file()]
+
+
+def route_writer_rows(root: Path, names: list[str]) -> list[tuple[str, str]]:
+    """Each line that names a route state in the files ``names`` below ``root``, as (file, line). Every file is read as
+    UTF-8 text, whatever its ending, and a comment counts like code."""
+    found = []
+    for name in names:
+        text = CARRIED_LINE.sub("", (root / name).read_text(encoding="utf-8", errors="replace"))
+        if "route" in text.lower():
+            found += [(name, line.strip()) for line in text.split("\n") if ROUTE_STATE.search(line)]
+    return sorted(found)
 
 
 class RefusalTests(unittest.TestCase):
@@ -512,7 +559,7 @@ class PytestJobTests(unittest.TestCase):
         script = ROOT / "tools" / "testing" / "check-expected-failures.ps1"
         pwsh = shutil.which("pwsh")
         if not pwsh:
-            self.skipTest("pwsh not available")
+            self.skipTest("needs PowerShell 7")
         cases = (
             ("self-hosted", "[SKIP] DualIsoPipeline.HQ_FullBlendAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "HQ_FullBlendAvx2ByteIdentity"),
             ("self-hosted", "[SKIP] DualIsoPipeline.PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity"),
@@ -527,7 +574,7 @@ class PytestJobTests(unittest.TestCase):
                 with self.subTest(case=idx, runner_env=runner_env, expected_name=expected_name):
                     suite = Path(td) / f"suite-{idx}.txt"
                     suite.write_text(suite_text, encoding="utf-8")
-                    env = {**os.environ, "RUNNER_ENVIRONMENT": runner_env}
+                    env = {**_env_without_avx2_kill_switches(), "RUNNER_ENVIRONMENT": runner_env}
                     done = subprocess.run(
                         [pwsh, "-NoProfile", "-File", str(script), "-SuiteOutput", str(suite), "-Manifest", str(manifest)],
                         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
@@ -535,6 +582,282 @@ class PytestJobTests(unittest.TestCase):
                     self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
                     if expected_name:
                         self.assertIn(expected_name, done.stdout)
+
+    def _run_expected_failures_check(
+        self, suite_text: str, runner_env: str, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        script = ROOT / "tools" / "testing" / "check-expected-failures.ps1"
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("needs PowerShell 7")
+        with tempfile.TemporaryDirectory(prefix="avx2-route-gate-") as td:
+            manifest = Path(td) / "expected.txt"
+            manifest.write_text("", encoding="utf-8")
+            suite = Path(td) / "suite.txt"
+            suite.write_text(suite_text, encoding="utf-8")
+            env = {**_env_without_avx2_kill_switches(), "RUNNER_ENVIRONMENT": runner_env, **(extra_env or {})}
+            return subprocess.run(
+                [pwsh, "-NoProfile", "-File", str(script), "-SuiteOutput", str(suite), "-Manifest", str(manifest)],
+                env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+
+    def test_self_hosted_avx2_skipped_route_and_kill_switch_fail_closed(self) -> None:
+        ran = "[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=RUN\n"
+        # The line tests/pipeline/test_dual_iso_pipeline.cpp prints when mix-chroma AVX2 alone is off.
+        skipped = "[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=SKIPPED\n"
+        coloured = "\x1b[36m[mix-chroma-routes]\x1b[0m test=kernel avx2=0 route1=RUN route2=\x1b[33mSKIPPED\x1b[0m\n"
+        colon_coloured = "[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=\x1b[38:2::255:0:0mSKIPPED\x1b[0m\n"
+        switch = "MLVAPP_DISABLE_AVX2_DUALISO_MIX_CHROMA"
+        # (runner, suite text, extra environment, exit code, text the report must carry)
+        cases = (
+            ("self-hosted", skipped, {}, 1, "route2=SKIPPED"),
+            ("self-hosted", coloured, {}, 1, "route2=SKIPPED"),
+            ("self-hosted", colon_coloured, {}, 1, "route2=SKIPPED"),
+            ("self-hosted", ran, {}, 0, ""),
+            ("self-hosted", ran, {switch: "1"}, 1, switch),
+            ("self-hosted", ran, {"MLVAPP_DISABLE_AVX2_DEBAYER": "1"}, 1, "MLVAPP_DISABLE_AVX2_DEBAYER"),
+            ("self-hosted", ran, {switch: ""}, 0, ""),
+            ("self-hosted", ran, {"MLVAPP_DISABLE_AVX2": "1"}, 0, ""),
+            ("github-hosted", skipped, {}, 0, ""),
+            ("github-hosted", coloured, {}, 0, ""),
+            ("github-hosted", colon_coloured, {}, 0, ""),
+            ("github-hosted", ran, {}, 0, ""),
+            ("github-hosted", ran, {switch: "1"}, 0, ""),
+            ("github-hosted", ran, {switch: ""}, 0, ""),
+        )
+        for idx, (runner_env, suite_text, extra_env, expected_rc, expected_text) in enumerate(cases):
+            with self.subTest(case=idx, runner_env=runner_env, extra_env=extra_env):
+                done = self._run_expected_failures_check(suite_text, runner_env, extra_env)
+                self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
+                if expected_text:
+                    self.assertIn(expected_text, done.stdout)
+
+    def test_self_hosted_skipped_route_report_matches_an_exact_oracle(self) -> None:
+        # Generated lines, colour codes dropped in anywhere: the report must hold exactly the route records whose plain
+        # text has AVX2 off or a skipped route, and none of the ordinary lines whose path carries that text.
+        rng = random.Random(1197)
+        codes = ("\x1b[0m", "\x1b[33m", "\x1b[1;31m", "\x1b[38;5;208m", "\x1b[38:2::255:0:0m")
+        lines, oracle = [], {}
+        for idx in range(300):
+            states = [rng.choice(("RUN", "RUN", "SKIPPED", "RUN-OFF")) for _ in range(rng.randint(1, 3))]
+            routes = " ".join(f"route{rng.randint(1, 12)}={state}" for state in states)
+            record = rng.random() < 0.6
+            if record:
+                # One record in five follows text that had no line end of its own.
+                before = rng.choice(("", "", "", "", "last words of stdout"))
+                avx2 = rng.randint(0, 1)
+                text = f"{before}[mix-chroma-routes] test=case{idx:03d} avx2={avx2} {routes}"
+                if avx2 == 0 or set(states) != {"RUN"}:
+                    oracle[idx] = text
+            elif rng.random() < 0.3:
+                # The tag and both fields in a folder name that ends where the state would begin.
+                slash = rng.choice("/\\")
+                text = f"[tmp] dll=C:{slash}[cache-routes] test=case{idx:03d} avx2={rng.randint(0, 1)} route{rng.randint(1, 12)}={slash}a.dll"
+            elif rng.random() < 0.3:
+                # All fields in a folder name behind a tag that is no route tag.
+                tag = rng.choice(("[archive]", "[routes]", "[cache-routes-old]"))
+                text = f"[tmp] dll=C:/{tag} test=case{idx:03d} avx2={rng.randint(0, 1)} {routes}/a.dll"
+            else:
+                before = rng.choice(("[gpu-export-parity] dll=C:\\scratch\\", "args=[-i C:/scratch/archive ", "", "[tmp] test=", "avx2=1 "))
+                text = f"{before}case{idx:03d}{rng.choice((' ', '-', '/', '/[cache-routes] '))}{routes}{rng.choice((' baseline/input.bin', '-kept', ''))}"
+            for _ in range(rng.randint(0, 6)):
+                at = rng.randint(0, len(text))
+                # Never split a code that is already in the line.
+                if "\x1b" not in text[max(0, at - 20) : at]:
+                    text = text[:at] + rng.choice(codes) + text[at:]
+            lines.append(text)
+        self.assert_exact_report(lines, list(oracle.values()))
+        self.assert_exact_report([line for idx, line in enumerate(lines) if idx not in oracle], [])
+
+    def assert_exact_report(self, lines: list[str], reported: list[str]) -> None:
+        """One self-hosted run over ``lines``: it reports exactly the lines ``reported``, in order, and fails if there is one."""
+        done = self._run_expected_failures_check("\n".join(lines) + "\n", "self-hosted")
+        self.assertEqual([line[6:] for line in done.stdout.splitlines() if line.startswith("    ! ")], reported)
+        self.assertEqual("FORBIDDEN SKIPPED ROUTES" in done.stdout, bool(reported), done.stdout)
+        self.assertEqual(done.returncode, int(bool(reported)), done.stdout + done.stderr)
+
+    def test_a_skipped_record_cut_off_anywhere_is_reported(self) -> None:
+        # adversary r3 A2, all places: at the start of a line from the tag on, behind other text from avx2=0 on.
+        cuts = []
+        for before, first in (("", "[mix-chroma-routes]"), ("last words of stdout", "avx2=0")):
+            for route1 in ("RUN", "SKIPPED"):
+                record = f"{before}[mix-chroma-routes] test=kernel avx2=0 route1={route1} route2=SKIPPED"
+                cuts += [record[:end].strip() for end in range(record.index(first) + len(first), len(record) + 1)]
+        cuts = list(dict.fromkeys(cuts))
+        self.assert_exact_report(cuts, cuts)
+
+    def test_a_path_with_a_part_of_a_record_is_not_reported(self) -> None:
+        # adversary r3 A1, both passes: folder names that each lack one part of a record, in three lines that print a path.
+        parts = ("[cache-routes]", "test=a", "avx2=0", "route2=SKIPPED")
+        names = [" ".join(parts[:at] + parts[at + 1 :]) for at in range(len(parts))]
+        for part, others in (("test=a", ("test=", "test")), ("avx2=0", ("avx2=", "avx2=archive", "avx2")), ("route2=SKIPPED", ("route2", "route2 notes", "route2-notes", "route=SKIPPED", "routes"))):
+            names += [" ".join(parts).replace(part, other) for other in others]
+        printed = (
+            "[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/{}/qt_temp-ABC123/input.bin]: exit=1 ran=0 files=0 right=1",
+            "[gpu-export-parity] dll=C:\\cuda\\{}\\igpu_recon_cuda.dll",
+            "[RENDER-FAILURE]   [BATCH] RENDER_DUAL_ISO_ABORTED clip={} frames=0/3 partial_removed=none",
+        )
+        lines = [line.format(name) for name in names for line in printed]
+        # adversary r3 A1, third pass: the folder name ends at the "=", so a slash stands where the state would be.
+        for name in ("avx2=0 route2=", "avx2=1 route2=", "avx2=1 route1=RUN route2="):
+            lines += [line.format(f"[cache-routes] test=a {name}") for line in printed[:2]]
+        # adversary r4 A1: the first folder holds the tag and both fields, another folder holds the route field.
+        for first, second in (("avx2=1 route2=", "archive route7=SKIPPED backup"), ("avx2=0 route2=", "archive route7=RUN backup"), ("avx2=0 old", "route2=SKIPPED"), ("avx2=1 old", "a route2")):
+            for slash, line in zip("/\\", printed[:2], strict=True):
+                lines.append(line.format(f"[cache-routes] test=a {first}{slash}{second}"))
+        self.assert_exact_report(lines, [])
+
+    def test_only_a_tag_that_ends_in_routes_makes_a_route_record(self) -> None:
+        # adversary r5 A3, its exact input first: a folder that holds both fields and a route state behind another tag.
+        states = ("avx2=1 route2=SKIPPED", "avx2=0 route2=SKIPPED", "avx2=0 route1=RUN route2=SKIPPED", "avx2=0 route1=RUN", "avx2=1 route1=RUN route2=RUN-OFF")
+        places = (
+            "[gpu-export-parity] dll=C:\\cuda\\{}\\igpu_recon_cuda.dll",
+            "[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/{}/input.bin]: exit=1 ran=0",
+            "last words of stdout{}",
+            "{}",
+        )
+        others = [place.format(f"{tag} test=a {state}") for place in places for tag in ("[archive]", "[routes]", "[cache-routes-old]", "[cache_routes]") for state in states]
+        self.assert_exact_report(others, [])
+        # Control: the same places and states behind a route tag are all reported.
+        records = [place.format(f"{tag} test=a {state}") for place in places for tag in ("[mix-chroma-routes]", "[x-routes]") for state in states]
+        self.assert_exact_report(records, records)
+
+    def assert_gate_rows(self, rows: tuple[tuple[str, int, str], ...]) -> None:
+        """Rows of (suite text, exit code, text the report must carry), each one its own self-hosted run."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda row: self._run_expected_failures_check(row[0], "self-hosted"), rows))
+        for (suite_text, code, report), done in zip(rows, results, strict=True):
+            with self.subTest(suite_text=suite_text):
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                self.assertIn(report, done.stdout)
+                if code == 0:
+                    self.assertNotIn("FORBIDDEN", done.stdout)
+
+    def test_a_path_that_holds_a_route_token_is_not_a_skipped_route(self) -> None:
+        # sol r2 blocker, exact line: a temporary folder named `archive route2=SKIPPED baseline`. Then the four
+        # writers that print a DLL path, each with the token inside a name and with the token between spaces.
+        paths = ["[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/archive route2=SKIPPED baseline/qt_temp-ABC123/input.bin]: exit=1 ran=0 files=0 right=1"]
+        for tag in ("gpu-export-parity", "gpu-export-parity-matrix", "gpu-export-parity-negative", "gpu-export-amaze-matrix"):
+            # The last two (adversary r3 A1): the folder also holds the tag, or the tag and one of the two fields.
+            for folder in ("route2=SKIPPED-retained", "archive route2=SKIPPED baseline", "[cache-routes] route2=SKIPPED baseline", "[cache-routes] test=a route2=SKIPPED"):
+                paths.append(f"[{tag}] dll=C:\\cuda\\{folder}\\igpu_recon_cuda.dll")
+        paths.append(paths[0].replace("archive route2", "[cache-routes] route2"))
+        paths.append("[RENDER-FAILURE]   [BATCH] RENDER_DUAL_ISO_ABORTED clip=[cache-routes] route2=SKIPPED frames=0/3 partial_removed=none")
+        ran = "[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=RUN\n"
+        self.assert_gate_rows(tuple((f"{line}\n{ran}", 0, "") for line in paths))
+
+    def test_every_real_route_record_with_a_skipped_route_fails(self) -> None:
+        record = ROUTE_WRITERS[0][1].split('"')[1].removesuffix(r"\n")
+        rows = []
+        # The names the writer is called with: the kernel test and a fixture clip's path.
+        for name in ("kernel", "tests/fixtures/clips/tiny_dual_iso.mlv"):
+            for route1, route2 in (("RUN", "SKIPPED"), ("SKIPPED", "RUN"), ("SKIPPED", "SKIPPED")):
+                line = record.replace("route1=RUN", f"route1={route1}") % (name, 0, route2)
+                report = f"    ! {line}\n"
+                rows += [(f"{line}\n[PASS] A.B\n", 1, report), (f"[PASS] A.B\r\n{line}\r\n", 1, report), (f"[PASS] A.B\n{line}", 1, report)]
+            rows.append((record % (name, 1, "RUN") + "\n", 0, ""))
+        self.assert_gate_rows(tuple(rows))
+
+    def test_a_line_that_may_hide_a_skipped_route_fails_and_is_named(self) -> None:
+        skipped = "[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=SKIPPED"
+        rows = (
+            # The workflow joins stdout and stderr: a stdout without a last line end puts the record behind other text.
+            (f"last words of stdout{skipped}\n", 1, skipped),
+            # The same with a field in between (adversary r3 A3), and with another state.
+            (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=0 team=4"), 1, "team=4"),
+            (f"last words of stdout{skipped}\n".replace("SKIPPED", "OFF"), 1, "route2=OFF"),
+            (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=1"), 1, "route2=SKIPPED"),
+            # Only RUN itself is RUN (adversary r3 A2, third pass), and a state counts whatever stands behind it.
+            *(
+                (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=1").replace("SKIPPED", state), 1, f"route2={state}")
+                for state in ("RUN-OFF", "RUN.OFF", "RUN/OFF", "run", "RUNNING", "", "SKIPPED[PASS] A.B", '"SKIPPED"')
+            ),
+            ("[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=run\n", 1, "route2=run"),
+            # A path with a whole record in its name cannot be told from that.
+            (f"[gpu-export-parity] dll=C:\\cuda\\{skipped}\\a.dll\n", 1, skipped),
+            # Another state, a field missing, a field in between.
+            ("[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=OFF\n", 1, "route2=OFF"),
+            ("[mix-chroma-routes] test=kernel route1=RUN route2=SKIPPED\n", 1, "test=kernel route1=RUN"),
+            ("[mix-chroma-routes] test=kernel avx2=0 team=4 route1=RUN route2=SKIPPED\n", 1, "team=4"),
+            ("[other-routes] test=kernel\n", 1, "[other-routes]"),
+            # A record behind other text whose routes all ran hides nothing.
+            ("last words of stdout[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=RUN\n", 0, ""),
+            ("last words of stdout[mix-chroma-routes] test=kernel avx2=1 route1=RUN route12=RUN\n", 0, ""),
+        )
+        self.assert_gate_rows(rows)
+
+    def test_every_writer_of_a_route_record_is_pinned(self) -> None:
+        self.assertEqual(route_writer_rows(ROOT, source_tree_files()), ROUTE_WRITERS, NEW_WRITER)
+
+    def writer_rows(self, files: dict[str, str]) -> list[tuple[str, str]]:
+        """What the search lists in a tree that holds ``files``."""
+        with tempfile.TemporaryDirectory(prefix="route-writers-") as td:
+            for name, text in files.items():
+                (Path(td) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(td) / name).write_bytes(text.encode("utf-8"))
+            return route_writer_rows(Path(td), list(files))
+
+    def test_a_writer_is_listed_in_any_file_whatever_includes_it(self) -> None:
+        # sol r4 blocker 1: a file that a source includes with a split line, behind a comment or with %:include. Then
+        # files that nothing includes.
+        includes = '#include \\\n"split.tpp"\n#include /* c */ "comment.tpp"\n%:include "digraph.tpp"\n'
+        names = ("split.tpp", "comment.tpp", "digraph.tpp", "alone.tpp", "build_routes/route.inc", "notes.txt", "no_ending")
+        files = {f"tests/pipeline/{name}": 'static void emit() { puts("route2=SKIPPED"); }\n' for name in names}
+        rows = self.writer_rows({"tests/pipeline/main.cpp": includes, **files})
+        self.assertEqual([name for name, _text in rows], sorted(files))
+
+    def test_each_line_that_names_a_route_state_is_listed_once(self) -> None:
+        seen = (
+            'printf("[x] route3=%s", s);',
+            'printf("[x] route%d=%s", n, s);',
+            'printf("[x] route%" PRId64 "=%s", n, s);',
+            'QStringLiteral("route%1=%2").arg(n);',
+            'printf("[new-routes] half=%d", n);',
+            'std::cerr << "[x] route" << n << "=SKIPPED";',
+            'puts(on ? "all ran" : "SKIPPED: one route");',
+            "// route3=OFF",
+            """switch (c) { case'"': puts("route3=OFF"); }""",
+            # sol r4 blocker 2: a raw text whose prefix is carried over to the next line.
+            'puts(R\\\n"tag(say "route2=SKIPPED")tag");',
+            'puts(u8R\\\n"tag(say "route2=SKIPPED")tag");',
+            'puts("[x] test=k avx2=0 rou\\\nte2=SKI\\ \nPPED");',
+            'puts("[x] test=k avx2=0 rou\\\r\nte2=OFF");',
+            # sol r8: GCC also takes a vertical tab, a form feed or a NUL behind the backslash.
+            'puts("[x] test=k avx2=0 rou\\\v\nte2=SKIPPED");',
+            'puts("[x] test=k avx2=0 rou\\\f\nte2=SKIPPED");',
+            'puts("[x] test=k avx2=0 rou\\\0\r\nte2=SKIPPED");',
+            # In strict ISO C the trigraph ??/ is a backslash, so it carries a line over too.
+            'puts("[x] test=k avx2=0 rou??/\nte2=SKIPPED");',
+            'puts("[x] test=k avx2=0 rou??/ \r\nte2=OFF");',
+        )
+        for source in seen:
+            with self.subTest(source=source):
+                line = re.sub(r"(?:\\|\?\?/)[ \v\f\0]?\r?\n", "", source)
+                self.assertEqual(self.writer_rows({"tests/a.cpp": f"int a;\n  {source}\nint b;\n"}), [("tests/a.cpp", line)])
+        self.assertEqual(len(self.writer_rows({"tests/a.cpp": "// route3=OFF\n// route3=OFF\n"})), 2)
+        for source in ('printf("[x] case=%s route=%d avx2=%d", c, r, a);', "// the frame is SKIPPED", "// SKIPPED\n// a route", "return costs[count-routes];"):
+            with self.subTest(source=source):
+                self.assertEqual(self.writer_rows({"tests/a.cpp": source}), [])
+
+    def test_the_writer_search_matches_an_exact_oracle_on_generated_files(self) -> None:
+        # Lines cut anywhere by a carrying backslash, quote and comment marks around them: exactly the writers are listed.
+        rng = random.Random(1247)
+        writers = ("route3=OFF", "route%d=%s", 'puts("[x-routes] n=1',"route 2: SKIPPED.", "(SKIPPED route")
+        others = ("route=%d", "SKIPPED", "[x-routes", "int a = 1;", "")
+        marks = ("", '"', "'", 'R"(', ')"', "/*", "*/", "// ", "1'000", "#include ")
+        files, oracle = {}, []
+        for idx in range(200):
+            name, end, source = f"tests/{idx:03d}.txt", rng.choice(("\n", "\r\n")), ""
+            for _ in range(rng.randint(1, 8)):
+                writes = rng.random() < 0.4
+                line = f"{rng.choice(marks)}{rng.choice(writers if writes else others)}{rng.choice(marks)}"
+                if writes:
+                    oracle.append((name, line.strip()))
+                for at in sorted((rng.randint(0, len(line)) for _ in range(rng.randint(0, 3))), reverse=True):
+                    line = f"{line[:at]}{rng.choice((chr(92), '??/'))}{rng.choice(('', ' ', chr(9), chr(11), chr(12), chr(0)))}{end}{line[at:]}"
+                source += line + end
+            files[name] = source
+        self.assertEqual(self.writer_rows(files), sorted(oracle))
 
 
 if __name__ == "__main__":
