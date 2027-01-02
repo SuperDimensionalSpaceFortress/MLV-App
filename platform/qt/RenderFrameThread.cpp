@@ -2679,6 +2679,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         stampReconStage( "phase3_recon_before_capture_set_frame_stage_time" );
         mlv_pipeline_capture_set_current_frame( entry.request.frameNumber );
         stampReconStage( "phase3_recon_after_capture_set_frame_stage_time" );
+        const uint64_t cudaRebuiltBeforeRecon = llrpGetCudaRebuiltPictureCountForCurrentThread();
         stampReconStage( "phase3_recon_before_apply_llrawproc_stage_time" );
         /* CPU-DUALISO-AT-PREVIEW-SCALE-1: during CPU playback at preview scale
          * 2/4/8, reconstruct the Phase-4B-shrunk Bayer instead of the full
@@ -2904,7 +2905,20 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 gpuReducedReconRequested ? gpuReducedReconFallbackReason
                                          : reducedReconFallbackReason );
         }
+        /* The CPU auto-scale controller judges by this time. */
+        if( !gpuReducedReconRequested )
+        {
+            slot.stageTimingTelemetry.insert(
+                QStringLiteral("cpu_dualiso_recon_worker_ms"),
+                mainWindowReconWorkerMsForCpuAutoScale(
+                    reconRequestScale,
+                    slot.reducedReconScale,
+                    ( mlv_stage_timing_now() - reconStartStageTime ) * 1000.0 ) );
+        }
         insertGpuPlaybackReconRunTelemetry( slot.stageTimingTelemetry );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("picture_rebuilt_by_cuda"),
+            llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeRecon );
         stampReconStage( "phase3_recon_after_timing_capture_stage_time" );
         bool gpuPlaybackReconTextureBayerSnapshotCopied = false;
         stampReconStage( "phase3_recon_before_no_readback_state_stage_time" );
@@ -4321,6 +4335,13 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * published below describes this frame's run only (ReconWorkerSplit.h). */
     const quint64 llrpRunGenerationAtDrawFrameEntry =
         static_cast<quint64>( llrpGetRunGenerationForCurrentThread() );
+    /* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: the same for pictures that CUDA rebuilt; the recon
+     * worker's answer for this frame is read before resetMetadata clears it. */
+    uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
+    const bool workerRebuiltByCuda = slot.stageTimingTelemetry
+        .value( QStringLiteral("picture_rebuilt_by_cuda") ).toBool();
+    const double workerReconMs = slot.stageTimingTelemetry
+        .value( QStringLiteral("cpu_dualiso_recon_worker_ms") ).toDouble();
     const bool detailedTimelineTelemetry =
         playbackSmokeTimelineTelemetryEnabled();
     const bool requestStateTelemetry =
@@ -5800,8 +5821,11 @@ bad_frame_redraw:
             Debayered16ReconRefusal::GpuDebayerRendered;
         Debayered16RenderedDims debayered16Dims;
         debayered16CpuEntryRan = !renderedDebayeredFrame;
+        /* A GPU debayer that was refused above has read a frame of its own. This picture is made
+         * again, so only its own reconstruction counts from here on. */
         if ( !renderedDebayeredFrame )
         {
+            cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
             const size_t reconPixelCount =
                 static_cast<size_t>( qMax( 0, m_imageWidth ) )
                 * static_cast<size_t>( qMax( 0, m_imageHeight ) );
@@ -6094,6 +6118,7 @@ bad_frame_redraw:
         }
         else if( decodedRawFrame )
         {
+            mlvSetHandedReconRebuiltByCudaForCurrentThread( workerRebuiltByCuda ? 1 : 0 );
             if( decodedRawFrameAlreadyReconned && slot.reducedReconScale > 1 )
             {
                 /* rawImage16 is NOT a reconstruction here; only the reduced
@@ -6143,6 +6168,7 @@ bad_frame_redraw:
         }
         if( !renderedFromPhase3Raw )
         {
+            cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
             getMlvProcessedFrame8Scaled( m_pMlvObject,
                                          frameNumber,
                                          slot.rawImage8.data(),
@@ -6192,6 +6218,7 @@ bad_frame_redraw:
             resolvedSourceFrame = static_cast<uint32_t>( redrawSource );
             decodedRawFrame = nullptr;
             decodedRawFrameAlreadyReconned = false;
+            cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
             goto bad_frame_redraw;
         }
     }
@@ -6261,6 +6288,19 @@ bad_frame_redraw:
     }
 
     insertGpuPlaybackReconRunTelemetry( slot.stageTimingTelemetry );
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("picture_rebuilt_by_cuda"),
+        ( renderConsumedWorkerRecon && workerRebuiltByCuda )
+            || llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw );
+    if( !renderConsumedWorkerRecon )
+    {
+        slot.stageTimingTelemetry.remove( QStringLiteral("cpu_dualiso_recon_worker_ms") );
+    }
+    /* The Bayer that the worker saved keeps the worker's answer and time, whatever the draw made. */
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("saved_bayer_rebuilt_by_cuda"), workerRebuiltByCuda );
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("saved_bayer_recon_worker_ms"), workerReconMs );
     {
         const size_t fullResPixelCount =
             static_cast<size_t>( qMax( 0, m_imageWidth ) )

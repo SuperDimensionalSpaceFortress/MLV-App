@@ -5338,6 +5338,7 @@ void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handof
                 QStringLiteral("playback_prep_handoff_ms"),
                 ( mlv_stage_timing_now() - handoffStartStageTime ) * 1000.0 );
         }
+        m_playbackPrepPending.pendingSinceTime = mlv_stage_timing_now();
     }
     m_playbackPrepCv.notify_one();
 }
@@ -6301,12 +6302,16 @@ void MainWindow::playbackPrepThreadLoop( void )
                     || m_playbackPrepPendingValid;
             } );
             if( m_playbackPrepStop.load( std::memory_order_acquire ) ) return;
+            const double takenTime = mlv_stage_timing_now();
             // CPU-S1-PACE-NEXT-LEVER-1 (Part A): moved out, never copied.
             task = std::move( m_playbackPrepPending );
             task.rebindOwnedImagePointers();
             m_playbackPrepPending = PlaybackPrepTask();
             m_playbackPrepPendingValid = false;
             m_playbackPrepInFlight.beginLocked( task.requestSerial, static_cast<int64_t>( task.displayFrame ) );
+            task.readyFrame.stageTimingTelemetry.insert(
+                QStringLiteral("playback_prep_worker_wait_ms"),
+                ( takenTime - task.pendingSinceTime ) * 1000.0 );
         }
 
         const double workerStart = mlv_stage_timing_now();
@@ -6402,6 +6407,7 @@ void MainWindow::playbackPrepThreadLoop( void )
             m_playbackPrepResults.push_back( std::move( result ) );
             m_playbackPrepResults.back().task.rebindOwnedImagePointers();
             m_playbackPrepInFlight.endLocked();
+            m_playbackPrepResults.back().queuedSinceTime = mlv_stage_timing_now();
         }
         emit playbackPrepResultReady();
     }
@@ -6419,9 +6425,13 @@ void MainWindow::onPlaybackPrepResultReady( void )
     {
         std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
         if( m_playbackPrepResults.empty() ) return;
+        const double takenTime = mlv_stage_timing_now();
         result = std::move( m_playbackPrepResults.front() );
         result.task.rebindOwnedImagePointers();
         m_playbackPrepResults.pop_front();
+        result.task.readyFrame.stageTimingTelemetry.insert(
+            QStringLiteral("playback_prep_result_wait_ms"),
+            ( takenTime - result.queuedSinceTime ) * 1000.0 );
     }
     closeGuiPresentGap();
 
@@ -7512,6 +7522,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         task.gpuPresentationOptions ) );
                 if( framePresentedByViewport )
                 {
+                    readyFrame.stageTimingTelemetry.insert(
+                        QStringLiteral("saved_bayer_presented"),
+                        fallbackBayer16 == task.gpuPlaybackReconTextureBayerFrame );
                     texturePresentSource =
                         QStringLiteral("cuda_amaze_readback_rgb16_fallback");
                     readyFrame.usedGpuAmazeDebayer = true;
@@ -8224,6 +8237,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             (mlv_stage_timing_now() - texturePresentStart) * 1000.0;
         if( framePresentedByViewport )
         {
+            readyFrame.stageTimingTelemetry.insert( QStringLiteral("saved_bayer_presented"), true );
             /* LOOK-LABEL-PLAYBACK-INFO-1 r20 A1: the display shader debayers the Bayer texture on the GPU (bilinear). */
             readyFrame.usedGpuBilinearDebayer = true;
             readyFrame.usedGpuAmazeDebayer = false;
@@ -31653,14 +31667,19 @@ void MainWindow::seedPlaybackQualityActiveStateForCurrentContext( void )
         std::memory_order_release );
 }
 
-void MainWindow::resetPlaybackQualityAutoRunState( void )
+void MainWindow::resetPlaybackQualityAutoRunState( bool controllerKeepsScale )
 {
+    const int activeScale = m_playbackQualityActiveScale;
     seedPlaybackQualityActiveStateForCurrentContext();
     m_playbackQualityFrameCounter = 0;
     m_playbackQualityLastPresentedTime = 0.0;
     m_playbackQualitySampler.reset();
-    m_cpuAutoScaleController.reset( m_playbackQualityActiveScale );
-    m_cpuAutoScaleLastPresentTime = 0.0;
+    m_playbackQualityActiveScale = playbackScaleAfterAutoRunReset(
+        m_cpuAutoScaleController, activeScale, m_playbackQualityActiveScale, controllerKeepsScale );
+    if( !controllerKeepsScale )
+    {
+        m_cpuAutoScaleLastPresentTime = 0.0;
+    }
     m_playbackQualityAutoCapabilityTracker.reset();
     m_playbackQualityAutoDecisionBudgetMs =
         1000.0 / static_cast<double>( m_playbackAutoTargetFps > 0
@@ -31866,7 +31885,8 @@ void MainWindow::applyPlaybackAutoTargetFps( int targetFps, bool persist )
         targetFps = 30;
     }
     m_playbackAutoTargetFps = targetFps;
-    resetPlaybackQualityAutoRunState();
+    /* The target is the sampler's. A scale that the CPU controller owns stays. */
+    resetPlaybackQualityAutoRunState( cpuAutoScaleControllerOwnsScale() );
     if ( ui->actionPlaybackAutoTarget24 )
         ui->actionPlaybackAutoTarget24->setChecked( targetFps == 24 );
     if ( ui->actionPlaybackAutoTarget30 )
@@ -32528,6 +32548,58 @@ int MainWindow::effectivePlaybackScaleFactorForRequest( void ) const
     return effectiveScale;
 }
 
+/* True when the policy fixes an automatic scale at x8: Fast, or Auto with the
+ * aggressive preview, on a Dual ISO clip. A fixed env scale is never pinned. */
+bool MainWindow::playbackScalePolicyPinsX8( int envScale ) const
+{
+    if ( envScale == 1 || envScale == 2 || envScale == 4 || envScale == 8 )
+    {
+        return false;
+    }
+    const bool scalePolicyAuto = ( envScale == -1 || m_playbackScaleFactorOverride == 0 );
+    return scalePolicyAuto
+        && ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Fast )
+          || ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
+            && mlvPlaybackAggressivePreviewMode() != 0 ) )
+        && m_fileLoaded
+        && m_pMlvObject
+        && llrpGetDualIsoMode( m_pMlvObject );
+}
+
+/* True when the CPU auto-scale controller, and not the Auto sampler, sets the
+ * active scale of this Play. */
+bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const
+{
+    if( !ui->actionPlay->isChecked() )
+    {
+        return false;
+    }
+    const int envScaleOverride = playback_scale_factor_env_override();
+    const bool autoDiagnosticActive =
+        m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
+        && playback_auto_fast_path_diag_mode()
+               != PlaybackAutoFastPathDiagnosticMode::Normal;
+    /* The loss is read last: GpuDeviceLossBreaker::onFault sets it before the suppression. llrawproc.c
+     * suppresses before it reports the loss; such a fault between these reads counts from the next frame. */
+    const bool backendUsable = cudaPlaybackReconBackendUsable( /*forScaleOwner*/ true );
+    const bool reconRequested = playback_recon_requested_by_environment();
+    const bool cudaSuppressed = llrpGpuCudaSuppressed() != 0;
+    const bool deviceLost = GpuDeviceLossBreaker::sessionLost();
+    return playbackCpuAutoScaleControllerOwnsScale(
+        true,
+        playbackCudaReconUsableForScaleOwner( backendUsable,
+                                              m_cudaReconSeenInThisPlay,
+                                              cudaSuppressed,
+                                              deviceLost ),
+        reconRequested,
+        m_cudaReconSeenInThisPlay,
+        playbackQualityModeFromInt( m_playbackQualityMode ),
+        envScaleOverride,
+        m_playbackScaleFactorOverride,
+        playbackScalePolicyPinsX8( envScaleOverride ),
+        autoDiagnosticActive );
+}
+
 int MainWindow::playbackScaleFactorPolicyDecision( void ) const
 {
     const int envScale = playback_scale_factor_env_override();
@@ -32535,14 +32607,7 @@ int MainWindow::playbackScaleFactorPolicyDecision( void ) const
     {
         return envScale;
     }
-    const bool scalePolicyAuto = ( envScale == -1 || m_playbackScaleFactorOverride == 0 );
-    if( scalePolicyAuto
-     && ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Fast )
-       || ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
-         && mlvPlaybackAggressivePreviewMode() != 0 ) )
-     && m_fileLoaded
-     && m_pMlvObject
-     && llrpGetDualIsoMode( m_pMlvObject ) )
+    if( playbackScalePolicyPinsX8( envScale ) )
     {
         return 8;
     }
@@ -32974,12 +33039,14 @@ bool MainWindow::isAutomationPlaybackSession( void ) const
         || qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SECONDS" ) > 0;
 }
 
-bool MainWindow::cudaPlaybackReconBackendUsable( void ) const
+/* The owner of the scale asks about the pictures of this Play. The latch of the session is set as on
+ * master, also by pictures that the CPU rebuilt; the other callers, one for the start scale, keep it. */
+bool MainWindow::cudaPlaybackReconBackendUsable( bool forScaleOwner ) const
 {
     const playback_backend::Decision &decision = playback_backend::sessionDecision();
     const playback_backend::Probe &probe = playback_backend::sessionProbe();
     const bool observedCudaRecon =
-        m_r16AdmissionSeedState.observedCudaRecon
+        ( forScaleOwner ? m_cudaReconSeenInThisPlay : m_r16AdmissionSeedState.observedCudaRecon )
         || m_playbackQualityAutoCapabilityTracker.validatedNoReadbackObserved();
     return mainWindowCudaPlaybackReconBackendUsable(
         llrpGpuCudaSuppressed() != 0,
@@ -42702,6 +42769,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         m_playbackDisplayRequiredAcquired = setPlaybackDisplayRequiredExecutionState( true );
         m_playbackDisplayRequiredActive = true;
         m_playbackScreensaverBlockedCount = 0;
+        m_cudaReconSeenInThisPlay = false;
         resetPlaybackQualityAutoRunState();
         // B2: contact-sheet state never gates this. The capture used to restart Play after the
         // measured interval and had to suppress the session; it now grabs during the measured
@@ -45025,9 +45093,15 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
                                 "gpu_playback_recon_texture_present_no_readback_active" ),
             telemetryBoolValue( readyFrame.stageTimingTelemetry,
                                 "gpu_amaze_texture_present_active" ) );
-    if( gpuPlaybackReconUsedForAdmission || gpuPlaybackReconTexForAdmission )
+    const MainWindowCudaReconOfFrame cudaRecon =
+        mainWindowCudaReconOfPresentedFrame( readyFrame.stageTimingTelemetry );
+    if( cudaRecon.playbackRecon )
     {
         m_r16AdmissionSeedState.observedCudaRecon = true;
+    }
+    if( cudaRecon.anyRecon )
+    {
+        m_cudaReconSeenInThisPlay = true;
     }
     mainWindowRecordPresentedR16AmazeTextureAdmission(
         m_r16AdmissionSeedState,
@@ -45614,6 +45688,9 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     {
         m_phase3LastPresentedStageTime = 0.0;
     }
+    /* Exactly one owner sets the active scale of this presented frame: the CPU
+     * auto-scale controller or the Auto sampler. Worked out once for both. */
+    const bool cpuAutoScaleOwnsScale = cpuAutoScaleControllerOwnsScale();
     if( ui->actionPlay->isChecked() && m_playbackQualityMode == 2 )
     {
         const PlaybackAutoFastPathDiagnosticMode fastDiagMode =
@@ -45696,6 +45773,13 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                         decision.reason = PlaybackQualityAutoDecisionReason::SteadyHq;
                         fastDecisionSuppressed = true;
                     }
+                    /* The sampler keeps running for its reason (Look Assist
+                     * waits on WarmupHq); it only loses the scale. */
+                    decision = playbackAutoDecisionForScaleOwner(
+                        decision,
+                        cpuAutoScaleOwnsScale,
+                        m_playbackQualityActiveScale,
+                        m_playbackQualityActiveHq );
                     effectiveQualityChanged =
                         decision.scaleFactor != m_playbackQualityActiveScale
                      || decision.useHqMean23 != m_playbackQualityActiveHq;
@@ -45785,27 +45869,22 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     {
         m_playbackQualityLastPresentedTime = 0.0;
     }
-    if( ui->actionPlay->isChecked()
-     && m_playbackQualityMode != static_cast<int>( PlaybackQualityMode::Auto )
-     && m_playbackScaleFactorOverride == 0
-     && playback_scale_factor_env_override() == 0
-     && !cudaPlaybackReconBackendUsable() )
+    if( cpuAutoScaleOwnsScale )
     {
-        const double presentIntervalMs =
-            ( m_cpuAutoScaleLastPresentTime > 0.0 && displayStart >= m_cpuAutoScaleLastPresentTime )
-                ? ( displayStart - m_cpuAutoScaleLastPresentTime ) * 1000.0
-                : 0.0;
-        m_cpuAutoScaleLastPresentTime = displayStart;
-        const double workMs =
-            readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble()
-            + m_lastDrawFrameReadyTotalMs;
-        const double paceFps =
-            getPlaybackFramerate() > 1.0 ? static_cast<double>( getPlaybackFramerate() ) : 24.0;
-        const double budgetMs = 1000.0 / paceFps;
+        /* The interval runs from hand-off to hand-off, by the stamp of the presenter. What is
+         * done before or after the hand-off is no change of the cadence. */
+        const MainWindowCpuAutoScaleSample sample =
+            mainWindowCpuAutoScaleSample(
+                readyFrame.stageTimingTelemetry,
+                m_lastDrawFrameReadyTotalMs,
+                m_lastPlaybackPresentEndStageTime,
+                m_cpuAutoScaleLastPresentTime );
+        m_cpuAutoScaleLastPresentTime = sample.lastPresentTime;
+        const double budgetMs = playbackCpuAutoScaleBudgetMs( getPlaybackFramerate() );
         const int previousScale = m_playbackQualityActiveScale;
         const int nextScale =
             m_cpuAutoScaleController.recordFrameAndDecide(
-                previousScale, workMs, presentIntervalMs, budgetMs );
+                previousScale, sample.workMs, sample.presentIntervalMs, budgetMs );
         if( nextScale != previousScale )
         {
             qInfo().noquote()
@@ -45813,8 +45892,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                        "cpu_auto_scale_step from=%1 to=%2 work_ms=%3 present_ms=%4 budget_ms=%5 min_allowed=%6" )
                        .arg( previousScale )
                        .arg( nextScale )
-                       .arg( workMs, 0, 'f', 3 )
-                       .arg( presentIntervalMs, 0, 'f', 3 )
+                       .arg( sample.workMs, 0, 'f', 3 )
+                       .arg( sample.presentIntervalMs, 0, 'f', 3 )
                        .arg( budgetMs, 0, 'f', 3 )
                        .arg( m_cpuAutoScaleController.minAllowedScale() );
             m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );

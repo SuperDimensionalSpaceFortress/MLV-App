@@ -33,11 +33,13 @@
 #include <QString>
 #include <QTemporaryDir>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" int llrpResetGpuExportBackendForTesting(void);
@@ -1048,6 +1050,327 @@ TEST(DualIsoGpuAmazeExport, PlaybackWithExportEnvNeverRunsAmazeOnTheGpu)
         }
     }
     ASSERT_EQ(0, bad);
+}
+
+namespace
+{
+
+// CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: a frame that the backend can take in every GPU route.
+void openEligibleMean23(MlvPipelineFixture & fixture)
+{
+    QString error_message;
+    ASSERT_TRUE(fixture.openClipFile(repo_file_path(QLatin1String(kTinyClip)), &error_message));
+    ASSERT_TRUE(fixture.loadReceipt(QLatin1String(kTinyReceipt), &error_message));
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+    llrpSetDualIsoInterpolationMethod(fixture.video(), DISOI_MEAN23);
+    llrpSetDualIsoAliasMapMode(fixture.video(), FR_ON);
+    llrpSetDualIsoFullResBlendingMode(fixture.video(), FR_ON);
+    llrpSetChromaSmoothMode(fixture.video(), CS_OFF);
+    clearGpuExportEnv();
+    ASSERT_TRUE(!renderAmazeRoute(fixture, RenderRoute::PlaybackWorker).empty());   // settles the ISO pattern
+}
+
+uint64_t cudaRebuiltPictures()
+{
+    return llrpGetCudaRebuiltPictureCountForCurrentThread();
+}
+
+// Sets one environment variable and gives back what was there, also when an assertion leaves the row.
+class EnvValueScope
+{
+public:
+    EnvValueScope(const char * name, const char * value)
+        : m_name(name), m_was_set(qEnvironmentVariableIsSet(name)), m_before(qgetenv(name))
+    {
+        qputenv(name, QByteArray(value));
+    }
+    ~EnvValueScope()
+    {
+        if (m_was_set) qputenv(m_name, m_before);
+        else qunsetenv(m_name);
+    }
+    EnvValueScope(const EnvValueScope &) = delete;
+    EnvValueScope & operator=(const EnvValueScope &) = delete;
+
+private:
+    const char * m_name;
+    bool m_was_set;
+    QByteArray m_before;
+};
+
+} // namespace
+
+// i. CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: which full-frame renders of one thread count as
+// rebuilt by CUDA. The worker of the player calls the same entry. A frame counts for itself only:
+// the CPU frame after a trusted one adds nothing.
+TEST(DualIsoGpuAmazeExport, OnlyAPictureThatCudaRebuiltIsCounted)
+{
+    FakeScope fake_scope;
+    MlvPipelineFixture fixture;
+    openEligibleMean23(fixture);
+    ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    const auto counted = [&fixture](RenderRoute route)
+    {
+        const uint64_t before = cudaRebuiltPictures();
+        ASSERT_TRUE(!renderAmazeRoute(fixture, route).empty());
+        return static_cast<int>(cudaRebuiltPictures() - before);
+    };
+
+    ASSERT_EQ(0, counted(RenderRoute::PlaybackWorker));
+    {
+        PlaybackWithExportEnvScope env(/*trusted*/ true);
+        ASSERT_EQ(1, counted(RenderRoute::PlaybackWorker));
+        ASSERT_EQ(1, llrpGpuExportLastTrustedForTesting());
+        ASSERT_EQ(1, counted(RenderRoute::ProcessedRaw));
+        // The run fails after it wrote its output: the CPU makes the picture.
+        llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(-1);
+        ASSERT_EQ(0, counted(RenderRoute::PlaybackWorker));
+        ASSERT_EQ(0, llrpGpuExportLastTrustedForTesting());
+    }
+    ASSERT_EQ(0, counted(RenderRoute::PlaybackWorker));
+    {
+        // Verify and replace: the CPU has reconstructed the frame before the backend runs.
+        PlaybackWithExportEnvScope env(/*trusted*/ false);
+        ASSERT_EQ(0, counted(RenderRoute::PlaybackWorker));
+        ASSERT_EQ(1, llrpGpuExportLastRunAttemptedForTesting());
+    }
+    const EnvValueScope recon("MLVAPP_GPU_PLAYBACK_RECON", "1");
+    llrpSetGpuPlaybackReconAllowedForCurrentThread(1);
+    const int playback = counted(RenderRoute::PlaybackWorker);
+    llrpSetGpuPlaybackReconAllowedForCurrentThread(0);
+    ASSERT_EQ(1, llrpResetGpuPlaybackReconRunForTesting());
+    ASSERT_EQ(1, playback);
+}
+
+// j. r5: the frame cache is filled by its own threads. A cached picture carries who rebuilt it, so
+// the thread that reads it counts it without a run of its own.
+TEST(DualIsoGpuAmazeExport, ACachedPictureCarriesThatCudaRebuiltIt)
+{
+    for (const bool trusted : { false, true })
+    {
+        FakeScope fake_scope;
+        MlvPipelineFixture fixture;
+        openEligibleMean23(fixture);
+        ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+        ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+        PlaybackWithExportEnvScope env(trusted);
+        mlvObject_t * video = fixture.video();
+        video->cache_limit_mb = 1024;
+        enableMlvCaching(video);
+        bool cached = false;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+        while (!cached && std::chrono::steady_clock::now() < give_up)
+        {
+            pthread_mutex_lock(&video->g_mutexFind);
+            cached = video->cached_frames[0] != MLV_FRAME_NOT_CACHED
+                && video->cached_frames[0] != MLV_FRAME_BEING_CACHED;
+            pthread_mutex_unlock(&video->g_mutexFind);
+            if (!cached) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(cached);
+        ASSERT_TRUE(video->cached_frames[0] != MLV_FRAME_BAD);
+
+        std::vector<uint16_t> rgb(static_cast<size_t>(fixture.width()) * static_cast<size_t>(fixture.height()) * 3u);
+        const uint64_t runs = llrpGetRunGenerationForCurrentThread();
+        const uint64_t before = cudaRebuiltPictures();
+        getMlvRawFrameDebayered(video, 0, rgb.data());
+        const uint64_t counted = cudaRebuiltPictures() - before;
+        ASSERT_EQ(runs, llrpGetRunGenerationForCurrentThread());
+        disableMlvCaching(video);
+        ASSERT_EQ(static_cast<uint64_t>(trusted ? 1 : 0), counted);
+    }
+}
+
+// k. r5: the same for a frame that the processed8 prefetch thread rendered ahead.
+TEST(DualIsoGpuAmazeExport, APrefetchedPictureCarriesThatCudaRebuiltIt)
+{
+    for (const bool trusted : { false, true })
+    {
+        FakeScope fake_scope;
+        FullReconScaledRenderScope full_recon_scope;
+        MlvPipelineFixture fixture;
+        openEligibleMean23(fixture);
+        fixture.processing()->use_cam_matrix = 0;   // rendered ahead by the indirect route at scale 4
+        ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+        ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+        PlaybackWithExportEnvScope env(trusted);
+        const EnvValueScope prefetch("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "1");
+        const uint64_t frames = getMlvFrames(fixture.video());
+        ASSERT_TRUE(frames >= 2);
+        int hits = 0;
+        uint64_t counted = 0;
+        for (int pass = 0; pass < 8 && hits == 0; ++pass)
+        {
+            for (uint64_t f = 0; f < frames && f < 8; ++f)
+            {
+                const uint64_t runs = llrpGetRunGenerationForCurrentThread();
+                const uint64_t before = cudaRebuiltPictures();
+                ASSERT_TRUE(!fixture.renderFrame8Scaled(f, 1, 4).empty());
+                if (getMlvLastProcessed8PrefetchHit())
+                {
+                    ++hits;
+                    counted += cudaRebuiltPictures() - before;
+                    ASSERT_EQ(runs, llrpGetRunGenerationForCurrentThread());
+                }
+                ASSERT_TRUE(mlvWaitForProcessed8PrefetchIdleForTesting(fixture.video(), 120000) != 0);
+            }
+        }
+        std::fprintf(stderr, "[cuda-rebuilt-prefetch] trusted=%d hits=%d counted=%llu\n",
+                     trusted ? 1 : 0, hits, static_cast<unsigned long long>(counted));
+        ASSERT_TRUE(hits >= 1);
+        ASSERT_EQ(static_cast<uint64_t>(trusted ? hits : 0), counted);
+    }
+}
+
+// l. r5 (adversary 010bf5b9 A2): a picture shown again out of a cache for one or two frames. No
+// repeat runs llrawproc, and each one says who rebuilt the picture that it shows.
+TEST(DualIsoGpuAmazeExport, ARepeatedPictureCarriesThatCudaRebuiltIt)
+{
+    const EnvValueScope no_prefetch("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "0");
+    for (const bool trusted : { false, true })
+    {
+        FakeScope fake_scope;
+        MlvPipelineFixture fixture;
+        openEligibleMean23(fixture);
+        fixture.processing()->use_cam_matrix = 0;   // the 8-bit picture is packed from the 16-bit one
+        ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+        ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+        PlaybackWithExportEnvScope env(trusted);
+        mlvObject_t * video = fixture.video();
+        ASSERT_TRUE(getMlvFrames(video) >= 2);
+        const uint64_t expected = trusted ? 1 : 0;
+        const auto check = [&](const char * name, bool runs_here, const auto & render)
+        {
+            const uint64_t runs = llrpGetRunGenerationForCurrentThread();
+            const uint64_t before = cudaRebuiltPictures();
+            ASSERT_TRUE(!render().empty());
+            const uint64_t counted = cudaRebuiltPictures() - before;
+            const bool ran = llrpGetRunGenerationForCurrentThread() != runs;
+            std::fprintf(stderr, "[cuda-rebuilt-repeat] trusted=%d %s ran=%d counted=%llu\n", trusted ? 1 : 0,
+                         name, ran ? 1 : 0, static_cast<unsigned long long>(counted));
+            ASSERT_EQ(runs_here, ran);
+            ASSERT_EQ(expected, counted);
+        };
+        const auto debayered = [&]() { return fixture.renderDebayeredFrame16(0); };
+        const auto frame0 = [&]() { return fixture.renderFrame16(0, 1); };
+        const auto frame1 = [&]() { return fixture.renderFrame16(1, 1); };
+        const auto packed = [&]() { return fixture.renderFrame8(0, 1); };
+
+        check("debayered-new", true, debayered);
+        check("debayered-current", false, debayered);
+        video->current_cached_frame_active = 0;
+        check("processed16-new", true, frame0);
+        // Without this a miss would still be served, by the debayered picture.
+        video->current_cached_frame_active = 0;
+        check("processed16-current", false, frame0);
+        check("processed8-over-current", false, packed);
+        check("processed8-slot", false, packed);
+        check("processed16-other-frame", true, frame1);
+        video->current_cached_frame_active = 0;
+        check("processed16-slot", false, frame0);
+        check("processed16-current-after-slot", false, frame0);
+    }
+}
+
+// m. r5 (adversary 010bf5b9 A2): the 8-bit entry of a reconstruction that the recon worker handed
+// over. The render thread says whose it is, and the entry keeps that.
+TEST(DualIsoGpuAmazeExport, AHandedReconstructionLeavesItsMarkInTheCache)
+{
+    const EnvValueScope no_prefetch("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "0");
+    for (const bool by_cuda : { false, true })
+    {
+        FakeScope fake_scope;
+        MlvPipelineFixture fixture;
+        openEligibleMean23(fixture);
+        const std::vector<uint16_t> bayer = renderAmazeRoute(fixture, RenderRoute::PlaybackWorker);
+        ASSERT_TRUE(!bayer.empty());
+        int out_w = 0, out_h = 0;
+        mlvFrameOutputDimensions(fixture.video(), 4, &out_w, &out_h);
+        std::vector<uint8_t> out(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3u);
+        const uint64_t runs = llrpGetRunGenerationForCurrentThread();
+        const uint64_t before = cudaRebuiltPictures();
+        mlvSetHandedReconRebuiltByCudaForCurrentThread(by_cuda ? 1 : 0);
+        const int rendered =
+            getMlvProcessedFrame8ScaledFromReconnedRaw16(fixture.video(), 0, bayer.data(), out.data(), 1, 4, 0);
+        mlvSetHandedReconRebuiltByCudaForCurrentThread(0);
+        ASSERT_EQ(1, rendered);
+        ASSERT_EQ(before, cudaRebuiltPictures());   // the frame says it itself, see RenderFrameThread
+        const std::vector<uint8_t> repeated = fixture.renderFrame8Scaled(0, 1, 4);
+        ASSERT_EQ(runs, llrpGetRunGenerationForCurrentThread());
+        ASSERT_TRUE(repeated == out);
+        ASSERT_EQ(static_cast<uint64_t>(by_cuda ? 1 : 0), cudaRebuiltPictures() - before);
+    }
+}
+
+// n. r6: the same for a reconstruction that the worker handed over at the reduced size. No render
+// asks for the signature of that entry today, so this row reads the mark from the entry itself.
+TEST(DualIsoGpuAmazeExport, AReducedHandedReconstructionLeavesItsMarkInTheCache)
+{
+    const EnvValueScope no_prefetch("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "0");
+    for (const bool by_cuda : { false, true })
+    {
+        FakeScope fake_scope;
+        MlvPipelineFixture fixture;
+        openEligibleMean23(fixture);
+        mlvObject_t * video = fixture.video();
+        int out_w = 0, out_h = 0;
+        mlvFrameOutputDimensions(video, 4, &out_w, &out_h);
+        ASSERT_TRUE(out_w < fixture.width() && out_h < fixture.height());
+        const size_t pixels = static_cast<size_t>(out_w) * static_cast<size_t>(out_h);
+        const std::vector<uint16_t> reduced(pixels, 4096);
+        std::vector<uint8_t> out(pixels * 3u);
+        mlvSetHandedReconRebuiltByCudaForCurrentThread(by_cuda ? 1 : 0);
+        const int rendered = getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(
+            video, 0, reduced.data(), out_w, out_h, 4, out.data(), 1, 4);
+        mlvSetHandedReconRebuiltByCudaForCurrentThread(0);
+        ASSERT_EQ(1, rendered);
+        int entries = 0;
+        for (int slot = 0; slot < MLV_PROCESSED_8BIT_CACHE_SLOTS; ++slot)
+        {
+            if (!video->processed_8bit_cache_active[slot]
+             || video->processed_8bit_cache_signature[slot] != video->current_processed_frame_8bit_signature) continue;
+            ++entries;
+            ASSERT_EQ(by_cuda ? 1 : 0, static_cast<int>(video->processed_8bit_cache_cuda_rebuilt[slot]));
+        }
+        ASSERT_EQ(1, entries);
+    }
+}
+
+// o. r8 (adversary 40603556 A2): the draw reads a frame for the GPU debayer, which refuses it, and
+// makes the picture again. CUDA rebuilt the frame that was dropped. The picture that is shown counts
+// only when CUDA rebuilt it too. The draw itself is not linked here, so its source says whether it
+// takes the count again between the two calls.
+TEST(DualIsoGpuAmazeExport, ADroppedCudaPictureDoesNotCountForTheShownOne)
+{
+    const QByteArray render = readAll(repo_file_path(QLatin1String("platform/qt/RenderFrameThread.cpp")));
+    const qsizetype dropped = render.indexOf("getMlvRawFrameFloat(");
+    const qsizetype shown = render.indexOf("renderDebayered16FromSlot(", dropped);
+    ASSERT_TRUE(dropped >= 0 && shown > dropped);
+    const bool taken_again = render.mid(dropped, shown - dropped).contains(
+        "cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();");
+
+    FakeScope fake_scope;
+    MlvPipelineFixture fixture;
+    openEligibleMean23(fixture);
+    ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    PlaybackWithExportEnvScope env(/*trusted*/ true);
+    for (const bool refused : { true, false })
+    {
+        uint64_t before = cudaRebuiltPictures();
+        ASSERT_TRUE(!fixture.renderRawFrameFloat(0).empty());
+        ASSERT_EQ(before + 1, cudaRebuiltPictures());
+        ASSERT_EQ(1, llrpGpuExportLastTrustedForTesting());
+
+        if (taken_again) before = cudaRebuiltPictures();
+        if (refused) llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(-1);
+        fixture.video()->current_cached_frame_active = 0;
+        ASSERT_TRUE(!fixture.renderDebayeredFrame16(0).empty());
+        ASSERT_EQ(refused ? 0 : 1, llrpGpuExportLastTrustedForTesting());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());   // the device is not lost
+        ASSERT_EQ(!refused, cudaRebuiltPictures() != before);
+    }
 }
 
 // e (r2 C1, moved here in r3). DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3) pinned that a recon state

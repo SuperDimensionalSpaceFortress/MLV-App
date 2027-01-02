@@ -758,6 +758,7 @@ private:
         double enqueueTime = 0.0;
         double preEnqueueMs = 0.0;
         double workerQueueMs = 0.0;
+        double pendingSinceTime = 0.0;   // stored for the prep worker; playback_prep_worker_wait_ms starts here
         uint64_t displayFrame = 0;
         double stretchX = 1.0;
         double stretchY = 1.0;
@@ -898,6 +899,7 @@ private:
         double workerQueueMs = 0.0;
         double workerTotalMs = 0.0;
         double resultReadyTime = 0.0;
+        double queuedSinceTime = 0.0;   // in m_playbackPrepResults; playback_prep_result_wait_ms starts here
         QImage preparedOwnedImage;
         std::vector<uint8_t> preparedImage;
         std::vector<uint8_t> scopeSourceImage;
@@ -1215,6 +1217,7 @@ private:
     PlaybackQualityAutoSampler m_playbackQualitySampler;
     PlaybackQualityCpuAutoScaleController m_cpuAutoScaleController;
     double m_cpuAutoScaleLastPresentTime = 0.0;
+    bool m_cudaReconSeenInThisPlay = false; // a presented frame of this Play was reconstructed by CUDA
     // LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: writes look_assist.apply.timing when the outermost apply returns.
     class LookAssistApplyTimingScope
     {
@@ -2697,7 +2700,7 @@ private:
     bool freeActiveMlvObjectAfterLifecycleBarrier( const char *reason );
     void initPlaybackScaleFactorFromSettings( void );
     void seedPlaybackQualityActiveStateForCurrentContext( void );
-    void resetPlaybackQualityAutoRunState( void );
+    void resetPlaybackQualityAutoRunState( bool controllerKeepsScale = false );
     void applyPlaybackQualityMode( int mode, bool persist, bool forceRefresh );
     void applyPlaybackPreviewMode( int mode, bool persist, bool forceRefresh );
     void applyPlaybackPreviewResolution( int res, bool persist, bool forceRefresh );
@@ -2717,6 +2720,8 @@ private:
     int  effectivePlaybackScaleFactorForRequest( void ) const;
     int  gpuReducedReconHonouredSessionScale( void ) const;
     int  playbackScaleFactorPolicyDecision( void ) const;
+    bool playbackScalePolicyPinsX8( int envScale ) const;
+    bool cpuAutoScaleControllerOwnsScale( void ) const;
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
     void scheduleAutoPlayNextClip( void );
@@ -2733,7 +2738,7 @@ private:
         bool includeVisibleScopes ) const;
     bool visibleScopesBlockGpuTexturePlayback( void ) const;
     bool isAutomationPlaybackSession( void ) const;
-    bool cudaPlaybackReconBackendUsable( void ) const;
+    bool cudaPlaybackReconBackendUsable( bool forScaleOwner = false ) const;
     MainWindowR16AdmissionSeedInputs currentR16AdmissionSeedInputs( void ) const;
     void scheduleR16AmazeTextureAdmissionSeedIfNeeded( void );
     void seedR16AmazeTextureAdmissionIfNeeded( void );

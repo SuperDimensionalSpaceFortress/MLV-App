@@ -13,6 +13,7 @@
 #endif
 #include "GpuPlaybackReconScaleEligibilityPolicy.h"
 #include "../../src/batch/RawAspectStretchPolicy.h"
+#include <QJsonObject>
 #include <QSize>
 #include <QString>
 #include <QStringList>
@@ -625,6 +626,108 @@ inline QStringList mainWindowCollectExtraGpuProcessingFallbackReasons(
         extraReasons << QStringLiteral("vignette mask unavailable");
     }
     return extraReasons;
+}
+
+// CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: what the stage telemetry of a presented
+// frame says about CUDA.
+struct MainWindowCudaReconOfFrame
+{
+    bool playbackRecon = false; // sets the latch of the session, by the rule of master
+    bool anyRecon = false;      // CUDA made the reconstruction, by whatever route
+};
+
+inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJsonObject &telemetry)
+{
+    // The texture route also presents a Bayer that OpenGL compute or the CPU rebuilt. Only
+    // the name of the source says CUDA, with "gpu_window_" before it in the separate window.
+    // A "_fallback" source took the Bayer from host memory: who rebuilt that, the other two
+    // keys say.
+    const QString textureSource =
+        telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_source")).toString();
+    const bool textureShown =
+        telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool();
+    const bool cudaTexture = textureShown
+        && textureSource.contains(QStringLiteral("cuda_"))
+        && !textureSource.endsWith(QStringLiteral("_fallback"));
+    MainWindowCudaReconOfFrame frame;
+    // r14: any texture, also one that the CPU rebuilt. The start scale of the next Play comes
+    // from this latch, and the owner of the scale does not read it.
+    frame.playbackRecon =
+        telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool() || textureShown;
+    // The count of real runs answers for every route and for a cached frame. The flag above
+    // is of the last run of the thread and stays set over frames that the CPU rebuilt, so it
+    // says nothing here.
+    // r13: the saved Bayer of the recon worker can be on the screen while the draw rebuilt a
+    // picture of its own. Then the answer is that of the saved one.
+    const bool savedBayerShown =
+        telemetry.value(QStringLiteral("saved_bayer_presented")).toBool();
+    frame.anyRecon = cudaTexture
+        || telemetry.value(savedBayerShown ? QStringLiteral("saved_bayer_rebuilt_by_cuda")
+                                           : QStringLiteral("picture_rebuilt_by_cuda")).toBool();
+    return frame;
+}
+
+// r8: the time that the recon worker tells the CPU auto-scale controller. A smaller size that
+// was asked for and refused tells 0, because there a coarser scale makes nothing cheaper. At
+// x1 the time counts: an interval above 500 ms can pass for a pause, so it alone can hide a
+// slow worker.
+inline double mainWindowReconWorkerMsForCpuAutoScale(
+    int requestedScale, int renderedScale, double elapsedMs)
+{
+    return requestedScale > 1 && renderedScale <= 1 ? 0.0 : elapsedMs;
+}
+
+// r13: the part of the window time of a frame in which nothing worked on it: from the hand-off
+// until the prepare worker takes the frame, and from its result until the window takes that. The
+// "_queue_ms" values beside these two also hold work, the copy before the hand-off for one. A
+// value that is missing or negative takes nothing off.
+inline double mainWindowCpuAutoScaleWaitMs(const QJsonObject &telemetry)
+{
+    const double workerWaitMs =
+        telemetry.value(QStringLiteral("playback_prep_worker_wait_ms")).toDouble();
+    const double resultWaitMs =
+        telemetry.value(QStringLiteral("playback_prep_result_wait_ms")).toDouble();
+    return qMax(0.0, workerWaitMs) + qMax(0.0, resultWaitMs);
+}
+
+// r7: what a presented frame is to the CPU auto-scale controller.
+struct MainWindowCpuAutoScaleSample
+{
+    double workMs = 0.0;            // 0: no sample, the scale stays
+    double presentIntervalMs = 0.0; // 0: not known
+    double lastPresentTime = 0.0;   // seconds, for the next frame; 0: its interval is not known
+};
+
+// A frame that CUDA rebuilt says nothing about the CPU, also when the device was lost before
+// the frame was presented or when it came from a cache. Nor does an interval that starts or
+// ends at such a frame. The recon worker runs beside the render thread, so the slower side is
+// the work. A wait of the frame in the window is no work; when it makes the picture late, the
+// interval says so.
+inline MainWindowCpuAutoScaleSample mainWindowCpuAutoScaleSample(
+    const QJsonObject &telemetry, double windowMs, double handOffTime, double lastPresentTime)
+{
+    MainWindowCpuAutoScaleSample sample;
+    if (mainWindowCudaReconOfPresentedFrame(telemetry).anyRecon)
+    {
+        return sample;
+    }
+    const double renderMs =
+        telemetry.value(QStringLiteral("render_thread_work_ms")).toDouble()
+        + qMax(0.0, windowMs - mainWindowCpuAutoScaleWaitMs(telemetry));
+    // r14: the saved Bayer of the worker has a time of its own. The draw takes the other one out
+    // when it made a picture beside it.
+    const bool savedBayerShown =
+        telemetry.value(QStringLiteral("saved_bayer_presented")).toBool();
+    const double workerMs =
+        telemetry.value(savedBayerShown ? QStringLiteral("saved_bayer_recon_worker_ms")
+                                        : QStringLiteral("cpu_dualiso_recon_worker_ms")).toDouble();
+    sample.workMs = qMax(0.0, qMax(renderMs, workerMs));
+    if (lastPresentTime > 0.0 && handOffTime >= lastPresentTime)
+    {
+        sample.presentIntervalMs = (handOffTime - lastPresentTime) * 1000.0;
+    }
+    sample.lastPresentTime = handOffTime;
+    return sample;
 }
 
 inline bool mainWindowCudaPlaybackReconBackendUsable(

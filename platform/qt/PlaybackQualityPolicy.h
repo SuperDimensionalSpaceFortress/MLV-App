@@ -21,7 +21,9 @@
  *   target, fall back to Fast for the next slot in Sharp/Smooth. Aggressive
  *   Dual ISO starts at HQ scale=8 so the preview keeps early Bayer-domain
  *   reduction ahead of LLRawProc/debayer from the first playback window.
- *   Re-evaluates every kAutoSlidingWindow frames.
+ *   Re-evaluates every kAutoSlidingWindow frames. Without CUDA recon the
+ *   scale and the HQ choice are not the sampler's: see
+ *   playbackCpuAutoScaleControllerOwnsScale().
  * - Phase3Fast/Phase3HQ: experimental Phase 3 dispatch labels; hidden until
  *   the dogfood gate or personal rollout tier permits them, and inactive until
  *   the one-time acknowledgement is accepted.
@@ -33,6 +35,7 @@
  */
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -922,13 +925,34 @@ private:
  * actual CPU render/present work time vs. the clip's frame budget so:
  *  - weaker CPUs step down (1 -> 2 -> 4 -> 8) until real-time holds,
  *  - faster/future CPUs or lighter clips step up (8 -> 4 -> 2 -> 1) toward Full,
- *  - failed upgrades lock m_minAllowedScale for the play session to prevent oscillation. */
+ *    but not while the mean of the last kDowngradeWindow present intervals is
+ *    above 110 percent of the budget,
+ *  - a plain step down locks nothing: after a passing overload the scale comes
+ *    back in the same play session, at the earliest when the warmup and the wait
+ *    that its last step down started are over,
+ *  - a step down from the scale of the latest upgrade is a failed trial of that scale.
+ *    It doubles the wait before the next upgrade, up to kMaxUpgradeCooldownFrames.
+ *    Further steps of the same overload do not double it again,
+ *  - a trial that fails within kUpgradeProbationFrames, or for the
+ *    kMaxFailedTrialsPerScale-th time, raises m_minAllowedScale: the scale is given
+ *    up until reset(), so the scale settles whatever the load does. A new Play resets,
+ *    and so does a playback setting that the user picks during Play. */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
     static constexpr size_t kUpgradeWindow = 24;
     static constexpr int kWarmupFrames = 4;
     static constexpr int kUpgradeCooldownFrames = 48;
+    static constexpr int kUpgradeProbationFrames = 48;
+    /* About 8.5 minutes at 24 fps. */
+    static constexpr int kMaxUpgradeCooldownFrames = 12288;
+    /* The waits have nine values, 48 to 12288, and three scales can be tried (1, 2
+     * and 4). With three trials each, the length reaches the last value at the eighth
+     * failed trial and stays there. Every step down starts the wait again. */
+    static constexpr int kMaxFailedTrialsPerScale = 3;
+    static_assert( ( kUpgradeCooldownFrames << ( 3 * kMaxFailedTrialsPerScale - 1 ) )
+                       == kMaxUpgradeCooldownFrames,
+                   "one wait for each trial of the three scales" );
 
     void reset( int initialScale = 2 )
     {
@@ -937,8 +961,11 @@ struct PlaybackQualityCpuAutoScaleController
         m_presentWindow.clear();
         m_warmupRemaining = kWarmupFrames;
         m_upgradeCooldown = 0;
+        m_nextUpgradeCooldown = kUpgradeCooldownFrames;
         m_minAllowedScale = 1;
         m_lastUpgradedTargetScale = 0;
+        m_framesSinceUpgrade = -1;
+        for ( int & trials : m_failedTrials ) trials = 0;
     }
 
     int recordFrameAndDecide( int currentScale,
@@ -951,6 +978,10 @@ struct PlaybackQualityCpuAutoScaleController
           || workMs <= 0.0 )
         {
             return currentScale;
+        }
+        if ( m_framesSinceUpgrade >= 0 && m_framesSinceUpgrade <= kUpgradeProbationFrames )
+        {
+            ++m_framesSinceUpgrade; /* stops one past the probation */
         }
         if ( m_warmupRemaining > 0 )
         {
@@ -966,16 +997,26 @@ struct PlaybackQualityCpuAutoScaleController
         {
             m_workWindow.pop_front();
         }
-        if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )
+        /* A gap longer than 500 ms and than four frames is a pause, not a late frame.
+         * Only a clip below 8 fps has four frames longer than 500 ms. A pause and an
+         * unknown interval take a place as 0, so an old cadence leaves the window. */
+        if ( presentIntervalMs > 0.0
+          && ( presentIntervalMs <= 500.0 || presentIntervalMs <= budgetMs * 4.0 ) )
         {
             m_presentWindow.push_back( presentIntervalMs );
-            if ( m_presentWindow.size() > kUpgradeWindow )
-            {
-                m_presentWindow.pop_front();
-            }
+        }
+        else
+        {
+            m_presentWindow.push_back( 0.0 );
+        }
+        if ( m_presentWindow.size() > kUpgradeWindow )
+        {
+            m_presentWindow.pop_front();
         }
 
         const size_t workCount = m_workWindow.size();
+        /* An unknown cadence (0) misses nothing. */
+        const bool cadenceMissesBudget = recentPresentIntervalMs() > budgetMs * 1.10;
         if ( workCount >= kDowngradeWindow && currentScale < 8 )
         {
             double workSum = 0.0;
@@ -985,36 +1026,39 @@ struct PlaybackQualityCpuAutoScaleController
                 workSum += m_workWindow[i];
             }
             const double avgWorkMs = workSum / static_cast<double>( tailCount );
-            double avgPresentMs = 0.0;
-            if ( m_presentWindow.size() >= tailCount )
-            {
-                double presentSum = 0.0;
-                const size_t pCount = m_presentWindow.size();
-                for ( size_t i = pCount - tailCount; i < pCount; ++i )
-                {
-                    presentSum += m_presentWindow[i];
-                }
-                avgPresentMs = presentSum / static_cast<double>( tailCount );
-            }
-            if ( avgWorkMs > budgetMs * 0.95
-              || ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )
+            if ( avgWorkMs > budgetMs * 0.95 || cadenceMissesBudget )
             {
                 const int nextScale = currentScale * 2;
-                if ( nextScale > m_minAllowedScale )
+                const bool fromUpgradedRung =
+                    m_framesSinceUpgrade >= 0 && m_lastUpgradedTargetScale == currentScale;
+                const bool failedInProbation =
+                    fromUpgradedRung && m_framesSinceUpgrade <= kUpgradeProbationFrames;
+                const bool lastTrialFailed =
+                    fromUpgradedRung && ++m_failedTrials[currentScale] >= kMaxFailedTrialsPerScale;
+                if ( ( failedInProbation || lastTrialFailed ) && nextScale > m_minAllowedScale )
                 {
                     m_minAllowedScale = nextScale;
+                }
+                if ( fromUpgradedRung )
+                {
+                    m_nextUpgradeCooldown = m_nextUpgradeCooldown * 2 < kMaxUpgradeCooldownFrames
+                        ? m_nextUpgradeCooldown * 2
+                        : kMaxUpgradeCooldownFrames;
                 }
                 m_workWindow.clear();
                 m_presentWindow.clear();
                 m_warmupRemaining = kWarmupFrames;
-                m_upgradeCooldown = kUpgradeCooldownFrames;
+                m_upgradeCooldown = m_nextUpgradeCooldown;
+                m_framesSinceUpgrade = -1;
+                m_lastUpgradedTargetScale = 0;
                 return nextScale;
             }
         }
 
         if ( workCount >= kUpgradeWindow
           && m_upgradeCooldown == 0
-          && currentScale > m_minAllowedScale )
+          && currentScale > m_minAllowedScale
+          && !cadenceMissesBudget )
         {
             double workSum = 0.0;
             for ( const double v : m_workWindow )
@@ -1029,6 +1073,7 @@ struct PlaybackQualityCpuAutoScaleController
                 m_presentWindow.clear();
                 m_warmupRemaining = kWarmupFrames;
                 m_lastUpgradedTargetScale = nextScale;
+                m_framesSinceUpgrade = 0;
                 return nextScale;
             }
         }
@@ -1039,13 +1084,115 @@ struct PlaybackQualityCpuAutoScaleController
     int minAllowedScale() const { return m_minAllowedScale; }
 
 private:
+    /* Mean of the last kDowngradeWindow known intervals of the window, 0 when there are fewer. */
+    double recentPresentIntervalMs() const
+    {
+        double sum = 0.0;
+        size_t count = 0;
+        for ( size_t i = m_presentWindow.size(); i > 0 && count < kDowngradeWindow; --i )
+        {
+            const double interval = m_presentWindow[i - 1];
+            if ( interval > 0.0 )
+            {
+                sum += interval;
+                ++count;
+            }
+        }
+        return count < kDowngradeWindow ? 0.0 : sum / static_cast<double>( kDowngradeWindow );
+    }
+
     std::deque<double> m_workWindow;
     std::deque<double> m_presentWindow;
     int m_warmupRemaining = kWarmupFrames;
     int m_upgradeCooldown = 0;
+    int m_nextUpgradeCooldown = kUpgradeCooldownFrames;
     int m_minAllowedScale = 1;
     int m_lastUpgradedTargetScale = 0;
+    int m_framesSinceUpgrade = -1; /* -1: no upgrade to judge */
+    int m_failedTrials[5] = {}; /* by scale: 1, 2 or 4 */
 };
+
+/* The frame budget that the CPU auto-scale controller judges by: one frame of the
+ * playback timeline, 24 fps when its rate gives none: 0, negative, infinite, not a
+ * number, or so small that the budget is infinite. */
+inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
+{
+    const double budgetMs = 1000.0 / playbackFps;
+    return std::isfinite( budgetMs ) && budgetMs > 0.0 ? budgetMs : 1000.0 / 24.0;
+}
+
+/* True when the CPU auto-scale controller, and not the Auto sampler, sets the
+ * active playback scale: playing without GPU recon on an automatic scale, in
+ * every quality mode. GPU recon is there when it is usable, and requested or
+ * already seen in this Play: with MLVAPP_GPU_PLAYBACK_RECON=0 a usable backend is
+ * not used, but the raw worker can read that switch differently. Automatic is
+ * MLVAPP_PLAYBACK_SCALE_FACTOR=auto (-1), or no env scale (0) with the GUI scale
+ * on Auto (0). The policy keeps the scales that it pins at x8, and an Auto
+ * diagnostic keeps the scale that it forces. */
+inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
+                                                     bool cudaReconUsable,
+                                                     bool reconRequested,
+                                                     bool cudaReconSeen,
+                                                     PlaybackQualityMode qualityMode,
+                                                     int envScaleOverride,
+                                                     int guiScaleOverride,
+                                                     bool policyPinsX8,
+                                                     bool autoDiagnosticActive )
+{
+    (void)qualityMode; /* no quality mode is an exception */
+    const bool automaticScale =
+        envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
+    return playing
+        && !( cudaReconUsable && ( reconRequested || cudaReconSeen ) )
+        && automaticScale
+        && !policyPinsX8
+        && !autoDiagnosticActive;
+}
+
+/* What the owner rule above takes as "usable". backendUsable answers for playback
+ * reconstruction, as the session decided it. A frame of this Play that CUDA rebuilt,
+ * by whatever route, shows that the backend works. Nothing is usable once the device is
+ * lost or CUDA is suppressed, also when a worker says so after backendUsable was read. */
+inline bool playbackCudaReconUsableForScaleOwner( bool backendUsable,
+                                                  bool cudaReconSeen,
+                                                  bool cudaSuppressed,
+                                                  bool sessionDeviceLost )
+{
+    return ( backendUsable || cudaReconSeen ) && !cudaSuppressed && !sessionDeviceLost;
+}
+
+/* The Auto sampler's decision as the present path applies it. While the CPU
+ * auto-scale controller owns the scale, the sampler still reports its reason
+ * and averages, but the active scale and HQ choice stay as they are. */
+inline PlaybackQualityAutoSampler::Decision playbackAutoDecisionForScaleOwner(
+    PlaybackQualityAutoSampler::Decision decision,
+    bool controllerOwnsScale,
+    int activeScale,
+    bool activeHq )
+{
+    if ( controllerOwnsScale )
+    {
+        decision.scaleFactor = activeScale;
+        decision.useHqMean23 = activeHq;
+    }
+    return decision;
+}
+
+/* The active scale after a reset of the Auto run state. The controller starts
+ * again from the seeded scale, unless it keeps its scale: then its limit and its
+ * wait stay too. */
+inline int playbackScaleAfterAutoRunReset( PlaybackQualityCpuAutoScaleController & controller,
+                                           int activeScale,
+                                           int seededScale,
+                                           bool controllerKeepsScale )
+{
+    if ( controllerKeepsScale )
+    {
+        return activeScale;
+    }
+    controller.reset( seededScale );
+    return seededScale;
+}
 
 struct PlaybackQualityAutoCapabilityTracker
 {

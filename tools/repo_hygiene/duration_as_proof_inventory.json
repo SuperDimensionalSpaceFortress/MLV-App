@@ -471,7 +471,7 @@
       "clock": "other",
       "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() ignores samples when frame budget is non-positive; a validity guard, not a run-proof.",
       "lines": [
-        950
+        977
       ]
     },
     {
@@ -481,27 +481,27 @@
       "clock": "other",
       "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() ignores non-positive CPU work durations before computing rolling averages; a sample-validity filter.",
       "lines": [
-        951
+        978
       ]
     },
     {
       "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )",
+      "anchor": "if ( presentIntervalMs > 0.0",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() filters out non-positive or >500ms pause/seek gaps from the rolling present-interval window.",
+      "justification": "PlaybackQualityCpuAutoScaleController::recordFrameAndDecide() filters non-positive intervals and pause/seek gaps (longer than 500 ms and than four frame budgets) out of the rolling present-interval window.",
       "lines": [
-        969
+        1003
       ]
     },
     {
       "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "|| ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )",
+      "anchor": "return std :: isfinite ( budgetMs ) && budgetMs > 0.0 ? budgetMs : 1000.0 / 24.0 ;",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() only applies the present-interval downgrade check when valid present-interval samples have been collected (>0.0).",
+      "justification": "playbackCpuAutoScaleBudgetMs() takes the frame budget of 24 fps when the clip rate gives no positive finite one; a config value, not a measured duration.",
       "lines": [
-        1000
+        1121
       ]
     },
     {
@@ -1732,6 +1732,26 @@
       "lines": [
         102,
         119
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_quality_auto_mode.cpp",
+      "anchor": "ASSERT_TRUE ( budgetMs > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure-function unit test of playbackCpuAutoScaleBudgetMs() over a table of clip rates; verifies the range of a computed budget, not that any stage ran.",
+      "lines": [
+        1143
+      ]
+    },
+    {
+      "path": "tests/console/test_main_window_gpu_preview_policy.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , mainWindowCpuAutoScaleSample ( negative , 1.0 , 100.0 , 99.0 ) . workMs , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure-function unit test of mainWindowCpuAutoScaleSample() on literal negative inputs; verifies that the work is never below zero, not that any stage ran.",
+      "lines": [
+        854
       ]
     },
     {

@@ -90,6 +90,8 @@ static MLV_THREAD_LOCAL dualiso_full20bit_timing_t g_llrawproc_last_dual_iso_ful
  * the count across one frame knows whether the records describe that frame.
  * Never saved, restored or reset (llrpGetRunGenerationForCurrentThread). */
 static MLV_THREAD_LOCAL uint64_t g_llrawproc_run_generation = 0;
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: see llrpGetCudaRebuiltPictureCountForCurrentThread. */
+static MLV_THREAD_LOCAL uint64_t g_llrawproc_cuda_rebuilt_picture_count = 0;
 static MLV_THREAD_LOCAL llrpResidualSubstageTiming_t g_llrawproc_last_residual = {0};
 /* CUDA-RECON-DUALISO-TIMER-SPLIT-1: inside the dual_iso timer (llrawproc.h). */
 static MLV_THREAD_LOCAL llrpDualIsoGpuSplitTiming_t g_llrawproc_last_dual_iso_gpu_split = {0};
@@ -5022,6 +5024,7 @@ static int llrawproc_gpu_export_try_trusted(const dualiso_gpu_recon_state_t * st
     {
         g_llrawproc_gpu_export_last_replaced = 1;
         g_llrawproc_gpu_export_last_trusted = 1;
+        g_llrawproc_cuda_rebuilt_picture_count++;
         return 1;
     }
     /* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary 92af8544 A1: a backend can write its output into
@@ -5091,6 +5094,7 @@ static int llrawproc_gpu_playback_try_reconstruct(const dualiso_gpu_recon_state_
         free(gpu_recon_output);
         g_llrawproc_gpu_playback_last_run_rc = rc;
         g_llrawproc_gpu_playback_last_used = 1;
+        g_llrawproc_cuda_rebuilt_picture_count++;
         return 1;
     }
 
@@ -7677,6 +7681,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                     retained_device;
                                 g_llrawproc_gpu_playback_last_run_rc = retained_rc;
                                 g_llrawproc_gpu_playback_last_used = 1;
+                                g_llrawproc_cuda_rebuilt_picture_count++;
                             }
                             else
                             {
@@ -8511,6 +8516,7 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
         }
         g_llrawproc_gpu_playback_last_retained_device_bayer16 = retained_device;
         g_llrawproc_gpu_playback_last_used = 1;
+        g_llrawproc_cuda_rebuilt_picture_count++;
     }
     else
     {
@@ -9231,6 +9237,16 @@ void llrpGetLastDualIsoFull20bitTiming(dualiso_full20bit_timing_t * timing)
 uint64_t llrpGetRunGenerationForCurrentThread(void)
 {
     return g_llrawproc_run_generation;
+}
+
+uint64_t llrpGetCudaRebuiltPictureCountForCurrentThread(void)
+{
+    return g_llrawproc_cuda_rebuilt_picture_count;
+}
+
+void llrpNoteCudaRebuiltPictureForCurrentThread(void)
+{
+    g_llrawproc_cuda_rebuilt_picture_count++;
 }
 
 void llrpGetDualIsoFull20bitTimingForRunSince(uint64_t generationAtFrameStart,

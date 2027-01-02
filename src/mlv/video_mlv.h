@@ -323,6 +323,10 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
                                                  int threads,
                                                  int scaleFactor,
                                                  int allowScale1StateDebayer);
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: whether CUDA made the reconstruction that this thread hands
+ * to ...FromReconnedRaw16 or ...FromReducedReconnedRaw16 next. Stays until the next call. Both write
+ * it into the 8-bit cache entry that they store. */
+void mlvSetHandedReconRebuiltByCudaForCurrentThread(int cudaRebuilt);
 
 /* LOOK-ASSIST-DYNAMIC-1: thread-local processing override for single-frame dynamic
  * Look Assist renders. When non-NULL on the calling thread, getMlvProcessedFrame8*
