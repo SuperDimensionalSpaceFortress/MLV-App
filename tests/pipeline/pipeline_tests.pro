@@ -196,6 +196,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_dualiso_amaze_partition.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_static_ev_lut.cpp \
     $$REPO_ROOT/tests/pipeline/test_pixelproc_ev_lut.cpp \
+    $$REPO_ROOT/tests/pipeline/test_pixel_map_program_folder.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_amaze_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
     $$REPO_ROOT/tests/pipeline/curve_engine_faults.cpp \
@@ -215,6 +216,7 @@ HEADERS += \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
+    $$REPO_ROOT/platform/qt/ProgramFolder.h \
     $$REPO_ROOT/tests/common/minitest.h \
     $$REPO_ROOT/tests/common/selection_rows.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \

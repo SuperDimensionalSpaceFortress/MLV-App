@@ -22,7 +22,10 @@ class FocusPixelMapManager : public QObject
 {
     Q_OBJECT
 public:
-    explicit FocusPixelMapManager( QObject *parent = nullptr );
+    // externalManager and appDirOverride are for tests: a fake network (not owned), and a folder that stands for the
+    // program folder. Empty means QCoreApplication::applicationDirPath().
+    explicit FocusPixelMapManager( QObject *parent = nullptr, QNetworkAccessManager *externalManager = nullptr,
+                                   const QString &appDirOverride = QString() );
     ~FocusPixelMapManager();
 
     bool isDownloaded( mlvObject_t *pMlvObject );
@@ -30,9 +33,16 @@ public:
     bool downloadMap( mlvObject_t *pMlvObject );
     bool downloadAllMaps( mlvObject_t *pMlvObject );
     int updateAllMaps( bool justCheck );
+    // Whether a file can be made in the program folder. Without that no download can succeed. With it a download can
+    // still fail, for example when another program holds the old map open.
+    bool canStoreMaps() const;
+    // Whether the decoder opens its maps in the program folder, so that a new one there is used.
+    bool mapsAreUsed() const;
 
 private:
-    DownloadManager *manager;
+    const QString m_programFolder;
+    DownloadManager *manager;       // the maps: files in m_programFolder
+    DownloadManager *listManager;   // the list of maps: in memory only
     // Instance-level (non-static) mutual-exclusion flag: acquired via
     // SyncDownloadWaiter::ScopedOperationGuard at the top of each of the
     // four public entry points below, before any work is done. If one of
@@ -47,6 +57,9 @@ private:
     int m_downloadTimeoutMs;
     QJsonArray getMapList( void );
     QString getMapName( mlvObject_t *pMlvObject );
+    // The address of a map of the list, or an empty one when the entry names no map or another file than its address:
+    // the name decides what is looked for, and the address what the download is saved as.
+    static QUrl mapUrl( const QJsonValue &entry );
 };
 
 #endif // FOCUSPIXELMAPMANAGER_H

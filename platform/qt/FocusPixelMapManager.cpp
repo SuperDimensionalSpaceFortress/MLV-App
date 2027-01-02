@@ -6,8 +6,12 @@
  */
 
 #include "FocusPixelMapManager.h"
+#include "FpmNameValidator.h"
+#include "ProgramFolder.h"
 #include <QByteArray>
+#include <QDir>
 #include <QPointer>
+#include <QTemporaryFile>
 
 namespace {
 // Shared helper: waits for DownloadManager's downloadsFinished(bool) signal,
@@ -46,9 +50,13 @@ bool waitForDownload(DownloadManager *manager, const QUrl &url, int timeoutMs)
 }
 
 //Constructor
-FocusPixelMapManager::FocusPixelMapManager(QObject *parent) : QObject(parent)
+FocusPixelMapManager::FocusPixelMapManager(QObject *parent, QNetworkAccessManager *externalManager, const QString &appDirOverride)
+    : QObject(parent)
+    , m_programFolder( QDir( appDirOverride.isEmpty() ? QCoreApplication::applicationDirPath() : appDirOverride ).absolutePath() )
 {
-    manager = new DownloadManager();
+    manager = new DownloadManager( externalManager );
+    manager->setFolder( m_programFolder );
+    listManager = new DownloadManager( externalManager, nullptr, true );
     m_operationInProgress = false;
     m_downloadTimeoutMs = 30000;
 }
@@ -56,14 +64,25 @@ FocusPixelMapManager::FocusPixelMapManager(QObject *parent) : QObject(parent)
 //Destructor
 FocusPixelMapManager::~FocusPixelMapManager()
 {
+    delete listManager;
     delete manager;
+}
+
+bool FocusPixelMapManager::canStoreMaps() const
+{
+    QTemporaryFile probe( QDir( m_programFolder ).filePath( "fpm_XXXXXX.tmp" ) );
+    return probe.open();
+}
+
+bool FocusPixelMapManager::mapsAreUsed() const
+{
+    return isWorkingFolder( m_programFolder );
 }
 
 bool FocusPixelMapManager::isDownloaded(mlvObject_t *pMlvObject)
 {
     QString searchName = getMapName( pMlvObject );
-    QString fileName = QString( "%1/%2" ).arg( QCoreApplication::applicationDirPath() ).arg( searchName );
-    return QFileInfo( fileName ).exists();
+    return QFileInfo( QDir( m_programFolder ).filePath( searchName ) ).isFile();
 }
 
 //Check for fpm in repos online
@@ -83,7 +102,7 @@ bool FocusPixelMapManager::isMapAvailable(mlvObject_t *pMlvObject)
     }
     foreach( QJsonValue entry, files )
     {
-        if( entry.toObject().value( "name" ).toString() == searchName ) return true;
+        if( entry.toObject().value( "name" ).toString() == searchName && !mapUrl( entry ).isEmpty() ) return true;
     }
     return false;
 }
@@ -105,9 +124,9 @@ bool FocusPixelMapManager::downloadMap(mlvObject_t *pMlvObject)
     }
     foreach( QJsonValue entry, files )
     {
-        if( entry.toObject().value( "name" ).toString() == searchName )
+        const QUrl url = mapUrl( entry );
+        if( entry.toObject().value( "name" ).toString() == searchName && !url.isEmpty() )
         {
-            QUrl url( entry.toObject().value( "download_url" ).toString() );
             return waitForDownload( manager, url, m_downloadTimeoutMs );
         }
     }
@@ -132,9 +151,9 @@ bool FocusPixelMapManager::downloadAllMaps(mlvObject_t *pMlvObject)
     }
     foreach( QJsonValue entry, files )
     {
-        if( entry.toObject().value( "name" ).toString().startsWith( searchName ) )
+        const QUrl url = mapUrl( entry );
+        if( entry.toObject().value( "name" ).toString().startsWith( searchName ) && !url.isEmpty() )
         {
-            QUrl url( entry.toObject().value( "download_url" ).toString() );
             if( waitForDownload( manager, url, m_downloadTimeoutMs ) ) installed = true;
             else return false;
         }
@@ -152,6 +171,12 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
         return 0;
     }
 
+    //No update is offered when nothing can be saved there
+    if( !canStoreMaps() )
+    {
+        return 0;
+    }
+
     int installed = 0;
     QJsonArray files = getMapList();
     if( files.empty() )
@@ -160,17 +185,20 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
     }
     foreach( QJsonValue entry, files )
     {
+        const QUrl url = mapUrl( entry );
+        if( url.isEmpty() ) continue;
         QString fileName = entry.toObject().value( "name" ).toString();
         QByteArray shaJson = entry.toObject().value( "sha" ).toString().toUtf8();
         QByteArray shaFile;
 
-        QFile f( QString( "%1/%2" ).arg( QCoreApplication::applicationDirPath() ).arg( fileName ) );
+        QFile f( QString( "%1/%2" ).arg( m_programFolder, fileName ) );
         if( f.open(QFile::ReadOnly ) )
         {
             QCryptographicHash hash(QCryptographicHash::Sha1);
             QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
             hash.addData( header.data(), header.size() + 1 );
             hash.addData( f.readAll() );
+            f.close();   // Windows does not replace a file that is open
             shaFile = hash.result().toHex();
 
             //qDebug() << "File" << shaFile;
@@ -184,7 +212,6 @@ int FocusPixelMapManager::updateAllMaps( bool justCheck )
                 }
                 else
                 {
-                    QUrl url( entry.toObject().value( "download_url" ).toString() );
                     if( waitForDownload( manager, url, m_downloadTimeoutMs ) ) installed++;
                     else return installed;
                 }
@@ -202,7 +229,7 @@ QJsonArray FocusPixelMapManager::getMapList()
     // (isMapAvailable/downloadMap/downloadAllMaps/updateAllMaps) is held --
     // this helper does not try to re-acquire the mutually-exclusive guard.
     QUrl url( "https://api.github.com/repos/ilia3101/MLV-App/contents/pixel_maps" );
-    bool ok = waitForDownload( manager, url, m_downloadTimeoutMs );
+    bool ok = waitForDownload( listManager, url, m_downloadTimeoutMs );
     if( !ok )
     {
         // Timeout, destroyed sender, or a failed request: return an empty
@@ -212,25 +239,25 @@ QJsonArray FocusPixelMapManager::getMapList()
         return a;
     }
 
-    QString fileName = QString( "%1/pixel_maps" ).arg( QCoreApplication::applicationDirPath() );
-    QFile file( fileName );
-    if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
-    {
-        qDebug() << "open paths json file failed.";
-        QJsonArray a;
-        return a;
-    }
-    QJsonDocument doc = QJsonDocument::fromJson( file.readAll() );
-    file.close();
+    // The list is never a file: one from an older version beside the program is not read and not changed.
+    QJsonDocument doc = QJsonDocument::fromJson( listManager->body() );
 
     /* JSON is invalid */
     if (doc.isNull()) {
-        qDebug() << "paths json file invalid.";
+        qDebug() << "The list of focus pixel maps is no valid JSON.";
         QJsonArray a;
         return a;
     }
 
     return doc.array();
+}
+
+QUrl FocusPixelMapManager::mapUrl(const QJsonValue &entry)
+{
+    const QString name = entry.toObject().value( "name" ).toString();
+    const QUrl url( entry.toObject().value( "download_url" ).toString() );
+    const bool hasServer = url.isValid() && !url.isRelative() && !url.host().isEmpty();
+    return hasServer && isValidFpmName( name ) && allowedDownloadBasenameForUrl( url ) == name ? url : QUrl();
 }
 
 //Get the map name for the current clip

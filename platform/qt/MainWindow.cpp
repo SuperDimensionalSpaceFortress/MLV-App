@@ -1921,6 +1921,7 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #include "TranscodeDialog.h"
 #include "BadPixelFileHandler.h"
 #include "FocusPixelMapManager.h"
+#include "ProgramFolder.h"
 #include "StatusFpmDialog.h"
 #include "CrashForensics.h"
 #include "RenameDialog.h"
@@ -2844,7 +2845,17 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui(new Ui::MainWindow)
 {
     //Change working directory for C part
-    chdir( QCoreApplication::applicationDirPath().toLatin1().data() );
+    auto mapSettings = automation_settings::openAppSettings();
+    const ProgramFolderEntry programFolder = enterProgramFolder( QCoreApplication::applicationDirPath(), *mapSettings );
+    mapSettings.reset();
+    if( !programFolder.entered )
+        qWarning().noquote() << "The program folder could not be made the working folder:" << QCoreApplication::applicationDirPath();
+    if( !programFolder.marksSaved )
+        qWarning().noquote() << "The settings could not keep which pixel maps came along from" << programFolder.from;
+    for( const QString &name : programFolder.differing )
+        qWarning().noquote() << "Pixel map not taken from" << programFolder.from << "because the program folder has another one:" << name;
+    for( const QString &name : programFolder.notCopied )
+        qWarning().noquote() << "Pixel map could not be copied from" << programFolder.from << "to the program folder:" << name;
 
     //Enable color management for macOS
     auto format = QSurfaceFormat::defaultFormat();
@@ -3023,6 +3034,15 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
 
     //Connect Export Handler
     connect( this, SIGNAL(exportReady()), this, SLOT(exportHandler()) );
+
+    //Pixel maps that older versions used from the start folder and that the program folder did not get
+    QStringList leftMaps;
+    if( !programFolder.notCopied.isEmpty() )
+        leftMaps << tr( "could not be copied to the program folder: %1" ).arg( programFolder.notCopied.join( ", " ) );
+    if( !programFolder.differing.isEmpty() )
+        leftMaps << tr( "differ from those in the program folder: %1" ).arg( programFolder.differing.join( ", " ) );
+    if( !leftMaps.isEmpty() )
+        statusBar()->showMessage( tr( "Pixel maps in %1 %2" ).arg( QDir::toNativeSeparators( programFolder.from ), leftMaps.join( "; " ) ), 0 );
 
     // ENFORCE-4: an autoplay request is armed FAILING here, before anything can end the process, and is cleared only
     // when the engine has consumed the requested window (the autoplay poll below, resolve( Reached )). An app closed
@@ -48980,7 +49000,22 @@ void MainWindow::focusPixelCheckAndInstallation()
     if( llrpDetectFocusDotFixMode( m_pMlvObject ) != 0 )
     {
         FocusPixelMapManager *fpmManager = new FocusPixelMapManager( this );
-        if( !fpmManager->isDownloaded( m_pMlvObject ) && fpmManager->isMapAvailable( m_pMlvObject ) )
+        const bool installed = fpmManager->isDownloaded( m_pMlvObject );
+        if( !installed && !fpmManager->mapsAreUsed() )
+        {
+            statusBar()->showMessage( tr( "No focus pixel map is offered for download, because the app uses the pixel maps in %1" )
+                                      .arg( QDir::toNativeSeparators( QDir::currentPath() ) ), 10000 );
+            delete fpmManager;
+            return;
+        }
+        if( !installed && !fpmManager->canStoreMaps() )
+        {
+            statusBar()->showMessage( tr( "No focus pixel map is installed for this clip, and none can be saved in %1" )
+                                      .arg( QDir::toNativeSeparators( QCoreApplication::applicationDirPath() ) ), 10000 );
+            delete fpmManager;
+            return;
+        }
+        if( !installed && fpmManager->isMapAvailable( m_pMlvObject ) )
         {
             //Camera name?
             uint32_t camId = getMlvCameraModel( m_pMlvObject );
@@ -49045,7 +49080,7 @@ void MainWindow::focusPixelCheckAndInstallation()
 void MainWindow::checkFocusPixelUpdate()
 {
     FocusPixelMapManager *manager = new FocusPixelMapManager( this );
-    int updateFpm = manager->updateAllMaps( true );
+    int updateFpm = manager->mapsAreUsed() ? manager->updateAllMaps( true ) : 0;
     if( updateFpm > 0 )
     {
         if( QMessageBox::Yes == QMessageBox::information( this, APPNAME, tr( "Update available for %1 focus pixel map(s).\nDownload and install?" ).arg( updateFpm ), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel ) )
