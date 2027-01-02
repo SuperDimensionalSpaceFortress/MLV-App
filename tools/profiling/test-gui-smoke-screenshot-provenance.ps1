@@ -441,7 +441,12 @@ Assert-True $wrapperText.Contains('-FailOnColorArtifact requires -CaptureScreens
 # (colorArtifactScan is never populated without -CaptureScreenshot, so the failure gate
 # would otherwise be unreachable). Invoke the real wrapper -- a parameter-validation throw
 # happens before anything needs a real MLVApp build, so this runs without a Qt toolchain.
+# HUB-HOSTS-ADD-PC-MINI3-1 r2 (adversary pass 3 A2): the wrapper refuses first on a hub host (tools/profiling/dual-venue/hub-hosts.json;
+# PC-MINI3 since this card) unless the CI-fixture override is set. Both calls below validate arguments only (no -Input is given, so the
+# wrapper throws before any launch), so each child sets the override in its OWN environment; this script's environment is untouched.
+$hubFixtureScope = "`$env:MLVAPP_HUB_PLAYBACK_CI_FIXTURE = 'CI_FIXTURE_ONLY'; "
 $failOnColorArtifactOutput = & pwsh -NoProfile -Command (
+    $hubFixtureScope +
     "try { & '$wrapperPath' -FailOnColorArtifact -ErrorAction Stop } " +
     "catch { Write-Output ('CAUGHT: ' + `$_.Exception.Message) }"
 ) 2>&1
@@ -453,6 +458,7 @@ Assert-True (($failOnColorArtifactOutput -join "`n").Contains(
 # later for an unrelated, expected reason -- no MLVApp build in this environment -- which
 # proves the combination is accepted rather than also being rejected).
 $failOnColorArtifactWithScreenshotOutput = & pwsh -NoProfile -Command (
+    $hubFixtureScope +
     "try { & '$wrapperPath' -FailOnColorArtifact -CaptureScreenshot -ErrorAction Stop } " +
     "catch { Write-Output ('CAUGHT: ' + `$_.Exception.Message) }"
 ) 2>&1

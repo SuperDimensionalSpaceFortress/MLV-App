@@ -35,6 +35,26 @@ STDERR_SENTINEL = "EXCLUSIVE_STDERR_SENTINEL"
 QUIET_HOST_LOAD = {"state": "quiet", "provisional": False, "reason": "fixture: fully measured quiet host",
                    "before": {"collected": True}, "after": {"collected": True}}
 
+# HUB-HOSTS-ADD-PC-MINI3-1 r2 (adversary pass 3 A2): test_gui_smoke_legacy_option_set_omits_new_cli_flags runs the REAL
+# run-release-gui-smoke.ps1 in -DryRun with the runner itself as the stand-in exe; it validates arguments and never starts the app. The
+# runner refuses on a hub host (tools/profiling/dual-venue/hub-hosts.json; PC-MINI3 since this card) unless the CI-fixture override is
+# set, so set it for this module's own subprocesses only, in the test process, as test_attr3_owner_clip_stage_stall.py does.
+_HUB_FIXTURE_ENV = "MLVAPP_HUB_PLAYBACK_CI_FIXTURE"
+_hub_fixture_env_before = None
+
+
+def setUpModule() -> None:
+    global _hub_fixture_env_before
+    _hub_fixture_env_before = os.environ.get(_HUB_FIXTURE_ENV)
+    os.environ[_HUB_FIXTURE_ENV] = "CI_FIXTURE_ONLY"
+
+
+def tearDownModule() -> None:
+    if _hub_fixture_env_before is None:
+        os.environ.pop(_HUB_FIXTURE_ENV, None)
+    else:
+        os.environ[_HUB_FIXTURE_ENV] = _hub_fixture_env_before
+
 
 @pytest.mark.skipif(os.name != "nt", reason="MLV-App process ownership is Windows-specific")
 def test_exclusive_runner_preserves_child_stdout(tmp_path: Path) -> None:

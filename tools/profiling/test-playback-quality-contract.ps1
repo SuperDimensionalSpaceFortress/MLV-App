@@ -23,6 +23,11 @@ function Assert-Rejected {
         $start.UseShellExecute = $false
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
+        # HUB-HOSTS-ADD-PC-MINI3-1 r2 (adversary pass 3 A2): the smoke runner refuses first on a hub host
+        # (tools/profiling/dual-venue/hub-hosts.json; PC-MINI3 since this card) unless the CI-fixture override is set. Every call here
+        # is argument validation with no -Input (the runner throws before any launch), so the CHILD gets the override in its own
+        # environment; this script's environment is untouched.
+        $start.Environment['MLVAPP_HUB_PLAYBACK_CI_FIXTURE'] = 'CI_FIXTURE_ONLY'
         foreach ($argument in $allArgs) { [void]$start.ArgumentList.Add($argument) }
         $process = [Diagnostics.Process]::Start($start)
         $outText = $process.StandardOutput.ReadToEndAsync()

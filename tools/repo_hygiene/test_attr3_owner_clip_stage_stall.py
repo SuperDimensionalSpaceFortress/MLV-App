@@ -780,5 +780,26 @@ def base64_of(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
+# HUB-VM-NO-LOCAL-PLAYBACK-1 / HUB-HOSTS-ADD-PC-MINI3-1: CompleteChainSingleReadTests runs the REAL run-release-gui-smoke.ps1 against a
+# stand-in exe (-DryRun, or a stub launcher that never plays). The launcher refuses on a hub host (tools/profiling/dual-venue/hub-hosts.json;
+# PC-MINI3 since this card) unless the CI-fixture override is set, so set it for this module's own subprocesses only, in the test
+# process, as test_playback_receipt_run_binding.py and its siblings do (an agent command can never set it: hook rule NA-11 proposal).
+_HUB_FIXTURE_ENV = "MLVAPP_HUB_PLAYBACK_CI_FIXTURE"
+_hub_fixture_env_before = None
+
+
+def setUpModule() -> None:
+    global _hub_fixture_env_before
+    _hub_fixture_env_before = os.environ.get(_HUB_FIXTURE_ENV)
+    os.environ[_HUB_FIXTURE_ENV] = "CI_FIXTURE_ONLY"
+
+
+def tearDownModule() -> None:
+    if _hub_fixture_env_before is None:
+        os.environ.pop(_HUB_FIXTURE_ENV, None)
+    else:
+        os.environ[_HUB_FIXTURE_ENV] = _hub_fixture_env_before
+
+
 if __name__ == "__main__":
     unittest.main()
