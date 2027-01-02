@@ -55,6 +55,9 @@ r3: a stamp holds no whitespace except the one T-or-space date/time separator; a
 that is not UTF-8 text (a lone surrogate) exits 2; and when the owner lists at cap 0 still leave the file over 20000 bytes, all
 owner output collapses to one line no longer than the "(no owner ask is parked)" placeholder, so owner asks add zero bytes
 (a closed owner ask is then left out of the drain counts too; an open one of product/playback kind is a product row and stays).
+Parked rows (ROADMAP-TRACKED-REFRESH): over budget, "Parked with reason" is cut to what fits BEFORE any owner output is
+shortened. The parked rows that are not owner asks are left out from the end of the list (lowest priority, newest intake) and
+the section's last line, `- ... and N more parked cards left out (card-queue.json)`, says how many. Table rows stay whole.
 r3 pass 7: `state`, `order_chain.chain` and `order_chain.predecessor` must each fit one table cell (a string of at most 120
 printable characters with no pipe), a scope note is one printable line, and rows that tie on every sort key are ordered by
 their canonical JSON, so the output never depends on the input row order.
@@ -323,10 +326,37 @@ def _budget_size(text: str) -> int:
     return len(text.replace("\n", "\r\n").encode("utf-8"))
 
 
+PARKED_LEFT_OUT_LINE = "- ... and %d more parked cards left out (card-queue.json)"
+
+
+def _cut_parked(out: list, listed: list) -> str:
+    """The file text of the lines `out`, with "Parked with reason" (its last section) cut to what fits. `listed` holds the indexes
+    in `out`, ascending, of the parked rows that are not owner asks. Over budget, they are left out from the end until the file
+    fits, and one last line counts them. When no cut fits, all are left out if that is the smaller file, so the caller's next
+    tier is only tried with nothing more to gain here. A file within budget is returned unchanged."""
+    text = "\n".join(out) + "\n"
+    size = _budget_size(text)
+    if size <= ROADMAP_BUDGET_BYTES or not listed:
+        return text
+    freed = 0
+    for dropped, i in enumerate(reversed(listed), 1):
+        freed += _budget_size(out[i]) + 2   # the line and its CRLF
+        cut_size = size - freed + _budget_size(PARKED_LEFT_OUT_LINE % dropped) + 2
+        if cut_size <= ROADMAP_BUDGET_BYTES:
+            break
+    if cut_size >= size:   # a list shorter than the line that would stand for it stays as it is
+        return text
+    gone = set(listed[-dropped:])
+    kept = [line for i, line in enumerate(out) if i not in gone]
+    kept.append(PARKED_LEFT_OUT_LINE % dropped)
+    return "\n".join(kept) + "\n"
+
+
 def render(data: dict) -> str:
-    """The roadmap text. Each owner list starts at OWNER_LIST_MAX rows and all of them shrink, one row at a time, while the file is
-    over ROADMAP_BUDGET_BYTES (_budget_size); product and playback rows are never dropped (a file over budget at cap 0 is over on
-    product alone). The collapsed tier drops resolved product-kind owner asks from "Parked with reason"; table rows are never dropped."""
+    """The roadmap text. Over ROADMAP_BUDGET_BYTES (_budget_size), every tier first cuts the parked rows that are not owner asks
+    (_cut_parked). Only when that is not enough do the owner lists, which start at OWNER_LIST_MAX rows, shrink one row at a time;
+    product and playback table rows are never dropped (a file over budget at cap 0 is over on product alone). The collapsed tier
+    drops resolved product-kind owner asks from "Parked with reason"."""
     for cap in range(OWNER_LIST_MAX, -1, -1):
         text = _render(data, cap)
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
@@ -362,6 +392,11 @@ def render(data: dict) -> str:
         base_available = True
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
             return text
+    # The base lists every parked row too, so it gets the same cut, last: a board that fit one of the candidates above is unchanged.
+    if base_available:
+        text = _render_base(data, cut_parked=True)
+        if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
+            return text
     if not base_available:
         _die("this board is over the %d-byte budget in every owner-aware tier, and its generated_utc %r reads as a day whose %d-day window "
              "starts before 0001-01-01 as written, so the base file it would otherwise fall back to cannot be rendered" % (
@@ -369,7 +404,7 @@ def render(data: dict) -> str:
     return collapsed
 
 
-def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | None":
+def _render_base(data: dict, omit_resolved_owner_lines: bool = False, cut_parked: bool = False) -> "str | None":
     """fork/master's render, verbatim apart from the helpers it inlined: no origin, resolution or owner section, days read as stamp[:10]
     (not as UTC instants), the base header. A last render tier. (r13) With omit_resolved_owner_lines the rows are still counted as master
     counts them but a resolved owner park gets no line and no placeholder is added, so that text is never larger than master's file: a board
@@ -430,6 +465,7 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | 
         out.append("| %s | %d | %d |" % (d.isoformat(), landed[d], queued[d]))
     out.append("| total | %d | %d |" % (landed_total, queued_total))
     out += ["", _drain_line(len(open_rows), landed_total, queued_total), "", "## Parked with reason", "", *scope]
+    listed = []   # indexes of the parked rows that are not owner asks, the ones _cut_parked may leave out
     for r in parked:
         # (r11 A1) a parked owner ask with a structured resolution says so, as `_render` does: done, refused and superseded must not read the
         # same. An owed one has no resolution to lose and stays master's line (r7 A1). When the label pushes the board over budget the
@@ -438,10 +474,12 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False) -> "str | 
         if resolved_owner and omit_resolved_owner_lines:
             continue
         label = ", owner ask, %s" % _resolution(r) if resolved_owner else ""
+        if r.get("origin") != OWNER:
+            listed.append(len(out))
         out.append("- %s (P%s%s): %s" % (r["card"], r["priority"], label, _note(r)))
     if not parked:   # (r13) tests the rows, not the lines written: an omitted resolved park gets no placeholder, which can be longer than its line
         out.append("- (none parked)")
-    return "\n".join(out) + "\n"
+    return _cut_parked(out, listed) if cut_parked else "\n".join(out) + "\n"
 
 
 # The one owner line in the collapsed state; never longer than "- (no owner ask is parked)", so it adds no byte to the board.
@@ -509,6 +547,7 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
     # every owner row here carries a resolution (an unresolved one is owed, above). One of another kind is tooling churn: counted, not listed.
     closed_other = [r for r in other_parked if r.get("origin") == OWNER and r["kind"] not in KINDS]
     closed_product_seen = 0   # (r2 pass-4 A2) resolved owner asks of product/playback kind are an owner list too: capped like the others
+    listed = []   # indexes of the parked rows that are not owner asks, the ones _cut_parked may leave out
     for r in other_parked:
         if r.get("origin") == OWNER:
             if r["kind"] in KINDS:
@@ -516,6 +555,7 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
                 if closed_product_seen <= cap:
                     out.append("- %s (P%s, owner ask, %s): %s" % (r["card"], r["priority"], _resolution(r), _note(r)))
             continue
+        listed.append(len(out))
         out.append("- %s (P%s): %s" % (r["card"], r["priority"], _note(r)))
     if closed_product_seen > cap:
         out.append("- ... and %d more owner asks closed with a resolution (card-queue.json)" % (closed_product_seen - cap))
@@ -525,7 +565,7 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
             len(closed_other), "" if len(closed_other) == 1 else "s", "is" if len(closed_other) == 1 else "are", ", ".join(counts)))
     if not other_parked:
         out.append("- (none parked)")
-    return "\n".join(out) + "\n"
+    return _cut_parked(out, listed)
 
 
 def _stamp_problem(value: object) -> str:
