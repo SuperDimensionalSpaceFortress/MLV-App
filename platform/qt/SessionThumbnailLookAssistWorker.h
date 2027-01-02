@@ -62,7 +62,7 @@ public:
         ReceiptSettings initialReceipt;
         bool plainLook = false;   // the icon shows initialReceipt as it is: no grade is made
         int iconFrame = -1;       // the frame of the grade that is owed its icon; -1: the job picks one
-        std::shared_ptr<std::atomic<bool>> secondTryUsed;   // of the grade that is owed its icon; without it a failed job is not run again
+        std::shared_ptr<std::atomic<bool>> secondTryUsed;   // of the grade that is owed its icon; without it that job ends at its first failure
         rawlevels::Policy rawPolicy = rawlevels::importPolicy( true );
     };
 
@@ -403,9 +403,9 @@ private:
                 lock.lock();
                 if (isHardCancelled()) continue;
                 // A job that ended without seeing a pause has failed too. The failure uses the second try up before the pause of now is
-                // looked at, so a pause gives no further one. A pause that stopped the job uses up nothing.
+                // looked at, so a pause gives no further one, also not to an owed job without any. A pause that stopped the job uses up nothing.
                 failed = failed || !pausedDuringJob;
-                if (failed && job.secondTryUsed && job.secondTryUsed->exchange(true)) continue;
+                if (failed && (job.secondTryUsed ? job.secondTryUsed->exchange(true) : job.plainLook)) continue;
                 if (isCancelledOrPaused()) m_queue.push_front(std::move(job));
                 else if (job.secondTryUsed) m_queue.push_back(std::move(job));
                 else continue;
