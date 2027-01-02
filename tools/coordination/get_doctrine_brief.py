@@ -31,6 +31,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -149,6 +150,31 @@ def list_candidate_names(repo: str, ref: str) -> List[str]:
     return sorted(names)
 
 
+def _legacy_cos_feedback_name(name: str) -> bool:
+    return name.startswith("pr-") and name.endswith(".md") and name[3:-3].isdigit()
+
+
+def _cos_feedback_agent(name: str) -> Optional[str]:
+    """Agent suffix of pr-<N>-<agent>.md; None for the original pr-<N>.md or other names."""
+    m = re.fullmatch(r"pr-[0-9]+-([a-z0-9-]+)\.md", name)
+    return m.group(1) if m else None
+
+
+def _is_cos_feedback_name(name: str) -> bool:
+    return _legacy_cos_feedback_name(name) or _cos_feedback_agent(name) is not None
+
+
+def _cos_feedback_pr(name: str) -> int:
+    try:
+        if _legacy_cos_feedback_name(name):
+            return int(name[3:-3])
+        if _cos_feedback_agent(name) is not None:
+            return int(name[3:].split("-", 1)[0])
+    except ValueError:
+        pass
+    return 0
+
+
 def list_cos_feedback_names(repo: str, ref: str) -> List[str]:
     """List pr-*.md under cos-feedback/mlv-app. Missing dir → empty (fail soft)."""
     try:
@@ -160,14 +186,9 @@ def list_cos_feedback_names(repo: str, ref: str) -> List[str]:
     names = []
     for entry in payload:
         name = entry.get("name") or ""
-        if name.startswith("pr-") and name.endswith(".md") and name[3:-3].isdigit():
+        if _is_cos_feedback_name(name):
             names.append(name)
-    def _pr_num(n: str) -> int:
-        try:
-            return int(n[3:-3])
-        except ValueError:
-            return 0
-    return sorted(names, key=_pr_num, reverse=True)
+    return sorted(names, key=_cos_feedback_pr, reverse=True)
 
 
 def _fixture_list_cos_feedback(root: str) -> List[str]:
@@ -177,16 +198,10 @@ def _fixture_list_cos_feedback(root: str) -> List[str]:
     names = [
         n
         for n in os.listdir(d)
-        if n.startswith("pr-") and n.endswith(".md") and n[3:-3].isdigit()
+        if _is_cos_feedback_name(n)
     ]
 
-    def _pr_num(n: str) -> int:
-        try:
-            return int(n[3:-3])
-        except ValueError:
-            return 0
-
-    return sorted(names, key=_pr_num, reverse=True)
+    return sorted(names, key=_cos_feedback_pr, reverse=True)
 
 
 def _cos_feedback_body(text: str) -> str:
@@ -446,9 +461,14 @@ def build_brief(
         )
         body.append("")
         for name, digest, source, body_text in cos_files:
+            agent = _cos_feedback_agent(name)
+            agent_fields = (
+                ", pr=%d, agent=`%s`" % (_cos_feedback_pr(name), agent)
+                if agent is not None else ""
+            )
             body.append(
-                "- `%s/%s` (sourceRef=%s, sha256=`%s`)"
-                % (COS_FEEDBACK_DIR, name, source, digest)
+                "- `%s/%s` (sourceRef=%s, sha256=`%s`%s)"
+                % (COS_FEEDBACK_DIR, name, source, digest, agent_fields)
             )
             body.append("")
             body.append("```")

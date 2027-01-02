@@ -16,7 +16,7 @@
 # Duty (owner ruling 2026-10-15 07:11:50Z): every Chief-of-Staff review ask is answered on the PR thread within 24 h, starting
 # `ACK: <plan or ETA>` or `DISTINGUISH: <reason>`, before any merge or enqueue of that PR.
 #
-# Input : <FeedbackPath>/pr-<N>.md on the bus ref (read with `git show` / `git ls-tree`: no checkout, no fetch, no write to the bus).
+# Input : <FeedbackPath>/pr-<N>.md (Dot) and <FeedbackPath>/pr-<N>-<agent>.md (agent = lowercase letters, digits, hyphens) on the bus ref (read with `git show` / `git ls-tree`: no checkout, no fetch, no write to the bus).
 #         A header block of `key: value` lines (schema, project, repo, pr, head, reviewed_utc, event, verdict), then markdown.
 # ASK   : verdict is not merge-when-ci-green, OR any text carries an ACK request: `ACK required` (bold or not), `ACK: <plan` /
 #         `starting with ACK:`, or any line holding both ACK and DISTINGUISH (case-insensitive, whole words).
@@ -36,6 +36,7 @@
 #   NOASK pr=<N> verdict=<v>
 #   UNKNOWN pr=<N|-> reason=<why> [header_pr=<n>]     (r3: header_pr=<n> is written on EVERY UNKNOWN row whose header names a PR, parse failures included)
 #   COS_OPEN_ASKS unanswered=<n> answered=<n> skipped=<n> unknown=<n>      (skipped is kept for format compatibility and is always 0 now)
+# Rows from suffixed files end with ' agent=<agent> source=<file>'; rows from pr-<N>.md are unchanged.
 # Exit : 0 = no UNANSWERED and no UNKNOWN; 10 = at least one UNANSWERED (and nothing UNKNOWN);
 #        20 = anything UNKNOWN (bus ref missing, no feedback files, gh failure, unparsable header). UNKNOWN wins over 10 because a blind
 #        scan must never read as a clean one; the UNANSWERED lines are still printed and the hub still answers each of them.
@@ -372,6 +373,13 @@ function Flatten-CommentPages($Parsed) {
     return @{ ok = $true; rows = $rows }
 }
 
+function Get-FeedbackFileId([string]$Text, [string]$Prefix) {
+    # Keep the original pr-<N>.md match exactly; additionally accept a non-empty lowercase agent suffix.
+    if ($Text -match ($Prefix + 'pr-(\d+)\.md$')) { return @{ pr = [int]$Matches[1]; agent = '' } }
+    if ($Text -cmatch ($Prefix + 'pr-([0-9]+)-([a-z0-9-]+)\.md$')) { return @{ pr = [int]$Matches[1]; agent = $Matches[2] } }
+    return $null
+}
+
 # ---------------------------------------------------------------- collect the feedback files
 $now = [datetimeoffset]::UtcNow
 $out = [Collections.Generic.List[string]]::new()
@@ -385,8 +393,9 @@ if ($FixtureDir) {
         $out.Add('UNKNOWN pr=- reason=fixture-dir-missing'); $counts.unknown++
     } else {
         foreach ($f in (Get-ChildItem -LiteralPath $FixtureDir -Filter 'pr-*.md' -File)) {
-            if ($f.Name -match '^pr-(\d+)\.md$') {
-                $files.Add(@{ pr = [int]$Matches[1]; text = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8) })
+            $fid = Get-FeedbackFileId $f.Name '^'
+            if ($null -ne $fid) {
+                $files.Add(@{ pr = $fid.pr; agent = $fid.agent; source = $f.Name; text = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8) })
             }
         }
     }
@@ -404,11 +413,12 @@ if ($FixtureDir) {
             $out.Add("UNKNOWN pr=- reason=ls-tree-failed $($ls.err.Trim())"); $counts.unknown++
         } else {
             foreach ($path in ($ls.out -split "\r?\n")) {
-                if ($path -match '/pr-(\d+)\.md$') {
-                    $n = [int]$Matches[1]
+                $fid = Get-FeedbackFileId $path '/'
+                if ($null -ne $fid) {
+                    $n = $fid.pr
                     $sh = BusGit @('show', "${Ref}:$path")
-                    if ($sh.ok) { $files.Add(@{ pr = $n; text = $sh.out; path = $path }) }
-                    else { $files.Add(@{ pr = $n; err = "git-show-failed $($sh.err.Trim())" }) }
+                    if ($sh.ok) { $files.Add(@{ pr = $n; agent = $fid.agent; source = $path; text = $sh.out; path = $path }) }
+                    else { $files.Add(@{ pr = $n; agent = $fid.agent; source = $path; err = "git-show-failed $($sh.err.Trim())" }) }
                 }
             }
         }
@@ -444,7 +454,14 @@ if (-not $FixtureDir -and $files.Count -gt 0) {
 }
 
 # ---------------------------------------------------------------- classify
+$rowStart = -1; $rowAgentFields = ''
 foreach ($e in ($files | Sort-Object { $_.pr })) {
+    # The previous file may have ended at any continue; attach its agent and source to every row it emitted.
+    if ($rowAgentFields) {
+        for ($oi = $rowStart; $oi -lt $out.Count; $oi++) { $out[$oi] = $out[$oi] + $rowAgentFields }
+    }
+    $rowStart = $out.Count
+    $rowAgentFields = if ($e.agent) { " agent=" + $e.agent + " source=" + $e.source } else { '' }
     $n = $e.pr
     if ($e.ContainsKey('err')) { $out.Add("UNKNOWN pr=$n reason=$($e.err)"); $counts.unknown++; continue }
     $p = ParseFeedback $e.text
@@ -646,6 +663,10 @@ foreach ($e in ($files | Sort-Object { $_.pr })) {
         $deadline = $null; try { $deadline = $askUtc.AddHours(24) } catch { $deadline = $null }
         $out.Add("UNANSWERED pr=$n head=$head8 ask_utc=$(Fmt $askUtc) deadline=$(Fmt $deadline) verdict=$verdict$stateField ask_src=$askSrc"); $counts.unanswered++
     }
+}
+
+if ($rowAgentFields) {
+    for ($oi = $rowStart; $oi -lt $out.Count; $oi++) { $out[$oi] = $out[$oi] + $rowAgentFields }
 }
 
 # ---------------------------------------------------------------- emit
