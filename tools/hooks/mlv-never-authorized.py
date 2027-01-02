@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""MLV-App PROJECT PreToolUse gate for the never-authorized register (NA-1..NA-11).
+"""MLV-App PROJECT PreToolUse gate for the never-authorized register (NA-1..NA-12).
+
+NA-12 (MLVAPP-HUB-LAUNCH-GUARD-ALL-SESSIONS-1, owner 2026-12-01): on a hub host -- the
+list in ``tools/profiling/dual-venue/hub-hosts.json``, matched against ``COMPUTERNAME``
+exactly as every HUB-VM-NO-LOCAL-PLAYBACK-1 copy matches it -- a Bash or PowerShell command
+that names MLVApp outside a short read-only allowlist is DENIED.  See the NA-12 block.
 
 Contract
 --------
@@ -445,6 +450,7 @@ the cwd reading.
 
 import argparse
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -485,6 +491,10 @@ NULL_DEVICE_SINKS = frozenset(("/dev/null", "nul", "$null"))
 # substitute and inventing one would be a fabrication.  A structural test derives this tuple
 # from the hook's own `env.get(...)` call sites, so a new input cannot ship unexpanded.
 HOOK_READ_ENV_NAMES = (
+    # NA-12: the hub-host test reads it (hub-hosts.json `matchedAgainst`), so it is a read
+    # input like the others -- expanded in a path at THIS process's value and protected by
+    # NA-3 against a persistent write.  No default: unset is left literal, as for the prompt.
+    "COMPUTERNAME",
     "MLV_BOARD_ROOT",
     "MLV_CLIP_CACHE_ROOT",
     "MLV_HOOK_DRYRUN",
@@ -930,6 +940,10 @@ def hook_env_values():
         # No default: see the docstring's last paragraph.  `None` means LEAVE IT LITERAL.
         "MLV_LANE_PROMPT": env.get("MLV_LANE_PROMPT") or None,
         "MLV_HOOK_DRYRUN": os.environ.get("MLV_HOOK_DRYRUN") or None,
+        # NA-12's host name.  No default: an unset name is NOT a hub host (the same reading
+        # as the PowerShell guards and HubHostPlaybackGuard.h), and a reference to it in a
+        # path is left literal rather than blanked.
+        "COMPUTERNAME": env.get("COMPUTERNAME") or None,
     }
 
 
@@ -3203,7 +3217,7 @@ _NA3_RULES = (
 #     alone is enough there.
 _NA3_PERSISTENT_NAMES = (
     r"(?:CLAUDE_PROJECT_DIR|MLV_BOARD_ROOT|MLV_LANE_PROMPT|MLV_REQUIRED_CHECKS_SNAPSHOT"
-    r"|MLV_CLIP_CACHE_ROOT)"
+    r"|MLV_CLIP_CACHE_ROOT|COMPUTERNAME)"
 )
 _NA3_PERSISTENT_SCOPE = (
     r"(?:['\"](?:User|Machine)['\"]|\[(?:System\.)?EnvironmentVariableTarget\]\s*::\s*(?:User|Machine))"
@@ -4306,6 +4320,430 @@ def rule_na11(ctx):
             _na11_deny(ctx, path_norm, "a shell write")
 
 
+# ------------------------------------------------------------------------ NA-12
+#
+# MLVAPP-HUB-LAUNCH-GUARD-ALL-SESSIONS-1.  Owner, 2026-12-01 ~18:47 CST: "MLV App should
+# never run directly on this machine. Only on Bachelor or Ultra Magnus."  The incident: a
+# chat session (not a lane) on the hub copied a release MLVApp.exe into
+# ``<its worktree>\marketing\.app\`` and launched it on a fixture clip, twice.  The launcher
+# scripts' HUB-VM-NO-LOCAL-PLAYBACK-1 guards and the prompt lint never saw it: a command a
+# session TYPES is neither a tracked launcher nor a prompt.
+#
+# THE HOST TEST IS THE TRACKED ONE, NOT A SECOND ONE.  ``tools/profiling/dual-venue/
+# hub-hosts.json`` is the file every HUB-VM-NO-LOCAL-PLAYBACK-1 copy is pinned to (the C++
+# header, the inline launcher guards in run-release-gui-smoke.ps1 / start-release-cuda-
+# playback.ps1 / ..., the lane lint; ``test_hub_vm_no_local_playback.py`` pins each).  This
+# rule READS that file from its own worktree -- no inline copy to drift -- and applies the
+# file's own ``matchedAgainst``: COMPUTERNAME, trimmed, case-insensitive, whole name.  An
+# UNSET COMPUTERNAME is not a hub host, which is how the PowerShell guards
+# (``([string]$env:COMPUTERNAME).Trim()``) and ``HubHostPlaybackGuard.h`` (empty -> false)
+# read it.  An unreadable or malformed file fails CLOSED (every host is a hub here),
+# because this rule has no inline copy to fall back on.  The CI-fixture override of that
+# file is NOT honoured: it exists so a test can exercise a guarded SURFACE, and a command a
+# session types is not a test fixture.
+#
+# THE SHAPE IS DENY-BY-DEFAULT ON A MENTION, NOT A LIST OF LAUNCH SPELLINGS.  Launch
+# spellings are open-ended (``&``, ``.``, a bare path, Start-Process/saps/start, cmd /c,
+# Invoke-Item/ii, explorer, Process::Start, a CIM/WMI create, a scheduled task, a bash
+# backtick...), while the read-only ways to look at the program are few.  So the command is
+# split into statements -- quote-aware, at ``; && || | & newline``, and into every group
+# ``( ) { } $( )`` including a ``$( )`` inside double quotes and, for Bash, a backtick --
+# and a statement that NAMES MLVApp (``MLVApp.exe`` anywhere, ``<sep>MLVApp`` as a path
+# leaf, a wildcard leaf that matches ``MLVApp.exe``, or a name the same command just COPIED,
+# MOVED, RENAMED or LINKED it to) is allowed only when its head command, AND the head of
+# every statement that encloses it, is on ``NA12_READONLY_HEADS`` (or copies the file).  On
+# top of that: every stage of a pipeline that names it must be read-only or a pure
+# formatter, and a call operator or launch verb ANYWHERE in a command that names it is
+# refused, because ``$p = (Get-Item ...MLVApp.exe).FullName; & $p`` launches through a
+# variable this text matcher cannot follow.
+#
+# ALLOWED by design: ``Get-Process MLVApp``, ``Get-CimInstance ... Name='MLVApp.exe'``,
+# ``Stop-Process``, ``Get-FileHash``, ``Get-Item``, ``Test-Path``, ``Select-String``/``rg``/
+# ``grep`` over text, ``git``, ``gh``, ``ssh <host> "<cmd>"`` and ``scp`` to another host
+# (Bachelor and Ultra-Magnus are where MLVApp belongs), copy/move/remove of the file, and a
+# ``pwsh -File`` of a script under ``tools/profiling/dual-venue/`` (the venue chain, which
+# runs the app on a venue).  An exec-style option on an allowed head (``git -c
+# core.editor=``, ``rg --pre``, ``ssh -o ProxyCommand=``, ``ssh localhost``, ``scp -S``,
+# ``gh alias``) is refused when the statement names the app.
+#
+# THE RESIDUAL LIMIT, STATED.  A name built at run time (``'MLV'+'App.exe'``, a variable
+# filled by a script, a path read from a file) is invisible to a text matcher, exactly as
+# the header says of every NA rule; the layers behind this one are the app's own
+# HubHostPlaybackGuard in main() and the venue rules.  NOTE: hub-hosts.json lists the hosts
+# the board has declared; a host missing from it (see the PR) is not guarded here either.
+
+NA12_HUB_HOSTS_PARTS = ("tools", "profiling", "dual-venue", "hub-hosts.json")
+NA12_VENUE_SCRIPT_SEG = "tools/profiling/dual-venue/"
+# Read-only (or copy/remove) heads, compared lowercased, path and ``.exe`` stripped.
+NA12_READONLY_HEADS = frozenset(
+    (
+        "get-process", "gps", "ps", "get-ciminstance", "gcim", "get-wmiobject", "gwmi",
+        "stop-process", "spps", "kill", "taskkill", "tasklist", "pgrep", "pkill",
+        "get-filehash", "sha256sum", "get-item", "gi", "get-itemproperty", "gp",
+        "get-childitem", "gci", "ls", "dir", "test-path", "resolve-path", "rvpa",
+        "split-path", "join-path", "select-string", "sls", "rg", "grep", "findstr",
+        "get-content", "gc", "cat", "type", "git", "gh", "ssh", "scp",
+        "get-authenticodesignature", "get-command", "gcm", "where", "which",
+        "remove-item", "rm", "del", "ri", "erase", "rmdir", "windeployqt", "dumpbin",
+        "objdump", "ldd", "stat", "file", "wc", "head", "tail", "cd", "set-location", "sl",
+        "pushd", "popd", "push-location", "pop-location",
+        # A filter's script block is a GROUP of its own and is judged on its own head, so
+        # `Where-Object { & ...MLVApp.exe }` is still refused at the `&`.
+        "where-object", "?",
+    )
+)
+# Heads that put the program under ANOTHER name; their other arguments become aliases.
+NA12_ALIAS_HEADS = frozenset(
+    (
+        "copy-item", "cp", "copy", "cpi", "move-item", "mv", "move", "mi", "rename-item",
+        "ren", "rni", "rename", "new-item", "ni", "mklink", "ln", "robocopy", "xcopy",
+    )
+)
+# Pure formatters a pipeline may carry after a stage that names the app.
+NA12_PIPE_SAFE_HEADS = frozenset(
+    (
+        "select-object", "select", "format-table", "ft", "format-list", "fl", "out-string",
+        "measure-object", "measure", "sort-object", "sort", "convertto-json", "out-host",
+        "uniq",
+        # Its script block is a group judged on its own head (`% { & $_.Path }` is refused
+        # at the `&`, `% { Start-Process $_ }` at the launch verb), so `... | % { Stop-
+        # Process -Id $_.ProcessId }` -- stopping a stray app -- stays allowed.
+        "foreach-object", "%",
+        # KNOWN LIMIT: both names ALSO stand on NA12_LAUNCH_VERBS below, and that arm is
+        # checked first, so today a ForEach-Object stage in a command that names the app IS
+        # refused (a false positive on the stop-a-stray pipeline above).  Narrowing it is a
+        # follow-up; this lane's shrinking edit of the list was denied by NA-2 and dropped.
+    )
+)
+# Verbs that START something; one anywhere in a command that names the app is refused.
+NA12_LAUNCH_VERBS = frozenset(
+    (
+        "start-process", "saps", "start", "invoke-item", "ii", "invoke-expression", "iex",
+        "cmd", "explorer", "rundll32", "wmic", "invoke-cimmethod", "invoke-wmimethod",
+        "schtasks", "register-scheduledtask", "start-job", "start-threadjob", "sajb",
+        "invoke-command", "icm", "pwsh", "powershell", "bash", "sh", "wsl", "xargs",
+        "foreach-object", "%", "nohup", "exec", "eval", "source", "env", "call",
+    )
+)
+_NA12_APP_RX = re.compile(r"(?<![\w.\-])mlvapp\.exe(?![\w\-])", re.I)
+_NA12_APP_LEAF_RX = re.compile(r"[\\/]mlvapp(?![\w.\-])", re.I)
+_NA12_PS_ASSIGN_RX = re.compile(r"^\s*(?:\$[\w:{}.\[\]]+\s*[-+*/]?=(?!=)\s*)+")
+_NA12_SH_ENV_RX = re.compile(r"^\s*(?:[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;|&]*)\s*)+")
+_NA12_HEAD_RX = re.compile(r"(\"[^\"]*\"|'[^']*'|[^\s\"']+)")
+_NA12_FILE_ARG_RX = re.compile(r"(?:^|\s)-f(?:ile)?\s+(\"[^\"]+\"|'[^']+'|\S+)", re.I)
+_NA12_EXEC_OPTION_RX = {
+    "git": re.compile(
+        r"core\.(?:editor|pager|sshcommand|fsmonitor|hookspath|askpass)|sequence\.editor"
+        r"|\balias\.|difftool|mergetool|--extcmd|--exec\b|(?:^|\s)-x(?:\s|$)|bisect\s+run"
+        r"|submodule\s+foreach|credential\.helper|gpg\.program|\.command\b|\.textconv\b"
+        r"|\bfilter\.|--upload-pack|--receive-pack|\bpager\.",
+        re.I,
+    ),
+    "rg": re.compile(r"--pre\b", re.I),
+    "ssh": re.compile(
+        r"proxycommand|localcommand|knownhostscommand|(?:^|[\s@])(?:localhost|127\.\d+\.\d+\.\d+|::1)\b",
+        re.I,
+    ),
+    "scp": re.compile(
+        r"(?:^|\s)-S(?:\s|$)|proxycommand|(?:^|[\s@])(?:localhost|127\.\d+\.\d+\.\d+|::1)\b",
+        re.I,
+    ),
+    "gh": re.compile(r"\balias\b|\bextension\b|\bext\b", re.I),
+}
+
+
+def _na12_hub_host(ctx):
+    """-> (is_hub, detail).  The tracked hub-host file, matched the way its copies match."""
+    path = os.path.join(ctx.worktree_root_raw, *NA12_HUB_HOSTS_PARTS)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            hosts = json.load(handle)["hubHosts"]
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError("hubHosts is not a non-empty list")
+        names = set()
+        for host in hosts:
+            if not isinstance(host, str) or not host.strip():
+                raise ValueError("a hubHosts entry is not a name")
+            names.add(host.strip().upper())
+    except Exception as error:  # fail CLOSED: no inline copy to fall back on
+        return True, "hub-hosts.json unreadable (%s), so every host is a hub" % type(error).__name__
+    name = (hook_env_values()["COMPUTERNAME"] or "").strip().upper()
+    if name and name in names:
+        return True, "host %s is a hub host (tools/profiling/dual-venue/hub-hosts.json)" % name
+    return False, ""
+
+
+def _na12_segments(command, bash):
+    """-> [(text, enclosing_texts, pipe_id)]: statements, quote-aware, groups split out."""
+    segments = []
+    frames = []
+    counter = [0]
+
+    def fresh(enclosing):
+        counter[0] += 1
+        return {"buf": [], "enclosing": enclosing, "pipe": counter[0], "quote": None}
+
+    def flush(frame):
+        text = "".join(frame["buf"])
+        if text.strip():
+            segments.append((text, frame["enclosing"], frame["pipe"]))
+        frame["buf"] = []
+
+    def open_group(parent, closer):
+        frames.append((parent, closer, parent["quote"]))
+        parent_text = "".join(parent["buf"])
+        parent["buf"].append(" _ ")
+        return fresh(parent["enclosing"] + (parent_text,))
+
+    cur = fresh(())
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        nxt = command[i + 1] if i + 1 < n else ""
+        quote = cur["quote"]
+        if quote == "'":
+            cur["buf"].append(ch)
+            if ch == "'":
+                cur["quote"] = None
+            i += 1
+            continue
+        if quote == '"':
+            if (not bash and ch == "`") or (bash and ch == "\\"):
+                cur["buf"].append(ch + nxt)
+                i += 2
+                continue
+            if ch == "$" and nxt == "(":
+                cur = open_group(cur, ")")
+                i += 2
+                continue
+            if bash and ch == "`":
+                if frames and frames[-1][1] == "`":
+                    flush(cur)
+                    cur, _, restore = frames.pop()
+                    cur["quote"] = restore
+                else:
+                    cur = open_group(cur, "`")
+                i += 1
+                continue
+            cur["buf"].append(ch)
+            if ch == '"':
+                cur["quote"] = None
+            i += 1
+            continue
+        # outside any quote
+        if ch in "'\"":
+            cur["buf"].append(ch)
+            cur["quote"] = ch
+            i += 1
+            continue
+        if not bash and ch == "`":
+            cur["buf"].append(nxt)  # a PowerShell escape: the next character, literally
+            i += 2
+            continue
+        if bash and ch == "\\":
+            cur["buf"].append(ch + nxt)
+            i += 2
+            continue
+        if ch == "#" and not "".join(cur["buf"]).strip():
+            while i < n and command[i] not in "\r\n":
+                i += 1
+            continue
+        if ch in "({" or (bash and ch == "`" and not (frames and frames[-1][1] == "`")):
+            cur = open_group(cur, {"(": ")", "{": "}", "`": "`"}[ch])
+            i += 1
+            continue
+        if ch in ")}`" and frames and frames[-1][1] == ch:
+            flush(cur)
+            cur, _, restore = frames.pop()
+            cur["quote"] = restore
+            i += 1
+            continue
+        if ch in ";\r\n" or (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"):
+            flush(cur)
+            cur["pipe"] = counter[0] = counter[0] + 1
+            i += 2 if ch in "&|" else 1
+            continue
+        if ch == "|":
+            flush(cur)  # same pipeline
+            i += 1
+            continue
+        if ch == "&" and "".join(cur["buf"]).strip():
+            flush(cur)  # a background / cmd separator; a LEADING & is the call operator
+            cur["pipe"] = counter[0] = counter[0] + 1
+            i += 1
+            continue
+        cur["buf"].append(ch)
+        i += 1
+    flush(cur)
+    while frames:
+        parent, _, _ = frames.pop()
+        flush(parent)
+    return segments
+
+
+def _na12_head(text):
+    """-> (kind, raw): kind is '', '&', '.', 'literal' or 'word'."""
+    s = _NA12_PS_ASSIGN_RX.sub("", text, count=1)
+    s = _NA12_SH_ENV_RX.sub("", s, count=1).lstrip()
+    if not s or s.startswith("_ "):
+        return "", ""
+    if s[0] == "&":
+        return "&", "&"
+    if s[0] == "." and (len(s) == 1 or s[1] in " \t\"'$("):
+        return ".", "."
+    match = _NA12_HEAD_RX.match(s)
+    if not match:
+        return "literal", s
+    raw = match.group(1)
+    if raw[0] in "\"'$":
+        return "literal", raw.strip("\"'")
+    return "word", raw
+
+
+def _na12_leaf(token):
+    token = token.replace("`", "").replace("^", "").strip().strip("\"'").rstrip("\\/ .")
+    return re.split(r"[\\/]", token)[-1].lower().strip("()[]{}")
+
+
+def _na12_stem(leaf):
+    return leaf[:-4] if leaf.endswith(".exe") else leaf
+
+
+def _na12_norm_head(raw):
+    return _na12_stem(_na12_leaf(raw))
+
+
+def _na12_token_is_app(token, aliases):
+    leaf = _na12_leaf(token)
+    if not leaf:
+        return False
+    if _na12_stem(leaf) == "mlvapp" or _na12_stem(leaf) in aliases:
+        return True
+    if ("*" in leaf or "?" in leaf) and leaf.strip("*?."):
+        return fnmatch.fnmatchcase("mlvapp.exe", leaf) or fnmatch.fnmatchcase("mlvapp", leaf)
+    return False
+
+
+def _na12_mentions(text, aliases):
+    plain = text.replace("`", "").replace("^", "").replace('"', "").replace("'", "")
+    if _NA12_APP_RX.search(plain) or _NA12_APP_LEAF_RX.search(plain):
+        return True
+    for token in tokens(plain):
+        leaf = _na12_leaf(token)
+        if leaf and (_na12_stem(leaf) in aliases or (
+            ("*" in leaf or "?" in leaf)
+            and leaf.strip("*?.")
+            and fnmatch.fnmatchcase("mlvapp.exe", leaf)
+        )):
+            return True
+    return False
+
+
+def _na12_venue_routed(text, head):
+    if head not in ("pwsh", "powershell"):
+        return False
+    match = _NA12_FILE_ARG_RX.search(text)
+    return bool(match) and NA12_VENUE_SCRIPT_SEG in norm(match.group(1).strip("\"'")) + "/"
+
+
+def _na12_exec_option(head, text):
+    rx = _NA12_EXEC_OPTION_RX.get(head)
+    if rx and rx.search(text):
+        return True
+    if head in ("ssh", "scp"):
+        own = (hook_env_values()["COMPUTERNAME"] or "").strip().lower()
+        if own:
+            for token in tokens(text)[1:]:
+                host = token.split("@")[-1].split(":")[0].lower()
+                if host == own:
+                    return True
+    return False
+
+
+def _na12_refusal(ctx, text, enclosing, aliases):
+    kind, raw = _na12_head(text)
+    if kind in ("word", "literal") and _na12_token_is_app(raw, aliases):
+        return "runs it directly (%s at command position)" % raw.strip()
+    if kind in ("&", "."):
+        return "the call operator %s names it" % kind
+    if kind == "word":
+        head = _na12_norm_head(raw)
+        if head not in NA12_READONLY_HEADS and head not in NA12_ALIAS_HEADS:
+            if not _na12_venue_routed(text, head):
+                return "%s is not a read-only command" % raw
+        elif _na12_exec_option(head, text):
+            return "%s carries an option that runs a program" % raw
+    outer = [_na12_head(parent) for parent in enclosing]
+    outer = [(k, r) for k, r in outer if k]
+    if kind in ("", "literal") and not outer:
+        return "a bare path or assignment at command position"
+    for k, r in outer:
+        if k in ("&", ".", "literal"):
+            return "it sits inside an expression that runs (%s)" % (r or k)
+        head = _na12_norm_head(r)
+        if head not in NA12_READONLY_HEADS and head not in NA12_ALIAS_HEADS:
+            return "it sits inside %s, which is not a read-only command" % r
+    return None
+
+
+def rule_na12(ctx):
+    if ctx.tool not in SHELL_TOOLS or not ctx.command:
+        return
+    plain = ctx.command.replace("`", "").replace("^", "").replace('"', "").replace("'", "")
+    if "mlvapp" not in plain.lower() and "*" not in plain and "?" not in plain:
+        return  # no spelling of the name can be present -- the common case, no parse
+    is_hub, where = _na12_hub_host(ctx)
+    if not is_hub:
+        return
+    segments = _na12_segments(ctx.command, ctx.tool == "Bash")
+    aliases = set()
+    for _ in range(len(segments) + 1):  # aliases of aliases, to a fixpoint
+        named_pipes = set(pipe for text, _, pipe in segments if _na12_mentions(text, aliases))
+        grown = set(aliases)
+        for text, _, pipe in segments:
+            kind, raw = _na12_head(text)
+            if pipe in named_pipes and kind == "word" and _na12_norm_head(raw) in NA12_ALIAS_HEADS:
+                for token in tokens(text)[1:]:
+                    stem = _na12_stem(_na12_leaf(token))
+                    # `-Destination`-style names and robocopy/xcopy switches (`/E`, `/MIR`)
+                    # are options, not names; every other argument is a name it may now carry.
+                    if (
+                        token.startswith("-")
+                        or re.fullmatch(r"/[A-Za-z]{1,4}(?::\S*)?", token)
+                        or not stem
+                        or stem == "mlvapp"
+                    ):
+                        continue
+                    grown.add(stem)
+        if grown == aliases:
+            break
+        aliases = grown
+    named = [_na12_mentions(text, aliases) for text, _, _ in segments]
+    if not any(named):
+        return
+    named_pipes = set(pipe for (text, _, pipe), hit in zip(segments, named) if hit)
+    for (text, enclosing, pipe), hit in zip(segments, named):
+        why = None
+        kind, raw = _na12_head(text)
+        head = _na12_norm_head(raw) if kind == "word" else kind
+        if hit:
+            why = _na12_refusal(ctx, text, enclosing, aliases)
+        elif kind in ("&", ".") or head in NA12_LAUNCH_VERBS:
+            if not _na12_venue_routed(text, head):
+                why = "%s starts a program in a command that names MLVApp" % (raw or kind)
+        elif pipe in named_pipes and kind and head not in NA12_READONLY_HEADS:
+            if head not in NA12_PIPE_SAFE_HEADS and head not in NA12_ALIAS_HEADS:
+                why = "pipeline stage %s follows a stage that names MLVApp" % (raw or kind)
+        if why:
+            raise Deny(
+                "NA-12",
+                "MLVApp never runs on a hub host (%s): %s in `%s`; run it on Bachelor or "
+                "Ultra-Magnus over ssh or through tools/profiling/dual-venue (owner "
+                "2026-12-01)" % (where, why, " ".join(text.split())[:160]),
+            )
+
+
 RULES = (
     rule_na1,
     rule_na2,
@@ -4317,6 +4755,8 @@ RULES = (
     rule_na9,
     rule_na11,
     rule_na10,
+    # NA-12 after every path rule, so a row an earlier rule already refuses keeps its line.
+    rule_na12,
     # NA6-TRIPWIRES-1: LAST, so every earlier rule's verdict and first line are unchanged
     # and this rule can only turn an ALLOW into a DENY (see the NA-6 tripwires block).
     rule_na6_tripwires,
