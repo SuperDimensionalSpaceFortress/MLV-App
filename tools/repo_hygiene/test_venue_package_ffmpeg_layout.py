@@ -1546,7 +1546,7 @@ class HelperBehaviourTests(unittest.TestCase):
             helper = subprocess.Popen([sys.executable, "-c", self._HOST_HELPER, go, ping])
             self.addCleanup(lambda: (helper.kill(), helper.wait()))
             result = self._real_stop(ping, ["-n", "60", "127.0.0.1"], None, host_go=go, host_helper=helper.pid)
-            self.assertTrue(Path(go + ".pid").exists(), f"the fixture's helper started no process in time, so the stop was not judged: {result}")
+            self.assertTrue(Path(go + ".pid").exists(), f"the fixture's helper left no process id in time, so the stop is not judged: {result}")
             started = int(Path(go + ".pid").read_text())
         self.assertIn(started, self._unplaced(result), result)
         with mock.patch.dict(os.environ, CI="1"):
@@ -1609,7 +1609,7 @@ class HelperBehaviourTests(unittest.TestCase):
         job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9012], "alive": []}
         clean = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "confirmed": True, "named": [], "orphans": [], "stopMs": 3200, "killError": "", "job": job}
         for change, pids in (({}, ""), ({"stopMs": 4100}, ""), ({"job": {**job, "started": None, "alive": None}}, ""), ({"job": {**job, "alive": [9012]}}, "pid=9012"),
-                             ({"job": {**job, "started": 3, "alive": [9012, 9016]}, "stopMs": 4100}, "pid=9012, pid=9016")):
+                             ({"job": {**job, "started": None, "alive": [9012]}}, "pid=9012"), ({"job": {**job, "started": 3, "alive": [9012, 9016]}, "stopMs": 4100}, "pid=9012, pid=9016")):
             with self.subTest(**change):
                 ran, failure = self._judge_first({**clean, **change})
                 self.assertEqual(ran, [1])

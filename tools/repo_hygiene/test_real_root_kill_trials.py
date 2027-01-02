@@ -69,9 +69,9 @@ KILL_TRIAL_ROWS_PS = (
 # child is in its parent's job, and this job allows no breakaway. Begin requires that the job holds the harness alone; Note adds the other ids it
 # holds now (call it with every listing); Read gives the ids it was ever seen to hold since Begin, and how many processes it took in since then
 # (TotalProcesses never goes down, so a child that came and went between two notes is counted and not seen). The count is read AFTER the ids.
-# A job that could not be made or entered, or ONE read of it that failed (adversary 38a3f043-A1), gives started = null and alive = null: nothing is
-# proven, and what an earlier read saw alive is no answer for now (adversary 1d6dcdc6-A2).
-# alive: the ids it held at the last read, without the harness: a process of the root that lives, whether or not a listing shows it.
+# A job that could not be made or entered, or ONE read of it that failed (adversary 38a3f043-A1), gives started = null, and then nothing is proven.
+# alive: the ids it held at the last read, without the harness: a process of the root that lives, whether or not a listing shows it. null when a read of
+# the ids failed: what an earlier read saw is no answer for now (adversary 1d6dcdc6-A2). A failed count after it takes nothing off it (78814f80-A10).
 KILL_TRIAL_JOB_PS = (
     "try { Add-Type -ErrorAction Stop -TypeDefinition @'\n"
     "using System; using System.Collections.Generic; using System.Runtime.InteropServices;\n"
@@ -90,15 +90,14 @@ KILL_TRIAL_JOB_PS = (
     "    var held = Ids(); if (held != null && held.Length == 1 && held[0] == me) before = Total(); }\n"
     "  public static void Note() { if (before < 0) return; var held = Ids(); if (held == null) return; alive.Clear(); foreach (long id in held) if (id != me) { seen.Add(id); alive.Add(id); } }\n"
     "  public static long[] Seen() { Note(); var ids = new long[seen.Count]; seen.CopyTo(ids); return ids; }\n"
-    "  public static long[] Alive() { var ids = new long[alive.Count]; alive.CopyTo(ids); return ids; }\n"
+    "  public static long[] Alive() { if (before < 0) return null; var ids = new long[alive.Count]; alive.CopyTo(ids); return ids; }\n"
     "  public static int Started() { int now = before < 0 ? -1 : Total(); return now < 0 ? -1 : now - before; }\n"
     "}\n"
     "'@; [KillTrialJob]::Begin(); $global:killTrialJob = $true } catch { $global:killTrialJob = $false }\n"
     "function global:Save-KillTrialJob { if ($global:killTrialJob) { [KillTrialJob]::Note() } }\n"
     "function global:Read-KillTrialJob($RootId) {\n"
-    "    $pids = @(if ($global:killTrialJob) { [KillTrialJob]::Seen() }); $alive = @(if ($global:killTrialJob) { [KillTrialJob]::Alive() }); $started = if ($global:killTrialJob) { [KillTrialJob]::Started() } else { -1 }\n"
-    "    if ($started -lt 0) { $started = $null; $alive = $null }\n"
-    "    [ordered]@{ harness = $PID; root = [int64]$RootId; started = $started; pids = $pids; alive = $alive }\n"
+    "    $pids = @(if ($global:killTrialJob) { [KillTrialJob]::Seen() }); $alive = $null; if ($global:killTrialJob) { $alive = [KillTrialJob]::Alive() }; $started = if ($global:killTrialJob) { [KillTrialJob]::Started() } else { -1 }\n"
+    "    [ordered]@{ harness = $PID; root = [int64]$RootId; started = $(if ($started -ge 0) { $started } else { $null }); pids = $pids; alive = $alive }\n"
     "}\n")
 
 
@@ -262,24 +261,26 @@ class KillTrialRuleTests(unittest.TestCase):
         self.assertFalse(names_the_older_children(KillTrial((*injected[:3], Survivor(OLDER_CHILD_PIDS[3], None, 5120, OLD.created, None, None)))))
 
     @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the job is read by pwsh on Windows")
-    def test_a_job_with_one_failed_read_gives_no_count_and_no_liveness_and_a_child_that_nobody_saw_is_counted(self) -> None:
+    def test_a_job_with_one_failed_read_gives_no_count_and_no_stale_liveness_and_a_child_that_nobody_saw_is_counted(self) -> None:
         # adversary 38a3f043-A1, 1d6dcdc6-A2. fail: which read of the job fails (1 and 2 = the ids and the count in Begin, 3 = the ids with the listing, 4 = a
-        # caller's own, adversary 4b02cfee-A3, 5 and 6 = the last ids and the last count). $a lives at reads 3 and 4 and has exited before read 5.
+        # caller's own, adversary 4b02cfee-A3, 5 and 6 = the last ids and the last count). $a lives at reads 3 and 4 and has exited before read 5; where
+        # only the last count fails it still lives, and the ids read just before say so (adversary 78814f80-A10).
         script = "$start = { param($Exe, $Line) $i = [System.Diagnostics.ProcessStartInfo]::new(\"$env:SystemRoot\\System32\\$Exe\", $Line); $i.UseShellExecute = $false; $i.CreateNoWindow = $true; [System.Diagnostics.Process]::Start($i) }\n"
         for fail in range(7):
             source = KILL_TRIAL_JOB_PS.replace("KillTrialJob", f"KillTrialJob{fail}")
             self.assertEqual((source.count("QueryInformationJobObject(job, "), source.count("static IntPtr job;")), (2, 1))
             script += source.replace("QueryInformationJobObject(job, ", "Ask(job, ").replace(
                 "static IntPtr job;", f"static int reads; static bool Ask(IntPtr j, int k, byte[] d, int n, IntPtr r) {{ return ++reads != {fail} && QueryInformationJobObject(j, k, d, n, r); }} static IntPtr job;")
-            script += (f"$a = & $start 'PING.EXE' '-n 30 127.0.0.1'; Save-KillTrialJob{fail}; $null = [KillTrialJob{fail}]::Ids(); $a.Kill(); $a.WaitForExit(); $c = & $start 'cmd.exe' '/d /c exit'\n"
-                       f"$c.WaitForExit(); [System.Threading.Thread]::Sleep(300); Read-KillTrialJob{fail} $c.Id | ConvertTo-Json -Compress\n")
+            script += (f"$a = & $start 'PING.EXE' '-n 30 127.0.0.1'; Save-KillTrialJob{fail}; $null = [KillTrialJob{fail}]::Ids(); if ({fail} -ne 6) {{ $a.Kill(); $a.WaitForExit() }}; $c = & $start 'cmd.exe' '/d /c exit'\n"
+                       f"$c.WaitForExit(); [System.Threading.Thread]::Sleep(300); Read-KillTrialJob{fail} $c.Id | ConvertTo-Json -Compress; if (-not $a.HasExited) {{ $a.Kill() }}\n")
         proc = subprocess.run([shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        good, *failed = [json.loads(line) for line in proc.stdout.splitlines()]
+        good, *failed, no_count = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertGreater(good["started"], len(good["pids"]), f"the child came and went between two reads: {good}")
         self.assertFalse(ran_outside_the_roots_job(FOREIGN, good))
         self.assertIsInstance(good["alive"], list, good)
-        self.assertEqual([(job["started"], job["alive"]) for job in failed], [(None, None)] * 6, failed)
+        self.assertEqual([(job["started"], job["alive"]) for job in failed], [(None, None)] * 5, failed)
+        self.assertEqual((no_count["started"], bool(no_count["alive"])), (None, True), no_count)
 
     @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the listing rows are read by pwsh on Windows")
     def test_the_names_for_the_message_cost_one_bounded_listing_however_many_survivors_lack_one(self) -> None:
