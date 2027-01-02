@@ -60,9 +60,14 @@ void Curves::paintElement()
     if( m_width < 100 ) m_width = 100;
 
     //Resize. The new picture comes before the old one goes: without memory for it, the widget still holds the old one.
+    //Without memory for the pixels Qt throws nothing and gives an empty picture. Then the curve is drawn on the old one.
     QImage *pImage = new QImage( SIZEW, SIZEH, QImage::Format_RGBA8888 );
-    delete m_pImage;
-    m_pImage = pImage;
+    if( pImage->isNull() ) delete pImage;
+    else
+    {
+        delete m_pImage;
+        m_pImage = pImage;
+    }
 
     m_pImage->fill( QColor( 0, 0, 0, 255 ) );
     QPainter painterTc( m_pImage );
