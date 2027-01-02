@@ -3,6 +3,7 @@
 
 #include "mlv_pipeline_fixture.h"
 
+#include "../../platform/qt/DualIsoPreviewMask.h"
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/rbfilter/rbf_wrapper.h"
@@ -238,6 +239,59 @@ TEST(ShFrameStateProxy, QuarterFrameStateMatchesLegacyOnSyntheticSizesAndFullRan
         record_and_assert_exact("synthetic_" + std::to_string(c.w) + "x" + std::to_string(c.h),
                                 diff_rgb16(legacy, expanded));
     }
+}
+
+TEST(ShFrameStateProxy, PreparedDualIsoSkyMatchesReconstructedGradient)
+{
+    MlvPipelineFixture fixture;
+    open_fixture(fixture);
+    auto *processing = fixture.processing();
+    constexpr int w = 1808, h = 2268, black = 2047;
+    processingSetBlackAndWhiteLevel(processing, black, 16200, 14);
+    processingSetShadows(processing, -0.27);
+    processingSetHighlights(processing, -0.735);
+    // A smooth four-stop bracket. Averaging the unscaled ISO rows crosses
+    // 8188, the 16-bit black level, even though the entire sky is lit.
+    for (int phase = 0; phase < 4; ++phase)
+    {
+        std::array<int, 4> bright{};
+        for (int k = 0; k < 4; ++k) bright[k] = ((k + phase) & 2) != 0;
+        std::vector<uint16_t> src(w * h), reference(w * h), matched(w * h);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+            {
+                const int signal = 500 + x / 5;
+                src[y * w + x] = black + (bright[y & 3] ? 16 : 1) * signal;
+                reference[y * w + x] = 4 * (black + signal);
+            }
+        const auto original = src;
+        const auto bad = quarter_blur(processing, src, w, h, 1, 0);
+        ASSERT_EQ(0, *std::min_element(bad.begin(), bad.end()));
+        ASSERT_TRUE(*std::max_element(bad.begin(), bad.end()) > 0);
+        dual_iso_preview::matchMaskRows(src.data(), matched.data(), w, h,
+                                        bright, black * 64, 0, -4.0, false, 2);
+        ASSERT_TRUE(src == original);
+        ASSERT_TRUE(matched == reference);
+        const auto fixed = quarter_blur(processing, matched, w, h, 2, 0);
+        ASSERT_TRUE(*std::min_element(fixed.begin(), fixed.end()) > 0);
+        ASSERT_TRUE(fixed == quarter_blur(processing, reference, w, h, 1, 0));
+    }
+}
+
+TEST(ShFrameStateProxy, PreparedMaskHonoursDeltaZeroSamplesAndPartialPairs)
+{
+    const std::array<int, 4> bright{{0, 1, 1, 0}};
+    const uint16_t src[] = {0, 2100, 2400, 2600, 2200, 2300};
+    uint16_t dst[6]{};
+    dual_iso_preview::matchMaskRows(src, dst, 1, 6, bright, 2000 * 64,
+                                    10 * 64, 1.0, true, 1);
+    // The first and third rows share a colour, as do the second and fourth.
+    ASSERT_EQ((0 + 8820) / 2, dst[0]);
+    ASSERT_EQ(dst[0], dst[2]);
+    ASSERT_EQ((8220 + 10380) / 2, dst[1]);
+    ASSERT_EQ(dst[1], dst[3]);
+    ASSERT_EQ(8780, dst[4]);
+    ASSERT_EQ(8620, dst[5]);
 }
 
 TEST(ShFrameStateProxy, QuarterFrameStateRefusesOutsideTheStandardX1Lane)
