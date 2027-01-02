@@ -984,14 +984,27 @@ inline bool curveOfAnotherDarkFrame( Receipt &r, bool savedUse, const QString &s
  *  the source. Dynamic keys that stay in the target were measured with the picture that its own digest names, so a digest of the source under
  *  the same file name may not take that place: curveOfAnotherDarkFrame() would judge the keys by a picture they were not measured with.
  *  The mode of the target is not asked: a paste can have switched the dark frame off before and left the digest of the keys. With raw fixes
- *  off the keys were measured without a dark frame, so then, and without keys or a whole digest, the target takes the digest of the source. */
+ *  off the keys were measured without a dark frame, so then, and without keys in use or a whole digest, the target takes the digest of the
+ *  source. So it does when the digest has changed beside the keys before. The digest that stays is written in the usual form, because the
+ *  checks of the open and of batch compare the text. */
 template<class Receipt>
 inline QString darkFrameDigestAfterPaste( Receipt &target, Receipt &source, bool keysStay )
 {
-    const bool namesPictureOfKeys = keysStay && !target.lookAssistKeyframes().isEmpty()
-        && target.rawFixesEnabled() && target.darkFrameFileName() == source.darkFrameFileName()
-        && !wholeDarkFrameDigest( target.darkFrameDigest() ).isEmpty();
-    return namesPictureOfKeys ? target.darkFrameDigest() : source.darkFrameDigest();
+    const QByteArray own = wholeDarkFrameDigest( target.darkFrameDigest() );
+    const bool keysInUse = keysStay && target.lookAssistEnabled() && target.lookAssistDynamic() && !target.lookAssistKeyframes().isEmpty();
+    const bool namesPictureOfKeys = keysInUse && target.rawFixesEnabled() && target.darkFrameFileName() == source.darkFrameFileName()
+        && !own.isEmpty() && !target.darkFrameOfKeysUnknown();
+    return namesPictureOfKeys ? QString::fromLatin1( own ) : source.darkFrameDigest();
+}
+
+/*! Asked after the digest in a receipt with keys was written anew: by a paste, a store of the controls or the grade of a manual Dual ISO clip.
+ *  Another picture, or none, beside keys that stay leaves open which one they were measured with (before is the digest until then). Newly
+ *  measured keys end that, and so does their removal. */
+template<class Receipt>
+inline void noteDarkFrameDigestBesideKeys( Receipt &r, const QString &before )
+{
+    if( !r.lookAssistKeyframes().isEmpty() && wholeDarkFrameDigest( before ) != wholeDarkFrameDigest( r.darkFrameDigest() ) )
+        r.setDarkFrameOfKeysUnknown( true );
 }
 
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:

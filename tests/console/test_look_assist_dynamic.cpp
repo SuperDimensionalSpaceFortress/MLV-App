@@ -1421,7 +1421,9 @@ QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int 
 // A model of replaceReceipt() with Dark Frame Subtraction checked. The Enable box of RAW Correction, when checked too, takes the keys away.
 ReceiptSettings afterPaste(ReceiptSettings target, ReceiptSettings source, bool rawEnable = false)
 {
+    const QString before = target.darkFrameDigest();
     target.setDarkFrameDigest(look_assist_lifecycle::darkFrameDigestAfterPaste(target, source, !rawEnable));
+    look_assist_lifecycle::noteDarkFrameDigestBesideKeys(target, before);
     target.setDarkFrameFileName(source.darkFrameFileName());
     target.setDarkFrameEnabled(source.darkFrameEnabled());
     if (rawEnable) target.setLookAssistKeyframes(QString());
@@ -1630,6 +1632,76 @@ TEST(LookAssistDynamic, EveryOtherPastedDarkFrameBringsItsOwnDigest)
     ASSERT_EQ(pasted, digestAfter(fixesOff));
 }
 
+// Another file with A is pasted beside the keys of B. The digest no longer names the picture of the keys, so the next paste brings its own.
+TEST(LookAssistDynamic, APastedDarkFrameOfAnotherFileDoesNotHoldItsDigest)
+{
+    ReceiptSettings target = refusedReceipt();
+    target.setDarkFrameDigest(kDigestB);
+    ReceiptSettings source = refusedReceipt();
+    source.setDarkFrameFileName(kOtherDarkFrame);
+    ReceiptSettings receipt = afterPaste(target, source);
+    ASSERT_EQ(kDigestA.toStdString(), receipt.darkFrameDigest().toStdString());
+    source.setDarkFrameDigest(kDigestB);
+    receipt = afterPaste(receipt, source);
+    ASSERT_EQ(kDigestB.toStdString(), receipt.darkFrameDigest().toStdString());
+}
+
+// The open and batch compare the text of the digest, so the one that stays is written in the usual form.
+TEST(LookAssistDynamic, TheDigestThatAPasteLeavesIsWrittenInTheUsualForm)
+{
+    ReceiptSettings target = refusedReceipt();
+    for (const QString &own : {QStringLiteral(" %1 ").arg(kDigestB), kDigestB.toUpper()})
+    {
+        target.setDarkFrameDigest(own);
+        ReceiptSettings source = refusedReceipt();
+        for (const QString &pasted : {kDigestB, kDigestA})
+        {
+            source.setDarkFrameDigest(pasted);
+            ASSERT_EQ(kDigestB.toStdString(), afterPaste(target, source).darkFrameDigest().toStdString());
+        }
+    }
+}
+
+// Keys that are not in use, with Look Assist or Dynamic off, hold no digest: an export of the receipt leaves them out.
+TEST(LookAssistDynamic, KeysThatAreNotInUseHoldNoDigest)
+{
+    ReceiptSettings enabledOff = refusedReceipt();
+    enabledOff.setDarkFrameDigest(kDigestB);
+    ReceiptSettings dynamicOff = enabledOff;
+    enabledOff.setLookAssistEnabled(false);
+    dynamicOff.setLookAssistDynamic(false);
+    ASSERT_EQ(kDigestA.toStdString(), afterPaste(enabledOff, refusedReceipt()).darkFrameDigest().toStdString());
+    ASSERT_EQ(kDigestA.toStdString(), afterPaste(dynamicOff, refusedReceipt()).darkFrameDigest().toStdString());
+}
+
+// The note is made when the digest changes beside keys, in whatever way, and it goes with the keys. The same digest in another form, and a
+// receipt without keys, need none.
+TEST(LookAssistDynamic, ADigestThatChangesBesideTheKeysIsNoted)
+{
+    const auto noted = [](ReceiptSettings receipt, const QString &digest) {
+        const QString before = receipt.darkFrameDigest();
+        receipt.setDarkFrameDigest(digest);
+        look_assist_lifecycle::noteDarkFrameDigestBesideKeys(receipt, before);
+        return receipt;
+    };
+    for (const QString &digest : {kDigestB, QString(), kDigestA.left(63)})
+        ASSERT_TRUE(noted(refusedReceipt(), digest).darkFrameOfKeysUnknown());
+    ASSERT_FALSE(noted(refusedReceipt(), QStringLiteral(" %1").arg(kDigestA.toUpper())).darkFrameOfKeysUnknown());
+
+    ReceiptSettings receipt = noted(refusedReceipt(), kDigestB);
+    ReceiptSettings back = noted(receipt, kDigestB);
+    ASSERT_TRUE(back.darkFrameOfKeysUnknown());
+    back.setLookAssistKeyframes(kDynamicKeys);   // a store writes the same keys again
+    ASSERT_TRUE(back.darkFrameOfKeysUnknown());
+    ASSERT_EQ(kDigestA.toStdString(), afterPaste(back, refusedReceipt()).darkFrameDigest().toStdString());
+    back.setLookAssistKeyframes(QString());
+    ASSERT_FALSE(back.darkFrameOfKeysUnknown());
+    ASSERT_FALSE(noted(back, kDigestA).darkFrameOfKeysUnknown());
+
+    receipt.setDarkFrameOfKeysUnknown(false);    // newly measured keys
+    ASSERT_EQ(kDigestB.toStdString(), afterPaste(receipt, refusedReceipt()).darkFrameDigest().toStdString());
+}
+
 // The digest is asked for while the target still has its own file name and mode. The clipboard always takes the digest of the clip that is
 // copied. This row reads the source text of the window and does not run it.
 TEST(LookAssistDynamic, ReplaceReceiptAsksForTheDigestBeforeItPastesTheDarkFrame)
@@ -1640,7 +1712,9 @@ TEST(LookAssistDynamic, ReplaceReceiptAsksForTheDigestBeforeItPastesTheDarkFrame
     ASSERT_EQ(1, window.count(QStringLiteral("receiptTarget->setDarkFrameEnabled(")));
     ASSERT_TRUE(window.contains(QStringLiteral(
         "const bool keysStay = receiptTarget != m_pReceiptClipboard && !cdui->checkBoxRawCorrectEnable->isChecked(); "
+        "const QString digestBefore = receiptTarget->darkFrameDigest(); "
         "receiptTarget->setDarkFrameDigest( look_assist_lifecycle::darkFrameDigestAfterPaste( *receiptTarget, *receiptSource, keysStay ) ); "
+        "look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receiptTarget, digestBefore ); "
         "receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() ); "
         "receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() ); }")));
 }
@@ -1669,6 +1743,8 @@ TEST(LookAssistDynamic, SetReceiptAsksForTheSavedDarkFrameBeforeItWritesTheNewOn
     const int keys = body.indexOf(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt("));
     ASSERT_TRUE(drop > capture && match > drop && keys > match);
     ASSERT_TRUE(body.contains(QStringLiteral("curveOfAnotherDarkFrame( *receipt, savedDarkUse, savedDarkName, savedDarkDigest )")));
+    ASSERT_TRUE(body.contains(QStringLiteral(
+        "captureReceiptControls( receipt ); look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receipt, savedDarkDigest );")));
 }
 
 /* Dynamic switched off and on again after a refused open can sample with the dark frame on screen. When a render had the lock at every save
@@ -1683,10 +1759,12 @@ TEST(LookAssistDynamic, ADeliveredCurveBringsItsDarkFrameIntoTheReceipt)
     ASSERT_TRUE(window.mid(keys, done - keys).contains(QStringLiteral(
         "if( requireDarkFrame && !keptSavedEdit ) "
         "{ ACTIVE_RECEIPT->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() ); "
-        "ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) ); }")));
+        "ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) ); "
+        "ACTIVE_RECEIPT->setDarkFrameOfKeysUnknown( false ); }")));
     ASSERT_TRUE(window.contains(QStringLiteral(
         "if( external ) { receipt->setDarkFrameFileName( grade.darkFrameFileName() ); "
-        "receipt->setDarkFrameDigest( grade.darkFrameDigest() ); }")));
+        "const QString digestBefore = receipt->darkFrameDigest(); receipt->setDarkFrameDigest( grade.darkFrameDigest() ); "
+        "look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receipt, digestBefore ); }")));
 
     ReceiptSettings delivered = refusedReceipt();
     delivered.setDarkFrameDigest(kDigestB);

@@ -22664,7 +22664,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             if( external )
             {
                 receipt->setDarkFrameFileName( grade.darkFrameFileName() );
+                const QString digestBefore = receipt->darkFrameDigest();
                 receipt->setDarkFrameDigest( grade.darkFrameDigest() );
+                look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receipt, digestBefore );
             }
             if( !m_exportInProgress && !external ) m_lookAssistAnalysisCache.insert( entry );
             applyLookAssistEntry( receipt, requestedFrame, entry );
@@ -26006,6 +26008,7 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     const QString savedDarkName = receipt->darkFrameFileName();
     const QString savedDarkDigest = receipt->darkFrameDigest();
     captureReceiptControls( receipt );
+    look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receipt, savedDarkDigest );
     // No invalidateGpuPreviewProcessingConfigCache() here: that cache describes m_pProcessingObject, which a curve never writes to. Its
     // per-frame values go into clones, and nothing looks those up once the curve is gone.
     if( receipt == m_activeDynamicLookReceipt
@@ -26250,7 +26253,9 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
         // The digest first, while the target still has its own file name and mode. With the Enable box of RAW Correction the keys go below.
         // The clipboard holds the digest of the clip that is copied into it.
         const bool keysStay = receiptTarget != m_pReceiptClipboard && !cdui->checkBoxRawCorrectEnable->isChecked();
+        const QString digestBefore = receiptTarget->darkFrameDigest();
         receiptTarget->setDarkFrameDigest( look_assist_lifecycle::darkFrameDigestAfterPaste( *receiptTarget, *receiptSource, keysStay ) );
+        look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receiptTarget, digestBefore );
         receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() );
         receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() );
     }
@@ -28762,6 +28767,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             {
                 ACTIVE_RECEIPT->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() );
                 ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) );
+                ACTIVE_RECEIPT->setDarkFrameOfKeysUnknown( false );
             }
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
