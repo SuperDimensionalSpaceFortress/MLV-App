@@ -410,7 +410,7 @@ int readMlvAudioData(mlvObject_t * video)
             /* Read to location of audio */
             mlvAnalysisReadEnd(mlv_audio_buffer + mlv_audio_size, hdr_item.size, 1, video->file[0], &end);
 
-            if (i == 0)
+            if (i == 0 && end != MLV_IO_STOPPED)   /* a stop left the file inside the payload: nothing more is read */
             {
                 /* The timestamp is optional, so a short read of it is no error; a stop is passed on. */
                 mlvIoEnd_t metadata_end = MLV_IO_WHOLE;

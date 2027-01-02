@@ -749,7 +749,9 @@ static int mr_parse_container(mr_ctx_t *ctx)
 int mr_decoder_parse(mr_ctx_t *ctx)
 {
     // Even a best-effort metadata probe must propagate cancellation. An error
-    // of the file that came first is not turned into one.
+    // of the file that came first is not turned into one. A stop of an earlier
+    // call on this context says nothing about this one.
+    ctx->stopped = 0;
     int result = mr_parse_container(ctx);
     if (result && !ctx->stopped) return result;
     return mr_stopped(ctx) ? kMrErrorCancelled : result;

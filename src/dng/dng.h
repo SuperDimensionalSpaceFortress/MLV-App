@@ -101,9 +101,10 @@ void dng_unpack_image_bits(uint16_t * input_buffer, uint16_t * output_buffer, in
 void dng_pack_image_bits(uint16_t * input_buffer, uint16_t * output_buffer, int width, int height, uint32_t bpp, int big_endian);
 int dng_compress_image(uint16_t * output_buffer, size_t output_buffer_capacity, uint16_t * input_buffer, size_t * output_buffer_size, int width, int height, uint32_t bpp);
 int dng_lj92_output_capacity(int width, int height, size_t * output_capacity);
-/* The analysis budget of this thread ended the work (mlv/analysis_io.h): no error of the file, and not an LJ92 code.
- * Returned by dng_decompress_image and by the functions of dng_reader.h. Work that failed by itself keeps its own code. */
-#define DNG_STOPPED (-2)
+/* The analysis budget of this thread ended the work (mlv/analysis_io.h): no error of the file.
+ * Returned by dng_decompress_image and by the functions of dng_reader.h. Work that failed by itself keeps its own code: these
+ * functions also return 0, 1 and the LJ92_ERRORS of liblj92/lj92.h (0 to -5), so the value has to stay outside all of them. */
+#define DNG_STOPPED (-100)
 int dng_decompress_image(uint16_t * output_buffer, size_t output_buffer_capacity, uint16_t * input_buffer, size_t input_buffer_size, int width, int height, uint32_t bpp);
 
 /* routines to initialize, save and free DNG exporting struct */

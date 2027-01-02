@@ -167,10 +167,12 @@ int dng_reader_parse_file(const char * path, dng_frame_info_t * out)
     uint8_t * buf = (uint8_t *)malloc(HDR_READ);
     if(!buf) { fclose(f); return 1; }
     size_t got = mlvAnalysisReadEnd(buf, 1, HDR_READ, f, &end);
+    const int read_failed = ferror(f) != 0; /* a file under 64 KiB ends short here without it, and is whole */
     fclose(f);
     if(end == MLV_IO_STOPPED) { free(buf); return DNG_STOPPED; }
     if(got < 16) { free(buf); return 1; }
-    if(mlvAnalysisStopped()) { free(buf); return DNG_STOPPED; } /* a file under 64 KiB ends short here, and is whole */
+    /* After a failed read a stop is not asked for: the bytes that came decide, as on a thread without a budget. */
+    if(!read_failed && mlvAnalysisStopped()) { free(buf); return DNG_STOPPED; }
 
     /* TIFF header: byte order, magic 42, IFD0 offset. */
     uint16_t byte_order = rd_u16(buf + 0);

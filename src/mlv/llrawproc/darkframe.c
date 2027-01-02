@@ -119,6 +119,8 @@ static void df_unload( mlvObject_t* df_mlv )
         free(df_mlv->cached_frames);
         df_mlv->cached_frames = NULL;
     }
+    mlvFrameHealthFree(df_mlv);
+    free(df_mlv->linearise_lut);
     if(df_mlv->rgb_raw_frames) free(df_mlv->rgb_raw_frames);
     if(df_mlv->rgb_raw_current_frame) free(df_mlv->rgb_raw_current_frame);
     if(df_mlv->cache_memory_block) free(df_mlv->cache_memory_block);
