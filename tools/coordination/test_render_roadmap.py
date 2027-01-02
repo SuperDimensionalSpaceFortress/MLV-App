@@ -12,6 +12,7 @@ import copy
 import importlib.util
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -1810,6 +1811,252 @@ class R4BudgetTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(render_roadmap._budget_size(text), self.crlf_size(text))
 
+
+class ParkedCutTests(unittest.TestCase):
+    """ROADMAP-TRACKED-REFRESH r2: "Parked with reason" is cut to what fits, before any output about the owner's asks is shortened."""
+
+    STAMP = "2026-10-20T00:00:00Z"
+    LEFT_OUT_RX = re.compile(r"- \.\.\. and (\d+) more parked cards left out \(card-queue\.json\)")
+
+    def board(self, *rows: dict, scope: int = 0) -> dict:
+        data = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-10-23T00:00:00Z", "rows": list(rows)}
+        if scope:
+            data["scope_notes"] = [{"title": "S", "text": "x" * scope}]
+        return data
+
+    def parked(self, n: int, note_len: int = 140) -> list:
+        return [row("PARKED-%03d" % i, "parked", self.STAMP, notes="p" * note_len) for i in range(n)]
+
+    def products(self, n: int) -> list:
+        return [row("PRODUCT-%03d" % i, "queued", self.STAMP) for i in range(n)]
+
+    def owners(self, n: int = 40) -> list:
+        """n open and n parked owner asks of another kind: both owner lists are longer than OWNER_LIST_MAX."""
+        return ([row("OWN-OPEN-%03d" % i, "queued", self.STAMP, kind="hub-tooling", origin="owner") for i in range(n)]
+                + [row("OWN-PARK-%03d" % i, "parked", self.STAMP, kind="hub-tooling", origin="owner", notes="n" * 100)
+                   for i in range(n)])
+
+    def check_cut(self, text: str, total: int) -> int:
+        """The section's last line counts the rows left out; with the rows shown it is the number of parked rows. Returns shown."""
+        section = text.split("## Parked with reason")[1].rstrip("\n").split("\n")
+        shown = [l for l in section if l.startswith("- PARKED-")]
+        match = self.LEFT_OUT_RX.fullmatch(section[-1])
+        self.assertIsNotNone(match, section[-1])
+        self.assertEqual(len(shown) + int(match.group(1)), total)
+        self.assertEqual([l.split()[1] for l in shown], ["PARKED-%03d" % i for i in range(len(shown))], "left out from the end")
+        return len(shown)
+
+    def size(self, text: str) -> int:
+        return len(text.replace("\n", "\r\n").encode("utf-8"))
+
+    def test_many_parked_rows_stay_within_the_budget_and_table_rows_stay_whole(self) -> None:
+        text = render_roadmap.render(self.board(*self.products(100), *self.parked(200)))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertEqual(len(table_cards(text)), 100)
+        shown = self.check_cut(text, 200)
+        self.assertGreater(shown, 0)
+        # cut to what fits, not further: one more row would not have fitted
+        self.assertGreater(self.size(text) + len("- PARKED-000 (P3): ") + 140 + 2, ROADMAP_BUDGET_BYTES)
+
+    def test_the_owner_counts_are_still_there_and_the_owner_lists_are_not_shortened(self) -> None:
+        text = render_roadmap.render(self.board(*self.products(20), *self.owners(), *self.parked(200)))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("| - | ... and 15 more open owner asks of another kind (card-queue.json) | - | - | - | - |", text)
+        self.assertIn("- ... and 15 more owner asks parked (card-queue.json)\n", text)
+        self.assertIn("product+playback open: 60 (incl. 40 owner asks of another kind)", text)
+        self.assertEqual(sum(1 for l in text.splitlines() if l.startswith("- OWN-PARK-")), render_roadmap.OWNER_LIST_MAX)
+        self.check_cut(text, 200)
+
+    def test_owner_asks_closed_with_a_resolution_are_not_cut_with_the_parked_rows(self) -> None:
+        closed = [row("OWN-DONE-%d" % i, "parked", self.STAMP, origin="owner", resolution="done", notes="n") for i in range(3)]
+        closed.append(row("OWN-TOOL", "parked", self.STAMP, kind="factory", origin="owner", resolution="no_go"))
+        text = render_roadmap.render(self.board(*self.parked(300), *closed))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        for i in range(3):
+            self.assertIn("- OWN-DONE-%d (P3, owner ask, done): n\n" % i, text)
+        self.assertIn("- 1 owner ask of another kind is closed with a resolution (no_go 1; card-queue.json)\n", text)
+        self.check_cut(text, 300)
+
+    def test_the_owner_lists_shrink_only_after_every_parked_row_is_left_out(self) -> None:
+        seen = set()
+        for scope in range(3000, 8000, 250):
+            text = render_roadmap.render(self.board(*self.products(20), *self.owners(), *self.parked(60), scope=scope))
+            owed = sum(1 for l in text.splitlines() if l.startswith("- OWN-PARK-"))
+            with self.subTest(scope=scope, owner_rows=owed):
+                self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+                if 0 < owed < render_roadmap.OWNER_LIST_MAX:
+                    seen.add(owed)
+                    # the parked rows did not fit beside one more owner row, so at this cap at most a few came back
+                    self.assertLess(self.check_cut(text, 60), 3)
+        self.assertTrue(seen, "the sweep must reach boards whose owner lists had to shrink")
+
+    def edge_board(self, size_wanted: int) -> dict:
+        """A board whose full render (every parked row listed) is size_wanted CRLF bytes: the notes are padded one byte at a time."""
+        data = self.board(*self.products(240), *self.parked(30, note_len=1))
+        need = size_wanted - self.size(render_roadmap.render(data))
+        self.assertGreaterEqual(need, 0)
+        for r in data["rows"]:
+            if r["state"] == "parked":
+                add = min(need, render_roadmap.NOTE_MAX - 1)
+                r["notes"] += "p" * add
+                need -= add
+        self.assertEqual(need, 0, "not enough parked notes to pad the board")
+        return data
+
+    def test_edge_a_board_exactly_at_the_budget_lists_every_parked_row(self) -> None:
+        text = render_roadmap.render(self.edge_board(ROADMAP_BUDGET_BYTES))
+        self.assertEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertNotIn("left out", text)
+        self.assertEqual(sum(1 for l in text.splitlines() if l.startswith("- PARKED-")), 30)
+
+    def test_edge_one_byte_over_the_budget_cuts_the_parked_list(self) -> None:
+        data = self.edge_board(ROADMAP_BUDGET_BYTES)
+        last = [r for r in data["rows"] if r["state"] == "parked" and len(r["notes"]) < render_roadmap.NOTE_MAX][0]
+        last["notes"] += "p"
+        text = render_roadmap.render(data)
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertTrue(text.startswith(render_roadmap.HEADER), "the cut comes first: the owner-aware file stays")
+        self.assertIn("- (no owner ask is parked)\n", text)
+        shown = self.check_cut(text, 30)
+        next_note = [r["notes"] for r in data["rows"] if r["card"] == "PARKED-%03d" % shown][0]
+        next_line = "- PARKED-%03d (P3): %s" % (shown, next_note)
+        self.assertGreater(self.size(text) + len(next_line) + 2, ROADMAP_BUDGET_BYTES, "cut to what fits, not further")
+
+    def test_the_base_tier_cuts_its_parked_list_too(self) -> None:
+        # a table so large that only master's shorter header and missing owner section leave room: its parked list is cut the same way
+        found = 0
+        for scope in range(300, 1200, 10):
+            data = self.board(*self.products(290), *self.parked(20), scope=scope)
+            text = render_roadmap.render(data)
+            if text.startswith(MASTER_HEADER) and "left out" in text and self.size(text) <= ROADMAP_BUDGET_BYTES:
+                found += 1
+                with self.subTest(scope=scope):
+                    self.assertEqual(len(table_cards(text)), 290)
+                    self.check_cut(text, 20)
+        self.assertGreater(found, 0)
+
+    # adversary pass 1 (review-adversary-ROADMAP-TRACKED-REFRESH-20270102-r2-058d4642) A1-A5, each on its input.
+    def tight(self, scope: int, *extra: dict, generated: str = "2026-10-23T00:00:00Z") -> dict:
+        """290 queued product rows: a table so large that only the bare tier (shorter header, no owner section) has room."""
+        data = self.board(*self.products(290), *extra, scope=scope)
+        data["generated_utc"] = generated
+        return data
+
+    def closed_asks(self, n: int) -> list:
+        return [row("OWN-%03d" % i, "parked", self.STAMP, origin="owner", resolution="done", notes="n" * 100) for i in range(n)]
+
+    def test_a1_every_bare_candidate_gets_the_parked_cut(self) -> None:
+        text = render_roadmap.render(self.tight(811, *self.parked(20), *self.closed_asks(40)))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertEqual(len(table_cards(text)), 290)
+        self.check_cut(text, 20)
+
+    def test_a2_the_bare_tier_cuts_parked_rows_before_it_leaves_an_owner_ask_out(self) -> None:
+        ask = row("X", "parked", self.STAMP, origin="owner", resolution="done", notes="x")
+        text = render_roadmap.render(self.tight(809, *self.parked(1), ask))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("- X (P3, owner ask, done): x\n", text)
+        self.check_cut(text, 1)
+
+    # adversary pass 2 (review-adversary-ROADMAP-TRACKED-REFRESH-20270102-r2-585e7de7) A1-A3, each on its input.
+    def test_p2_a1_a_window_the_text_reading_cannot_hold_still_gets_the_cut_form(self) -> None:
+        text = render_roadmap.render(self.tight(811, *self.offset_pair(), generated="0001-01-06T23:30:00-01:00"))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("Window: the 7 UTC days ending 0001-01-07 ", text)
+
+    def owner_beside_one_park(self, scope: int) -> dict:
+        ask = row("OWNER-X", "parked", self.STAMP, origin="owner", resolution="done", notes="o" * 80)
+        return self.tight(scope, *self.parked(1), ask)
+
+    def test_p2_a2_the_owner_list_is_not_shortened_while_a_bare_form_keeps_the_ask(self) -> None:
+        for scope, parked_listed in ((740, True), (753, False)):
+            with self.subTest(scope=scope):
+                text = render_roadmap.render(self.owner_beside_one_park(scope))
+                self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+                self.assertIn("\n- OWNER-X (P3, owner ask, done): ", text)
+                self.assertEqual("\n- PARKED-000 " in text, parked_listed)
+
+    def test_p2_a2_sweep_against_the_bare_cut_form(self) -> None:
+        held = 0
+        for scope in range(600, 820, 3):
+            data = self.owner_beside_one_park(scope)
+            if self.size(render_roadmap._render_base(data, cut_parked=True)) <= ROADMAP_BUDGET_BYTES:
+                held += 1
+                with self.subTest(scope=scope):
+                    text = render_roadmap.render(data)
+                    self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+                    self.assertIn("\n- OWNER-X (", text)
+        self.assertGreater(held, 10)
+
+    def test_p2_a3_an_owner_origin_in_any_casing_is_never_cut(self) -> None:
+        for origin in ("Owner", "OWNER", " owner "):
+            ask = row("OWNER-X", "parked", "2026-10-21T00:00:00Z", origin=origin, notes="o" * 140)
+            with self.subTest(origin=origin):
+                alone = render_roadmap.render(self.tight(740, ask))
+                self.assertIn("\n- OWNER-X (P3): ", alone)
+                beside = render_roadmap.render(self.board(*self.parked(200), ask))
+                self.assertLessEqual(self.size(beside), ROADMAP_BUDGET_BYTES)
+                self.assertIn("\n- OWNER-X (P3): ", beside)
+
+    def test_a1_a2_sweep_an_owner_ask_outlives_a_parked_row_longer_than_the_count_line(self) -> None:
+        ask = row("X", "parked", self.STAMP, origin="owner", resolution="done", notes="x")
+        seen = 0
+        for scope in range(500, 900, 3):
+            text = render_roadmap.render(self.tight(scope, *self.parked(3), ask))
+            if self.size(text) <= ROADMAP_BUDGET_BYTES and "- PARKED-" in text:
+                seen += 1
+                with self.subTest(scope=scope):
+                    self.assertIn("- X (P3, owner ask, done): x\n", text)
+        self.assertGreater(seen, 0)
+
+    def offset_pair(self) -> list:
+        return [row("EARLY", "parked", "2026-10-20T23:00:00+02:00", notes="p" * 80),
+                row("LATER", "parked", "2026-10-20T22:00:00Z", notes="p" * 80)]
+
+    def test_a3_the_bare_cut_leaves_out_the_newest_instant_not_the_last_stamp_text(self) -> None:
+        text = render_roadmap.render(self.tight(811, *self.offset_pair()))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("\n- EARLY (P3): ", text)
+        self.assertNotIn("\n- LATER (P3): ", text)
+        self.assertTrue(text.endswith("\n- ... and 1 more parked cards left out (card-queue.json)\n"))
+
+    def test_a4_the_bare_cut_reads_days_as_utc_instants(self) -> None:
+        data = self.tight(811, *self.offset_pair(), generated="2026-10-22T23:30:00-01:00")
+        data["rows"][0]["source_ledger_stamp"] = "2026-10-22T23:10:00-01:00"   # PRODUCT-000: 2026-10-23 00:10 UTC
+        data["rows"].append(row("MERGED", "merged", "2026-09-01T00:00:00Z", merged_utc="2026-10-23T00:05:00Z"))
+        text = render_roadmap.render(data)
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("Window: the 7 UTC days ending 2026-10-23 ", text)
+        self.assertIn("| 3 | PRODUCT-000 | product | queued | 2026-10-23 | - |", text)
+        self.assertIn("| 2026-10-23 | 1 | 1 |", text)
+
+    def test_a5_priority_then_intake_decides_which_parked_rows_are_left_out(self) -> None:
+        rows = self.parked(200)
+        rows[0].update(priority=1, source_ledger_stamp="2026-10-22T00:00:00Z")   # newest, but highest priority: kept
+        rows[199].update(priority=6, source_ledger_stamp="2026-09-01T00:00:00Z")   # oldest, but lowest priority: left out
+        rows[1].update(source_ledger_stamp="2026-10-21T00:00:00Z")   # newest of its priority: left out
+        text = render_roadmap.render(self.board(*self.products(100), *rows))
+        section = text.split("## Parked with reason")[1]
+        self.assertIn("\n- PARKED-000 (P1): ", section)
+        self.assertNotIn("PARKED-199", section)
+        self.assertNotIn("PARKED-001 ", section)
+        self.assertIn("\n- PARKED-002 (P3): ", section)
+
+    def test_a_small_queue_renders_byte_for_byte_as_before(self) -> None:
+        data = self.board(row("OPEN-1", "queued", self.STAMP), row("PARKED-000", "parked", self.STAMP, notes="why"))
+        expected = render_roadmap.HEADER + "\n" + "\n".join([
+            "generated_from: 2026-10-23T00:00:00Z", "", "## Open product and playback cards", "",
+            "| P | card | kind | state | queued since | order_chain |", "|---|---|---|---|---|---|",
+            "| 3 | OPEN-1 | product | queued | 2026-10-20 | - |", "", "## Drain", "", "product+playback open: 1", "",
+            "Window: the 7 UTC days ending 2026-10-23 (the last day is partial).",
+            "Landed = merged rows by `merged_utc` when the row has one, else by the newest stamp (approximate: a lower bound on "
+            "the merge time, not a measurement); queued = rows of any state by `source_ledger_stamp`.", "",
+            "| day (UTC) | landed | queued |", "|---|---|---|", "| 2026-10-17 | 0 | 0 |", "| 2026-10-18 | 0 | 0 |",
+            "| 2026-10-19 | 0 | 0 |", "| 2026-10-20 | 0 | 2 |", "| 2026-10-21 | 0 | 0 |", "| 2026-10-22 | 0 | 0 |",
+            "| 2026-10-23 | 0 | 0 |", "| total | 0 | 2 |", "", "does not drain (queued >= landed)", "",
+            "## Parked owner asks", "", "- (no owner ask is parked)", "", "## Parked with reason", "",
+            "- PARKED-000 (P3): why"]) + "\n"
+        self.assertEqual(render_roadmap.render(data), expected)
 
 
 if __name__ == "__main__":
