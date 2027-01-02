@@ -18,6 +18,8 @@ Windows-only (PowerShell tools).
 from __future__ import annotations
 
 import ast
+import glob
+import hashlib
 import json
 import os
 import random
@@ -44,6 +46,10 @@ requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32",
 
 SHA = "a" * 40
 MANIFEST = "b" * 64
+# one claim request: a file named by its slot number (VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER, r3) holding the venue it requested; ASCII only and matched
+# whole (r3 pass 6 A5: \d took Unicode digits and $ took a trailing LF), and a venue may start with a digit as VenueChain.psm1 allows
+CLAIM_ATTEMPT_SLOT = re.compile(r"[0-9]{6}", re.ASCII)
+CLAIM_ATTEMPT_VENUE = re.compile(r"[a-z0-9][a-z0-9-]*", re.ASCII)
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): the chain runs the leg's own spec predicate before CHAIN_START, so a fixture spec is one Invoke-VenueLeg accepts
 # (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
 VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
@@ -335,7 +341,41 @@ class VenueFixtureModuleCopyTests(unittest.TestCase):
             self.assertIn("VenueRawJson.psm1", r.stdout + r.stderr)
 
 
-@requires_windows_pwsh
+def runner_relative_data_folders() -> list[str]:
+    """The data folders the runner reads beside itself (`Join-Path $here "<folder>\\..."`: today legs and legsets), derived from its text."""
+    return sorted(set(re.findall(r'Join-Path \$here "([\w-]+)\\', RUNNER.read_text(encoding="utf-8"))))
+
+
+def copy_runner_for_test(dest_dir: Path) -> Path:
+    """copy_with_siblings(RUNNER, dest_dir) plus every runner-relative data folder (r3, adversary pass 5 A4), so the copy plans a bare leg name or a -LegSet as the real runner does.
+    Every test copy of the runner in this file is made here."""
+    copy = copy_with_siblings(RUNNER, dest_dir)
+    for folder in runner_relative_data_folders():
+        shutil.copytree(RUNNER.parent / folder, dest_dir / folder, dirs_exist_ok=True)
+    return copy
+
+
+def assert_plan_inputs_copied(tc: unittest.TestCase, runner_copy: Path) -> None:
+    """VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r3 (adversary pass 5 A4): a test copy of the runner holds every runner-relative data folder, file for file, so a bare leg name
+    and a -LegSet resolve on it as on the real runner (and never exit 2 on a missing folder)."""
+    # r4 (adversary pass 7 A5): file for file means name AND bytes: a copy whose legsets\display-matrix.json was emptied to {} kept every name and still refused -LegSet
+    def files(root: Path) -> dict[str, str]:
+        return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()} if root.is_dir() else {}
+    folders = runner_relative_data_folders()
+    tc.assertEqual(folders, ["legs", "legsets"], "the runner's runner-relative data folders changed: re-check every test copy of the runner")
+    for folder in folders:
+        tc.assertEqual(files(runner_copy.parent / folder), files(RUNNER.parent / folder), f"the test copy {runner_copy} lacks the runner's {folder}\\ tree, or holds other bytes in it")
+
+
+def refuse_empty_claim_counter(env: dict) -> dict:
+    """r4 (adversary pass 6 A3, second input): an env whose VC_TEST_CLAIM_ATTEMPTS is set to '' turns the claim-attempt counter off (its guard is the value's truthiness),
+    so a "no claim" row would read an empty list after a real request. Both classes' env() refuse it."""
+    if "VC_TEST_CLAIM_ATTEMPTS" in env and not env["VC_TEST_CLAIM_ATTEMPTS"]:
+        raise AssertionError("VC_TEST_CLAIM_ATTEMPTS='' turns the claim-attempt counter off: pass a counter folder")
+    return env
+
+
+@requires_windows_pwsh   # (r3 pass 6 A1: the r3 helpers go ABOVE this decorator, never between it and the class)
 class VenueChainRunnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -360,15 +400,26 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.claim_path = self.claims / "bachelor.claim.json"
         self.quiet_log = self.case / "quiet-calls.log"
         self.leg_log = self.case / "leg-calls.log"
+        self.attempts_dir = self.case / "claim-attempts"   # r2: one file per claim request (VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER)
+        self.attempts_dir.mkdir()
 
     # ---------------------------------------------------------------- helpers
     def env(self, **extra: str) -> dict:
         e = dict(os.environ)
-        e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case)})
+        e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
+                  "VC_TEST_CLAIM_ATTEMPTS": str(self.attempts_dir)})
         e.update(extra)
-        return e
+        return refuse_empty_claim_counter(e)
+
+    def claim_attempts(self) -> list[str]:
+        """The venue of every claim request the chain made, in order (chain_args' instrumented copy and every mutated copy count them)."""
+        return VenueChainSupplementaryTests.read_claim_attempts(self.attempts_dir)
 
     def chain_args(self, run_dir: Path, specs: list[Path], *extra: str, runner: Path = RUNNER, deadline_sec: int = 120, quiet: Path | None = None) -> list[str]:
+        # r2 (adversary pass 3 A2): a row that runs the real runner runs it beside an instrumented VenueChain.psm1 copy, so its "no claim" checks count claim attempts too
+        # (unchanged otherwise: copy_with_siblings carries every module and data file the runner reads, as each mutated row's copy does)
+        if runner == RUNNER:
+            runner = self.instrumented_runner()
         return [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner), "-Venue", "bachelor",
                 "-LegSpec", ",".join(str(s) for s in specs), "-RunDir", str(run_dir), "-SourceCommit", SHA, "-BuildManifestSha256", MANIFEST,
                 "-ClaimDir", str(self.claims), "-QuietScript", str(quiet or self.fake_quiet), "-LegScript", str(self.fake_leg),
@@ -376,6 +427,20 @@ class VenueChainRunnerTests(unittest.TestCase):
 
     def run_chain(self, run_dir: Path, specs: list[Path], *extra: str, env: dict | None = None, runner: Path = RUNNER, deadline_sec: int = 120, quiet: Path | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(self.chain_args(run_dir, specs, *extra, runner=runner, deadline_sec=deadline_sec, quiet=quiet), capture_output=True, text=True, timeout=300, env=env or self.env())
+
+    def instrumented_runner(self) -> Path:
+        """The real runner, unmutated, beside a VenueChain.psm1 copy that counts every claim attempt (one copy per class run)."""
+        cls = type(self)
+        if cls.__dict__.get("_instrumented") is None or not cls._instrumented.exists():
+            d = Path(tempfile.mkdtemp(prefix="instr-", dir=cls.tmp))
+            copy_runner_for_test(d)   # r3 (pass 5 A4): with the legs\ and legsets\ trees
+            vc = d / "VenueChain.psm1"
+            vtext = vc.read_text(encoding="utf-8")
+            anchor, counter = VenueChainSupplementaryTests.CLAIM_ATTEMPT_ANCHOR, VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER
+            self.assertEqual(vtext.count(anchor), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+            vc.write_text(vtext.replace(anchor, anchor + counter), encoding="utf-8")
+            cls._instrumented = d / RUNNER.name
+        return cls._instrumented
 
     def leg_calls(self) -> list[str]:
         return self.leg_log.read_text(encoding="utf-8").splitlines() if self.leg_log.exists() else []
@@ -393,9 +458,41 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertGreater(found, 0, f"mutation anchor not in the runner: {old!r}")
         if count is not None:
             self.assertEqual(found, count, f"mutation anchor count changed: {old!r}")
-        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
+        copy_runner_for_test(d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r3 pass 5 A4: and the legs\ and legsets\ trees): the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
+        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r2 (adversary pass 2 A6 siblings): the copied VenueChain.psm1 counts every claim attempt, so "no claim" also sees one taken and
+        # released before the end state is read (the supplementary rows' counter, VenueChainSupplementaryTests.CLAIM_ATTEMPT_*)
+        vc = d / "VenueChain.psm1"
+        vtext = vc.read_text(encoding="utf-8")
+        anchor, counter = VenueChainSupplementaryTests.CLAIM_ATTEMPT_ANCHOR, VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER
+        self.assertEqual(vtext.count(anchor), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+        vc.write_text(vtext.replace(anchor, anchor + counter), encoding="utf-8")
         return d / RUNNER.name
+
+    def test_r3_a4_the_instrumented_and_mutated_runner_copies_carry_the_runner_relative_plan_inputs(self) -> None:
+        """Adversary pass 5 A4 (introduced minor): the instrumented default runner copy (and each mutated copy) had no legs\\ or legsets\\ tree, so a row passing a bare leg
+        name or -LegSet would exit 2 on the copy where the real runner plans. Structure: both copies hold the runner's data folders file for file. Behaviour: a bare leg name
+        is resolved on the instrumented copy (never 'no leg spec at') and ends as the real runner does on it."""
+        assert_plan_inputs_copied(self, self.instrumented_runner())
+        assert_plan_inputs_copied(self, self.mutated_runner("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 30.0 ", count=1))
+        bare = sorted(p.name for p in (RUNNER.parent / "legs").glob("*.json"))[0]
+        outcomes = []
+        for label, real in (("instrumented", False), ("real", True)):
+            self.setUp()
+            args = self.chain_args(self.case / f"lane-BARE-{label}", [Path(bare)], "-NoSupplementary")
+            if real:
+                args[args.index(str(self.instrumented_runner()))] = str(RUNNER)
+            r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(), cwd=str(self.case))
+            self.assertNotIn("no leg spec at", r.stdout + r.stderr, f"{label}: the bare leg name {bare} did not resolve: {r.stdout}{r.stderr}")
+            outcomes.append(r.returncode)
+        self.assertEqual(outcomes[0], outcomes[1], f"the instrumented copy ended {outcomes[0]} where the real runner ended {outcomes[1]} on the bare leg name {bare}")
+
+    def test_r4_pass6_a3_the_runner_env_refuses_an_empty_counter_folder_value(self) -> None:
+        """Adversary pass 6 A3 (second input, introduced minor), this class's env(): VC_TEST_CLAIM_ATTEMPTS='' turned the counter off, so a "no claim" row read an empty
+        list after a real request. env() now refuses it; its default still names this case's counter folder."""
+        with self.assertRaises(AssertionError, msg="VenueChainRunnerTests.env took VC_TEST_CLAIM_ATTEMPTS=''"):
+            self.env(VC_TEST_CLAIM_ATTEMPTS="")
+        self.assertEqual(self.env()["VC_TEST_CLAIM_ATTEMPTS"], str(self.attempts_dir))
 
     def write_claim(self, pid: int, created_iso: str, expires: datetime, run_dir: str = "C:\\elsewhere\\lane-OTHER") -> str:
         self.claims.mkdir(parents=True, exist_ok=True)
@@ -480,6 +577,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(self.quiet_calls(), [], "no quiet probe may run before the leg's own spec check")
         self.assertEqual(self.leg_calls(), [], "no leg may start (not even the good first one)")
         self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 A6: one taken and released leaves no file)")
         self.assertFalse((rd / "chain.log").exists() and "CHAIN_START" in (rd / "chain.log").read_text(encoding="utf-8"), "refused before CHAIN_START")
 
     def test_efvls_r3_a8_r1_a2_a_spec_the_leg_refuses_is_refused_before_any_probe_or_claim(self) -> None:
@@ -514,6 +612,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")])
         self.assertEqual(self.quiet_calls(), [])
         self.assertFalse(self.claim_path.exists())
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 pass 3 A2)")
 
     def test_efvls_r3_a1_a_stalled_spec_read_with_room_left_is_typed_spec_read_timeout(self) -> None:
         """EFVLS r3 A1 (the read's own cap): a read that does not answer within its cap while the deadline is still far is the typed SPEC_READ_TIMEOUT (exit 2) before any probe
@@ -524,6 +623,154 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", runner=mut, deadline_sec=300)
         self.assertLess(time.monotonic() - t0, 40.0)
         self.assert_refused_before_any_venue_work(r, rd, "SPEC_READ_TIMEOUT", self.specs[0])
+
+    # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 adversary A1 (sibling sweep of the supplementary re-read): a wall clock that crosses -DeadlineUtc during a bounded read ends the native
+    # wait early (-NotAfterUtc); if it steps back before the room check, "full cap and room left" read the cut as the typed SPEC_READ_TIMEOUT. Whether the read waited its whole bound
+    # is now measured on a monotonic clock, so such a cut is the deadline's (exit 3, NOT_RUN DEADLINE), never a usage refusal.
+    PLAN_READ_LINE = ("    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) "
+                      "-NotAfterUtc $deadline\n")
+
+    def assert_deadline_fall_through(self, r: subprocess.CompletedProcess) -> None:
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("SPEC_READ_TIMEOUT", r.stdout + r.stderr)
+        self.assertEqual([(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]], [("NOT_RUN", "DEADLINE")])
+        self.assertEqual(self.quiet_calls(), [])
+        self.assertFalse(self.claim_path.exists())
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 A6: one taken and released leaves no file)")
+
+    def test_reread_class_r2_a6_the_claim_attempt_counter_is_wired_and_sees_a_silent_claim(self) -> None:
+        """Adversary pass 2 A6 siblings (control for the rows above): a mutated runner's claim-attempt counter records the Bachelor leg's own claim on a normal run, and a
+        ticketless claim taken and released at once inside the plan read's TIMEOUT branch, which leaves no claim file, is still seen."""
+        rd = self.case / "lane-A6-control"
+        r = self.run_chain(rd, [self.specs[0]])   # r2 pass 3 A2: the DEFAULT runner path is counted too (run_chain's instrumented copy), not only mutated rows
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.claim_attempts(), ["bachelor"], "the counter did not see exactly the leg's own claim on the default runner path")
+        for f in self.attempts_dir.iterdir():
+            f.unlink()
+        branch = "    if ($planRead.state -ceq 'TIMEOUT') {\n"
+        silent = (branch + "        $q6 = Request-VenueClaim -Venue 'bachelor' -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
+                  "if ($q6.granted) { $null = Release-VenueClaim -Venue 'bachelor' -Nonce $q6.claim.nonce -ClaimDir $ClaimDir }\n")
+        rd = self.case / "lane-A6-silent"
+        mut = self.mutated_runner(self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE
+                                  + "    $deadline = $dvSaved\n", count=1)
+        text = mut.read_text(encoding="utf-8")
+        self.assertEqual(text.count(branch), 1, "the plan read's TIMEOUT branch anchor changed")
+        mut.write_text(text.replace(branch, silent), encoding="utf-8")
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", runner=mut, deadline_sec=300)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertFalse(self.claim_path.exists(), "the silent claim was released: the end state cannot see it")
+        self.assertIn("bachelor", self.claim_attempts(), "the counter missed a claim taken and released inside the TIMEOUT branch")
+
+    def test_reread_class_a1_a_plan_read_cut_by_a_clock_that_stepped_back_is_the_deadlines(self) -> None:
+        """Read-PlanSpec: the function-local deadline is 1 s out for the read (the wall clock jumped toward -DeadlineUtc) and back to ~300 s before the room check."""
+        mut = self.mutated_runner(self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE
+                                  + "    $deadline = $dvSaved\n", count=1)
+        rd = self.case / "lane-A1-plan-rollback"
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", runner=mut, deadline_sec=300)
+        self.assert_deadline_fall_through(r)
+
+    def test_reread_class_a1_a_census_timeout_before_its_bound_is_the_deadlines(self) -> None:
+        """The identity census: a TIMEOUT answered long before its 30 s bound elapsed (the absolute end cut the pass, the clock then stepped back) is the deadline's."""
+        old = "    $og = Get-VenueChainOutputRefusal "
+        mut = self.mutated_runner(old, "    $og = [pscustomobject]@{ state = 'TIMEOUT'; reason = 'fixture: the absolute end cut the pass' }; $ogReal = Get-VenueChainOutputRefusal ", count=1)
+        rd = self.case / "lane-A1-census-rollback"
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary", runner=mut, deadline_sec=300)
+        self.assert_deadline_fall_through(r)
+
+    def test_r8_b2_a_plan_that_hit_its_deadline_never_reads_a_gate_log(self) -> None:
+        """sol B2 on 564721d9: with -PreferQuietWindows the runner read the gate logs, with no bound, also when the plan had already recorded its deadline (a read or census cut
+        by the wall end, the clock then stepped back), so a gate log on a stalled share held the chain past -DeadlineUtc. Such a plan now ends with exit 3 and never opens
+        one. Both routes that set $planDeadlineHit are driven. Seam: the copied VenueChain.psm1 leaves a marker and stalls 3 s where it opens a gate log.
+        Control: the same copy with no deadline hit does open it, so the marker is wired.
+        Adversary A3 on 4d965a0a: the plan and the census finish in time and the deadline passes just before the gate-log read, so $planDeadlineHit is still false; the log then
+        holds a record whose stamp is no date (February 30), which threw before CHAIN_RESULT. Adversary A4 on 6c0b222f: the deadline passes while the first log is read. The second
+        one is not opened, and a first log that then throws on such a record is the deadline's exit 3 too."""
+        same = "\n$suppSpecReadCapSec = 30.0 "
+        census = "    $og = Get-VenueChainOutputRefusal "
+        at_the_read = "\n$rateTable = $null\n"
+        routes = {
+            "control": (same, same, (), False),
+            "deadline-passed-after-a-good-census": (at_the_read, at_the_read + "$deadline = [DateTime]::UtcNow.AddMilliseconds(-1)\n", (), True),
+            "deadline-passes-inside-the-first-log": (at_the_read, at_the_read + "$deadline = [DateTime]::UtcNow.AddSeconds(5)\n", (), True),
+            "deadline-passes-inside-a-first-log-that-throws": (at_the_read, at_the_read + "$deadline = [DateTime]::UtcNow.AddSeconds(5)\n", (), True),
+            "census": (census, "    $og = [pscustomobject]@{ state = 'TIMEOUT'; reason = 'fixture: the absolute end cut the pass' }; $ogReal = Get-VenueChainOutputRefusal ", (), True),
+            "plan-read": (self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE + "    $deadline = $dvSaved\n",
+                          ("-TestSpecReadDelaySec", "60"), True),
+        }
+        opens = "        $lines = try { [IO.File]::ReadAllLines($p) } catch { $null = & $ended; throw }\n"
+        for route, (old, new, extra, cut) in routes.items():
+            with self.subTest(route):
+                self.setUp()
+                log, marker = self.case / "stalled-gate.log", self.case / "gate-log-opened.marker"
+                probe = "PROBE venue-quiet-probe-{} bachelor samples=45/45/45 mean=45.0% state=BUSY x\n"
+                good, bad = probe.format("20261008T091512345Z"), probe.format("20260230T100000000Z")
+                log.write_text(good if route == "control" else good + bad, encoding="utf-8")
+                logs, stall, two = str(log), 3, route.startswith("deadline-passes-inside-")
+                if two:   # the first log is opened with 5 s left and stalls 8 s; the marker below is the second one's
+                    first = self.case / "first-gate.log"
+                    first.write_text(good + bad if route.endswith("-throws") else good, encoding="utf-8")
+                    logs, stall = f"{first},{log}", 8
+                mut = self.mutated_runner(old, new, count=1)
+                vc = mut.parent / "VenueChain.psm1"
+                vtext = vc.read_text(encoding="utf-8")
+                self.assertEqual(vtext.count(opens), 1, "the gate-log read's anchor in VenueChain.psm1 changed")
+                vc.write_text(vtext.replace(opens, f"        if ($p -ceq '{log}') {{ [IO.File]::WriteAllText('{marker}', $p) }} else {{ [IO.File]::WriteAllText('{marker}.first', $p) }}; "
+                                                             f"Start-Sleep -Seconds {stall}\n" + opens), encoding="utf-8")
+                r = self.run_chain(self.case / f"lane-r8-B2-{route}", [self.specs[0]], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", logs, *extra, runner=mut, deadline_sec=300)
+                if not cut:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertTrue(marker.exists(), "the control never opened the gate log: the marker is not wired")
+                    continue
+                self.assertFalse(marker.exists(), "a plan that had hit its deadline opened a gate log")
+                self.assertEqual((self.case / "gate-log-opened.marker.first").exists(), two, "the first log's seam is not wired")
+                self.assert_deadline_fall_through(r)
+                self.assertNotIn("QUIET_RATE_TABLE", r.stdout)
+
+    def test_r9_a5_a_deadline_seen_between_the_gate_logs_ends_the_chain_with_exit_3(self) -> None:
+        """Adversary A5 on 41fa4fbd, through the whole chain: the clock the gate-log reader sees is an hour ahead once the first log has been read, and back when the reader is left (the
+        runner's own looks have 300 s of room). Two good logs, and a first log that throws on a record whose stamp is no date: exit 3, NOT_RUN DEADLINE, no table, no probe, no
+        claim. Control: the same copy with the clock never ahead reads both logs and runs. RED on 41fa4fbd: a partial table and a leg that runs; the reader's error thrown."""
+        probe = "PROBE venue-quiet-probe-{} bachelor samples=45/45/45 mean=45.0% state=BUSY x\n"
+        for route, first, ahead in (("control", probe.format("20261008T091512345Z"), 0), ("ordinary", probe.format("20261008T091512345Z"), 1), ("error", probe.format("20260230T100000000Z"), 1)):
+            with self.subTest(route):
+                self.setUp()
+                logs = [self.case / "first-gate.log", self.case / "second-gate.log"]
+                logs[0].write_text(first, encoding="utf-8")
+                logs[1].write_text(probe.format("20261009T101512345Z"), encoding="utf-8")
+                mut = self.instrumented_copy()
+                vc = mut.parent / "VenueChain.psm1"
+                text = vc.read_text(encoding="utf-8")
+                a, b = text.index("function ConvertFrom-VenueGateLog {"), text.index("function Get-VenueQuietRateTable {")
+                fn = text[a:b]
+                read = "[IO.File]::ReadAllLines($p)"
+                self.assertEqual(fn.count(read), 1, "the gate-log read's anchor in VenueChain.psm1 changed")
+                self.assertIn("[DateTime]::UtcNow", fn)
+                fn = fn.replace("[DateTime]::UtcNow", f"[DateTime]::UtcNow.AddHours({ahead} * [int]($global:vcOpens -gt 0))").replace(read, "$($global:vcOpens++; [IO.File]::ReadAllLines($p))")
+                vc.write_text(text[:a] + fn + text[b:], encoding="utf-8")
+                r = self.run_chain(self.case / f"lane-r9-A5-{route}", [self.specs[0]], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", ",".join(map(str, logs)), runner=mut, deadline_sec=300)
+                log = "\n".join(self.chain_log(self.case / f"lane-r9-A5-{route}"))
+                if route == "control":
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("QUIET_RATE_TABLE logs=2 hours=2", log)
+                    continue
+                self.assert_deadline_fall_through(r)
+                self.assertNotIn("QUIET_RATE_TABLE", log)
+
+    def test_r9_the_gate_log_reader_takes_no_flag_and_an_end_of_any_kind(self) -> None:
+        """Adversary A1 and A2 on a73aa2a5. A1: PowerShell binds no $null to a [ref] parameter, a default included, so the exported reader refused every call without -DeadlineSeen. A2: the end was
+        compared by its raw ticks, so a Local time was off by the host's UTC offset. Every kind now names the same instant (one with no kind is UTC, as ConvertTo-VenueUtc reads it):
+        2 h ahead every record is read, 1 min ago none is and the flag says so. (A2 is RED only on a host whose zone is not UTC.)"""
+        log = self.case / "kinds-gate.log"
+        log.write_text("PROBE venue-quiet-probe-20261008T091512345Z bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
+        got = pwsh_text(f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -DisableNameChecking; $a = @{{ Venue = 'bachelor'; Path = '{log}' }}; $o = @(); "
+                        "$n = (ConvertFrom-VenueGateLog @a).Count; $o += \"no-end $n\"; $n = (ConvertFrom-VenueGateLog @a -NotAfterUtc ([DateTime]::UtcNow.AddHours(2))).Count; $o += \"no-flag $n\"; "
+                        "foreach ($min in 120, -1) { $u = [DateTime]::UtcNow.AddMinutes($min); foreach ($e in $u, $u.ToLocalTime(), [DateTime]::SpecifyKind($u, 'Unspecified')) { "
+                        "$f = $false; $n = (ConvertFrom-VenueGateLog @a -NotAfterUtc $e -DeadlineSeen ([ref]$f)).Count; $o += \"$min $($e.Kind) $n $f\" } }; $o -join '; '")
+        self.assertEqual(got, "no-end 1; no-flag 1; 120 Utc 1 False; 120 Local 1 False; 120 Unspecified 1 False; -1 Utc 0 True; -1 Local 0 True; -1 Unspecified 0 True")
+
+    def instrumented_copy(self) -> Path:
+        """A runner copy of this case's own (unmutated, its claim attempts counted), for a row that edits a module beside it."""
+        return self.mutated_runner("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 30.0 ", count=1)
 
     def test_efvls_r3_a6_a_chain_output_that_is_the_spec_is_refused_before_chain_start(self) -> None:
         """EFVLS r3 A6: the chain appended CHAIN_START to a -ChainLog that is the spec (or a hard link of it), and redirected a probe's output over a spec placed at a probe
@@ -563,6 +810,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertEqual([(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]], [("NOT_RUN", "DEADLINE")])
                 self.assertEqual(spec.read_bytes(), before, "the chain wrote into the judged spec through -ChainLog")
+                self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     def test_r1_adv_a3_a_probe_output_name_that_is_a_symlink_to_the_spec_is_refused(self) -> None:
         """r1 adversary A3: a file symlink at a probe output name in -RunDir pointing at the spec (one link name, its final path outside -RunDir) passed the guard and the probe's
@@ -609,6 +857,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
         self.assertEqual(self.quiet_calls(), [])
         self.assertTrue(self.claim_path.exists(), "the judged spec was deleted as a stale claim")
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
         self.assertEqual(self.claim_path.read_bytes(), before)
 
     def test_r1_adv3_a5_a_ticketless_chain_never_judges_the_ticket_folder(self) -> None:
@@ -843,6 +1092,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertNotIn("LEG_SPEC_INVALID", r.stderr)
         self.assertEqual({(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]}, {("NOT_RUN", "DEADLINE")})
         self.assertEqual(self.quiet_calls(), [])
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     def test_r6_pass8_a4_a_sheet_of_a_longer_leg_id_is_not_this_plans_output(self) -> None:
         """adversary pass 8 A4: the sheet pattern `<legId>-.+` matched sheet-<legId>-teampart-t20-bachelor-cpu-cinematic.png (a LONGER leg id), so a plan of the shorter leg was
@@ -888,6 +1138,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertEqual(self.quiet_calls(), [])
                 self.assertEqual(self.leg_calls(), [])
                 self.assertFalse(self.claim_path.exists())
+                self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 pass 3 A2)")
 
     def test_r7_p10_a3_a_sheet_named_by_the_specs_own_leg_id_is_refused_when_the_plan_renamed_it(self) -> None:
         """adversary pass 10 (4d728c65) A3: a legId the chain's plan-name rule refuses (_fx) plans under the file name, so the sheet guard looked for sheet-<file stem>-... while
@@ -1126,6 +1377,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(self.quiet_calls(), [], "no quiet probe may run")
         self.assertEqual(self.leg_calls(), [], "no leg may start")
         self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 A6: one taken and released leaves no file)")
         self.assertFalse((rd / "chain.log").exists() and "CHAIN_START" in (rd / "chain.log").read_text(encoding="utf-8"), "refused before CHAIN_START")
 
     def test_r13_a1_a_sheet_copy_dir_of_only_white_space_is_refused_before_any_venue_work(self) -> None:
@@ -1341,6 +1593,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertIn("whose bytes were judged", r.stderr)
                 self.assertNotIn("CHAIN_START", chainlog.read_text(encoding="utf-8", errors="replace") + aside.read_text(encoding="utf-8", errors="replace"))
                 self.assertEqual(self.quiet_calls(), [])
+                self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
@@ -1400,9 +1653,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
-        self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
+        self.assertIn("long cap = capMs - sw.ElapsedMilliseconds;", bound)   # (SUPP-REREAD-TIMEOUT-CLASS-1 r9: was sw.ElapsedMilliseconds >= capMs)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ stop = b\.Cause; return 2; \}")   # (SUPP-REREAD-TIMEOUT-CLASS-1 r8: with its cause)
         collect = text[text.index("public static int CollectWithin("):]
         self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
 
@@ -1418,7 +1671,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ expired = true; return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = LeftMs\(\);\s*if \(left <= 0\) \{ return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1440,7 +1693,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec read checks it before every buffer read."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$source = @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
         self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
@@ -1457,7 +1710,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
         our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$source = @'"):text.index("'@")])
         for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
             self.assertNotIn(bare, native)
         walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
@@ -1466,9 +1719,16 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertRegex(native, r"new FileStream\(path, FileMode\.Open, FileAccess\.Read, FileShare\.Read\)\) \{\s*b\.Check\([^)]*\);\s*"
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
-        self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
-        self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
+        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r9: the sticky flag and the stop cause are one record, published once by the look that finds the bound over (both clocks read
+        # once, the wall clock last, no clock read before the record and no loop)
+        self.assertRegex(bound, r"bool Ended\(long minTicks, out long left\) \{\s*left = 0;\s*if \(Cause != 0\) \{ return true; \}\s*long cap = capMs - sw\.ElapsedMilliseconds;\s*"
+                                r"long end = notAfter > 0 \? notAfter - DateTime\.UtcNow\.Ticks : long\.MaxValue;\s*if \(cap > 0 && end >= minTicks && Cause == 0\) \{[^}]*return false; \}\s*"
+                                r"System\.Threading\.Interlocked\.CompareExchange\(ref state, end < TimeSpan\.TicksPerMillisecond \? StopDeadline : StopCap, 0\);\s*return true;\s*\}")
+        self.assertRegex(bound, r"public bool Over\(\) \{ long left; return Ended\(1, out left\); \}")
+        self.assertRegex(bound, r"public int LeftMs\(\) \{ long left; Ended\(TimeSpan\.TicksPerMillisecond, out left\); return ")
+        for once in ("ref state,", "sw.Elapsed", "UtcNow", "while (", "return Ended("):   # one writer, one read of each clock, and the wait's own loop is the only one
+            self.assertEqual(bound.count(once), 1, once)
+        self.assertNotIn("for (", bound)
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
         """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
@@ -1743,6 +2003,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")] * 2)
         self.assertIn("LEG 01-fx-a-spec NOT_RUN DEADLINE reason=deadline-before-leg", r.stdout)
         self.assertEqual(self.quiet_calls(), [])
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     # ---------------------------------------------------------------- EXIT 6
     def test_exit6_not_measured_leg_is_not_run_and_the_chain_stops(self) -> None:
@@ -2479,7 +2740,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         e = dict(os.environ)
         e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_LEG_ROOT": str(self.case)})
         e.update(extra)
-        return e
+        return refuse_empty_claim_counter(e)
 
     def chain_args(self, run_dir: Path, specs: list[Path], *extra: str, runner: Path = RUNNER, share: Path | None = None, venue: str = "bachelor", deadline_sec: int = 180) -> list[str]:
         return [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner), "-Venue", venue,
@@ -2515,7 +2776,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count(old), count, f"mutation anchor count changed: {old!r}")
-        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
+        copy_runner_for_test(d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r3 pass 5 A4: and the legs\ and legsets\ trees): the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
         return d / RUNNER.name
 
@@ -2588,6 +2849,925 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         want = hashlib.sha256(self.specs[0].read_bytes()).hexdigest()
         rows = [l.split() for l in sha_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([(v, s) for _, v, s in rows], [("bachelor", want), ("ultra-magnus", want), ("bachelor", want), ("ultra-magnus", want)], rows)
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 (PR #1000 pass-7 A8)
+    SUPP_REREAD_LINE = "    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline\n"
+
+    # r2 (adversary pass 2 A6): the end state and the chain log cannot see a claim taken and released silently inside the TIMEOUT branch, so the copied VenueChain.psm1 counts
+    # every claim attempt. Invoke-VenueClaimAttempt is the one place a claim file is written (the ticketless and the ticketed Request-VenueClaim both reach it).
+    # r2 pass 4 A3: counted where a claim is REQUESTED (Request-VenueClaim's entry: ticketless and ticketed, QUEUED answers included), not inside the low-level attempt helper.
+    # r2 pass 4 A4: each request is its own new file in the counter folder, written inside try/catch, so the instrumentation shares no file between concurrent chains and
+    # can never throw into the runner.
+    # r3 (adversary pass 5 A3): the file is the lowest free SLOT, named by its 000000-based number and holding the venue, taken with an atomic CreateNew (a taken slot moves on to the next number), so
+    # the slot order IS the request order, across processes and whatever the clock says; the old (QPC tick, pid, guid) key put two requests on one tick in pid/guid order.
+    # r3 (adversary pass 5 A2): a request the counter could not record is never silent: the catch leaves a '<folder>.failed-<guid>' file beside the folder (its own new file),
+    # and read_claim_attempts refuses to read on one, on a folder that no longer takes a new file, and on any name that is not one contiguous slot sequence.
+    CLAIM_ATTEMPT_ANCHOR = ("        [string]$ClaimDir = '', [int]$OwnerPid = $PID, [switch]$UseTicket, $Ticket = $null, [ValidateRange(1, 86400)][int]$TicketStaleAfterSec = 90, "
+                            "$NowUtc = $null)\n")
+    # (r3: the slot name is the number ALONE and the venue is the file's content: a '<n>.<venue>' name let two venues hold one slot number, which the race row caught)
+    # r4 (adversary pass 7 A3): the walk starts at slot 0 and takes the LOWEST free slot, never at the folder's file count, so a stray file (the reader's own probe) never
+    # shifts a request past a gap. r4 (pass 7 A4): the last-slot check runs BEFORE each CreateNew, so no 7-digit name is ever written; every slot taken is a '.failed-' marker.
+    CLAIM_ATTEMPT_COUNTER = ("    if ($env:VC_TEST_CLAIM_ATTEMPTS) { try { $vcDir = $env:VC_TEST_CLAIM_ATTEMPTS; $vcN = 0; while ($true) { "
+                             "if ($vcN -gt 999999) { throw 'no free claim-attempt slot is left' }; "
+                             "$vcP = [IO.Path]::Combine($vcDir, ('{0:D6}' -f $vcN)); try { $vcF = [IO.File]::Open($vcP, [IO.FileMode]::CreateNew); break } "
+                             "catch [IO.IOException] { if (-not [IO.File]::Exists($vcP)) { throw }; $vcN++ } }; "
+                             "try { $vcB = [Text.Encoding]::ASCII.GetBytes([string]$Venue); $vcF.Write($vcB, 0, $vcB.Length) } finally { $vcF.Dispose() } } "
+                             "catch { try { [IO.File]::WriteAllText(($env:VC_TEST_CLAIM_ATTEMPTS + '.failed-' + [guid]::NewGuid().ToString('N')), ('{0} {1}' -f $Venue, $_.Exception.Message)) } "
+                             "catch { $null = $_ } } }\n")
+
+    @staticmethod
+    def read_claim_attempts(folder: Path) -> list[str]:
+        """The venue of every claim request the counter recorded in `folder`, in slot order: the order the requests' atomic CreateNew landed. That is request order for
+        requests that do not overlap; two that overlap are ordered by which one reserved its slot first, not by which one entered Request-VenueClaim first (r3 pass 6 A4).
+        r3 (adversary pass 5 A2, A3): raises AssertionError, never a short or reordered list, when the counter could not record a request (a '.failed-*' file beside the
+        folder), when the folder is missing or no longer takes a new file, or when a name is not a slot of one contiguous 000000.. sequence."""
+        import glob
+        import uuid
+        failed = sorted(folder.parent.glob(glob.escape(folder.name) + ".failed-*"))
+        if failed:
+            raise AssertionError(f"the claim-attempt counter could not record a request: {[p.read_text(encoding='utf-8') for p in failed]}")
+        if not folder.is_dir():
+            raise AssertionError(f"no claim-attempt counter folder at {folder}")
+        probe = folder / f"probe-{uuid.uuid4().hex}.tmp"
+        try:
+            probe.write_bytes(b"")
+            probe.unlink()
+        except OSError as e:
+            raise AssertionError(f"the claim-attempt counter folder no longer takes a new file, so a request may have gone unrecorded: {e}") from e
+        rows = []
+        for p in folder.iterdir():
+            venue = p.read_bytes().decode("ascii", errors="replace") if CLAIM_ATTEMPT_SLOT.fullmatch(p.name) else ""
+            if not CLAIM_ATTEMPT_VENUE.fullmatch(venue):
+                raise AssertionError(f"not a claim-attempt slot (a 6-digit name holding the venue; anything else cannot carry request order): {p.name!r} {venue!r}")
+            rows.append((int(p.name), venue))
+        rows.sort()
+        if [n for n, _ in rows] != list(range(len(rows))):
+            raise AssertionError(f"the claim-attempt slots are not one contiguous sequence: {rows}")
+        return [v for _, v in rows]
+
+    def multi_mutated_runner(self, edits: list[tuple[str, str]]) -> Path:
+        """The real runner with each (old, new) applied once (each anchor must occur exactly once), beside a VenueChain.psm1 copy that counts every claim attempt."""
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        for old, new in edits:
+            self.assertEqual(text.count(old), 1, f"mutation anchor count changed: {old!r}")
+            text = text.replace(old, new)
+        copy_runner_for_test(d)   # r3 (pass 5 A4): with the legs\ and legsets\ trees
+        (d / RUNNER.name).write_text(text, encoding="utf-8")
+        vc = d / "VenueChain.psm1"
+        vtext = vc.read_text(encoding="utf-8")
+        self.assertEqual(vtext.count(self.CLAIM_ATTEMPT_ANCHOR), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+        vc.write_text(vtext.replace(self.CLAIM_ATTEMPT_ANCHOR, self.CLAIM_ATTEMPT_ANCHOR + self.CLAIM_ATTEMPT_COUNTER), encoding="utf-8")
+        return d / RUNNER.name
+
+    def supp_reread_run(self, runner: Path, label: str) -> tuple[list[dict], list[str]]:
+        """One chain run of the re-read rows: the end-state and chain-log checks, then (supplementary rows, the venue of every claim attempt in order)."""
+        rd = self.case / f"lane-REREAD-{label}"
+        attempts = self.case / f"claim-attempts-{label}"
+        attempts.mkdir()
+        r = self.run_chain(rd, [self.specs[0]], runner=runner, env=self.env(VC_TEST_CLAIM_ATTEMPTS=str(attempts)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], "a supplementary leg ran on a re-read that never answered")
+        self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed on a re-read that never answered")
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+        # (adversary A4: the end state alone cannot see a claim taken and released inside the TIMEOUT branch; the log records every ultra-magnus claim the chain took)
+        log = self.chain_log(rd)
+        self.assertEqual([l for l in log if "SUPPLEMENTARY_CLAIM_" in l or ("CLAIM" in l and "ultra-magnus" in l and "SUPPLEMENTARY_SKIPPED" not in l)], [], log)
+        sup = chain_result(r.stdout)["supplementary"]
+        self.assertEqual(len(sup), 1, f"one offer of one leg is one typed result row (r2 pass 4 A6): {r.stdout}")
+        return sup, self.read_claim_attempts(attempts)
+
+    def supp_reread_rows(self, runner: Path, label: str) -> list[dict]:
+        sup, attempts = self.supp_reread_run(runner, label)
+        # r2 (adversary pass 2 A6, pass 3 A3): the ONE claim attempt is the Bachelor leg's own (the control that the counter is wired); no other claim, of either venue,
+        # was even attempted on a re-read that never answered
+        self.assertEqual(attempts, ["bachelor"], f"a claim was attempted beyond the Bachelor leg's own on a re-read that never answered: {attempts}")
+        return sup
+
+    # ---------------------------------------------------------------- r3: the counter itself (adversary pass 5 A2, A3) and these copies' plan inputs (A4)
+    def counter_module_dir(self) -> Path:
+        """A runner copy whose VenueChain.psm1 carries the claim-attempt counter (only the module is used)."""
+        d = Path(tempfile.mkdtemp(prefix="cnt-", dir=self.case))
+        copy_runner_for_test(d)
+        vc = d / "VenueChain.psm1"
+        vtext = vc.read_text(encoding="utf-8")
+        self.assertEqual(vtext.count(self.CLAIM_ATTEMPT_ANCHOR), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+        vc.write_text(vtext.replace(self.CLAIM_ATTEMPT_ANCHOR, self.CLAIM_ATTEMPT_ANCHOR + self.CLAIM_ATTEMPT_COUNTER), encoding="utf-8")
+        return d
+
+    def request_claims_args(self, module_dir: Path, venues: list[str]) -> list[str]:
+        """One pwsh process that requests, through the counted Request-VenueClaim, a ticketless claim on each venue in order (and releases each one it is granted)."""
+        lines = [f"Import-Module '{module_dir / 'VenueChain.psm1'}' -Force"]
+        for v in venues:
+            lines.append(f"$q = Request-VenueClaim -Venue '{v}' -RunDir '{self.case}' -TtlSec 60 -ClaimDir '{self.claims}'; "
+                         f"if ($q.granted) {{ $null = Release-VenueClaim -Venue '{v}' -Nonce $q.claim.nonce -ClaimDir '{self.claims}' }}")
+        return [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "; ".join(lines)]
+
+    def request_claims(self, module_dir: Path, attempts: Path, venues: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(self.request_claims_args(module_dir, venues), capture_output=True, text=True, timeout=120, env=self.env(VC_TEST_CLAIM_ATTEMPTS=str(attempts)))
+
+    def test_r3_a2_a_request_the_counter_could_not_record_is_never_read_as_no_request(self) -> None:
+        """Adversary pass 5 A2 (introduced minor): the counter swallowed a failed stamp, so a request it could not record read as no request at all. The adversary's input:
+        new files denied in the still-readable counter folder (ClaimDir writable), then ticketless requests. The counter still never throws into the caller, and the read
+        fails (AssertionError) instead of returning a short list. Control: the same requests with the folder writable read back exactly, in order."""
+        mod = self.counter_module_dir()
+        denied = self.case / "claim-attempts-denied"
+        denied.mkdir()
+        user = os.environ.get("USERNAME", "")
+        deny = subprocess.run(["icacls", str(denied), "/deny", f"{user}:(WD)"], capture_output=True, text=True)
+        self.assertEqual(deny.returncode, 0, deny.stdout + deny.stderr)
+        try:
+            r = self.request_claims(mod, denied, ["bachelor", "ultra-magnus"])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(denied.is_dir(), "the counter folder must stay readable for this input")
+            with self.assertRaises(AssertionError, msg="a request the counter could not record read as no request"):
+                self.read_claim_attempts(denied)
+        finally:
+            subprocess.run(["icacls", str(denied), "/remove:d", user], capture_output=True, text=True)
+        ok = self.case / "claim-attempts-ok"
+        ok.mkdir()
+        r = self.request_claims(mod, ok, ["bachelor", "ultra-magnus"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read_claim_attempts(ok), ["bachelor", "ultra-magnus"])
+        with self.assertRaises(AssertionError, msg="a missing counter folder read as no request"):
+            self.read_claim_attempts(self.case / "claim-attempts-never-made")
+
+    def test_r3_a3_the_counter_reads_back_in_request_order_whatever_the_clock_and_pid(self) -> None:
+        """Adversary pass 5 A3 (introduced minor): names keyed by (QPC tick, pid, guid) put two requests stamped on one tick in pid/guid order, not request order. Each
+        request now takes the next free slot (000000, 000001, ...) with an atomic CreateNew, so the order read back is the slot order whatever the clock or pid says.
+        (1) the adversary's input, Bachelor first under pid 9000 and ultra-magnus second under pid 1000 on tick 42, is a name the reader refuses (it cannot carry request
+        order); (2) requests from one process per request read back in request order; (3) racing processes take one slot per request, no gap and no duplicate."""
+        legacy = self.case / "claim-attempts-legacy"
+        legacy.mkdir()
+        (legacy / f"{42:020d}-9000-{'a' * 32}.bachelor").write_text("", encoding="utf-8")
+        (legacy / f"{42:020d}-1000-{'b' * 32}.ultra-magnus").write_text("", encoding="utf-8")
+        with self.assertRaises(AssertionError, msg="a tick-keyed name pair read back as a request order"):
+            self.read_claim_attempts(legacy)
+        mod = self.counter_module_dir()
+        seq = self.case / "claim-attempts-seq"
+        seq.mkdir()
+        want = ["ultra-magnus", "bachelor", "bachelor", "ultra-magnus"]
+        for v in want:
+            r = self.request_claims(mod, seq, [v])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read_claim_attempts(seq), want)
+        race = self.case / "claim-attempts-race"
+        race.mkdir()
+        procs = [subprocess.Popen(self.request_claims_args(mod, [v] * 5), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  env=self.env(VC_TEST_CLAIM_ATTEMPTS=str(race))) for v in ("bachelor", "ultra-magnus", "bachelor", "ultra-magnus")]
+        for p in procs:
+            out, _ = p.communicate(timeout=180)
+            self.assertEqual(p.returncode, 0, out)
+        got = self.read_claim_attempts(race)   # raises on a gap or a duplicate slot
+        self.assertEqual((len(got), got.count("bachelor"), got.count("ultra-magnus")), (20, 10, 10), got)
+
+    def test_r3_pass6_a5_the_reader_takes_exactly_the_writers_ascii_slot_and_venue(self) -> None:
+        """Adversary pass 6 A5 (introduced minor): the slot regex took Unicode digits (six U+0660 read as slot 0) and the venue regex took a trailing LF ('bachelor\\n'),
+        while a venue the claim module accepts ('1') was refused. The reader now matches ASCII only, whole-string, and takes a venue that starts with a digit."""
+        for label, name, content in (("arabic-indic-digits", "٠" * 6, "bachelor"), ("trailing-lf", "000000", "bachelor\n"), ("upper", "000000", "Bachelor")):
+            with self.subTest(label):
+                d = self.case / f"claim-attempts-bad-{label}"
+                d.mkdir()
+                (d / name).write_bytes(content.encode("utf-8"))
+                with self.assertRaises(AssertionError, msg=f"the reader took a slot the counter never writes: {name!r} {content!r}"):
+                    self.read_claim_attempts(d)
+        mod = self.counter_module_dir()
+        ok = self.case / "claim-attempts-digit-venue"
+        ok.mkdir()
+        r = self.request_claims(mod, ok, ["1", "bachelor"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read_claim_attempts(ok), ["1", "bachelor"])
+
+    def request_claims_per_folder(self, module_dir: Path, jobs: list[tuple[Path, str]]) -> subprocess.CompletedProcess:
+        """ONE pwsh process that makes one counted ticketless request per (counter folder, venue) job, pointing the counter at that job's folder first (and releases
+        each claim it is granted): a sweep over many folders costs one module import."""
+        lines = [f"Import-Module '{module_dir / 'VenueChain.psm1'}' -Force"]
+        for folder, v in jobs:
+            lines.append(f"$env:VC_TEST_CLAIM_ATTEMPTS = '{folder}'; $q = Request-VenueClaim -Venue '{v}' -RunDir '{self.case}' -TtlSec 60 -ClaimDir '{self.claims}'; "
+                         f"if ($q.granted) {{ $null = Release-VenueClaim -Venue '{v}' -Nonce $q.claim.nonce -ClaimDir '{self.claims}' }}")
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "; ".join(lines)], capture_output=True, text=True, timeout=300, env=self.env())
+
+    def test_r4_pass7_a3_a_stray_file_in_the_counter_folder_never_shifts_the_next_slot(self) -> None:
+        """Adversary pass 7 A3 (introduced minor): the counter started at the folder's FILE COUNT, so the reader's own probe-<guid>.tmp (made and removed to prove the folder
+        still takes a file), present while a request counted the folder, put that request in 000001; after the probe went, the only request read as a gap. The counter now
+        takes the LOWEST free slot, so a stray file never shifts it. Rows: a probe beside no slot, beside 000000, and beside 000000..000002."""
+        mod = self.counter_module_dir()
+        jobs, cases = [], []
+        for before in (0, 1, 3):
+            d = self.case / f"claim-attempts-probe-{before}"
+            d.mkdir()
+            for n in range(before):
+                (d / f"{n:06d}").write_bytes(b"ultra-magnus")
+            probe = d / "probe-0123456789abcdef0123456789abcdef.tmp"   # the reader's probe, paused before its unlink
+            probe.write_bytes(b"")
+            jobs.append((d, "bachelor"))
+            cases.append((d, probe, ["ultra-magnus"] * before + ["bachelor"]))
+        r = self.request_claims_per_folder(mod, jobs)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for d, probe, want in cases:
+            with self.subTest(before=len(want) - 1):
+                probe.unlink()   # the reader resumes and removes its probe
+                self.assertEqual(self.read_claim_attempts(d), want, sorted(p.name for p in d.iterdir()))
+
+    def test_r4_pass7_a4_the_counter_never_writes_a_slot_its_reader_refuses_sweep_over_the_last_slot(self) -> None:
+        """Adversary pass 7 A4 (introduced minor): with every slot 000000..999999 taken, D6 formatted 1000000 and CreateNew took it before the limit check, a name the
+        reader refuses. Sweep (the counter narrowed to ONE digit, so the slot space 0..9 is small enough to fill): k = 0..10 slots already taken, one more request each.
+        k <= 9: the request lands in slot k and the folder reads back k+1 rows; k = 10 (every slot taken): no file outside the slot space is written, and the request is
+        a '.failed-' marker beside the folder (never silent). RED on 89486b80 at k = 10 only (slot '10'). Width 2 at k = 99 and k = 100 is the same edge one digit up."""
+        mod = self.counter_module_dir()
+        vc = mod / "VenueChain.psm1"
+        text = vc.read_text(encoding="utf-8")
+        self.assertEqual((text.count("{0:D6}"), text.count("999999")), (1, 1), "the counter's slot width or last-slot token changed")
+        cases = [(1, k) for k in range(11)] + [(2, 99), (2, 100)]
+        for width in (1, 2):
+            narrowed = self.case / f"cnt-width-{width}"
+            shutil.copytree(mod, narrowed)
+            (narrowed / "VenueChain.psm1").write_text(text.replace("{0:D6}", "{0:D%d}" % width).replace("999999", "9" * width), encoding="utf-8")
+            jobs = []
+            for w, k in cases:
+                if w != width:
+                    continue
+                d = self.case / f"claim-attempts-w{w}-k{k}"
+                d.mkdir()
+                for n in range(k):
+                    (d / f"{n:0{w}d}").write_bytes(b"bachelor")
+                jobs.append((d, "ultra-magnus"))
+            r = self.request_claims_per_folder(narrowed, jobs)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for w, k in cases:
+            with self.subTest(width=w, taken=k):
+                d = self.case / f"claim-attempts-w{w}-k{k}"
+                names = sorted(p.name for p in d.iterdir())
+                self.assertTrue(all(re.fullmatch(r"[0-9]{%d}" % w, n, re.ASCII) for n in names), f"the counter wrote a name outside its {w}-digit slot space: {names}")
+                markers = sorted(self.case.glob(glob.escape(d.name) + ".failed-*"))
+                if k < 10 ** w:
+                    self.assertEqual(markers, [], [m.read_text(encoding="utf-8") for m in markers])
+                    self.assertEqual(names, [f"{n:0{w}d}" for n in range(k + 1)])
+                    self.assertEqual((d / f"{k:0{w}d}").read_bytes(), b"ultra-magnus")
+                else:
+                    self.assertEqual(len(markers), 1, f"a request with every slot taken was silent: {names}")
+                    self.assertEqual(len(names), k, names)
+
+    def test_r4_pass7_a5_a_runner_copy_with_the_same_names_and_other_bytes_is_refused(self) -> None:
+        """Adversary pass 7 A5 (introduced minor): the copy check compared names only, so a copy whose legsets\\display-matrix.json was emptied to {} passed it and still
+        refused -LegSet with exit 2. Each data folder is now compared name AND bytes. Control: an untouched copy passes."""
+        d = Path(tempfile.mkdtemp(prefix="a5-", dir=self.case))
+        copy = copy_runner_for_test(d)
+        assert_plan_inputs_copied(self, copy)
+        target = d / "legsets" / "display-matrix.json"
+        self.assertTrue(target.is_file(), "the committed display-matrix leg set moved")
+        target.write_text("{}", encoding="utf-8")
+        with self.assertRaises(AssertionError, msg="a copy with the same names and other bytes passed the copy check"):
+            assert_plan_inputs_copied(self, copy)
+
+    def test_r4_pass6_a3_the_supplementary_env_refuses_an_empty_counter_folder_value(self) -> None:
+        """Adversary pass 6 A3 (second input, introduced minor): env(VC_TEST_CLAIM_ATTEMPTS='') turned the counter off (its guard is the value's truthiness), so a
+        "no claim" row read an empty list after a real request. This class's env() now refuses it; a real folder is still accepted."""
+        with self.assertRaises(AssertionError, msg="VenueChainSupplementaryTests.env took VC_TEST_CLAIM_ATTEMPTS=''"):
+            self.env(VC_TEST_CLAIM_ATTEMPTS="")
+        self.assertEqual(self.env(VC_TEST_CLAIM_ATTEMPTS=str(self.case))["VC_TEST_CLAIM_ATTEMPTS"], str(self.case))
+        # (VenueChainRunnerTests.test_r4_pass6_a3_the_runner_env_refuses_an_empty_counter_folder_value is the sibling row for the other class's env())
+
+    def test_r3_a4_the_supplementary_runner_copies_carry_the_runner_relative_plan_inputs(self) -> None:
+        """Adversary pass 5 A4 siblings: this class's mutated_runner and multi_mutated_runner copies hold the runner's legs\\ and legsets\\ trees too."""
+        anchor = "\n$suppSpecReadCapSec = 30.0 "
+        assert_plan_inputs_copied(self, self.mutated_runner(anchor, anchor, 1))
+        assert_plan_inputs_copied(self, self.multi_mutated_runner([(anchor, anchor)]))
+
+    def test_supp_reread_rows_see_a_claim_taken_and_released_inside_the_timeout_branch(self) -> None:
+        """Adversary pass 2 A6 (introduced minor): a ticketless ultra-magnus claim taken and released at once inside the TIMEOUT branch leaves no claim file and no chain-log
+        line, so the end-state and log checks pass on it. The claim-attempt counter sees it. Seam: the cap is cut to 1 s and the re-read stalls 6 s (SPEC_READ_TIMEOUT)."""
+        timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
+        # pass 3 A3: the same silent round trip on the Bachelor venue (its own leg's claim was already released) is a SECOND bachelor attempt, which a membership test missed
+        for venue_expr, want in (("$suppVenue", ["bachelor", "ultra-magnus"]), ("'bachelor'", ["bachelor", "bachelor"])):
+            with self.subTest(venue=venue_expr):
+                self.leg_log.unlink(missing_ok=True)
+                self.quiet_log.unlink(missing_ok=True)
+                silent = (timeout_branch + f"        $q6 = Request-VenueClaim -Venue {venue_expr} -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
+                          f"if ($q6.granted) {{ $null = Release-VenueClaim -Venue {venue_expr} -Nonce $q6.claim.nonce -ClaimDir $ClaimDir }}\n")
+                mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                                 (self.SUPP_REREAD_LINE, self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")),
+                                                 (timeout_branch, silent)])
+                sup, attempts = self.supp_reread_run(mut, f"a6-silent-claim-{venue_expr.strip(chr(36)).strip(chr(39))}")   # the end-state and log checks cannot see it
+                self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
+                self.assertEqual(attempts, want, f"the counter missed a claim taken and released inside the TIMEOUT branch: {attempts}")
+                self.assertNotEqual(attempts, ["bachelor"], "supp_reread_rows' exact check would pass this run")
+
+    def test_supp_reread_timeout_class_sweep_over_the_wall_end_and_the_room_left(self) -> None:
+        """TIMING-BOUND sweep (r2) of the re-read's TIMEOUT class over both of its timing inputs, with the cap cut to 1 s and the re-read stalled 6 s:
+        (1) the wall-clock end (-NotAfterUtc) moved to o ms after the full-cap bound was taken, then restored to the far deadline before the room check: a wall end before
+            the cap cuts the wait short (DEADLINE_NEAR), one after it lets the cap fire first (SPEC_READ_TIMEOUT). Points stay 300 ms clear of the 1 s cap on each side,
+            because the monotonic wait also holds the few ms between the Stopwatch start and the native entry.
+        (2) the room the caller has left when it judges a TIMEOUT that the CAP ended, r s: always SPEC_READ_TIMEOUT. r8 (sol B1 on 564721d9): the expected label comes from the end
+            that really stopped the native wait, never from the caller's room, so -0.5 and 0.0 s changed from DEADLINE_NEAR.
+        RED on caa40e1f (every wall point is SPEC_READ_TIMEOUT), on 2f5a5278 (the room points 0.3 to 1.99 s are DEADLINE_NEAR) and on 564721d9 (the room points -0.5 and 0.0 s are)."""
+        timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
+        stalled = self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
+        cap = ("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 ")
+        wall_points = [(0, "DEADLINE_NEAR"), (100, "DEADLINE_NEAR"), (300, "DEADLINE_NEAR"), (500, "DEADLINE_NEAR"), (700, "DEADLINE_NEAR"),
+                       (1300, "SPEC_READ_TIMEOUT"), (2000, "SPEC_READ_TIMEOUT"), (None, "SPEC_READ_TIMEOUT")]
+        # (r6: 1.9 and 1.99 s sit just inside the 2 s reserve and 2.3 s above it: the reserve does not decide this class; r8: nor does the room)
+        room_points = [(-0.5, "SPEC_READ_TIMEOUT"), (0.0, "SPEC_READ_TIMEOUT"),
+                       (0.3, "SPEC_READ_TIMEOUT"), (1.0, "SPEC_READ_TIMEOUT"), (1.7, "SPEC_READ_TIMEOUT"), (1.9, "SPEC_READ_TIMEOUT"), (1.99, "SPEC_READ_TIMEOUT"),
+                       (2.3, "SPEC_READ_TIMEOUT"), (4.0, "SPEC_READ_TIMEOUT"), (30.0, "SPEC_READ_TIMEOUT")]
+        got: list[tuple[str, object, set]] = []
+
+        def fresh_logs() -> None:   # one chain run per point: the fixture's leg and probe logs are per case, so each point starts them empty
+            self.leg_log.unlink(missing_ok=True)
+            self.quiet_log.unlink(missing_ok=True)
+
+        for o, want in wall_points:
+            with self.subTest(wall_end_ms=o):
+                fresh_logs()
+                read = stalled if o is None else (f"    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddMilliseconds({o})\n" + stalled + "    $deadline = $dvSaved\n")
+                sup = self.supp_reread_rows(self.multi_mutated_runner([cap, (self.SUPP_REREAD_LINE, read)]), f"sweep-wall-{o}")
+                reasons = {(s["status"], s["reason"]) for s in sup}
+                got.append(("wall", o, reasons))
+                self.assertEqual(reasons, {("SKIPPED", want)}, sup)
+        for r, want in room_points:
+            with self.subTest(room_sec=r):
+                fresh_logs()
+                room = timeout_branch + f"        $deadline = [DateTime]::UtcNow.AddSeconds({r})\n"
+                sup = self.supp_reread_rows(self.multi_mutated_runner([cap, (self.SUPP_REREAD_LINE, stalled), (timeout_branch, room)]), f"sweep-room-{r}")
+                reasons = {(s["status"], s["reason"]) for s in sup}
+                got.append(("room", r, reasons))
+                self.assertEqual(reasons, {("SKIPPED", want)}, sup)
+        self.assertEqual(len(got), len(wall_points) + len(room_points), got)
+
+    def test_supp_reread_a1_wall_cut_then_a_late_resume_is_the_deadlines(self) -> None:
+        """A1 (adversary-15b360c5.json), closed for the re-read in r8; this row was pinned at SPEC_READ_TIMEOUT until then. The native wait is cut by the wall-clock end, the
+        clock is restored, and the caller resumes only after the cap would have run out: no time the caller can sample tells that from a whole-cap wait, but the reader's stop
+        cause does, so it is DEADLINE_NEAR. Seam: cap 1 s, a wall end 0.3 s out for the read, restored, then a 1.5 s late resume. (The planning read and the census keep A1.)"""
+        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                         (self.SUPP_REREAD_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddMilliseconds(300)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
+                                          + "    $deadline = $dvSaved; [Threading.Thread]::Sleep(1500)\n")])
+        sup = self.supp_reread_rows(mut, "a1-late-resume")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
+        self.assertTrue(all("remainingSec=" in s["detail"] and "the leg spec's re-read" in s["detail"] for s in sup), sup)
+
+    def test_supp_reread_cut_by_the_wall_clock_end_is_the_deadline_class(self) -> None:
+        """PR #1000 pass-7 A8: the supplementary re-read classified a TIMEOUT by its original bound only, so a re-read handed the full 30 s cap and then cut early by the
+        wall-clock end (-NotAfterUtc: the clock stepped toward -DeadlineUtc during the read) was reported SPEC_READ_TIMEOUT 'bounded 30 s re-read'. It is now classified by the
+        room it actually had, as the main read (Read-PlanSpec) and the census are: the deadline's class, DEADLINE_NEAR. Seam: in a copy of the runner the function-local
+        deadline moves to 1 s out after the full-cap bound is taken (the wall clock stepping forward), and the re-read stalls 6 s."""
+        mut = self.multi_mutated_runner([(self.SUPP_REREAD_LINE, "    $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 "))])
+        sup = self.supp_reread_rows(mut, "wallclock")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
+        self.assertTrue(all("the leg spec's re-read" in s["detail"] and "30 s" not in s["detail"] for s in sup), sup)
+
+    def test_supp_reread_cut_by_a_clock_that_stepped_back_is_the_deadline_class(self) -> None:
+        """Adversary A1 on caa40e1f: the wall clock crosses the deadline during the re-read (the native wait ends at -NotAfterUtc) and steps back before the room check, so the
+        room left looks ample. Whether the re-read waited its whole 30 s is measured on a monotonic clock: a 1 s wait is the deadline's, DEADLINE_NEAR."""
+        mut = self.multi_mutated_runner([(self.SUPP_REREAD_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ") + "    $deadline = $dvSaved\n")])
+        sup = self.supp_reread_rows(mut, "rollback")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
+
+    def test_supp_reread_that_used_its_whole_cap_with_room_left_stays_spec_read_timeout(self) -> None:
+        """The other side of pass-7 A8: a re-read that used its whole cap while the deadline is still far is the typed SPEC_READ_TIMEOUT (retried), never the deadline's.
+        The cap is cut to 1 s in a copy of the runner so the row does not wait 30 s; the re-read stalls 6 s with ~170 s of room left."""
+        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                         (self.SUPP_REREAD_LINE, self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 "))])
+        sup = self.supp_reread_rows(mut, "fullcap")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
+        self.assertTrue(all("bounded 1 s re-read" in s["detail"] for s in sup), sup)
+
+    def test_supp_reread_b1_a_whole_cap_wait_inside_the_reserve_is_spec_read_timeout(self) -> None:
+        """sol B1 on 2f5a5278 (a regression from the base): the full-cap bound is taken, the native read starts with the cap plus 1.8 s left, a stalled read uses its whole cap
+        and returns with about 1.8 s left. The cap ended that wait, so it is SPEC_READ_TIMEOUT, not DEADLINE_NEAR. The deadline is never restored here: the native wait runs
+        against the same end the room is judged by. Seam: cap 1 s, the local deadline 2.8 s out at the read, a 6 s stall."""
+        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                         (self.SUPP_REREAD_LINE, "    $deadline = [DateTime]::UtcNow.AddSeconds(2.8)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 "))])
+        sup = self.supp_reread_rows(mut, "b1-reserve")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
+        self.assertTrue(all("bounded 1 s re-read" in s["detail"] for s in sup), sup)
+
+    # r8 (sol B1 on 564721d9): the exact rows run the module's OWN native reader and the runner's OWN statements (from `$sBound =` through the TIMEOUT block) on a fake clock. The
+    # module copy's Stopwatch, UtcNow, slice wait and stall seam are replaced by VcClock, whose time moves only when a slice waits or the driver says so, so every tick is exact,
+    # nothing sleeps and host load plays no part. Times are in ticks (10000 per ms).
+    VC_CLOCK = r"""public static class VcClock {
+    static readonly DateTime Start = new DateTime(2026, 12, 25, 12, 0, 0, DateTimeKind.Utc);
+    static long mono; static long[] stepAt = new long[0]; static long[] stepBy = new long[0];
+    static long workerAt = -1; static long workerPre; static long workerPost;
+    static System.Threading.ManualResetEventSlim gate = new System.Threading.ManualResetEventSlim(false);
+    static System.Threading.Tasks.Task last;
+    static long lateAt = -1; static long lateBy;
+    // the caller's slice that reaches `at` returns `by` ticks late (the waiting thread was suspended); Reset clears it
+    public static void Late(long at, long by) { lateAt = at; lateBy = by; }
+    static long pauseAt; static long pauseBy; static long pauses;
+    // the next `count` wall-clock reads from `at` on are each followed by a suspension of `by` ticks (between that read and whatever its thread does next); Reset clears it
+    public static void Pause(long at, long by, long count) { pauseAt = at; pauseBy = by; pauses = count; }
+    static long monoPauseAt; static long monoPauseBy; static long monoPauses;
+    // r9: the same after the next `count` Stopwatch reads from `at` on (between the two clock reads of one look); Reset clears it
+    public static void PauseMono(long at, long by, long count) { monoPauseAt = at; monoPauseBy = by; monoPauses = count; }
+    static long raceAt = -1; static bool raceSeen; public static bool Raced; public static int Io; static bool inOpen;
+    static System.Threading.ManualResetEventSlim atOpen = new System.Threading.ManualResetEventSlim(false);   // no time passes before the worker is in its stalled open
+    // r9: after the first wall-clock read at or after `at`, the reading thread is suspended at its NEXT clock read: one tick passes and the reader's worker runs to its end.
+    // openStall: the worker stalls inside its open, not before it. Reset clears both.
+    public static void Race(long at, bool openStall) { raceAt = at; inOpen = openStall; atOpen.Reset(); }
+    static void Meet() { if (raceSeen) { raceSeen = false; raceAt = -1; Raced = true; Finish(); } }
+    // one tick passes and the worker runs to its end (the race, or the driver once the answer is back)
+    public static void Finish() { mono += 1; gate.Set(); try { last.Wait(); } catch (AggregateException) { } }
+    public static Action Between;   // r9: runs once, inside the next Stopwatch read (another thread's work while this look is under way)
+    public static long MonoRead() { Meet(); Action act = Between; Between = null; if (act != null) { act(); } long m = mono; if (monoPauses > 0 && mono >= monoPauseAt) { monoPauses--; mono += monoPauseBy; } return m; }
+    static long blipAt = -1; static long blipReads;
+    // r9: from `at` on the next `reads` wall-clock reads show a clock one hour ahead, then it is back; EndBlip takes it back now
+    public static void Blip(long at, long reads) { blipAt = at; blipReads = reads; }
+    public static void EndBlip() { blipAt = -1; }
+    public static long Mono { get { return mono; } }
+    // the wall clock: the monotonic time plus the step in force (the last one whose time has come)
+    public static DateTime UtcNow { get { Meet(); if (raceAt >= 0 && mono >= raceAt) { raceSeen = true; }
+        if (blipAt >= 0 && mono >= blipAt) { if (--blipReads <= 0) { blipAt = -1; } return Start.AddTicks(mono).AddHours(1); }
+        long by = 0; for (int i = 0; i < stepAt.Length; i++) { if (mono >= stepAt[i]) { by = stepBy[i]; } }
+        DateTime now = Start.AddTicks(mono + by); if (pauses > 0 && mono >= pauseAt) { pauses--; mono += pauseBy; } return now; } }
+    public static void Advance(long ticks) { mono += ticks; }
+    public static void Reset(long[] at, long[] by, long wAt, long wPre, long wPost) {
+        gate.Set(); if (last != null) { try { last.Wait(); } catch (AggregateException) { } }
+        gate = new System.Threading.ManualResetEventSlim(false); last = null; mono = 0; stepAt = at; stepBy = by; workerAt = wAt; workerPre = wPre; workerPost = wPost; lateAt = -1; pauses = 0;
+        monoPauses = 0; raceAt = -1; raceSeen = false; Raced = false; Io = 0; inOpen = false; blipAt = -1;
+    }
+    // the reader's worker stalls here until its time (workerAt), or until the next Reset
+    public static void WorkerGate() { if (!inOpen) { gate.Wait(); } }
+    public static void OpenGate() { if (inOpen) { atOpen.Set(); gate.Wait(); } }
+    // one wait slice: the time passes; at workerAt the clock moves on by workerPre, the worker runs to its end, and workerPost passes before the caller looks again
+    public static bool Wait(System.Threading.Tasks.Task t, int ms) {
+        last = t; if (inOpen) { atOpen.Wait(); } mono += ms * 10000L;
+        if (lateAt >= 0 && mono >= lateAt) { lateAt = -1; mono += lateBy; }
+        if (workerAt >= 0 && mono >= workerAt) { workerAt = -1; mono += workerPre; gate.Set(); try { t.Wait(); } catch (AggregateException) { } mono += workerPost; }
+        return t.Wait(0);
+    }
+}
+public sealed class VcStopwatch {
+    readonly long at = VcClock.Mono; long stopped = -1;
+    public static VcStopwatch StartNew() { return new VcStopwatch(); }
+    public void Stop() { stopped = VcClock.Mono; }
+    public TimeSpan Elapsed { get { return TimeSpan.FromTicks((stopped >= 0 ? stopped : VcClock.MonoRead()) - at); } }
+    public long ElapsedMilliseconds { get { return Elapsed.Ticks / TimeSpan.TicksPerMillisecond; } }
+}
+"""
+
+    FAKE_CLOCK_DRIVER = r"""param([string]$Runner, [string]$PointsFile, [string]$SpecPath)
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path (Split-Path -Parent $Runner) 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+$errs = $null; $toks = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$toks, [ref]$errs)
+if (@($errs).Count) { throw "the runner does not parse: $($errs[0].Message)" }
+$fns = @($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
+$core = @($fns | Where-Object { $_.Name -ceq 'Invoke-SupplementaryCore' })
+$all = @($core[0].Body.EndBlock.Statements)
+$at = { param($Test) $hit = @(0..($all.Count - 1) | Where-Object { & $Test $all[$_] }); if ($hit.Count -ne 1) { throw "expected one statement for {$Test}, found $($hit.Count)" }; $hit[0] }
+$iBound = & $at { $args[0].Extent.Text -clike '$sBound = *' }
+$iRead = & $at { $args[0].Extent.Text -clike '$sRead = *' }
+$iJudge = & $at { $args[0] -is [Management.Automation.Language.IfStatementAst] -and $args[0].Clauses[0].Item1.Extent.Text -ceq '$sRead.state -ceq ''TIMEOUT''' }
+if (-not ($iBound -lt $iRead -and $iRead -lt $iJudge)) { throw 'the re-read is not bound, read, judge in that order' }
+$lines = foreach ($i in $iBound..$iJudge) {
+    if ($i -eq $iRead) { '[VcClock]::Advance($startDelay)' }
+    $all[$i].Extent.Text
+    if ($i -eq $iRead) { '$endedAt = [VcClock]::Mono; $raced = [VcClock]::Raced; [VcClock]::Advance($resumeDelay)' }
+}
+$text = ($lines -join "`n").Replace('[DateTime]::UtcNow', '[VcClock]::UtcNow').Replace('[Diagnostics.Stopwatch]', '[VcStopwatch]')
+$called = @($all[$iBound..$iJudge] | ForEach-Object { $_.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true) } | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -and $_ -cne 'Write-SuppSkip' } | Sort-Object -Unique)
+foreach ($f in $fns) { if ($called -ccontains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) } }
+$script:skips = [Collections.Generic.List[string]]::new()
+function Write-SuppSkip($Leg, $Trigger, $Reason, $Detail, $Final) { $script:skips.Add("$Reason final=$([bool]$Final) $Detail") }
+$block = [scriptblock]::Create($text)
+$Leg = [pscustomobject]@{ spec = $SpecPath }; $Trigger = 'after-leg'; $suppSpecReadCapSec = 30.0
+foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumerate)) {
+    [VcClock]::Reset([long[]]@($p.at), [long[]]@($p.by), [long]$p.worker[0], [long]$p.worker[1], [long]$p.worker[2])
+    if ($p.late) { [VcClock]::Late([long]$p.late[0], [long]$p.late[1]) }
+    if ($p.pause) { [VcClock]::Pause([long]$p.pause[0], [long]$p.pause[1], [long]$p.pause[2]) }
+    if ($p.monoPause) { [VcClock]::PauseMono([long]$p.monoPause[0], [long]$p.monoPause[1], [long]$p.monoPause[2]) }
+    if ($p.race) { [VcClock]::Race([long]$p.race[0], [bool]$p.race[1]) }
+    $script:skips.Clear(); $sRead = $null
+    if ($p.kind -ceq 'reread') {
+        $deadline = [VcClock]::UtcNow.AddTicks([long]$p.room); $startDelay = [long]$p.startDelay; $resumeDelay = [long]$p.resumeDelay
+        . $block
+        if ($p.race -and -not [VcClock]::Raced) { [VcClock]::Finish() }   # (no clock was read since the look: the worker runs now)
+        [pscustomobject]@{ skips = @($script:skips); state = [string]$sRead.state; stop = [string]$sRead.stop; endedAt = $endedAt; raced = $raced; io = [VcClock]::Io } | ConvertTo-Json -Compress
+    } elseif ($p.kind -ceq 'read') {
+        $end = $(if ($null -eq $p.end) { $null } else { [VcClock]::UtcNow.AddTicks([long]$p.end) })
+        $a = Read-VenueLegSpecBytesWithin -Path $(if ($p.missing) { "$SpecPath.gone" } else { $SpecPath }) -BoundSec ([double]$p.bound) -NotAfterUtc $end
+        "$($a.state)/$($a.stop)"
+    } else {
+        $b = [VenueLegSpecNative+Bound]::new([int]$p.cap, $(if ($null -eq $p.end) { [long]0 } else { [VcClock]::UtcNow.Ticks + [long]$p.end }))
+        @(foreach ($op in $p.ops) { if ($op -is [string]) { "$(if ($op -ceq 'over') { $b.Over() } elseif ($op -ceq 'left') { $b.LeftMs() } elseif ($op -ceq 'now') { [VcClock]::Mono / 10000 } elseif ($op -ceq 'other-sees-the-end') { [VcClock]::Between = { [VcClock]::Advance(1); $null = $b.Over(); [VcClock]::Advance(1) }; '-' } else { $b.Cause })" } else { [VcClock]::Advance([long]$op) } }) -join ' '
+    }
+}
+"""
+
+    def fake_clock_runner(self, edits: list[tuple[str, str]]) -> Path:
+        """multi_mutated_runner(edits) whose VenueLegSpecPreflight.psm1 copy runs on VcClock (each replaced token's count is pinned) and whose Bound class is public."""
+        runner = self.multi_mutated_runner(edits)
+        mod = runner.parent / "VenueLegSpecPreflight.psm1"
+        text = mod.read_text(encoding="utf-8")
+        for old, new, count in (("[DateTime]::UtcNow", "[VcClock]::UtcNow", 1), ("DateTime.UtcNow", "VcClock.UtcNow", None), ("System.Diagnostics.Stopwatch", "VcStopwatch", 2),
+                                ("if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }", "VcClock.WorkerGate();", 1),
+                                ('b.Check("the open answered after the bound");', 'VcClock.OpenGate(); b.Check("the open answered after the bound");', 1),
+                                ("using (FileStream fs = new FileStream(path, FileMode.Open, ", "VcClock.Io++; using (FileStream fs = new FileStream(path, FileMode.Open, ", 1),
+                                ("string key = RuntimeInformation", "VcClock.Io++; string key = RuntimeInformation", 1), ("int n = fs.Read(", "VcClock.Io++; int n = fs.Read(", 1),
+                                ("t.Wait(Math.Min(left, WaitSliceMs))", "VcClock.Wait(t, Math.Min(left, WaitSliceMs))", 1),
+                                ("    sealed class Bound {", "    public sealed class Bound {", 1),
+                                ("public static class VenueLegSpecNative {", self.VC_CLOCK + "public static class VenueLegSpecNative {", 1)):
+            if count is not None:   # (None: every wall-clock read there is, however many)
+                self.assertEqual(text.count(old), count, f"the fake clock's anchor count changed: {old!r}")
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        mod.write_text(text, encoding="utf-8")
+        return runner
+
+    @staticmethod
+    def reread_point(room: int, start_delay: int = 0, resume_delay: int = 0, steps: tuple = (), worker: tuple = (-1, 0, 0), late: tuple = (), pause: tuple = (),
+                     mono_pause: tuple = (), race: tuple = ()) -> dict:
+        """One re-read: `room` ticks left when the bound is taken, `start_delay` before the native read starts, `resume_delay` after it returned, `steps` = (time, wall step),
+        `worker` = (its time, clock moved on before it looks, and before the caller looks), `late` = (a time, how much later the caller's slice that reaches it returns),
+        `pause` = (a time, a suspension after each wall-clock read from then on, how many), `mono_pause` = the same after each Stopwatch read,
+        `race` = (a time, the worker stalls inside its open): VcClock.Race."""
+        return {"kind": "reread", "room": room, "startDelay": start_delay, "resumeDelay": resume_delay, "at": [a for a, _ in steps], "by": [b for _, b in steps],
+                "worker": list(worker), "late": list(late), "pause": list(pause), "monoPause": list(mono_pause), "race": list(race)}
+
+    def fake_clock_answers(self, points: list[dict], edits: list[tuple[str, str]] | None = None) -> list[str]:
+        """The driver's one line per point, from the committed runner and module (with `edits` applied to the runner)."""
+        runner = self.fake_clock_runner(edits or [])
+        driver, data = runner.parent / "fake-clock-driver.ps1", runner.parent / "fake-clock-points.json"
+        driver.write_text(self.FAKE_CLOCK_DRIVER, encoding="utf-8")
+        data.write_text(json.dumps(points), encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(driver), "-Runner", str(runner), "-PointsFile", str(data), "-SpecPath", str(self.specs[0])],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        answers = r.stdout.splitlines()
+        self.assertEqual(len(answers), len(points), r.stdout + r.stderr)
+        return answers
+
+    def reread_labels(self, points: list[dict], edits: list[tuple[str, str]] | None = None) -> list[dict]:
+        """Per point {label, detail, state, stop}; every one must be exactly one non-final skip of a TIMEOUT."""
+        out = []
+        for p, a in zip(points, self.fake_clock_answers(points, edits)):
+            row = json.loads(a)
+            self.assertEqual((row["state"], len(row["skips"])), ("TIMEOUT", 1), f"{p}: {row}")
+            m = re.fullmatch(r"([A-Z_]+) final=False (.*)", row["skips"][0])
+            self.assertIsNotNone(m, f"{p}: {row}")
+            out.append({"label": m.group(1), "detail": m.group(2), **{k: row[k] for k in ("stop", "endedAt", "raced", "io")}})
+        return out
+
+    def test_supp_reread_r8_b1_the_label_is_the_end_that_stopped_the_native_wait(self) -> None:
+        """sol B1 on 564721d9. (a) 32050 ms left at the bound, the native wait starts with 32049.4 ms left, its 30 s cap ends it with 2049.4 ms left, and the caller resumes 2048.8 ms
+        later with +0.6 ms: SPEC_READ_TIMEOUT. (b) the mirror: the wall end stops the wait at +0.8 ms and the caller samples the same +0.6 ms after the same 32049.4 ms outer
+        wait: DEADLINE_NEAR. (c) A1: a wall step ends the wait after 1 s, the clock is restored, and the caller resumes at 30.5 s with ample room: DEADLINE_NEAR.
+        RED on 564721d9: (a) and (c). (b) was already right there; r6 (5fad99a7) had it wrong, and a caller cannot tell (a) from (b)."""
+        ms, hour = 10_000, 36_000_000_000
+        a = self.reread_point(32_050 * ms, 6_000, 20_488_000)
+        b = self.reread_point(32_050 * ms, 70_492_000, 2_000)
+        c = self.reread_point(180_000 * ms, 0, 29_500 * ms, ((1_000 * ms, hour), (1_000 * ms + 1, 0)))
+        got = self.reread_labels([a, b, c])
+        for name, row, want, detail in (("a-cap", got[0], "SPEC_READ_TIMEOUT", "bounded 30 s re-read"), ("b-wall", got[1], "DEADLINE_NEAR", "remainingSec=0 (the leg spec's re-read)"),
+                                        ("c-a1", got[2], "DEADLINE_NEAR", "remainingSec=149 (the leg spec's re-read)")):
+            with self.subTest(name):
+                self.assertEqual(row["label"], want, row)
+                self.assertIn(detail, row["detail"])
+
+    def test_supp_reread_r8_b1_sweep_over_the_callers_room_for_each_end(self) -> None:
+        """The r7 TIMING sweep (the caller's room on both sides of 0 and of 1 ms) with its oracle changed: the expected label is the end that really stopped the native wait, under
+        a whole or a deadline-limited bound, never the caller's room. Ends: the cap; the wall end reached with 0.9995 ms left (rooms under 1 ms only: the room can only shrink);
+        a wall step that was taken back (any room, A1); the cap of a 29.999 s bound (the deadline's by rule).
+        RED on 564721d9: the cap end at every room under 1 ms, and the stepped wall end at every room of 1 ms or more."""
+        ms, hour = 10_000, 36_000_000_000
+        rooms = {"-1": -ms, "0": 0, "0.1": 1_000, "0.6": 6_000, "0.999": 9_990, "1.0": ms, "1.001": 10_010, "2": 2 * ms, "300": 300 * ms}
+        cases, points = [], []
+        for label, r in rooms.items():
+            cases.append(("cap", label, "SPEC_READ_TIMEOUT"))
+            points.append(self.reread_point(32_050 * ms, 6_000, 20_494_000 - r))
+            if r < ms:
+                cases.append(("wall-end", label, "DEADLINE_NEAR"))
+                points.append(self.reread_point(32_050 * ms, 32_050 * ms - (25_000 * ms + 9_995), 9_995 - r))
+            cases.append(("wall-step-taken-back", label, "DEADLINE_NEAR"))
+            points.append(self.reread_point(32_050 * ms, 0, 31_050 * ms - r, ((1_000 * ms, hour), (1_000 * ms + 1, 0))))
+            cases.append(("limited-bound", label, "DEADLINE_NEAR"))
+            points.append(self.reread_point(31_999 * ms, 0, 2_000 * ms - r))
+        self.assertEqual(len(points), 32)
+        for (end, room, want), row in zip(cases, self.reread_labels(points)):
+            with self.subTest(end=end, room_ms=room):
+                self.assertEqual(row["label"], want, row)
+
+    def test_supp_reread_r8_adv_a1_a2_the_cause_is_the_same_whoever_looks_and_however_late(self) -> None:
+        """Adversary A1 and A2 on 4d965a0a, with the r9 rule (hub decision 1: the look that finds the bound over decides, and one that finds both ends passed answers the deadline).
+        No clock step, a stalled read, the full 30 s cap. A1: 30000.8 ms left at the native entry is a tie, the deadline's, whether the waiter or
+        the worker looks first (the worker looked at exactly 30000 ms and said cap). A2: with 32050 ms left the cap ends the wait at 30000 ms. A first look at 32040 ms still
+        says so; one at 32100 ms, past both ends, cannot tell and answers the deadline (r8 expected the cap there: changed in r9). The mirror: a wall end reached first stays the deadline's however late the look is."""
+        ms = 10_000
+        start, room = 20_492_000, 32_050 * ms
+        cases = {
+            "a1-the-waiter-looks-first": (self.reread_point(room, start), "DEADLINE_NEAR", "deadline"),
+            "a1-the-worker-looks-first": (self.reread_point(room, start, worker=(start + 1_000 * ms, 29_000 * ms, 0)), "DEADLINE_NEAR", "deadline"),
+            "a2-the-waiter-looks-before-the-end": (self.reread_point(room, late=(30_000 * ms, 2_040 * ms)), "SPEC_READ_TIMEOUT", "cap"),
+            "a2-the-worker-looks-before-the-end": (self.reread_point(room, worker=(1_000 * ms, 31_040 * ms, 0)), "SPEC_READ_TIMEOUT", "cap"),
+            "a2-the-waiter-looks-past-both": (self.reread_point(room, late=(30_000 * ms, 2_100 * ms)), "DEADLINE_NEAR", "deadline"),
+            "a2-the-worker-looks-past-both": (self.reread_point(room, worker=(1_000 * ms, 31_100 * ms, 0)), "DEADLINE_NEAR", "deadline"),
+            "mirror-the-waiter-looks-late": (self.reread_point(room, 7_049 * ms, late=(8_049 * ms, 60_000 * ms)), "DEADLINE_NEAR", "deadline"),
+            "mirror-the-worker-looks-late": (self.reread_point(room, 7_049 * ms, worker=(8_049 * ms, 60_000 * ms, 0)), "DEADLINE_NEAR", "deadline"),
+        }
+        # adversary A1 on 6c0b222f: the looking thread is suspended between its two clock reads, so one sample alone puts the ends 1.2 ms (or 2 s) apart
+        for n in (1, 2, 3):
+            cases[f"a-tie-seen-through-{n}-suspensions-of-0.4-ms"] = (self.reread_point(room, start, pause=(start + 30_000 * ms, 4_000, n)), "DEADLINE_NEAR", "deadline")
+            cases[f"a-tie-seen-by-the-worker-through-{n}"] = (self.reread_point(room, start, worker=(start + 1_000 * ms, 29_000 * ms, 0), pause=(start + 30_000 * ms, 4_000, n)), "DEADLINE_NEAR", "deadline")
+            cases[f"the-cap-first-through-{n}-suspensions-of-5-s"] = (self.reread_point(room, pause=(30_000 * ms, 5_000 * ms, n)), "SPEC_READ_TIMEOUT", "cap")
+            cases[f"the-end-first-through-{n}-suspensions-of-9-s"] = (self.reread_point(room, 7_049 * ms, pause=(32_050 * ms, 9_000 * ms, n)), "DEADLINE_NEAR", "deadline")
+        for (name, (_, label, stop)), row in zip(cases.items(), self.reread_labels([c[0] for c in cases.values()])):
+            with self.subTest(name):
+                self.assertEqual((row["label"], row["stop"]), (label, stop), row)
+
+    def test_supp_reread_r8_b1_label_and_stop_cause_property(self) -> None:
+        """Generated: every timing input of the re-read (the room at the bound, the delay before the native wait, who looks at the clocks first and how late, the delay before the
+        caller looks) against an exact integer oracle of the native wait. r9: the first look that finds the bound over decides, so the oracle takes that look's time (the first end, plus
+        how late the look is): the cap ended it when the wall end is then still one whole ms or more away, else the deadline did (a tie, or both passed). The label is
+        SPEC_READ_TIMEOUT exactly when the bound is the whole cap and the cap ended the wait; no delay after that look ever matters."""
+        ms, rng = 10_000, random.Random(1136)
+        rows = []   # (room, start delay, resume delay, who looks first, how long after the first end)
+        for edge in (30_000, 29_999, 30_001):   # the tie and one ms on each side of it, at each fraction of a ms
+            for frac in (0, 1, 5_000, 9_999):
+                for resume in (0, 1, 2_000 * ms, 60_000 * ms):
+                    rows += [(40_000 * ms, 40_000 * ms - edge * ms - frac, resume, who, resume) for who in ("on-time", "waiter", "worker")]
+        for room in (32_000 * ms - 1, 32_000 * ms, 32_000 * ms + 1, 2_000 * ms, 2_000 * ms + 1, 2_001 * ms, 0, -1):   # the whole-cap edge, a bound of 0 and 1 ms, no room
+            rows += [(room, 0, 0, "on-time", 0), (room, 0, 5_000 * ms, "on-time", 0)]
+        for i in range(200):
+            room = rng.randint(-1_000 * ms, 70_000 * ms)
+            rows.append((room, rng.choice((0, rng.randint(0, 3_000 * ms), max(0, room - rng.randint(0, 31_000 * ms)))), rng.choice((0, rng.randint(0, 2 * ms), rng.randint(0, 60_000 * ms))),
+                         ("on-time", "waiter", "worker")[i % 3], rng.choice((0, rng.randint(0, 2 * ms), rng.randint(0, 60_000 * ms)))))
+        want, points, late_rows, past_both = [], [], 0, 0
+        for room, start, resume, who, after in rows:
+            bound = min(30.0, room / 10_000_000 - 2.0)
+            bound_ms, wall = int(max(0.0, bound) * 1000.0), room - start
+            first, seams = min(bound_ms * ms, wall), {}   # the first end, in ticks after the native entry; the look comes in the first 50 ms slice, `after` ticks past that end
+            look = first
+            if who != "on-time" and first >= 100 * ms:
+                late_rows += 1
+                look += after
+                jump = first + after - 50 * ms
+                seams = {"late": (start + 50 * ms, jump)} if who == "waiter" else {"worker": (start + 50 * ms, jump, 0)}
+            stop = "deadline" if wall <= 0 or (bound_ms > 0 and wall - look < ms) else "cap"
+            want.append(("SPEC_READ_TIMEOUT" if bound >= 30.0 and stop == "cap" else "DEADLINE_NEAR", stop))
+            past_both += stop == "deadline" and wall // ms > bound_ms > 0
+            # the look itself is suspended 0 to 3 times after a wall-clock read (only where a wait runs: a suspension before the native entry is the start delay)
+            pause = (start + first, rng.choice((1, 4_000, ms, 5_000 * ms)), rng.randint(0, 3)) if first > 0 else ()
+            points.append(self.reread_point(room, start, resume, pause=pause, **seams))
+        self.assertGreater(min(want.count(w) for w in (("SPEC_READ_TIMEOUT", "cap"), ("DEADLINE_NEAR", "cap"), ("DEADLINE_NEAR", "deadline"))), 20, "the generator must reach every class")
+        self.assertGreater(late_rows, 150, "the generator must reach the late looks")
+        self.assertGreater(past_both, 5, "the generator must reach looks that come past both ends though the cap ran out first")
+        got = [(g["label"], g["stop"]) for g in self.reread_labels(points)]
+        bad = [(r, g, w) for r, g, w in zip(rows, got, want) if g != w]
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rows)} re-reads disagree with the exact oracle")
+
+    def test_r8_adv_a5_the_reader_works_in_a_process_that_loaded_an_older_native_type(self) -> None:
+        """Adversary A5 on 4d965a0a: the native type is process-wide, so a shell that had imported an older module kept its type, whose ReadWithin has no stop cause, and every read
+        failed at overload resolution. The reader now answers OK, FAILED and TIMEOUT with its cause there, and the older type stays for the callers that use it. Adversary A3 on
+        6c0b222f: an older type that has a stop cause but another rule is not this module's reader either; only a type compiled from this very source is."""
+        spec = self.specs[0]
+        old = ("public static class VenueLegSpecNative { @@ "
+               "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { string i; return ReadWithin(p, d, t, n, out b, out e, out i); } "
+               "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e, out string i) { b = new byte[] { 7 }; e = null; i = \"old\"; return 0; } }")
+        with_stop = ("public const int StopCap = 1; public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e, out string i, out int s) "
+                     "{ b = null; e = null; i = null; s = 2; return 2; }")
+        for name, extra in (("no-stop-cause", ""), ("another-stop-rule", with_stop)):
+            with self.subTest(name):
+                got = pwsh_text(
+                    f"Add-Type -TypeDefinition '{old.replace('@@', extra)}'; $out = @(); foreach ($round in 1, 2) {{ Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+                    f"$a = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; $b = Read-VenueLegSpecBytesWithin -Path '{spec}.gone' -BoundSec 30; "
+                    f"$c = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 0; $d = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc ([datetime]'2000-01-01'); "
+                    "$out += \"$($a.state)/$($a.stop)/$($a.bytes.Length) $($b.state)/$($b.stop) $($c.state)/$($c.stop) $($d.state)/$($d.stop)\" }; "
+                    f"$x = $null; $y = $null; $out += [VenueLegSpecNative]::ReadWithin('{spec}', 0, 1000, 0, [ref]$x, [ref]$y); $out -join ';'")
+                one = f"OK//{spec.stat().st_size} FAILED/ TIMEOUT/cap TIMEOUT/deadline"
+                self.assertEqual(got, f"{one};{one};0")
+
+    def test_supp_reread_r8_a3_the_real_bound_call_keeps_its_reserve(self) -> None:
+        """Pass r7b A3: no row drove the re-read through its own Get-VenueLegSpecReadBoundSec call near the deadline, so a wrong -ReserveSec there changed no row. With 30.8 s left the
+        bound is 28.8 s, not the whole cap, so its timeout is DEADLINE_NEAR; the same point on a copy that passes -ReserveSec 0 is SPEC_READ_TIMEOUT, which this row would catch."""
+        call = "$sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $suppSpecReadCapSec"
+        point = [self.reread_point(30_800 * 10_000)]
+        self.assertEqual(self.reread_labels(point)[0]["label"], "DEADLINE_NEAR")
+        self.assertEqual(self.reread_labels(point, [(call, call + " -ReserveSec 0")])[0]["label"], "SPEC_READ_TIMEOUT", "the row cannot see a wrong reserve")
+
+    def test_r8_the_native_bound_records_the_first_end_that_stopped_it(self) -> None:
+        """The cause where it is made (Bound): 0 none yet, 1 the relative cap, 2 the absolute end. ops: a number moves the clock by that many ticks; 'over' and 'left' ask the bound.
+        A tie at one sample is the absolute end's, and so is a sample that finds both ends passed (r9: the two cap-first-seen-late rows changed from the cap); a cause that is set
+        never changes, whatever runs out or steps back afterwards."""
+        ms, hour = 10_000, 36_000_000_000
+        cases = {
+            "nothing-over": (1000, 5000 * ms, (), [999 * ms, "over", "left", "cause"], "False 1 0"),
+            "cap-first-by-over": (1000, 5000 * ms, (), [1000 * ms, "over", "cause", 9000 * ms, "over", "left", "cause"], "True 1 True 0 1"),
+            "cap-first-by-left": (1000, 5000 * ms, (), [1000 * ms, "left", "cause", 9000 * ms, "over", "left", "cause"], "0 1 True 0 1"),
+            "end-first-by-over": (5000, 1000 * ms, (), [1000 * ms, "over", "cause", 9000 * ms, "over", "left", "cause"], "True 2 True 0 2"),
+            "end-first-by-left-under-one-ms": (5000, 1000 * ms + 8_000, (), [1000 * ms, "over", "cause", "left", "cause", 9000 * ms, "over", "cause"], "False 0 0 2 True 2"),
+            # adversary A1/A2 on 4d965a0a, r9 rule: a sample past both ends is the deadline's, whoever takes it; ends less than 1 ms apart are a tie, the deadline's
+            "cap-first-seen-late-by-over": (1000, 5000 * ms, (), [9000 * ms, "over", "cause"], "True 2"),
+            "cap-first-seen-late-by-left": (1000, 5000 * ms, (), [9000 * ms, "left", "cause"], "0 2"),
+            "cap-first-seen-before-the-end-by-over": (1000, 5000 * ms, (), [4999 * ms, "over", "cause"], "True 1"),
+            "cap-first-seen-before-the-end-by-left": (1000, 5000 * ms, (), [4999 * ms, "left", "cause"], "0 1"),
+            "end-first-seen-late-by-over": (5000, 1000 * ms, (), [9000 * ms, "over", "cause"], "True 2"),
+            "tie-under-one-ms-by-over": (1000, 1000 * ms + 8_000, (), [1000 * ms, "over", "cause"], "True 2"),
+            "tie-under-one-ms-by-left": (1000, 1000 * ms + 8_000, (), [1000 * ms, "left", "cause"], "0 2"),
+            "one-whole-ms-apart-is-the-cap's": (1000, 1001 * ms, (), [1000 * ms, "over", "cause"], "True 1"),
+            "both-at-once-by-over": (1000, 1000 * ms, (), [1000 * ms, "over", "cause"], "True 2"),
+            "both-at-once-by-left": (1000, 1000 * ms, (), [1000 * ms, "left", "cause"], "0 2"),
+            "no-absolute-end": (1000, None, (), [1000 * ms, "over", "cause"], "True 1"),
+            "end-then-the-clock-steps-back": (5000, 1000 * ms, ((500 * ms, hour), (501 * ms, 0)), [500 * ms, "over", "cause", 1 * ms, "over", "cause", 9000 * ms, "left", "cause"], "True 2 True 2 0 2"),
+        }
+        points = [{"kind": "bound", "cap": cap, "end": end, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": [-1, 0, 0], "ops": ops}
+                  for cap, end, steps, ops, _ in cases.values()]
+        # adversary A4 on a73aa2a5: this look has read "running"; the other thread then sees the end (the clock is an hour ahead for one tick), records it and gives up; this look's own
+        # clock readings are live again. It answers the record, not its readings.
+        for op, over in (("over", "True"), ("left", "0")):
+            cases[f"recorded-by-the-other-thread-during-this-look-{op}"] = (30_000, 120_000 * ms, ((1_000 * ms + 1, hour), (1_000 * ms + 2, 0)), (), f"- {over} 2 True 2")
+            points.append({"kind": "bound", "cap": 30_000, "end": 120_000 * ms, "at": [1_000 * ms + 1, 1_000 * ms + 2], "by": [hour, 0], "worker": [-1, 0, 0],
+                           "ops": [1_000 * ms, "other-sees-the-end", op, "cause", "over", "cause"]})
+        # adversary A2 on 6c0b222f: "not over" is answered from ONE wall-clock read, the last thing before the answer. Suspended 2 ms after every read, a look that reads again and again
+        # answered "not over" at 101 ms, past the end at 100 ms, from a reading taken at 99 ms.
+        cases["not-over-comes-from-one-wall-read"] = (0, 0, (), (), "False 83")
+        points.append({"kind": "bound", "cap": 1000, "end": 100 * ms, "at": [], "by": [], "worker": [-1, 0, 0], "pause": [81 * ms, 2 * ms, 10], "ops": [81 * ms, "over", "now"]})
+        for (name, case), got in zip(cases.items(), self.fake_clock_answers(points)):
+            with self.subTest(name):
+                self.assertEqual(got, case[4])
+
+    def test_r8_the_reader_says_which_end_stopped_it(self) -> None:
+        """Read-VenueLegSpecBytesWithin's `stop`: 'cap' or 'deadline' on a TIMEOUT, '' on any other answer. worker = (its time, clock moved on before it looks, clock moved on before
+        the caller looks): the worker can see an end first, and its cause stands however late the caller resumes and whatever else has run out by then."""
+        ms, hour = 10_000, 36_000_000_000
+        none = (-1, 0, 0)
+        cases = {   # bound s, absolute end (ticks from now, None = none), wall steps, worker, missing file, answer
+            "cap-first": (30, 32_000 * ms, (), none, False, "TIMEOUT/cap"),
+            "end-first": (30, 20_000 * ms, (), none, False, "TIMEOUT/deadline"),
+            "both-at-once": (30, 30_000 * ms, (), none, False, "TIMEOUT/deadline"),
+            "cap-with-no-end": (30, None, (), none, False, "TIMEOUT/cap"),
+            "entry-no-bound": (0, 5_000 * ms, (), none, False, "TIMEOUT/cap"),
+            "entry-no-bound-no-end": (-1, None, (), none, False, "TIMEOUT/cap"),
+            "entry-end-passed": (30, 0, (), none, False, "TIMEOUT/deadline"),
+            "entry-no-bound-and-end-passed": (0, -1, (), none, False, "TIMEOUT/deadline"),
+            "entry-under-one-ms": (30, 1, (), none, False, "TIMEOUT/deadline"),
+            "worker-sees-the-end-first": (30, 40_000 * ms, ((1_000 * ms, hour), (1_001 * ms, 0)), (1_000 * ms, 0, 31_000 * ms), False, "TIMEOUT/deadline"),
+            "worker-sees-the-cap-first": (30, 30_500 * ms, (), (1_000 * ms, 29_000 * ms, 10_000 * ms), False, "TIMEOUT/cap"),
+            "answered-then-the-caller-sleeps-past-the-cap": (30, 90_000 * ms, (), (1_000 * ms, 0, 40_000 * ms), False, "TIMEOUT/cap"),
+            "answered-then-the-caller-sleeps-past-the-end": (30, 20_000 * ms, (), (1_000 * ms, 0, 20_000 * ms), False, "TIMEOUT/deadline"),
+            "ok": (30, 40_000 * ms, (), (1_000 * ms, 0, 0), False, "OK/"),
+            "failed": (30, 40_000 * ms, (), (1_000 * ms, 0, 0), True, "FAILED/"),
+        }
+        points = [{"kind": "read", "bound": bound, "end": end, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": list(worker), "missing": missing}
+                  for bound, end, steps, worker, missing, _ in cases.values()]
+        for (name, case), got in zip(cases.items(), self.fake_clock_answers(points)):
+            with self.subTest(name):
+                self.assertEqual(got, case[5])
+
+    def test_r9_a1_the_look_that_sees_the_end_decides_its_cause(self) -> None:
+        """Adversary A1 on 41fa4fbd, both directions, swept. The bound asked the clocks again after the look that found it over, so a wall clock that moved while the looking thread
+        was suspended there changed the cause. (end-seen) a look sees the deadline through a step of one hour that is then taken back: the deadline's, however long the suspension.
+        (cap-seen) a look sees the cap run out with the end far away, and the clock then jumps an hour: the cap's. (jump-inside) the jump falls between the look's own two clock
+        reads, so the one sample shows both ends passed: the deadline's, by rule. The first row is the adversary's input. RED on 41fa4fbd: end-seen once the suspension passes the
+        cap, and every cap-seen row."""
+        ms, hour, room = 10_000, 36_000_000_000, 120_000 * 10_000
+        rows = {"adversary-a1": (self.reread_point(room, steps=((1_000 * ms, hour), (1_000 * ms + 1, 0)), pause=(1_000 * ms, 31_000 * ms, 1)), "DEADLINE_NEAR", "deadline")}
+        for by in (1, 4_000, ms, 3 * ms, 28_999 * ms, 29_000 * ms, 29_001 * ms, 60_000 * ms):
+            for back in sorted({1, by // 2 or 1, by}):   # the clock moves this long after the look, never later than the thread resumes
+                for who, worker in (("waiter", (-1, 0, 0)), ("worker", (1_000 * ms, 0, 0))):
+                    rows[f"end-seen-{who}-{by}-{back}"] = (self.reread_point(room, steps=((1_000 * ms, hour), (1_000 * ms + back, 0)), worker=worker, pause=(1_000 * ms, by, 1)),
+                                                           "DEADLINE_NEAR", "deadline")
+                rows[f"cap-seen-waiter-{by}-{back}"] = (self.reread_point(room, steps=((30_000 * ms + back, hour),), pause=(30_000 * ms, by, 1)), "SPEC_READ_TIMEOUT", "cap")
+                rows[f"jump-inside-waiter-{by}-{back}"] = (self.reread_point(room, steps=((30_000 * ms + back, hour),), mono_pause=(30_000 * ms, by, 1)), "DEADLINE_NEAR", "deadline")
+        self.assertGreaterEqual(len(rows), 80)
+        for (name, (_, label, stop)), row in zip(rows.items(), self.reread_labels([r[0] for r in rows.values()])):
+            with self.subTest(name):
+                self.assertEqual((row["label"], row["stop"]), (label, stop), row)
+
+    def test_r9_a2_no_suspension_in_the_look_holds_the_caller(self) -> None:
+        """Adversary A2 on 41fa4fbd: the bound looked for its cause in a loop of up to 1000 attempts, so a 3 ms suspension in each held the caller about 3 s, and then named the wrong
+        end. One look now answers: with every Stopwatch read (and, second kind, every wall read) from the cap on suspended, for n, 2n and 4n reads, the caller is back within one
+        50 ms slice plus ONE such suspension of the cap, for every gap between the two ends. The cause is the one sample's: the cap's while the end is a whole ms away at its wall
+        read. RED on 41fa4fbd: held for a multiple of the suspension, growing with the gap's ambiguity."""
+        ms, room = 10_000, 32_050 * 10_000
+        cases, points = [], []
+        for kind in ("mono_pause", "pause"):
+            for gap in (0, 5_000, ms, 2 * ms, 3 * ms, 4 * ms, 10 * ms):   # the wall end this long after the cap
+                for by in (1, ms, 3 * ms, 49 * ms):
+                    for reads in (500, 1_000, 2_000):
+                        start = room - 30_000 * ms - gap
+                        cases.append((kind, gap, by, reads, start + 30_000 * ms, "cap" if gap - (by if kind == "mono_pause" else 0) >= ms else "deadline"))
+                        points.append(self.reread_point(room, start, **{kind: (start + 30_000 * ms, by, reads)}))
+        bad = []
+        for (kind, gap, by, reads, first, stop), row in zip(cases, self.reread_labels(points)):
+            held = row["endedAt"] - first
+            if held > 50 * ms + by or row["stop"] != stop:
+                bad.append(f"{kind} gap={gap} suspension={by} reads={reads}: held {held} ticks, stop {row['stop']} (want {stop})")
+        self.assertEqual(bad[:6], [], f"{len(bad)} of {len(cases)}")
+
+    def test_r9_a3_a_clock_that_steps_back_after_the_look_starts_no_new_read(self) -> None:
+        """Adversary A3 on 41fa4fbd: the waiter saw the end, then worked out the cause from further clock reads, and only then marked the bound over; a clock stepped back in between
+        let the worker start one more open, identity query or buffer read. The look's result is now recorded with no clock read after it, so the worker, run at the first clock read
+        after the look (or, when there is none, once the answer is back) with the clock back in place, starts nothing. Swept over when the end is seen and where the worker
+        stalls (before its open, or inside it: that open is the only I/O). RED on 41fa4fbd at every point."""
+        ms, hour = 10_000, 36_000_000_000
+        cases, points = [], []
+        for at in (50, 100, 1_000, 15_000, 29_900, 29_950):
+            for in_open in (False, True):
+                cases.append((at, in_open))
+                points.append(self.reread_point(120_000 * ms, steps=((at * ms, hour), (at * ms + 1, 0)), race=(at * ms, in_open)))
+        for (at, in_open), row in zip(cases, self.reread_labels(points)):
+            with self.subTest(seen_at_ms=at, stalled_in_open=in_open):
+                self.assertEqual((row["io"], row["raced"], row["stop"], row["label"]), (int(in_open), False, "deadline", "DEADLINE_NEAR"), row)
+
+    GATE_CLOCK_DRIVER = r"""param([string]$Runner, [string]$PointsFile)
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $Runner
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+$errs = $null; $toks = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$toks, [ref]$errs)
+if (@($errs).Count) { throw "the runner does not parse: $($errs[0].Message)" }
+foreach ($f in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if ($f.Name -cin 'Get-GateLogs', 'Get-RateTable') { . ([scriptblock]::Create($f.Extent.Text.Replace('[DateTime]::UtcNow', '[VcClock]::UtcNow'))) }
+}
+$hit = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -ceq '$PreferQuietWindows -and -not $planDeadlineHit' })
+if ($hit.Count -ne 1) { throw "expected one quiet-window block, found $($hit.Count)" }
+$block = [scriptblock]::Create($hit[0].Extent.Text.Replace('[DateTime]::UtcNow', '[VcClock]::UtcNow'))
+$script:lines = [Collections.Generic.List[string]]::new()
+function L([string]$Text) { $script:lines.Add($Text) }
+$PreferQuietWindows = $true; $Venue = 'bachelor'
+foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumerate)) {
+    [VcClock]::Reset([long[]]@(), [long[]]@(), -1, 0, 0)
+    $global:vcOpens = 0; $global:vcFail = [int]$p.fail
+    $GateLogPath = @($p.logs); $planDeadlineHit = $false; $rateTable = $null; $threw = ''; $script:lines.Clear()
+    $deadline = [VcClock]::UtcNow.AddMinutes(10)
+    if ($null -ne $p.at) { [VcClock]::Blip([long]$p.at, [long]$p.reads) }
+    try { . $block } catch { $threw = 'threw' }
+    [pscustomobject]@{ hit = [bool]$planDeadlineHit; table = [bool]($null -ne $rateTable); lines = $script:lines.Count; threw = $threw; opens = $global:vcOpens
+        probes = $(if ($null -ne $rateTable) { [int]($rateTable | Measure-Object -Property probes -Sum).Sum } else { 0 }) } | ConvertTo-Json -Compress
+}
+"""
+
+    def test_r9_a5_a_deadline_seen_while_the_gate_logs_are_read_is_kept(self) -> None:
+        """Adversary A5 on 41fa4fbd, swept on the fake clock over the runner's OWN quiet-window block and the module's OWN reader: 1 to 3 logs of 10 s each, the deadline passing at once
+        or inside log j, seen by the next 1, 2, 3 or all wall-clock reads before the clock steps back, and three endings of log j (it reads well; it holds a record whose stamp is no date,
+        the clock being back before the failure is caught; the read itself fails). Oracle: a deadline that passed by the end of a read is kept ($planDeadlineHit, which ends the run
+        with exit 3): no table, no table line, nothing thrown, no further log opened. With no deadline passed, every record is published, and a failure is still thrown.
+        RED on 41fa4fbd: a good log followed by another one with the clock back after one read, and every bad record."""
+        sec = 10_000_000
+        runner = self.fake_clock_runner([])
+        vc = runner.parent / "VenueChain.psm1"
+        text = vc.read_text(encoding="utf-8")
+        a, b = text.index("function ConvertFrom-VenueGateLog {"), text.index("function Get-VenueQuietRateTable {")
+        fn = text[a:b]
+        for old, new in (("[IO.File]::ReadAllLines($p)", "$([VcClock]::Advance(100000000); $global:vcOpens++; if ($global:vcFail -eq $global:vcOpens) { throw 'fixture: the read failed' }; [IO.File]::ReadAllLines($p))"),
+                         ("$utc = [DateTime]::ParseExact(", "if ($m.Groups[2].Value -ceq '20260230T100000') { [VcClock]::EndBlip() }; $utc = [DateTime]::ParseExact(")):
+            self.assertEqual(fn.count(old), 1, f"the gate-log reader's anchor changed: {old!r}")
+            fn = fn.replace(old, new)
+        self.assertIn("[DateTime]::UtcNow", fn)
+        vc.write_text(text[:a] + fn.replace("[DateTime]::UtcNow", "[VcClock]::UtcNow") + text[b:], encoding="utf-8")
+        good, bad = [], []
+        for i in range(3):
+            g, x = self.case / f"good-{i}.log", self.case / f"bad-{i}.log"
+            g.write_text(f"PROBE venue-quiet-probe-2026122{i}T120000000Z bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
+            x.write_text(f"PROBE venue-quiet-probe-20260230T10000000{i}Z bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
+            good.append(str(g))
+            bad.append(str(x))
+        cases, points = [], []
+        for n in (1, 2, 3):
+            for j in range(0, n + 1):   # 0: the deadline passes before the first look
+                for ending in (("reads",) if j == 0 else ("reads", "bad-record", "read-fails")):
+                    for reads in (None, 1, 2, 3, 1_000):   # None: the deadline never passes
+                        if j == 0 and reads is None:
+                            continue
+                        logs = [bad[k] if ending == "bad-record" and k == j - 1 else good[k] for k in range(n)]
+                        points.append({"logs": logs, "fail": j if ending == "read-fails" else 0, "at": None if reads is None else (0 if j == 0 else (j - 1) * 10 * sec + 5 * sec), "reads": reads or 0})
+                        cases.append((n, j, ending, reads))
+        self.assertGreater(len(cases), 90)
+        driver, data = runner.parent / "gate-clock-driver.ps1", runner.parent / "gate-clock-points.json"
+        driver.write_text(self.GATE_CLOCK_DRIVER, encoding="utf-8")
+        data.write_text(json.dumps(points), encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(driver), "-Runner", str(runner), "-PointsFile", str(data)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = [json.loads(x) for x in r.stdout.splitlines()]
+        self.assertEqual(len(rows), len(cases), r.stdout + r.stderr)
+        wrong = []
+        for (n, j, ending, reads), row in zip(cases, rows):
+            if reads is not None:
+                want = {"hit": True, "table": False, "lines": 0, "threw": "", "opens": j, "probes": 0}
+            elif ending == "reads":
+                want = {"hit": False, "table": True, "lines": 1, "threw": "", "opens": n, "probes": n}
+            else:
+                want = {"hit": False, "table": False, "lines": 0, "threw": "threw", "opens": j, "probes": 0}
+            if row != want:
+                wrong.append(f"logs={n} passes-in={j} ending={ending} seen-by={reads}: {row}")
+        self.assertEqual(wrong[:6], [], f"{len(wrong)} of {len(cases)}")
+
+    def test_supp_reread_timeout_is_judged_by_the_readers_stop_cause(self) -> None:
+        """Pass-7 A8 class sweep (static): the supplementary re-read takes its TIMEOUT class from the whole-cap bound and the reader's stop cause, with no clock of its own (r8, sol B1).
+        Read-PlanSpec and the identity census keep their measured whole wait and the base's 2 s rule (OPEN A1 there)."""
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("$fullWait = ($capBound -and $planSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($bound * 1000.0))", text)
+        self.assertIn("if ($fullWait -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }", text)
+        self.assertIn("if ($gBound -lt 30.0 -or $gSw.Elapsed.TotalMilliseconds -lt [Math]::Floor($gBound * 1000.0) -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) "
+                      "{ $planDeadlineHit = $true }", text)
+        core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
+        self.assertIn("if (-not ($sBound -ge $suppSpecReadCapSec -and $sRead.stop -ceq 'cap')) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'", core)
+        self.assertNotIn("Stopwatch", core, "the re-read's class is the reader's answer, not a time the caller measured")
 
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected
     def test_busy_ultra_magnus_is_a_typed_skip_and_bachelor_is_unaffected(self) -> None:
