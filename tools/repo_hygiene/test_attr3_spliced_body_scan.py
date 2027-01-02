@@ -138,6 +138,14 @@ Math::Floor Math::Max Math::Min System.Collections.Generic.HashSet[int64]::new S
 System.Collections.Generic.Queue[int64]::new System.Collections.Generic.Queue[object]::new
 """.split())
 INERT_INSTANCE |= frozenset(".Dequeue() .Enqueue()".split())
+# GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the gate's exact counter reader (Test-GuiSmokeIntegerLiteral, Get-GuiSmokeExactCounter) and the source-frame oracle that calls it.
+# Integer constants, a decimal parse and truncation, and arbitrary-precision arithmetic on a string already in memory: values in, a value out. None opens, writes, moves or
+# deletes anything. A side-effecting call in the same body is still a finding.
+INERT_STATIC |= frozenset("""
+int64::MaxValue int64::MinValue decimal::Truncate decimal::TryParse
+Numerics.BigInteger::DivRem Numerics.BigInteger::Parse Numerics.BigInteger::Pow Numerics.BigInteger::Zero
+""".split())
+INERT_INSTANCE |= frozenset(".TrimStart()".split())
 # Read-only: they return data and cannot create, write, move or delete anything.
 INERT_STATIC |= frozenset("""
 Environment::GetFolderPath IO.DriveInfo::new IO.File::OpenRead IO.File::ReadAllBytes IO.File::ReadAllLines
@@ -391,6 +399,10 @@ _allow("Get-AttrCudaSelfHealMetrics",
        ("R4", "$Type::TryParse($raw, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)", 1))
 _allow("Get-AttrCudaGuiSmokeDisplaySelection",
        "fallback dot-source of the sibling gui-smoke-display-identity.ps1, taken only when ConvertFrom-GuiSmokeDisplayLog is NOT defined; the emitted job embeds that function, so the branch is dead there",
+       ("R3", ". (dot-source)", 1))
+
+_allow("Get-AttrCudaSourceFramesVerdict",
+       "fallback dot-source of the sibling gui-smoke-length-gate.ps1, taken only when Get-GuiSmokeExactCounter is NOT defined; the emitted job embeds that function, so the branch is dead there",
        ("R3", ". (dot-source)", 1))
 
 # ---- property sets whose receiver the scan could not prove is a fresh local object (ATTR3-SCAN-COVERAGE-LIMITS-1 L1) ----
@@ -671,7 +683,8 @@ class SplicedBodyScanOnRealSourcesTests(unittest.TestCase):
             text[:at] + "    New-Item -ItemType Directory -Path (Join-Path $Pub 'sneaky') -Force | Out-Null\n" + text[at:],
             encoding="utf-8",
         )
-        modules = (mutated, BACHELOR / "AttrCudaOwnerFootage.psm1", ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1")
+        modules = (mutated, BACHELOR / "AttrCudaOwnerFootage.psm1", ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1",
+                   ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1")
         main_job = BACHELOR / "playback-attr-3-cuda-job.ps1"
         # The template-only scan of the real job over the mutated module: blind to it.
         self.assertEqual(run_scan(generators=[main_job], modules=modules)["violations"], [])
@@ -697,7 +710,8 @@ class SplicedBodyScanOnRealSourcesTests(unittest.TestCase):
             text[:at] + "    New-Item -ItemType Directory -Path (Join-Path $Pub 'sneaky') -Force | Out-Null\n" + text[at:],
             encoding="utf-8",
         )
-        modules = (mutated, BACHELOR / "AttrCudaOwnerFootage.psm1", ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1")
+        modules = (mutated, BACHELOR / "AttrCudaOwnerFootage.psm1", ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1",
+                   ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1")
         main_job = BACHELOR / "playback-attr-3-cuda-job.ps1"
         found = in_scope([v for v in run_scan(generators=[main_job], modules=modules, splice_sources=[main_job])["splicedViolations"]
                           if v["rule"] != "splice"])

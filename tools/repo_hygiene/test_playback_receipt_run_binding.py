@@ -658,7 +658,10 @@ class PaceZeroTests(unittest.TestCase):
             module_text = MODULE.read_text(encoding="utf-8").replace("\r\n", "\n")
             old_module = "$pace -le 0"
             self.assertEqual(module_text.count(old_module), 1, "mutation anchor missing in the module")
-            mutated_module = Path(tmp) / "AttrCudaArtifacts.psm1"
+            # laid out like the tree: the module reads its counters with ..\gui-smoke-length-gate.ps1 (GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1)
+            (Path(tmp) / "gui-smoke-length-gate.ps1").write_bytes(GATE.read_bytes())
+            mutated_module = Path(tmp) / "bachelor" / "AttrCudaArtifacts.psm1"
+            mutated_module.parent.mkdir()
             mutated_module.write_text(module_text.replace(old_module, "$false"), encoding="utf-8")
             line = _good_line(pace_fps=0)
             run = lambda module: json.loads(_pwsh(  # noqa: E731
