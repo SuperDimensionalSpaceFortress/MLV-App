@@ -264,7 +264,7 @@ TEST(PlaybackRgb16ToRgb8, AHelperModeIsOnlyTheFirstArgument)
         return console_helper_mode(static_cast<int>(argv.size()), argv.data());
     };
     const char * const helpers[] = { "--rgb16to8-child", "--pipeline-noisy-helper", "--pipeline-match-helper", "--batch-pool-holder",
-                                     "--batch" };
+                                     "--run-receipt-child", "--batch" };
     for (const char * helper : helpers) {
         ASSERT_EQ(std::string(helper), modeOf({ helper, "x" }));
         ASSERT_EQ(std::string("--gtest-filter=A.B"), modeOf({ "--gtest-filter=A.B", "--hash-output", helper }));
@@ -303,8 +303,8 @@ TEST(PlaybackRgb16ToRgb8, TheHelperModeIsReadBeforeQtEditsTheArguments)
 // Class pin: a relaunch with a test selection runs main() past the snapshot unless the selection is refused, so every source of the
 // console tests and of tests/common that can make one is named here: it spells an option of the selection, or includes the rows that
 // do. minitest.h only reads the options. The relaunches are the rows of WrongTestSelection.EndsTheRunWithItsOwnCode and of
-// SelectionWithAnOptionOfQt.IsReadAfterQtTookIt: each of their children is refused before the snapshot, which
-// WrongTestSelection.IsRefusedBeforeThePlaybackSettingsSnapshot pins.
+// SelectionWithAnOptionOfQt.IsReadAfterQtTookIt, and RunReceipt.ARefusedSelectionKeepsItsCodeAndItsLine: each of their children is
+// refused before the snapshot, which WrongTestSelection.IsRefusedBeforeThePlaybackSettingsSnapshot pins.
 TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
 {
     const QString dashes = QStringLiteral("--");
@@ -328,7 +328,8 @@ TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
             if (selects(readRepoText(folder + name))) users << folder + name;
         }
     }
-    ASSERT_EQ(std::string("tests/common/minitest.h,tests/common/selection_rows.h,tests/console/test_wrong_test_selection.cpp"),
+    ASSERT_EQ(std::string("tests/common/minitest.h,tests/common/selection_rows.h,tests/console/test_run_receipt.cpp,"
+                          "tests/console/test_wrong_test_selection.cpp"),
               users.join(QLatin1Char(',')).toStdString());
 }
 
