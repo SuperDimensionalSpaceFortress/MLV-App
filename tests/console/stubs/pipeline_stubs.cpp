@@ -122,6 +122,8 @@ int llrpGetDarkFrameMode(mlvObject_t * video) { return video->llrawproc->dark_fr
 int llrpDarkFrameAppliedForCurrentThread(const mlvObject_t *) { return 0; }
 // The console stub does not reconstruct frames. Only the pipeline fixture can prove HQ was applied.
 int llrpGetLastDualIsoOutcome(void) { return LLRP_DUAL_ISO_OUTCOME_UNKNOWN; }
+void mlvAnalysisFrameReuseBegin(const mlvObject_t *, uint64_t) {}
+void mlvAnalysisFrameReuseEnd(void) {}
 void llrpSetDarkFrameMode(mlvObject_t * video, int value) { video->llrawproc->dark_frame = value; }
 int llrpGetDarkFrameExtStatus(mlvObject_t * video) { return video->llrawproc->dark_frame_filename ? 1 : 0; }
 int llrpGetDarkFrameIntStatus(mlvObject_t *) { return 0; }

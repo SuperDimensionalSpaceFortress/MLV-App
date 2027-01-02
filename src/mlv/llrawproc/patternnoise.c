@@ -25,6 +25,7 @@
 #include "wirth.h"
 #include "math.h"
 #include "patternnoise.h"
+#include "step_alloc.h"
 
 static int g_debug_flags;
 //#ifndef WIN32
@@ -75,7 +76,7 @@ static int pattern_noise_ensure_buffer(void ** buffer, size_t * capacity, size_t
         return 0;
     }
 
-    void * resized = realloc(*buffer, required_elements * element_size);
+    void * resized = llrp_step_realloc(*buffer, required_elements * element_size);
     if (!resized)
     {
         return 0;

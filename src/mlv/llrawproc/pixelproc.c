@@ -32,6 +32,7 @@
 #include "opt_med.h"
 #include "wirth.h"
 #include "pixelproc.h"
+#include "step_alloc.h"
 
 #define EV_RESOLUTION 65536
 #define EV2RAW_BLOCK 1024 /* divides EV_RESOLUTION; 8 KB of doubles on the stack of each thread */
@@ -133,7 +134,7 @@ static int chroma_smooth_ensure_capacity(chroma_smooth_scratch_t * scratch, size
     if( !scratch ) return 0;
     if( scratch->capacity >= pixel_count && scratch->buffer ) return 1;
 
-    uint16_t * resized = (uint16_t *)realloc(scratch->buffer, pixel_count * sizeof(uint16_t));
+    uint16_t * resized = (uint16_t *)llrp_step_realloc(scratch->buffer, pixel_count * sizeof(uint16_t));
     if( !resized ) return 0;
 
     scratch->buffer = resized;
@@ -162,7 +163,7 @@ void chroma_smooth(int method,
     {
         if( scratch ) return;
 
-        buf = (uint16_t *)malloc(pixel_count * sizeof(uint16_t));
+        buf = (uint16_t *)llrp_step_malloc(pixel_count * sizeof(uint16_t));
         if( !buf ) return;
         active_scratch->buffer = buf;
         active_scratch->capacity = pixel_count;
@@ -438,13 +439,13 @@ static int add_pixel_to_map(pixel_map * map, int x, int y)
     {
         map->capacity = 50;
         if(!map->type) map->capacity = 25000;
-        map->pixels = malloc(sizeof(pixel_xy) * map->capacity);
+        map->pixels = llrp_step_malloc(sizeof(pixel_xy) * map->capacity);
         if(!map->pixels) goto malloc_error;
     }
     else if(map->count >= map->capacity)
     {
         map->capacity *= 2;
-        pixel_xy * pixels = realloc(map->pixels, sizeof(pixel_xy) * map->capacity);
+        pixel_xy * pixels = llrp_step_realloc(map->pixels, sizeof(pixel_xy) * map->capacity);
         if(!pixels) goto malloc_error;
         map->pixels = pixels;
     }
@@ -482,8 +483,12 @@ static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, in
     char file_name[1024];
     sprintf(file_name, "%x_%ix%i%s", camera_id, raw_width, raw_height, file_ext);
     FILE* f = fopen(file_name, "r");
-    if(!f) return 0;
-    
+    if(!f)
+    {
+        if(errno != ENOENT) llrp_step_note_failure(); // there is a file, and it may open the next time
+        return 0;
+    }
+
     uint32_t cam_id = 0x0;
     if(fscanf(f, "#FPM%*[ ]%X%*[^\n]", &cam_id) != 1)
     {
@@ -502,6 +507,7 @@ static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, in
             return 0; //malloc error
         }
     }
+    if(ferror(f)) llrp_step_note_failure(); // a part of the map is missing
 
 #ifndef STDOUT_SILENT
     printf("\nUsing %s pixel map: '%s'\n"FMT_SIZE" pixels loaded\n", map_type, file_name, map->count);

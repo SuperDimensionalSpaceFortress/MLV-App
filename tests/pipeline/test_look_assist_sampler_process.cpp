@@ -3,6 +3,7 @@
 
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "curve_engine_faults.h"
 #include "look_assist_sampler_test_child.h"
 
 #include "../../platform/qt/DynamicLookAssistDelivery.h"
@@ -664,6 +665,10 @@ struct LookupWatch : QAbstractFileEngineHandler
     }
 };
 
+// While a thread is named here, new on it refuses anything larger than one word, once: the unwinding after that needs memory again.
+std::atomic<DWORD> refusedThread{0};
+std::atomic<int> refusedAllocations{0};
+
 // The child's side of each failure the player must survive. This one tries to write the clip before and after sampling it.
 QByteArray writtenDuringSampling(const QString &path)
 {
@@ -703,6 +708,21 @@ QByteArray slowToReply(const QString &path)
     static bool sampled = false;
     if (sampled) Sleep(1000);
     sampled = true;
+    return Source::fingerprint(path);
+}
+
+// The child has read the whole request by now. It says so, and samples once the player waits for its end and reads nothing until then.
+const QString requestIsHere = QStringLiteral(".request");
+const QString playerWaits = QStringLiteral(".waits");
+QByteArray fingerprintOnceThePlayerWaits(const QString &path)
+{
+    static bool told = false;
+    const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
+    if (!told)
+    {
+        told = writeFile(log + requestIsHere, "");
+        for (int look = 0; look < 3000 && !QFile::exists(log + playerWaits); ++look) Sleep(10);
+    }
     return Source::fingerprint(path);
 }
 
@@ -891,6 +911,10 @@ Sampler::IsolatedOutcome outcomeOf(const Sampler::IsolatedSampler &child, Sample
     return outcome;
 }
 
+// The end of a record that no child gave the curve for.
+const QString noChildTimes = QStringLiteral(
+    " launch_ms=-1 first_sample_ms=-1 last_sample_ms=-1 samples=-1 child_cpu_ms=-1 child_read_mb=-1");
+
 // A failed child: the in-process sampler ran once, gave the in-process curve, and says why it had to.
 void assertFellBackOnce(const Arm &arm, const Arm &reference, const char *reason, int launches, int childProgress = 0)
 {
@@ -905,9 +929,22 @@ void assertFellBackOnce(const Arm &arm, const Arm &reference, const char *reason
     ASSERT_TRUE(arm.childrenGone());
     ASSERT_TRUE(arm.result.recordFields().startsWith(
         QStringLiteral("mode=inprocess fallback=%1 elapsed_ms=").arg(QLatin1String(reason))));
+    ASSERT_TRUE(arm.result.recordFields().endsWith(noChildTimes));
 }
 
 } // namespace
+
+// Asked by every operator new(size_t) of this program: pipeline_tests.pro links with --wrap=_Znwy, and curve_engine_faults.cpp defines
+// that function. The Qt and runtime libraries keep theirs.
+void look_assist_sampler_faults::beforeOperatorNew(std::size_t size)
+{
+    if (size <= sizeof(void *)) return;
+    const DWORD refused = refusedThread.load(std::memory_order_relaxed);
+    if (!refused || refused != GetCurrentThreadId()) return;
+    refusedThread = 0;
+    ++refusedAllocations;
+    throw std::bad_alloc();
+}
 
 /* The receipt changes the raw frame here (chroma smoothing), so a private clip opened without it meters another picture, and
  * the curve would depend on which worker took which frame. */
@@ -991,10 +1028,27 @@ TEST(LookAssistSamplerProcess, ChildCurveEqualsTheInProcessCurve)
     ASSERT_TRUE(here.progress == child.progress);  // "Keyframing Look (n/m)" counts the same
     ASSERT_TRUE(child.progress.size() > 1);
     // The records differ in mode and time only.
-    const auto digest = [](const Arm &arm) { return arm.result.recordFields().section(QStringLiteral("curve_sha256="), 1); };
+    const auto digest = [](const Arm &arm) {
+        return arm.result.recordFields().section(QStringLiteral("curve_sha256="), 1).section(QLatin1Char(' '), 0, 0);
+    };
     ASSERT_EQ(64, static_cast<int>(digest(child).size()));
     ASSERT_EQ(digest(here).toStdString(), digest(child).toStdString());
     ASSERT_TRUE(child.result.recordFields().startsWith(QStringLiteral("mode=child fallback=none elapsed_ms=")));
+    // Where the child's time went: behind the older fields, in this order.
+    QStringList names;
+    for (const QString &field : child.result.recordFields().split(QLatin1Char(' '))) names << field.section(QLatin1Char('='), 0, 0);
+    ASSERT_EQ(std::string("mode fallback elapsed_ms curve_sha256 launch_ms first_sample_ms last_sample_ms samples child_cpu_ms child_read_mb"),
+              names.join(QLatin1Char(' ')).toStdString());
+    const Sampler::ChildTimes &times = child.result.child;
+    ASSERT_TRUE(times.launchMs != -1 && times.launchMs <= times.firstSampleMs && times.firstSampleMs <= times.lastSampleMs
+                && times.lastSampleMs <= child.result.elapsedMs);
+    ASSERT_EQ(qint64(child.progress.size()), times.samples);
+    ASSERT_TRUE(times.cpuMs >= 1);    // it repaired several frames
+    ASSERT_TRUE(times.readMb > 0);   // and it read them from a clip of several MB
+    ASSERT_TRUE(child.result.recordFields().endsWith(
+        QStringLiteral(" launch_ms=%1 first_sample_ms=%2 last_sample_ms=%3 samples=%4 child_cpu_ms=%5 child_read_mb=%6")
+            .arg(times.launchMs).arg(times.firstSampleMs).arg(times.lastSampleMs).arg(times.samples).arg(times.cpuMs).arg(times.readMb)));
+    ASSERT_TRUE(here.result.recordFields().endsWith(noChildTimes));
 }
 
 // The player's usual count. The child's reply is refused unless it opened all four private clips.
@@ -1072,6 +1126,18 @@ TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
         });
         ASSERT_EQ(qAbs(exposure) == 200, arm.result.sampledInChild);
     }
+
+    // The times that an outcome tells are moved to the start of the task. The largest one stays the largest, an unknown one unknown.
+    const Arm timed = runArm(job, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+        Sampler::IsolatedOutcome outcome{reference.result.curve, QString(), 1, 1, true};
+        outcome.times.firstSampleMs = outcome.times.lastSampleMs = INT64_MAX;
+        outcome.calledMs = 100;
+        return outcome;
+    });
+    ASSERT_TRUE(timed.result.sampledInChild);
+    ASSERT_EQ(qint64(-1), timed.result.child.launchMs);
+    ASSERT_EQ(qint64(INT64_MAX), timed.result.child.firstSampleMs);
+    ASSERT_EQ(qint64(INT64_MAX), timed.result.child.lastSampleMs);
 
     // Valid child outcome within workerCount=1 preserves measurement counts and explicit sourceIdentityMatched.
     const Arm verified1 = runChild(job, 1, 1, true);
@@ -2111,6 +2177,265 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
     ASSERT_EQ(std::string("no_progress_timeout"), outcome.fallback.toStdString());
 }
 
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the player reads all records at once here, and is then held up by the first one. All of them
+ * were there at the same time, so the times of the first and of the last one are the same, and that time was over before the player
+ * was held up. A caller without a callback gets its curve as well. */
+TEST(LookAssistSamplerProcess, WhatThePlayerDoesWithARecordIsNotTheTimeOfTheNext)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString log = dir.filePath(QStringLiteral("children.txt"));
+    const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    const ScopedEnv childMode(childModeName, "handshake");
+    int counted = 0;
+    bool ended = false;
+    qint64 told = -1;
+    QElapsedTimer clock;
+    clock.start();   // before the call, so no time of the call is later than this clock says
+    const auto outcome = outcomeOf(child, clipJob(path, 2, 1),
+                                   [&] {
+                                       // Before the child has the whole request, a wait for its end would wait for nothing.
+                                       if (ended || !QFile::exists(log + requestIsHere)) return false;
+                                       QFile file(log);
+                                       bool gone = false;
+                                       const HANDLE process = file.open(QIODevice::ReadOnly)
+                                           ? ChildId::fromLine(file.readAll()).open(SYNCHRONIZE, &gone) : nullptr;
+                                       if (!process) return false;
+                                       writeFile(log + playerWaits, "");
+                                       ended = WaitForSingleObject(process, 60000) == WAIT_OBJECT_0;
+                                       CloseHandle(process);
+                                       return false;
+                                   },
+                                   [&](int, int) {
+                                       if (++counted != 1) return;
+                                       told = clock.elapsed();
+                                       QThread::msleep(300);
+                                   });
+    ASSERT_TRUE(ended);
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_TRUE(counted >= 2);
+    ASSERT_EQ(qint64(counted), outcome.times.samples);
+    ASSERT_TRUE(outcome.times.launchMs != -1 && outcome.times.launchMs <= outcome.times.firstSampleMs);
+    ASSERT_EQ(outcome.times.firstSampleMs, outcome.times.lastSampleMs);
+    ASSERT_TRUE(outcome.times.lastSampleMs <= told);
+
+    const auto silent = outcomeOf(child, clipJob(path, 2, 1), [] { return false; }, Sampler::ProgressCallback());
+    ASSERT_EQ(std::string(), silent.fallback.toStdString());
+    ASSERT_TRUE(silent.curve.keyframes == outcome.curve.keyframes);
+    ASSERT_EQ(outcome.times.samples, silent.times.samples);
+}
+
+/* The first sample comes alone. The others are read only after the child has ended, 300 ms later or more, because the player is held up
+ * until then. The read of an ended child is the last one, and it counts like any other: last_sample_ms is the time of that read. */
+TEST(LookAssistSamplerProcess, SamplesThatComeWithTheEndOfTheChildSetTheTimeOfTheLast)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString log = dir.filePath(QStringLiteral("children.txt"));
+    const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    const ScopedEnv childMode(childModeName, "first alone");
+    int counted = 0, alone = 0;
+    bool ended = false;
+    qint64 heldFor = -1, told = -1;
+    QElapsedTimer clock;
+    clock.start();   // before the call, so no time of the call is later than this clock says
+    const auto outcome = outcomeOf(child, clipJob(path, 2, 1),
+                                   [&] {
+                                       if (!counted || alone) return false;
+                                       QElapsedTimer held;
+                                       held.start();
+                                       alone = counted;
+                                       QFile file(log);
+                                       bool gone = false;
+                                       const HANDLE process = file.open(QIODevice::ReadOnly)
+                                           ? ChildId::fromLine(file.readAll()).open(SYNCHRONIZE, &gone) : nullptr;
+                                       if (!process) return false;
+                                       writeFile(log + playerWaits, "");
+                                       ended = WaitForSingleObject(process, 60000) == WAIT_OBJECT_0;
+                                       CloseHandle(process);
+                                       QThread::msleep(300);
+                                       heldFor = held.elapsed();
+                                       return false;
+                                   },
+                                   [&](int, int) { if (++counted == 2) told = clock.elapsed(); });
+    ASSERT_TRUE(ended);
+    ASSERT_EQ(1, alone);
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_TRUE(counted >= 2);
+    ASSERT_EQ(qint64(counted), outcome.times.samples);
+    ASSERT_TRUE(heldFor >= 290);
+    ASSERT_TRUE(outcome.times.launchMs != -1 && outcome.times.launchMs <= outcome.times.firstSampleMs);
+    ASSERT_TRUE(outcome.times.lastSampleMs - outcome.times.firstSampleMs >= heldFor);
+    ASSERT_TRUE(outcome.times.lastSampleMs <= told);
+}
+
+/* The key on ac56540a: the record counts from the start of the task. The time between that start and the call of the isolated sampler
+ * belongs to it, whoever held the thread up in between, and what is not known stays unknown. */
+TEST(LookAssistSamplerProcess, TheTimesOfAChildCountFromTheStartOfTheTask)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Sampler::Job job = clipJob(path, 2, 1);
+
+    // The child itself, called 2 seconds after the sampler had its last look at the clock.
+    const auto child = childFor(path);
+    const Arm late = runArm(job, [&](const Sampler::Job &sent, const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress) {
+        QThread::msleep(2000);
+        return child(sent, cancelled, progress);
+    });
+    ASSERT_EQ(std::string("none"), late.result.fallback.toStdString());
+    ASSERT_TRUE(late.result.sampledInChild);
+    const Sampler::ChildTimes &real = late.result.child;
+    ASSERT_TRUE(real.launchMs >= 2000);
+    ASSERT_TRUE(real.launchMs <= real.firstSampleMs && real.firstSampleMs <= real.lastSampleMs && real.lastSampleMs <= late.result.elapsedMs);
+
+    // The literal numbers of the key: 10, 20 and 30 ms after a call that came 100 ms after the start.
+    const Arm told = runArm(job, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+        Sampler::IsolatedOutcome outcome{late.result.curve, QString(), 1, 1, true};
+        outcome.times.launchMs = 10;
+        outcome.times.firstSampleMs = 20;
+        outcome.times.lastSampleMs = 30;
+        outcome.calledMs = 100;
+        return outcome;
+    });
+    ASSERT_TRUE(told.result.sampledInChild);
+    ASSERT_EQ(std::string("launch_ms=110 first_sample_ms=120 last_sample_ms=130 samples=-1 child_cpu_ms=-1 child_read_mb=-1"),
+              told.result.recordFields().section(QLatin1Char(' '), 4).toStdString());
+}
+
+/* The key on bbeea242: launch_ms ends when the child has started. The player asks whether to stop directly before the start (its fifth
+ * question here) and directly after it (the sixth). Two seconds in the first belong to launch_ms, two seconds in the second do not. The
+ * limits have a clock of their own, which goes on in both, and with it the time of the first sample. */
+TEST(LookAssistSamplerProcess, TheLaunchTimeOfAChildEndsWithItsStart)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    for (const int question : {5, 6})
+    {
+        int asked = 0;
+        qint64 askedAt = -1, heldFor = -1;
+        QElapsedTimer clock;
+        clock.start();   // before the call, so no time of the call is later than this clock says
+        const auto outcome = outcomeOf(child, clipJob(path, 2, 1), [&] {
+            if (++asked != question) return false;
+            askedAt = clock.elapsed();
+            QElapsedTimer held;
+            held.start();
+            QThread::msleep(2000);
+            heldFor = held.elapsed();
+            return false;
+        });
+        ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+        ASSERT_TRUE(heldFor >= 1900);
+        ASSERT_TRUE(outcome.times.launchMs != -1);
+        if (question == 5) ASSERT_TRUE(outcome.times.launchMs >= heldFor);
+        else ASSERT_TRUE(outcome.times.launchMs <= askedAt);
+        ASSERT_TRUE(outcome.times.firstSampleMs >= outcome.times.launchMs && outcome.times.firstSampleMs >= heldFor);
+    }
+}
+
+/* The key on ac56540a: the log says when the first and the last sample were seen, in the numbers that the limits were asked with. On a
+ * fake clock, over every time input of the wait: how long one wait may be, how long the player is held up after it, when the first
+ * sample comes, and how far apart the samples are, on both sides of both limits. */
+TEST(LookAssistSamplerProcess, TheLogHasTheTimesThatTheLimitsWereAskedWith)
+{
+    constexpr int firstMs = 1200, nextMs = 600;
+    int points = 0, whole = 0;
+    for (int most : {1, 7, 20, 250})
+        for (int held : {0, 3, 40, 599})
+            for (int first = firstMs - 300; first <= firstMs + 300; first += 50)
+                for (int gap = 0; gap <= nextMs + 300; gap += 50)
+                {
+                    ++points;
+                    DynamicLookAssistSilence silence(firstMs, nextMs);
+                    ASSERT_EQ(qint64(-1), silence.firstSeenMs());
+                    ASSERT_EQ(qint64(-1), silence.lastSeenMs());
+                    std::vector<qint64> reads;   // those that brought a sample
+                    qint64 now = 0;
+                    quint32 records = 0;
+                    while (records < 4)
+                    {
+                        now += silence.waitMs(now, most) + held;
+                        if (!silence.late(now).isEmpty()) break;
+                        const quint32 there = now < first ? 0 : gap ? quint32(qMin<qint64>(4, 1 + (now - first) / gap)) : 4;
+                        if (there != records) reads.push_back(now);
+                        silence.seen(now, records = there);
+                    }
+                    ASSERT_EQ(reads.empty() ? qint64(-1) : reads.front(), silence.firstSeenMs());
+                    ASSERT_EQ(reads.empty() ? qint64(-1) : reads.back(), silence.lastSeenMs());
+                    if (records < 4) continue;
+                    ++whole;
+                    ASSERT_TRUE(reads.front() < firstMs);
+                    for (size_t at = 1; at < reads.size(); ++at) ASSERT_TRUE(reads[at] - reads[at - 1] < nextMs);
+                }
+    ASSERT_EQ(4 * 4 * 13 * 19, points);
+    ASSERT_TRUE(whole > points / 10 && whole < points / 2);
+}
+
+/* The key on ac56540a: the times are for the log only, so no failed allocation for them may end the player. Nothing here catches one
+ * while the player waits for the child. From its first look at the child on, this thread gets no memory from new for anything that is
+ * larger than the one word in which the samples are counted: first with a child that says nothing, then until the last sample is there. */
+TEST(LookAssistSamplerProcess, TheWaitForTheChildAllocatesNothingForTheLog)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    bool works = false;   // the refusal itself: without it nothing below would show a thing
+    refusedThread = GetCurrentThreadId();
+    try
+    {
+        void *volatile memory = ::operator new(24);
+        ::operator delete(memory);
+    }
+    catch (const std::bad_alloc &) { works = true; }
+    refusedThread = 0;
+    ASSERT_TRUE(works);
+    for (const char *mode : {"silent", ""})
+    {
+        const ScopedEnv childMode(childModeName, mode);
+        const bool silent = *mode;
+        Sampler::Job job = clipJob(path, 2, 1);
+        job.generation = 1;
+        Sampler::IsolatedOutcome outcome;
+        int looks = 0, counted = 0, total = 0;
+        bool escaped = false;
+        refusedAllocations = 0;
+        onASamplerThread([&] {
+            try
+            {
+                // The sixth query is the first one after the launch: the five before it precede it.
+                outcome = child(job,
+                                [&] {
+                                    ++looks;
+                                    const bool over = silent && looks > 25;
+                                    refusedThread = looks >= 6 && !over && (!total || counted < total) ? GetCurrentThreadId() : 0;
+                                    return over;
+                                },
+                                [&](int, int all) {
+                                    total = all;
+                                    if (++counted == total) refusedThread = 0;
+                                });
+            }
+            catch (const std::bad_alloc &) { escaped = true; }
+            refusedThread = 0;
+        });
+        ASSERT_FALSE(escaped);
+        ASSERT_EQ(0, refusedAllocations.load());
+        ASSERT_TRUE(looks > 6);
+        ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+        ASSERT_EQ(silent, outcome.curve.isEmpty());
+        ASSERT_EQ(silent ? qint64(-1) : qint64(counted), outcome.times.samples);
+        ASSERT_EQ(silent, counted == 0);
+    }
+}
+
 TEST(LookAssistSamplerProcess, ASilentChildEndsAtTheProgressLimits)
 {
     const QString path = tinyClip();
@@ -2216,6 +2541,7 @@ TEST(LookAssistSamplerProcess, TheSwitchKeepsSamplingInProcess)
     ASSERT_EQ(size_t(0), arm.childPids.size());
     ASSERT_TRUE(arm.result.success && !arm.result.sampledInChild);
     ASSERT_TRUE(arm.result.recordFields().startsWith(QStringLiteral("mode=inprocess fallback=none elapsed_ms=")));
+    ASSERT_TRUE(arm.result.recordFields().endsWith(noChildTimes));
 }
 
 TEST(LookAssistSamplerProcess, TheChildIsNeverRunFromTheGuiThread)
@@ -2708,6 +3034,9 @@ TEST(LookAssistSamplerProcess, AChildThatStartsTooLateIsNotTaken)
     for (const bool late : {false, true})
     {
         LookAssistTempFolderTestAccess::JobObject job;
+        Sampler::ChildTimes times;
+        job.readUse(times);   // there is no job yet: what cannot be read stays unknown
+        ASSERT_TRUE(times.cpuMs == -1 && times.readMb == -1);
         QProcess child;
         child.setProgram(QStringLiteral("cmd.exe"));
         child.setArguments({QStringLiteral("/c"), QStringLiteral("pause")});   // until its input is closed or it is ended
@@ -2727,6 +3056,42 @@ TEST(LookAssistSamplerProcess, AChildThatStartsTooLateIsNotTaken)
         ASSERT_EQ(late, stopped);
         ASSERT_EQ(!late, taken);
     }
+}
+
+// The launch itself takes two seconds here, inside QProcess::start(), and so does the answer to the question after it. The time that the
+// log takes for the end of the launch has the first two whole and nothing of the others.
+TEST(LookAssistSamplerProcess, ASlowStartOfAChildCountsWhole)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::duration time) { return std::chrono::duration_cast<std::chrono::milliseconds>(time).count(); };
+    LookAssistTempFolderTestAccess::JobObject job;
+    QProcess child;
+    child.setProgram(QStringLiteral("cmd.exe"));
+    child.setArguments({QStringLiteral("/c"), QStringLiteral("pause")});   // until its input is closed or it is ended
+    bool stopped = false;
+    int asked = 0;
+    Clock::time_point holdFrom, holdTo, askedAt;
+    QObject::connect(&child, &QProcess::stateChanged, [&](QProcess::ProcessState state) {
+        if (state != QProcess::Starting) return;
+        holdFrom = Clock::now();
+        QThread::msleep(2000);
+        holdTo = Clock::now();
+    });
+    const bool taken = job.start(child, [&] {
+        if (++asked == 2)
+        {
+            askedAt = Clock::now();
+            QThread::msleep(2000);
+        }
+        return false;
+    }, stopped);
+    job.close();
+    child.waitForFinished(30000);
+    ASSERT_TRUE(taken && !stopped);
+    ASSERT_EQ(2, asked);
+    ASSERT_TRUE(ms(holdTo - holdFrom) >= 1900);
+    ASSERT_TRUE(job.startedAt >= holdTo);
+    ASSERT_TRUE(job.startedAt <= askedAt);
 }
 
 // ---- LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal class, unless it is silent for long
@@ -3954,6 +4319,51 @@ TEST(LookAssistSamplerProcess, TheCurveIsTheSameWithAndWithoutAPlay)
     }
 }
 
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the wait for the child has a line for each change of its class, and nothing around that wait catches
+ * a failed allocation. Play stops at the sample, and the sampler thread gets no memory from new for the line that says so. That line is
+ * lost and counted. The wait goes on, and the line before it is told. */
+TEST(LookAssistSamplerProcess, ALineThatFindsNoMemoryInTheWaitIsLostAlone)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    const PlayFlag playing = playFlag(true);
+    const auto child = childFor(path, Process::yieldingTo(playing));
+    const ScopedEnv childMode(childModeName, "stall");
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.generation = 1;
+    Sampler::IsolatedOutcome outcome;
+    int passes = 0;
+    bool sampled = false, escaped = false;
+    refusedAllocations = 0;
+    const QByteArray text = stderrOf([&] {
+        onASamplerThread([&] {
+            try
+            {
+                outcome = child(job,
+                                [&] {
+                                    if (!sampled) return false;
+                                    const bool over = ++passes > 10;
+                                    refusedThread = over || refusedAllocations ? 0 : GetCurrentThreadId();
+                                    return over;
+                                },
+                                [&](int, int) { sampled = true; playing->store(false); });
+            }
+            catch (const std::bad_alloc &) { escaped = true; }
+            refusedThread = 0;
+        });
+    });
+    ASSERT_FALSE(escaped);
+    ASSERT_EQ(1, refusedAllocations.load());
+    ASSERT_EQ(11, passes);
+    ASSERT_TRUE(outcome.curve.isEmpty() && outcome.fallback.isEmpty());   // cancelled, and nothing else
+    const QString lines = QString::fromStdString(markedLines(text))
+        .replace(QRegularExpression(QStringLiteral("at_ms=\\d+")), QStringLiteral("at_ms=N"));
+    ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N\n(not marked) [look-assist-sampler-timing] lines_lost count=1"),
+              lines.toStdString());
+}
+
 TEST(LookAssistSamplerProcess, APixelMapJunctionOrReparseCwdFailsClosedWithoutTraversing)
 {
     const QString path = tinyClip();
@@ -4020,8 +4430,9 @@ TEST(LookAssistSamplerProcess, ManualFallbackEstimatePublishesWithoutCertifying)
     ASSERT_FALSE(Sampler::shouldPublishSampledCurve(false, false, varying));
 }
 
-// The child's side by hand: the real sampler and its real reply. oneOfOne: in place of its records, one that says it is all of them.
-int replyByHand(QCoreApplication &app, bool oneOfOne)
+// The child's side by hand: the real sampler and its real reply. "one of one": in place of its records, one that says it is all of them.
+// "first alone": its first record, and all the rest only when the player waits for the end of the child.
+int replyByHand(QCoreApplication &app, const QByteArray &mode)
 {
     const int pipe = _dup(_fileno(stderr));   // the decoder writes to stderr too
     if (pipe < 0 || !std::freopen("NUL", "w", stderr)) return 16;
@@ -4031,11 +4442,22 @@ int replyByHand(QCoreApplication &app, bool oneOfOne)
     if (!input.open(stdin, QIODevice::ReadOnly)) return 17;
     const QByteArray packet = input.readAll();
     QByteArray records;
+    int first = 0;   // the size of the first one
     const QByteArray response = DynamicLookAssistWorker::sample(
         app, packet, app.arguments().at(2), Source::fingerprint, sampleXml,
-        [&records](int completed, int total) { records += Frames::progress(completed, total); });
+        [&](int completed, int total) {
+            records += Frames::progress(completed, total);
+            if (!first) first = int(records.size());
+        });
     if (response.isEmpty()) return 18;
-    const QByteArray stream = (oneOfOne ? Frames::progress(1, 1) : records) + Frames::reply(response);
+    QByteArray stream = (mode == "one of one" ? Frames::progress(1, 1) : records) + Frames::reply(response);
+    if (mode == "first alone")
+    {
+        if (_write(pipe, stream.constData(), unsigned(first)) != first) return 19;
+        stream.remove(0, first);
+        const QString waits = QString::fromLocal8Bit(qgetenv(childLogName)) + playerWaits;
+        for (int look = 0; look < 3000 && !QFile::exists(waits); ++look) Sleep(10);
+    }
     return _write(pipe, stream.constData(), unsigned(stream.size())) == stream.size() ? 0 : 19;
 }
 
@@ -4075,12 +4497,13 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     // From here on as in MLVApp's main().
     if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
-    if (mode == "own total" || mode == "one of one") return replyByHand(app, mode == "one of one");
+    if (mode == "own total" || mode == "one of one" || mode == "first alone") return replyByHand(app, mode);
     const auto parts = mode == "written" ? writtenDuringSampling
         : mode == "segment" ? segmentDuringSampling
         : mode == "nomap" ? fingerprintWithNoMapInReach
         : mode == "noisy" ? noisyFingerprint
         : mode == "slow reply" ? slowToReply
+        : mode == "handshake" ? fingerprintOnceThePlayerWaits
         : mode == "no dialogs" ? fingerprintWithNoDialogs
         : mode == "fault" ? faultsWhileSampling
         : mode == "abort" ? abortsWhileSampling

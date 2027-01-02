@@ -71,6 +71,25 @@ void llrpResetLastOutputLevelsForCurrentThread(void);
 /* Actual subtraction on this thread's latest decode. Reset together with output levels. */
 int llrpDarkFrameAppliedForCurrentThread(const mlvObject_t * video);
 int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_depth, int * black_level, int * white_level);
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: what this thread's last run says about its frame, kept beside a stored copy of that
+ * frame (video_mlv.h, mlvAnalysisFrameReuseBegin): the output levels, the dark-frame mark and the Dual ISO outcome. */
+typedef struct
+{
+    int levels_known;               /* 0 only with the raw corrections off: then a run records no levels */
+    int bit_depth;
+    int black_level;
+    int white_level;
+    int dark_frame_applied;
+    int dual_iso_outcome;           /* llrpDualIsoOutcome_t */
+} llrpLastRunResult_t;
+/* Returns 0, and *result is not to be used, when the last run did not finish `video`'s frame: no levels although the raw
+ * corrections are on, a dark frame selected and not subtracted, a Dual ISO reconstruction that failed, or a correction that
+ * did not get its memory or its pixel map file (step_alloc.h). Reset the output levels before the run, or an older run's levels answer. */
+int llrpGetLastRunResultForCurrentThread(const mlvObject_t * video, llrpLastRunResult_t * result);
+/* For a frame that is copied and not run again: the getters above, and llrpGetLastDualIsoOutcome(), answer as they did right
+ * after that frame's own run. This thread's stage timings read as none, because no run took place. The three Fast Dual ISO
+ * preview times belong to the whole process and stay as the last real run left them. */
+void llrpSetLastRunResultForCurrentThread(const mlvObject_t * video, const llrpLastRunResult_t * result);
 void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePresentPreferredForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled);

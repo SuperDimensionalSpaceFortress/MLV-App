@@ -24,6 +24,7 @@
 #include <string.h>
 #include <math.h>
 #include "stripes.h"
+#include "step_alloc.h"
 
 /* Vertical stripes correction code from raw2dng, credits: a1ex */
 
@@ -111,7 +112,7 @@ static int vertical_stripes_prepare_scratch(vertical_stripes_scratch_t * scratch
 
     if (scratch->hist_capacity < STRIPES_HIST_BUCKETS || !scratch->hist)
     {
-        int * resized = realloc(scratch->hist, STRIPES_HIST_BUCKETS * sizeof(int));
+        int * resized = llrp_step_realloc(scratch->hist, STRIPES_HIST_BUCKETS * sizeof(int));
         if (!resized)
         {
             return 0;

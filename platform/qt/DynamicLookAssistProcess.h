@@ -22,7 +22,6 @@
 #include "DynamicLookAssistSource.h"
 
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -31,6 +30,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -85,9 +85,14 @@ public:
     void seen(qint64 now, quint32 records)
     {
         if (records == m_records) return;
+        if (!m_records) m_first = now;
         m_records = records;
         m_since = now;
     }
+
+    // When the first sample and the last one were seen, for the log: the same numbers that the limits were asked with. -1: none yet.
+    qint64 firstSeenMs() const { return m_first; }
+    qint64 lastSeenMs() const { return m_records ? m_since : -1; }
 
 private:
     int limit() const { return m_records ? m_nextMs : m_firstMs; }
@@ -95,6 +100,7 @@ private:
 
     const int m_firstMs;
     const int m_nextMs;
+    qint64 m_first = -1;
     qint64 m_since = 0;
     quint32 m_records = 0;
 };
@@ -216,6 +222,12 @@ public:
 
 private:
     using ClipCopy = Sampler::ClipCopy;
+    using Clock = std::chrono::steady_clock;   // the sampler's
+
+    static qint64 msBetween(Clock::time_point from, Clock::time_point to)
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+    }
 
     // The clip as the player has it open.
     struct OpenClip
@@ -981,6 +993,7 @@ private:
     static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
                        const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
     {
+        const auto calledAt = Clock::now();   // read here, so that no time is lost between the sampler and this call
         const QByteArray &openStamp = open.stamp;
         const auto *app = QCoreApplication::instance();
         if (!app || QThread::currentThread() == app->thread()) return fallback(QStringLiteral("wrong_thread"));
@@ -1065,14 +1078,14 @@ private:
         child.setStandardOutputFile(QProcess::nullDevice());   // the decoder logs there
         child.setReadChannel(QProcess::StandardError);
         if (cancelled()) return {};
-        QElapsedTimer clock;
-        clock.start();
+        const auto launchAt = Clock::now();
+        const auto sinceLaunch = [launchAt] { return msBetween(launchAt, Clock::now()); };
         bool stopped = false;
         if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
         const qint64 pid = child.processId();
         DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
         ChildPriority priority(log, pid, options);
-        priority.apply(clock.elapsed(), silence);   // before the request: a child has nothing to sample until it has read that
+        priority.apply(sinceLaunch(), silence);   // before the request: a child has nothing to sample until it has read that
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
         child.closeWriteChannel();
@@ -1080,11 +1093,14 @@ private:
         for (;;)
         {
             if (cancelled()) return {};
-            const int wait = priority.beforeWait([&clock] { return clock.elapsed(); }, silence, 20);
+            const int wait = priority.beforeWait(sinceLaunch, silence, 20);
             if (child.state() != QProcess::NotRunning) child.waitForFinished(wait);
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
             const QByteArray bytes = child.readAllStandardError();
-            const qint64 now = clock.elapsed();
+            // The one time of this read, for the limits and for the log, and for all its records: what the caller does with one is
+            // not the child's time. These times allocate nothing, as nothing here would catch a failure of that. The lines of the
+            // priority do allocate in this loop, and LaunchLog::add() catches that itself: it costs the line.
+            const qint64 now = sinceLaunch();
             const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);
             bool good = false;
@@ -1092,12 +1108,22 @@ private:
                 good = frames.feed(bytes, progress);
                 return frames.records();
             };
-            if (ended) feed();   // it has no class anymore
+            if (ended) silence.seen(now, feed());   // it has no class anymore, but samples that came with its end count for the log
             else priority.afterWait(now, silence, feed);
             if (!good) return fallback(QStringLiteral("bad_reply"));
             if (ended) break;
         }
         if (cancelled()) return {};
+        Sampler::ChildTimes times;
+        const qint64 beforeLaunch = msBetween(calledAt, launchAt);
+        times.launchMs = beforeLaunch + msBetween(launchAt, jobObject.startedAt);
+        if (frames.records())
+        {
+            times.firstSampleMs = beforeLaunch + silence.firstSeenMs();
+            times.lastSampleMs = beforeLaunch + silence.lastSeenMs();
+        }
+        times.samples = frames.records();
+        jobObject.readUse(times);   // the child has ended, and its job still counts it
         if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
         if (child.exitCode() != 0) return fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()));
         if (!frames.complete()) return fallback(QStringLiteral("bad_reply"));
@@ -1127,6 +1153,8 @@ private:
         outcome.allSamplesMeasured = measurement.allSamplesMeasured;
         outcome.sourceIdentityMatched = !openStamp.isEmpty()
             && (job.expectedSourceStamp.isEmpty() || openStamp == job.expectedSourceStamp);
+        outcome.times = times;
+        if (job.startedAt != Clock::time_point()) outcome.calledMs = msBetween(job.startedAt, calledAt);
         return outcome;
     }
 
@@ -1166,6 +1194,7 @@ private:
     struct JobObject
     {
         HANDLE handle = nullptr;
+        Clock::time_point startedAt;   // for the log: when the start of the child had returned. The limits have their own clock.
 
         JobObject() = default;
         JobObject(const JobObject &) = delete;
@@ -1176,6 +1205,16 @@ private:
         {
             if (handle) CloseHandle(handle);
             handle = nullptr;
+        }
+
+        // The CPU time and the bytes read of every process that was in this job. What Windows does not tell stays -1.
+        void readUse(Sampler::ChildTimes &times) const
+        {
+            JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION use = {};
+            if (!handle || !QueryInformationJobObject(handle, JobObjectBasicAndIoAccountingInformation, &use, sizeof(use), nullptr))
+                return;
+            times.cpuMs = (use.BasicInfo.TotalUserTime.QuadPart + use.BasicInfo.TotalKernelTime.QuadPart) / 10000;   // from 100 ns
+            times.readMb = qint64((use.IoInfo.ReadTransferCount + 500000) / 1000000);
         }
 
         template <typename UpdateFn>
@@ -1210,7 +1249,8 @@ private:
 
         /* Asked directly before the launch: when the caller has cancelled, or its deadline has passed, nothing is started. The launch
          * takes time of its own, so it is asked again directly after it. Then the child is there, and the caller has to end it and
-         * may use nothing of it. Both set stopped, also when that late launch failed. */
+         * may use nothing of it. Both set stopped, also when that late launch failed. startedAt is read between the launch and that
+         * question: how long the caller takes to answer is not the launch. */
         bool start(QProcess &child, const std::function<bool()> &cancelled, bool &stopped)
         {
             handle = CreateJobObjectW(nullptr, nullptr);
@@ -1241,6 +1281,7 @@ private:
                 if (!stopped)
                 {
                     child.start();
+                    startedAt = Clock::now();
                     stopped = cancelled();
                 }
                 child.setCreateProcessArgumentsModifier({});

@@ -42,13 +42,18 @@ void *__real_malloc(std::size_t bytes);
 void *__real__Znwy(std::size_t bytes);
 void __real_processingSetHueVsCurves(processingObject_t *processing, int num, float *pXin, float *pYin, uint8_t channel);
 
+/* The only definitions of these two in the program. The tests of the Look Assist sampler are asked first. */
 void *__wrap_malloc(std::size_t bytes)
 {
-    return refuses(MemoryRefusal::ScratchBuffer, bytes) ? nullptr : __real_malloc(bytes);
+    if( look_assist_sampler_faults::refusesMalloc(bytes) || refuses(MemoryRefusal::ScratchBuffer, bytes) ) return nullptr;
+    void *const memory = __real_malloc(bytes);
+    look_assist_sampler_faults::gotFromMalloc(memory);
+    return memory;
 }
 
 void *__wrap__Znwy(std::size_t bytes)
 {
+    look_assist_sampler_faults::beforeOperatorNew(bytes);
     if( refuses(MemoryRefusal::OperatorNew, bytes) ) throw std::bad_alloc();
     return __real__Znwy(bytes);
 }

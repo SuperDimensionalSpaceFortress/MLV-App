@@ -4901,6 +4901,66 @@
       ]
     },
     {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_TRUE ( llrpGetLastDualIsoPreviewHistogramMilliseconds ( ) > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyLeavesTheFastDualIsoTimesOfPlaybackAlone: the histogram time that a Fast Dual ISO run publishes for the whole process is the subject here, and no proof that the run took place: that is shown by its return value (failed == 0) and by the run counter (repairs == 1).",
+      "lines": [
+        507
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_TRUE ( llrpGetLastDualIsoPreviewRegressionMilliseconds ( ) > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyLeavesTheFastDualIsoTimesOfPlaybackAlone: the regression time that a Fast Dual ISO run publishes for the whole process is the subject here, and no proof that the run took place: that is shown by its return value (failed == 0) and by the run counter (repairs == 1).",
+      "lines": [
+        508
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_TRUE ( llrpGetLastDualIsoPreviewRowscaleMilliseconds ( ) > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyLeavesTheFastDualIsoTimesOfPlaybackAlone: the rowscale time that a Fast Dual ISO run publishes for the whole process is the subject here, and no proof that the run took place: that is shown by its return value (failed == 0) and by the run counter (repairs == 1).",
+      "lines": [
+        509
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , llrpGetLastDualIsoPreviewHistogramMilliseconds ( ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyLeavesTheFastDualIsoTimesOfPlaybackAlone: the histogram time after a run without Dual ISO, which sets it to zero and publishes none. That the run took place is shown by the run counter (repairs == 1), and that a copy is no run by the same counter (repairs == 0).",
+      "lines": [
+        512
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , llrpGetLastDualIsoPreviewRegressionMilliseconds ( ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyLeavesTheFastDualIsoTimesOfPlaybackAlone: the regression time after a run without Dual ISO, which sets it to zero and publishes none. That the run took place is shown by the run counter (repairs == 1), and that a copy is no run by the same counter (repairs == 0).",
+      "lines": [
+        513
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , llrpGetLastDualIsoPreviewRowscaleMilliseconds ( ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyLeavesTheFastDualIsoTimesOfPlaybackAlone: the rowscale time after a run without Dual ISO, which sets it to zero and publishes none. That the run took place is shown by the run counter (repairs == 1), and that a copy is no run by the same counter (repairs == 0).",
+      "lines": [
+        514
+      ]
+    },
+    {
       "path": "tests/pipeline/test_look_assist_sampler_process.cpp",
       "anchor": "ASSERT_EQ ( 0 , longJob . waitMs ( now + 1 , 20 ) ) ;",
       "class": "not_run_proof_structural",

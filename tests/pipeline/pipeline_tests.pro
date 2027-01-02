@@ -176,6 +176,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_render_race.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_thread_identity.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_sampler_process.cpp \
+    $$REPO_ROOT/tests/pipeline/test_look_assist_sampler_frame_reuse.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_ring.cpp \
     $$REPO_ROOT/tests/pipeline/test_corrupt_frame_playback.cpp \
     $$REPO_ROOT/tests/pipeline/test_cache_thread_detach.cpp \
@@ -278,7 +279,11 @@ win32{
     QMAKE_CXXFLAGS += -fopenmp -std=c++17 -ftree-vectorize
     # test_cache_thread_detach.cpp defines the __wrap_ functions: its seam in add_mlv_cache_thread's own pthread calls.
     QMAKE_LFLAGS += -Wl,--wrap=pthread_create -Wl,--wrap=pthread_attr_init -Wl,--wrap=pthread_attr_setdetachstate
-    # curve_engine_faults.cpp defines these: malloc and operator new can refuse one request, the hue setter is recorded.
+    # test_look_assist_sampler_frame_reuse.cpp defines these three: it counts the memory of one thread, and can make it scarce.
+    QMAKE_LFLAGS += -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free
+    # curve_engine_faults.cpp defines these: malloc and operator new(size_t) (_Znwy) can refuse one request, the hue setter is recorded.
+    # It asks the sampler tests first: beforeOperatorNew() of test_look_assist_sampler_process.cpp, and refusesMalloc() and
+    # gotFromMalloc() of test_look_assist_sampler_frame_reuse.cpp.
     QMAKE_LFLAGS += -Wl,--wrap=malloc -Wl,--wrap=_Znwy -Wl,--wrap=processingSetHueVsCurves
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
     QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
