@@ -225,10 +225,17 @@ TEST(PlaybackConformWiring, DropFrameTickQuantisesTheConformedCatchupToWholeFram
         const int paint = src.indexOf(QStringLiteral("bool MainWindow::conformDisplayedFramePaintPending()"));
         ASSERT_TRUE(paint > 0);
         const QString paintBody = src.mid(paint, src.indexOf(QStringLiteral("\n}\n"), paint) - paint);
-        ASSERT_TRUE(paintBody.contains(QStringLiteral("GpuDisplayWindow::paintPendingForSerialIfActive( m_lastDisplayedPlaybackSerial )")));
-        ASSERT_TRUE(paintBody.contains(QStringLiteral("GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, m_lastDisplayedPlaybackSerial )")));
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 (deliberate re-pin): the three surface queries moved, unchanged, into the shared
+        // displayedPlaybackSerialSubmittedUnpainted(), which this check calls (the every-frame holds call it too, with their own bound
+        // and counter, so this check's escape counter keeps its meaning)
+        ASSERT_TRUE(paintBody.contains(QStringLiteral("const bool submittedUnpainted = displayedPlaybackSerialSubmittedUnpainted();")));
+        const int surfaces = src.indexOf(QStringLiteral("bool MainWindow::displayedPlaybackSerialSubmittedUnpainted()"));
+        ASSERT_TRUE(surfaces > 0);
+        const QString surfaceBody = src.mid(surfaces, src.indexOf(QStringLiteral("\n}\n"), surfaces) - surfaces);
+        ASSERT_TRUE(surfaceBody.contains(QStringLiteral("GpuDisplayWindow::paintPendingForSerialIfActive( m_lastDisplayedPlaybackSerial )")));
+        ASSERT_TRUE(surfaceBody.contains(QStringLiteral("GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, m_lastDisplayedPlaybackSerial )")));
         // fix iteration 2 (adversary A1 on 4201a437): the CPU pixmap route too -- the present notes the serial, the view's paint promotes it
-        ASSERT_TRUE(paintBody.contains(QStringLiteral("ui->graphicsView->pixmapPaintPendingForSerial( m_lastDisplayedPlaybackSerial )")));
+        ASSERT_TRUE(surfaceBody.contains(QStringLiteral("ui->graphicsView->pixmapPaintPendingForSerial( m_lastDisplayedPlaybackSerial )")));
         // (PLAYBACK-AV-SYNC-CONTINUOUS-1 r11, sol pass 26 A2 sibling: the A/V hand-off stamp is the swap's very next statement)
         ASSERT_EQ(1, countOccurrences(src, QStringLiteral(
             "        m_pGraphicsItem->setPixmap( pic );\n"
@@ -1049,6 +1056,14 @@ TEST(PlaybackConformWiring, R30TheConformGateReadsAComposedPaintNeverARawPainted
     const QString paintBody = source.mid(paint, source.indexOf(QStringLiteral("\n}\n"), paint) - paint);
     ASSERT_FALSE(paintBody.contains(QStringLiteral("paintedSerialFor(")));
     ASSERT_FALSE(paintBody.contains(QStringLiteral("presentedSerialIfActive(")));
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 (deliberate re-pin): the queries live in the shared surface check it calls
+    ASSERT_TRUE(paintBody.contains(QStringLiteral("displayedPlaybackSerialSubmittedUnpainted()")));
+    const int surfaces = source.indexOf(QStringLiteral("bool MainWindow::displayedPlaybackSerialSubmittedUnpainted()"));
+    ASSERT_TRUE(surfaces > 0);
+    const QString surfaceBody = source.mid(surfaces, source.indexOf(QStringLiteral("\n}\n"), surfaces) - surfaces);
+    ASSERT_EQ(3, countOccurrences(surfaceBody, QStringLiteral("PendingForSerial")));
+    ASSERT_FALSE(surfaceBody.contains(QStringLiteral("paintedSerialFor(")));
+    ASSERT_FALSE(surfaceBody.contains(QStringLiteral("presentedSerialIfActive(")));
 }
 
 // r30 (Dot D1 on 71104385): on_actionPlay_toggled cleared m_conformDropDebtFrames before the ordinary stop's telemetry, so the conform

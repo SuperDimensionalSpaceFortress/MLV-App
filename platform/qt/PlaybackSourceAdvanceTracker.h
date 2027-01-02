@@ -320,6 +320,10 @@ public:
     bool pendingFor( uint64_t handedOverSerial, uint64_t serial ) const
     {
         if( serial == 0 || handedOverSerial < serial ) return false;
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 2 (adversary A3 on 6cf8a9b4): the surface's NEWEST hand-off is painted
+        // only when a composed paint drew THAT serial. Serials are not hand-off order (a Cut In moved below a retained lookahead frame
+        // hands 102 over after 105), so a composed 105 never stands for a later-handed 102.
+        if( serial == handedOverSerial ) return !( m_valid && m_serial == serial );
         return !( m_valid && m_serial >= serial );
     }
     uint64_t serial() const { return m_serial; }

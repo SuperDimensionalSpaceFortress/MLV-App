@@ -60,6 +60,20 @@ TEST(PlaybackPrepPresentationPolicy, SupersededQueuedTaskSkipsCompute)
     ASSERT_TRUE( playbackPrepTaskShouldCompute( 42, 42, 7, 7 ) );
 }
 
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: Drop Frame OFF (the task's everyFrame flag) computes an accepted frame even when a
+// newer serial exists; a stale presentation generation still drops it. Drop Frame ON (false) is the 4-argument row above.
+TEST(PlaybackPrepPresentationPolicy, EveryFrameQueuedTaskComputesUnlessItsGenerationIsStale)
+{
+    ASSERT_TRUE( playbackPrepTaskShouldCompute( 41, 42, 7, 7, true ) );    // an older serial computes
+    ASSERT_FALSE( playbackPrepTaskShouldCompute( 41, 42, 7, 8, true ) );   // a stale generation does not
+    ASSERT_FALSE( playbackPrepTaskShouldCompute( 42, 42, 7, 8, true ) );
+    ASSERT_TRUE( playbackPrepTaskShouldCompute( 42, 42, 7, 7, true ) );
+    ASSERT_FALSE( playbackPrepTaskShouldCompute( 41, 42, 7, 7, false ) );  // Drop Frame ON: latest wins, as before
+    // an every-frame result is queued behind the unconsumed ones; a Drop Frame ON result replaces them
+    ASSERT_TRUE( playbackPrepResultReplacesUnconsumed( false ) );
+    ASSERT_FALSE( playbackPrepResultReplacesUnconsumed( true ) );
+}
+
 TEST(PlaybackPrepPresentationPolicy, CompletedCurrentGenerationFrameCannotStarveOnNewerSerial)
 {
     ASSERT_TRUE( playbackPrepCompletedResultShouldPresent( 7, 7 ) );
