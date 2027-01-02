@@ -96,6 +96,7 @@ CHUNK_CHARS = 3000
 EXTRACT_MAX_CHARS = 240
 SNIPPET_MAX_CHARS = 200
 EXTRACT_RE = re.compile(r"^(Remedy|Re-derive|Fix|Prior art|Guard|Check)\b", re.IGNORECASE)
+SUPERSEDES_RE = re.compile(r"^supersedes:\s*([A-Za-z0-9][A-Za-z0-9_./-]*)\s*$", re.IGNORECASE)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 BULLET_RE = re.compile(r"^[-*]\s+(.*)$")
 TAG_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*(?: [A-Za-z0-9_-]+){0,2}")
@@ -321,10 +322,37 @@ def card_files(bus: Path, own: str) -> list[Path]:
     ]
 
 
+def drop_superseded_cards(entries: list[Entry]) -> list[Entry]:
+    """Remove every card that another card in the corpus names on a `supersedes:` line.
+
+    A card is `## <project>/<slug>` in a specs/<project>/cards.md file and may carry
+    `supersedes: <project>/<slug>`. A superseded card is history: it states the corrected lesson's
+    error and would otherwise rank above or beside its successor. Only card entries count on either
+    side, so a TRAPS line or a prose mention of a card id never retires it, and `none` retires nothing.
+    """
+    retired: set[str] = set()
+    for entry in entries:
+        if not card_project(entry.file):
+            continue
+        for line in entry.lines:
+            named = SUPERSEDES_RE.match(line.strip())
+            if named and named.group(1).lower() != "none":
+                retired.add(named.group(1).lower())
+    if not retired:
+        return entries
+    return [e for e in entries if not (card_project(e.file) and e.heading.lower() in retired)]
+
+
 def load_entries(
     bus: Path | None, project_memory: Path | None, own: str | None = None, ref_texts: dict[str, str] | None = None
 ) -> list[Entry]:
     """Bus entries from the working tree, or from ref_texts (read_bus_at_ref) when the clone trails origin."""
+    return drop_superseded_cards(_load_entries(bus, project_memory, own, ref_texts))
+
+
+def _load_entries(
+    bus: Path | None, project_memory: Path | None, own: str | None = None, ref_texts: dict[str, str] | None = None
+) -> list[Entry]:
     entries: list[Entry] = []
     if bus is not None and ref_texts is not None:
         own_id = (own if own is not None else own_project()).lower()
