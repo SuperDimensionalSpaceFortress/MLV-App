@@ -3,6 +3,7 @@ import contextlib
 import datetime as dt
 import email.utils
 import errno
+import html
 import importlib.util
 import io
 import itertools
@@ -13,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1950,6 +1952,110 @@ class FifthPassTests(ReceiverCase):
         with self.assertRaises(KeyboardInterrupt), ar.transaction(Stopping(self.conn)):
             self.fail("not reached")
         self.assertFalse(self.conn.in_transaction)
+
+
+class SixthPassTests(ReceiverCase):
+    """The two blockers of the review on fb9dd577: time on hostile bodies, and an ask behind a block that its container ended."""
+
+    A, B = 100000001, 100000002
+
+    def test_ask_after_a_block_that_its_container_ended_is_found(self):
+        for body in (
+            "- Evidence:\n  ```\n  log\nDot: ACK required. Plan by noon.\n\n```\nmore log\n```",
+            "- ```\n  log\n Dot: ACK required\n```\nlog\n```",
+            "- Evidence:\n  ```\n  log\n```\nin a fence\n```\nDot: ACK required\n```\nlog\n```",
+            "- Evidence:\n  <!-- x\nDot: ACK required. Plan by noon.",
+            "<details>\n```\n</details>\nDot: ACK required\n\n```\nlog\n```",
+            "<pre>\n\n```\n</pre>\nDot: ACK required\n\n```\nlog\n```",
+            "<x-note>\n```\n</x-note>\nDot: ACK required\n\n```\nlog\n```",
+        ):
+            with self.subTest(body):
+                self.assertEqual(ar.advisor_asking(body), "dot")
+
+    def test_generated_list_items_and_fences_against_how_they_were_built(self):
+        """A fence on a continuation line of a list item ends with the item; so the ask after it is shown, and one inside is not."""
+        rng, ask = random.Random(1263), "Dot: ACK required"
+        for case in range(1500):
+            item = rng.choice(("- ", "* ", "1. "))   # a fence stands at most three spaces in
+            inside = rng.choice((" " * len(item), " " * (len(item) + 1)))[:3]
+            mark = rng.choice(("```", "~~~", "````"))
+            opened = [item + "Evidence:", inside + mark] + [inside + "log"] * rng.randint(0, 3)
+            after = [mark, "more", mark] * rng.randint(0, 2)
+            end = rng.choice(("\n", "\r\n", "\r"))
+            shown = end.join(opened + [ask] + [""] + after)
+            self.assertEqual(ar.advisor_asking(shown), "dot", f"case={case} {shown!r}")
+            quoted = end.join(opened + [inside + ask, inside + mark, "", "Done."] + after)
+            self.assertIsNone(ar.advisor_asking(quoted), f"case={case} {quoted!r}")
+
+    def test_number_that_only_one_reading_shows_names_no_ask(self):
+        for body in (f"ACK: Plan by noon.\n\n- a\n  ```\n  log\n```\n{self.A}\n```",
+                     f"ACK: Plan by noon.\n\n- a\n  ```\n  log\n{self.A}\n\n```\nx\n```",
+                     f"ACK: Plan by noon.\n\n  ```\nlog {self.A}\n  ```"):
+            with self.subTest(body):
+                self.assertEqual(ar.cited_ids(body, {self.A}, REPO), set())
+        # the item ends before the second mark, so GitHub shows these words as code
+        self.assertIsNone(ar.answer_kind("ACK: Seen.\n\n- ok\n  ```\n  log\n```\nThe repair lands by noon.\n```"))
+
+    def test_long_character_reference_neither_stops_the_reading_nor_hides_an_ask(self):
+        self.hub.write(10, self.A, "A note &#%s;" % ("1" * 5000))
+        self.hub.write(20, self.B, ASK % "B")
+        code, line = self.report(now=1000)
+        self.assertEqual((code, self.open_asks()), (0, [self.B]), line)
+        self.assertEqual(ar.cited_ids("ACK: [x](&#%s;) #issuecomment-%d" % ("1" * 5000, self.B), {self.B}, REPO), {self.B})
+
+    def test_character_references_are_spelled_out_as_without_a_limit_on_digits(self):
+        limit = sys.get_int_max_str_digits()
+        rng = random.Random(1263)
+        texts = ["".join(rng.choice(("&#", "&#x", "0", "0" * 4400, "1", "6", "5", "9" * 8, ";", "a", "&", "#", "amp;", " ")) for _ in range(rng.randint(1, 8)))
+                 for _ in range(1500)]
+        sys.set_int_max_str_digits(0)
+        try:
+            want = [ar.UNSEEN_RE.sub("", html.unescape(t)) for t in texts]
+        finally:
+            sys.set_int_max_str_digits(limit)
+        self.assertEqual([ar.spelled_out(t) for t in texts], want)
+
+    def test_links_are_found_as_by_the_pattern_without_the_limits_on_white_space(self):
+        """The oracle is the earlier pattern: right on short texts, and quadratic on long runs of white space."""
+        oracle = re.compile(
+            r"(?P<image>!?)\[(?P<label>(?:[^\[\]]|\[[^\[\]]*\])*)\]"
+            r"\(\s*(?P<address><[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))*)(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?\s*\)")
+        rng, links = random.Random(1263), 0
+
+        def found(pattern, text):
+            return [(m.span(), m["image"], m["label"], m["address"] or "") for m in pattern.finditer(text)]
+
+        for case in range(20000):
+            text = "".join(rng.choice(("[a](", ")", "(", " ", "  ", "\n", '"', "'", "<", ">", "x", "!", "[", "]")) for _ in range(rng.randint(1, 12)))
+            self.assertEqual(found(ar.LINK_RE, text), found(oracle, text), f"case={case} {text!r}")
+            links += bool(oracle.search(text))
+        self.assertGreater(links, 1000)
+
+    def test_time_of_the_text_functions_grows_with_the_length_only(self):
+        """Each class at n, 2n and 4n. Four times the length may cost eight times the time; quadratic costs sixteen.
+
+        Under FLOOR seconds nothing is judged: there the clock measures its own noise.
+        """
+        n, floor = 4000, 0.4
+
+        def seconds(text):
+            best = None
+            for _ in range(3):
+                begun = time.perf_counter()
+                ar.answer_kind(text), ar.cited_ids(text, set(), REPO, 1), ar.advisor_asking("Dot " + text), ar.advisor_asking(text[5:])
+                spent = time.perf_counter() - begun
+                best = spent if best is None else min(best, spent)
+                if best < floor / 4 or best > 2:
+                    break
+            return best
+
+        for opener, unit in (("[a](", " "), ("[a](", "\t"), ("[a](", "\n"), ("[a](", " \n"), ("[a](x", " "), ('[a](x "t"', " "), ("[a](b \"", "x"),
+                             ("[", "["), ("[", "[a]"), ("[a](", "[a]("), ("", "\u201c"), ("", "\u201c\u201c "), ("", '"'), ("", "`"), ("", "[\n"),
+                             ("<a", " "), ("<a ", "x='<a' "), ("<!--", "<!-- x "), ("<", "a"), ("<x", " "), ("- ", "- "), ("> ", "> "),
+                             ("```", "`"), ("ack", " "), ("starting with", " "), ("delivery", " "), ("github.com/", "a"), ("&#", "0"), ("&#", "1")):
+            with self.subTest(opener=opener, unit=unit):
+                times = [seconds("ACK: " + opener + unit * (size // len(unit)) + "x") for size in (n, 2 * n, 4 * n)]
+                self.assertLess(times[2], max(8 * times[0], floor), times)
 
 
 if __name__ == "__main__":

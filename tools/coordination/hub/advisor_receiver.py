@@ -50,6 +50,7 @@ An ask shown as open without need costs a look, and one closed or passed over in
   number stands in a hidden comment. Which ask is meant would be a guess.
 - A receipt in words that RECEIPT_WORDS does not hold counts as an answer to the ask it names.
 - A step back of GitHub's clock by SETTLE_SEC or less is not noticed as one.
+- A fence or a comment that starts further in can be quoted text that still counts as an ask (see `own_text`).
 When nobody reads stdout any more, the passes go on and the exit code is 20; the results are in the state.
 """
 from __future__ import annotations
@@ -94,9 +95,18 @@ ASK_RE = re.compile(
 # a comment that starts its line hides all up to its end; one inside a paragraph ends with the paragraph
 HIDDEN_RE = re.compile(r"<!---?>|^ {0,3}<!--.*?(?:-->|\Z)|<!--(?:(?!\n[ \t]*\n|<!--).)*?-->", re.DOTALL | re.MULTILINE)
 HIDDEN_START_RE = re.compile(r" {0,3}<!--")
+# a line that opens an HTML block; its marks are no fences. `alone` opens one only after a blank line.
+HTML_BLOCK_RE = re.compile(
+    r" {0,3}(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*(?:<(?P<raw>pre|script|style|textarea)(?=[\s>]|$)"
+    r"|</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|"
+    r"fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|"
+    r"nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=\s|/?>|$)"
+    r"|(?P<alone></?[A-Za-z][A-Za-z0-9-]*(?=[\s/>])[^<>]*>[ \t]*$))", re.IGNORECASE)
 LINK_RE = re.compile(   # with a space in the address it is no link, and all of it is shown
     r"(?P<image>!?)\[(?P<label>(?:[^\[\]]|\[[^\[\]]*\])*)\]"
-    r"\(\s*(?P<address><[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))*)(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?\s*\)")
+    # `(?!\s)`: a run of white space is taken whole; tried at every length, a long one costs the square of it
+    r"\(\s*(?!\s)(?:(?P<address><[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))*)(?:\s+(?!\s)(?:\"[^\"]*\"|'[^']*'|\([^()]*\)))?\s*\)"
+    r"|(?<=\s)(?:\"[^\"]*\"|'[^']*'|\([^()]*\))\s*\))")   # a title and no address
 # only names that nobody uses as a placeholder: the words in `ACK: <plan or ETA>` have to stay
 TAG_RE = re.compile(
     r"(?:</?(?:a|b|i|u|s|p|em|br|del|ins|div|img|kbd|sub|sup|code|span|strong|h[1-6])"
@@ -128,7 +138,8 @@ ONLY_RECEIPT_RE = re.compile(
     r"(?:\bdelivery\s+receipt\s+only\b"
     r"|\b(?:(?:this|it)\s+is|only|just)\s+(?:(?:only|just)\s+)?(?:(?:a|the)\s+)?(?:bare\s+)?delivery\s+receipt\b)"
     r"(?=\s*(?:$|[.,;:!?)\]*_\u2013\u2014-]))", re.IGNORECASE)
-SPOKEN_OF_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d|`[^`\n]*`')
+SPOKEN_OF_RE = re.compile(r'"[^"\n]*"|\u201c[^\u201c\u201d\n]*\u201d|`[^`\n]*`')   # no opening mark inside: linear
+LONG_NUMBER_RE = re.compile(r"&#([0-9]{8,})")
 GITHUB_LINK_RE = re.compile(
     r"(?:https?://[^\s<>()\[\]\"'`]+|(?<![\w./-])(?:www\.|api\.)?github\.com/[^\s<>()\[\]\"'`]+)", re.IGNORECASE)
 HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -223,17 +234,28 @@ def parse_time(text: str) -> dt.datetime:
     return when
 
 
-def own_text(body: str) -> str:
+def own_text(body: str, contained: bool = False) -> str:
     """The body without what it quotes: `>` lines, the lines that run on from them, and fenced blocks.
 
     A fence that is never closed hides nothing. Marks inside a hidden comment quote nothing.
+
+    Whether a fence or a comment that starts further in belongs to a list item is not followed here. With `contained`
+    comes the second reading: it ends with the first line that stands less far in, and a line of an HTML block opens
+    no fence. An ask that either reading shows counts; a number or an answer only when both show it.
     """
     kept: list[str] = []
     fenced: list[str] = []
-    fence = ""
+    fence = block = ""   # block: what ends the open HTML block, a line break for the next blank line
+    depth = 0            # how far in the open fence or comment started
+    blank = True
     hidden = quoting = quoted_fence = listed = False
     for line in re.split(r"\r\n?|\n", body):
         deep = line.startswith(("    ", "\t"))   # so far in that outside a list it is code
+        after_blank, blank = blank, not line.strip()
+        if contained and not blank and len(line) - len(line.lstrip(" \t")) < depth:
+            if hidden:
+                kept.append("-->")   # closed here, so that it hides no further
+            fence, fenced, hidden, depth = "", [], False, 0
         if fence and listed and line[:1].strip():
             fence, fenced = "", []   # the list item has ended, and its fence with it
         if fence:
@@ -244,6 +266,8 @@ def own_text(body: str) -> str:
             continue
         mark = FENCE_RE.match(line)
         if hidden or HIDDEN_START_RE.match(line):
+            if not hidden:
+                depth = len(line) - len(line.lstrip(" \t"))
             kept.append(line)
             hidden, quoting, quoted_fence = "-->" not in line, False, False
             continue
@@ -258,8 +282,17 @@ def own_text(body: str) -> str:
         quoting = quoting and bool(line.strip()) and not BLOCK_RE.match(line)
         if quoting:
             continue
+        if contained:
+            opens = None if block else HTML_BLOCK_RE.match(line)
+            if opens and (after_blank or not opens["alone"]):
+                block = f"</{opens['raw'].lower()}>" if opens["raw"] else "\n"
+            if block:
+                kept.append(line)
+                if blank if block == "\n" else block in line.lower():
+                    block = ""
+                continue
         if mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
-            fence, fenced, listed = mark.group(1), [line], bool(line[:mark.start(1)].strip())
+            fence, fenced, listed, depth = mark.group(1), [line], bool(line[:mark.start(1)].strip()), mark.start(1)
         else:
             kept.append(line)
     return "\n".join(kept + [line for line in fenced if not QUOTE_RE.match(line)])
@@ -273,46 +306,58 @@ def drop(pattern: re.Pattern, text: str) -> str:
     return pattern.sub(gap, text)
 
 
+def unescape(text: str) -> str:
+    """html.unescape, which raises on a character number of thousands of digits; eight already say: no character."""
+    return html.unescape(LONG_NUMBER_RE.sub(lambda found: "&#" + (found[1].lstrip("0")[:8] or "0"), text))
+
+
 def spelled_out(text: str) -> str:
-    return UNSEEN_RE.sub("", html.unescape(text))
+    return UNSEEN_RE.sub("", unescape(text))
 
 
 def link_label(found: re.Match) -> str:
     return "" if found["image"] else found["label"]
 
 
-def visible_text(body: str, link: Callable[[re.Match], str] = link_label) -> str:
+def visible_text(body: str, link: Callable[[re.Match], str] = link_label, contained: bool = False) -> str:
     """What a reader sees as the writer's own words; every rule about the wording goes by this text.
 
     Left out are quotes, hidden comments, the addresses of links and HTML tags, and entities are spelled out. `link`
     gives the text that stands for a link. The marks of emphasis and code are still there.
     """
-    return spelled_out(drop(TAG_RE, LINK_RE.sub(link, HIDDEN_RE.sub("", own_text(body)))))
+    return spelled_out(drop(TAG_RE, LINK_RE.sub(link, HIDDEN_RE.sub("", own_text(body, contained)))))
 
 
 def advisor_asking(body: str) -> str | None:
     """The adviser a comment speaks for when it asks for an answer, else None."""
-    own = own_text(body)
-    if REPLY_RE.match(own) or own.lstrip().startswith(NO_ASK_HEADS) or not ASK_RE.search(drop(MARK_RE, visible_text(body))):
-        return None
-    name = ADVISOR_RE.search(drop(MARK_RE, spelled_out(own)))   # also in a hidden comment
-    return name.group(1).lower() if name else None
+    for contained in (False, True):
+        own = own_text(body, contained)
+        if REPLY_RE.match(own) or own.lstrip().startswith(NO_ASK_HEADS):
+            continue
+        if not ASK_RE.search(drop(MARK_RE, visible_text(body, contained=contained))):
+            continue
+        name = ADVISOR_RE.search(drop(MARK_RE, spelled_out(own)))   # also in a hidden comment
+        if name:
+            return name.group(1).lower()
+    return None
 
 
 def answer_kind(body: str) -> str | None:
     """ACK or DISTINGUISH when a comment is an answer with content; a delivery receipt answers nothing."""
     match = ANSWER_RE.match(body)
-    if not match:
-        return None
-    shown = visible_text(body)
-    said = drop(MARK_RE, shown)
-    if RECEIPT_RE.match(said) or ONLY_RECEIPT_RE.search(drop(MARK_RE, SPOKEN_OF_RE.sub("it", shown))):
-        return None
-    words = re.findall(r"[^\W_]+", EMOJI_RE.sub(" ", GITHUB_LINK_RE.sub(" ", said.partition(":")[2])))
-    # an address or a long number only names something
-    if all(word.lower() in RECEIPT_WORDS or (word.isdigit() and len(word) >= 9) for word in words):
+    if not match or any(only_received(visible_text(body, contained=contained)) for contained in (False, True)):
         return None
     return match.group(1)
+
+
+def only_received(shown: str) -> bool:
+    """Whether what is shown of a reply says no more than that it was received."""
+    said = drop(MARK_RE, shown)
+    if RECEIPT_RE.match(said) or ONLY_RECEIPT_RE.search(drop(MARK_RE, SPOKEN_OF_RE.sub("it", shown))):
+        return True
+    words = re.findall(r"[^\W_]+", EMOJI_RE.sub(" ", GITHUB_LINK_RE.sub(" ", said.partition(":")[2])))
+    # an address or a long number only names something
+    return all(word.lower() in RECEIPT_WORDS or (word.isdigit() and len(word) >= 9) for word in words)
 
 
 def gh_fetch(repo: str) -> Fetch:
@@ -473,9 +518,15 @@ def cited_ids(body: str, asks: Container[int], repo: str, thread: int | None = N
     """The comments an answer names in what is visible of it: every linked one of this thread, and every known ask by its number.
 
     Of a link only the comment it leads to counts, not its label. An answer with a link in another form (OTHER_LINK_RE)
-    names nothing.
+    names nothing. Only what both readings of `own_text` show names anything.
     """
-    if OTHER_LINK_RE.search(HIDDEN_RE.sub("", own_text(body))):
+    first, second = (cited_in(body, asks, repo, thread, contained) for contained in (False, True))
+    return first & second
+
+
+def cited_in(body: str, asks: Container[int], repo: str, thread: int | None, contained: bool) -> set[int]:
+    """`cited_ids` in one reading of the body."""
+    if OTHER_LINK_RE.search(HIDDEN_RE.sub("", own_text(body, contained))):
         return set()
     linked: set[int] = set()
 
@@ -489,7 +540,7 @@ def cited_ids(body: str, asks: Container[int], repo: str, thread: int | None = N
         return " "
 
     def follow(link: re.Match) -> str:
-        address = html.unescape(link["address"]).strip("<>")
+        address = unescape(link["address"] or "").strip("<>")
         if address.startswith("/"):
             address = "https://github.com" + address
         if address.startswith("#"):   # in this thread
@@ -498,7 +549,7 @@ def cited_ids(body: str, asks: Container[int], repo: str, thread: int | None = N
             take(whole)
         return " "
 
-    text = GITHUB_LINK_RE.sub(take, visible_text(body, follow))
+    text = GITHUB_LINK_RE.sub(take, visible_text(body, follow, contained))
     return linked | {int(n) for n in CITED_LINK_RE.findall(text)} | {int(n) for n in NUMBER_RE.findall(text) if int(n) in asks}
 
 
