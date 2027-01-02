@@ -331,6 +331,48 @@ $PYTHON_EXE = $PYTHON_EXE_RESOLUTION.Path
 $LANE_NO_BACKGROUND_HOOK = Join-Path $PSScriptRoot 'lane-no-background.py'
 $RESOLVE_CODEX_TIER_SCRIPT = Join-Path $PSScriptRoot 'resolve-codex-tier.py'
 
+# The one reader of resolve-codex-tier.py's answer, carried unchanged by Invoke-Lane.ps1 and Promote-CodexPin.ps1.
+# System.Text.Json hands back every string as the document holds it on every pwsh 7; below 7.5 ConvertFrom-Json turns
+# a date-shaped one into [datetime] and drops its fraction and zone. Throws on a shape the resolver never writes.
+function ConvertFrom-CodexTierResult {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Tier
+    )
+    $kinds = @{}
+    $strings = @{}
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+    try {
+        if ([string]$doc.RootElement.ValueKind -cne 'Object') { throw 'resolver result is not a JSON object' }
+        foreach ($property in $doc.RootElement.EnumerateObject()) {
+            # @{} compares names without case, so this refuses a second spelling of a key as well as a repeated one.
+            if ($kinds.ContainsKey($property.Name)) { throw "resolver result names '$($property.Name)' more than once" }
+            $kinds[$property.Name] = [string]$property.Value.ValueKind
+            $strings[$property.Name] = if ($kinds[$property.Name] -ceq 'String') { $property.Value.GetString() } else { $null }
+        }
+    } finally {
+        $doc.Dispose()
+    }
+    if ($kinds['ok'] -cne 'True') {
+        return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
+    }
+    if ($kinds.ContainsKey('error') -and $kinds['error'] -cne 'Null') { throw "resolver result says ok and also an error: $($strings['error'])" }
+    if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
+    if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+        throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
+    }
+    foreach ($name in 'fetchedAt', 'clientVersion') {
+        if ($kinds.ContainsKey($name) -and @('String', 'Null') -cnotcontains $kinds[$name]) { throw "$name is a JSON $($kinds[$name]), not text" }
+    }
+    # The resolver's own rule for a stamp (_parse_fetched_at): every field in range, a day that exists. The text is kept as it stands.
+    if ($null -ne $strings['fetchedAt']) {
+        $stamp = [regex]::Match($strings['fetchedAt'], '\A[\s\x1c-\x1f]*(?<day>[0-9]{4}-[0-9]{2}-[0-9]{2})T([01][0-9]|2[0-3])(:[0-5][0-9]){2}(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])[\s\x1c-\x1f]*\z')
+        if (-not $stamp.Success) { throw "fetchedAt '$($strings['fetchedAt'])' is not a time stamp in range" }
+        [void][datetime]::ParseExact($stamp.Groups['day'].Value, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+    }
+    return [pscustomobject]@{ Ok = $true; Error = $null; Model = $strings['resolvedModel']; FetchedAt = $strings['fetchedAt']; ClientVersion = $strings['clientVersion'] }
+}
+
 # LANE-MODEL-CURRENCY-1: resolves a codex-engine lane's TIER (e.g. 'sol') to the current
 # highest-version slug via resolve-codex-tier.py, which reads live from
 # ~/.codex/models_cache.json (overridable for tests via MLV_CODEX_MODELS_CACHE). FAILS
@@ -353,41 +395,22 @@ function Resolve-CodexModelTier {
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
     $resolverOutputText = ($resolverOutput -join "`n")
+    # CODEX-RESOLVER-UNTYPED-EDGE-1: every degenerate answer fails closed with the typed token, never a raw exception.
+    # MODEL-POSTURE-R16-1: fetchedAt is the catalogue's own fetched_at, so the receipt can show how old the model list
+    # was when this lane's model was chosen; a resolver that predates the field leaves it $null, never invented.
     try {
-        $resolverParsed = $resolverOutputText | ConvertFrom-Json
+        $resolved = ConvertFrom-CodexTierResult -Text $resolverOutputText -Tier $Tier
     } catch {
-        throw "codex-tier-resolution-failed: unparseable resolver output for tier '$Tier' (exit $resolverExit): $resolverOutputText"
+        throw "codex-tier-resolution-failed: unparseable or malformed resolver output for tier '$Tier' (exit $resolverExit): $($_.Exception.Message): $resolverOutputText"
     }
-    # CODEX-RESOLVER-UNTYPED-EDGE-1 (fable hardening): the ok-check and error extraction live
-    # INSIDE this try, and use the `.PSObject.Properties[name]` INDEXER -- never bare dot access
-    # (`$resolverParsed.ok`, which throws PropertyNotFoundException under this file's own
-    # `Set-StrictMode -Version Latest` when the resolver emits valid JSON that simply lacks an
-    # `ok` key, e.g. a corrupted resolve-codex-tier.py) and never `.PSObject.Properties.Name
-    # -contains name` (which throws enumerating an EMPTY PSMemberInfoCollection, e.g. `{}` -- the
-    # exact hazard this file's own modelUsage comment above already documents and works around).
-    # Both degenerate shapes now fail closed through the SAME typed 'codex-tier-resolution-failed'
-    # token as an ordinary ok:false result, instead of leaking a raw StrictMode exception message.
-    try {
-        $okProp = $resolverParsed.PSObject.Properties['ok']
-        $resolverOk = ($null -ne $okProp) -and [bool]$okProp.Value
-        if ($resolverExit -ne 0 -or -not $resolverOk) {
-            $errorProp = $resolverParsed.PSObject.Properties['error']
-            $resolverError = if ($null -ne $errorProp) { $errorProp.Value } else { 'unknown' }
-            throw "codex-tier-resolution-failed: tier '$Tier' did not resolve: $resolverError"
-        }
-    } catch {
-        if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
-        throw "codex-tier-resolution-failed: tier '$Tier' produced a malformed resolver result: $($_.Exception.Message)"
+    if ($resolverExit -ne 0 -or -not $resolved.Ok) {
+        $resolverError = if ($resolved.Error) { $resolved.Error } else { 'no error text' }
+        throw "codex-tier-resolution-failed: tier '$Tier' did not resolve: $resolverError (exit code $resolverExit)"
     }
-    # MODEL-POSTURE-R16-1: the resolver also reports the catalogue's own fetched_at, so the
-    # receipt can show how old the model list was when this lane's model was chosen. A resolver
-    # that predates the field leaves it $null (recorded as such, never invented).
-    $fetchedAtProp = $resolverParsed.PSObject.Properties['fetchedAt']
-    $clientVersionProp = $resolverParsed.PSObject.Properties['clientVersion']
     return [pscustomobject]@{
-        Model         = [string]$resolverParsed.resolvedModel
-        FetchedAt     = if ($null -ne $fetchedAtProp) { [string]$fetchedAtProp.Value } else { $null }
-        ClientVersion = if ($null -ne $clientVersionProp -and $null -ne $clientVersionProp.Value) { [string]$clientVersionProp.Value } else { $null }
+        Model         = $resolved.Model
+        FetchedAt     = $resolved.FetchedAt
+        ClientVersion = $resolved.ClientVersion
     }
 }
 
@@ -513,6 +536,9 @@ function Get-CodexMcpDisableArgs {
 # used only when the pin file parses, its version is a plain semver, that exe exists, and its own
 # `--version` reports the pinned version. Otherwise the lane falls back to the global codex with
 # ONE logged line naming why: PIN_ABSENT | PIN_INVALID | PIN_EXE_MISSING | PIN_VERSION_MISMATCH.
+# Before that fallback, a pinned exe that is missing or reports another version hands over to the entry this pin
+# replaced (`previous`, kept by Promote-CodexPin.ps1), when that private exe is installed and reports its version:
+# state PINNED_PREVIOUS, with that entry's sandbox and probed models.
 # Two further states never consult the pin: PIN_NOT_APPLICABLE (a producer lane, -AllowEdits:
 # promotion only measures the read-only sandbox, and producers carry no verdict) and
 # PIN_SKIPPED_EXE_OVERRIDDEN ($CODEX_EXE no longer equals $REAL_CODEX_EXE, i.e. the containment
@@ -523,6 +549,12 @@ $CODEX_PIN_FILE = Join-Path $PSScriptRoot 'codex-pin.json'
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
 $CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
+# The states in which the lane runs a private codex in the sandbox that entry was promoted on.
+$CODEX_PIN_IN_FORCE_STATES = @('PINNED', 'PINNED_PREVIOUS')
+
+# All version probes of one launch share this limit and this clock: a quarter of the lane's own limit, at most 10 s. What
+# a slow answer used up is gone for the next probe, and once nothing is left no probe starts. RanOut, Failed and Faults go into the receipt.
+$CODEX_VERSION_PROBE = @{ Clock = [System.Diagnostics.Stopwatch]::new(); LimitMs = [math]::Min(10000.0, $TimeoutSec * 250.0); RanOut = $false; Failed = @(); Faults = @() }
 
 # `<exe> --version` -> the version string ('codex-cli 0.160.1' -> '0.160.1'), or $null on any
 # failure (missing exe, non-zero exit, timeout, unparseable output). Bounded; never throws.
@@ -532,14 +564,20 @@ function Get-CodexCliVersion {
         [int]$TimeoutMs = 15000
     )
     $outerShimDeadline = $script:CodexShimDeadline
+    $answer = $null; $vSaid = ''; $vProc = $null; $vEnded = $false
+    # One deadline for everything below: the shim reads, the wait for the child and the read of its output. The earliest of
+    # the caller's own limit, what is left for all probes, and the lane's deadline once that is set.
+    $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ([math]::Min([double]$TimeoutMs, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))
+    # The exact time left, in ms: 0 only at or after the deadline. The waits take whole milliseconds and round it up, so
+    # one can end less than 1 ms after the deadline; what it brings then does not count.
+    $vLeftMs = { [math]::Max(0.0, ($script:CodexShimDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency) }
+    $CODEX_VERSION_PROBE.Clock.Start()
     try {
+        if ((& $vLeftMs) -eq 0) { return $null }
         if (-not (Test-Path -LiteralPath $CodexExe -PathType Leaf)) { return $null }
         $vPsi = [System.Diagnostics.ProcessStartInfo]::new()
         # r12 (ADVISORY A3 on c4f381a7): the probe runs the RESOLVED launch, so an unsupported shim is never run (it answers $null here and
         # the lane refuses it, typed, at its own resolution); the shim is re-hashed immediately before this Process.Start.
-        # r12 fix iteration 1 (adversary A2 on 2d55c467): the shim reads count against the same $TimeoutMs as the process wait.
-        $vSw = [System.Diagnostics.Stopwatch]::StartNew()
-        $script:CodexShimDeadline = Get-CodexShimDeadline -Ms $TimeoutMs
         $vLaunch = Resolve-CodexShimLaunch -Exe $CodexExe
         $vPsi.UseShellExecute = $false
         $vPsi.CreateNoWindow = $true
@@ -547,27 +585,100 @@ function Get-CodexCliVersion {
         $vPsi.RedirectStandardOutput = $true
         $vPsi.RedirectStandardError = $true
         Set-CodexLaunchStartInfo -Psi $vPsi -Launch $vLaunch -Argv @('--version')
-        $vLeftMs = [int]($TimeoutMs - $vSw.ElapsedMilliseconds)
-        if ($vLeftMs -le 0) { return $null }
+        if ((& $vLeftMs) -eq 0) { return $null }
         $vProc = [System.Diagnostics.Process]::Start($vPsi)
         $vProc.StandardInput.Close()
         $vOut = $vProc.StandardOutput.ReadToEndAsync()
         $vErr = $vProc.StandardError.ReadToEndAsync()
-        if (-not $vProc.WaitForExit($vLeftMs)) {
-            try { $vProc.Kill($true) } catch { }
+        $vEnded = $vProc.WaitForExit([int][math]::Ceiling((& $vLeftMs)))
+        if (-not $vEnded) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
+        if ($vProc.ExitCode -ne 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = $vProc.ExitCode; ErrorText = $vErr }; return $null }
+        # A process the child started can hold the pipe open after the child has ended.
+        $vLate = 'a codex --version probe ended with exit code 0, but its output was not read in time'
+        if (-not $vOut.Wait([int][math]::Ceiling((& $vLeftMs)))) { $CODEX_VERSION_PROBE.RanOut = $true; $CODEX_VERSION_PROBE.Faults += $vLate; return $null }
+        # The start and the read take time too: an answer counts only if there is time left after it was read.
+        # The word codex-cli stands in the text once, at the start of a line, and that line names one version and nothing else. Anything else is
+        # no answer, and so is a text of more than 4096 characters. Setup-MlvWorkstation.ps1 has the same rule.
+        if ($vOut.Result -match '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z' -and (& $vLeftMs) -gt 0) { $vSaid = $Matches[1] }
+        elseif ((& $vLeftMs) -gt 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = 0; ErrorText = $vOut } }
+        else { $CODEX_VERSION_PROBE.Faults += $vLate }
+        if (-not $vSaid) { return $null }
+        # A line of the error text that would be an answer by itself, with another version, makes the answer ambiguous, and so does the same version
+        # more than once there. A warning that only talks about a version does not. When something the child started still holds stderr open, the answer
+        # stands, and the receipt says that the error text was not read. That wait ends inside the time that is left, after at most 250 ms, and takes no
+        # answer back that was there in time. Of a longer text only the whole lines in the first 65536 characters are searched, and the receipt says so.
+        # Setup-MlvWorkstation.ps1 has the same rule.
+        $vText = ''
+        $vGap = try {
+            if (-not $vErr.Wait([int][math]::Floor([math]::Min(250.0, (& $vLeftMs))))) { 'was not read in time' }
+            elseif (($vText = $vErr.Result).Length -gt 65536) { $vText = $vText.Substring(0, $vText.LastIndexOfAny([char[]]"`r`n", 65535) + 1); 'was searched only up to character 65536' }
+        } catch { "could not be read: $($_.Exception.GetBaseException().Message)" }
+        $vAlso = [regex]::Match($vText, '(?i)(?:\A|[\r\n])codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?=[\r\n]|\z)')
+        if ($vAlso.Success -and ($vAlso.Groups[1].Value -cne $vSaid -or ($vAlso = $vAlso.NextMatch()).Success)) {
+            $vOther = if ($vAlso.Groups[1].Value -ceq $vSaid) { 'more than once' } else { $vAlso.Groups[1].Value }
+            $CODEX_VERSION_PROBE.Faults += "a codex --version probe gave an ambiguous answer (exit code 0): $vSaid in its output and $vOther in its error text" -replace '(?<=\A.{300}).+'
             return $null
         }
-        $vProc.WaitForExit()
-        if ($vProc.ExitCode -ne 0) { return $null }
-        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
-        return $null
+        if ($vGap) { $CODEX_VERSION_PROBE.Faults += "a codex --version probe named $vSaid, but its error text $vGap" }
+        $answer = $vSaid
+        return $answer
     } catch {
+        $vFault = $_.Exception.GetBaseException()
+        if ($vFault -is [TimeoutException] -and -not $vEnded) { $CODEX_VERSION_PROBE.RanOut = $true }
+        else { $CODEX_VERSION_PROBE.Faults += "a codex --version probe failed$(if ($vEnded) { " (exit code $($vProc.ExitCode))" }): $($vFault.Message)" }
         return $null
     } finally {
+        if ($null -ne $vProc -and -not $vEnded) {
+            try { $vProc.Kill($true) } catch { $CODEX_VERSION_PROBE.Faults += "the processes of a codex --version probe could not be ended: $($_.Exception.GetBaseException().Message)" }
+        }
+        $CODEX_VERSION_PROBE.Clock.Stop()
+        if (-not $vSaid -and (& $vLeftMs) -eq 0) { $CODEX_VERSION_PROBE.RanOut = $true }
         # r14 (Dot B4): the narrowing lasts as long as this probe. Left in place, the lane's own deadline (Get-CodexShimDeadline keeps the earlier of the two) inherited this
         # probe's budget, and a later shim read inside a much longer lane budget ended in launch-budget-exhausted.
         $script:CodexShimDeadline = $outerShimDeadline
     }
+}
+
+# The entry the tracked pin replaced. A host that has not installed the new version yet keeps its proven private
+# codex, and that codex's sandbox, instead of dropping to the global CLI. Fills $Stamp and returns the exe only
+# when the entry is well formed, installed and reports its own version; otherwise returns $null. Never throws.
+# Its version check runs on $Clock, the lane's own stopwatch, and gets at most what is left of $BudgetMs.
+function Use-PreviousCodexPin {
+    param(
+        [Parameter(Mandatory = $true)]$Stamp,
+        [Parameter(Mandatory = $true)]$Pin,
+        [Parameter(Mandatory = $true)][string]$PinRoot,
+        [Parameter(Mandatory = $true)]$Clock,
+        [Parameter(Mandatory = $true)][double]$BudgetMs
+    )
+    $previousProp = $Pin.PSObject.Properties['previous']
+    $previous = if ($null -ne $previousProp) { $previousProp.Value } else { $null }
+    if ($previous -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    $versionProp = $previous.PSObject.Properties['version']
+    $sandboxProp = $previous.PSObject.Properties['windowsSandbox']
+    $probedProp = $previous.PSObject.Properties['probedModels']
+    $version = if ($null -ne $versionProp) { [string]$versionProp.Value } else { '' }
+    $sandbox = if ($null -ne $sandboxProp) { [string]$sandboxProp.Value } else { '' }
+    if ($version -notmatch $CODEX_PIN_VERSION_PATTERN -or $CODEX_PIN_WINDOWS_SANDBOXES -cnotcontains $sandbox) { return $null }
+    $exe = [System.IO.Path]::Combine($PinRoot, $version, $CODEX_PIN_EXE_RELATIVE)
+    $Clock.Start()
+    try {
+        $probeMs = [int][math]::Floor([math]::Min(15000.0, [math]::Max(0.0, $BudgetMs - $Clock.Elapsed.TotalMilliseconds)))
+        $actual = Get-CodexCliVersion -CodexExe $exe -TimeoutMs $probeMs
+    } finally { $Clock.Stop() }
+    if ($actual -cne $version) { return $null }
+    $Stamp.detail = "previous pin codex $version ($sandbox sandbox), because $($Stamp.pinState): $($Stamp.detail)"
+    $Stamp.pinState = 'PINNED_PREVIOUS'; $Stamp.path = $exe; $Stamp.version = $version
+    $Stamp.pinVersion = $version; $Stamp.pinWindowsSandbox = $sandbox
+    $Stamp.probedModels = if ($null -ne $probedProp -and $null -ne $probedProp.Value) { @($probedProp.Value | Where-Object { $_ -is [string] -and $_ }) } else { @() }
+    return $exe
+}
+
+# Whether $Path is a file. A check that throws (for example "Access is denied") counts as "not there", and the receipt gets its text. Never throws.
+function Test-CodexPinPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try { return (Test-Path -LiteralPath $Path -PathType Leaf) }
+    catch { $CODEX_VERSION_PROBE.Faults += "the check whether $Path is there failed: $($_.Exception.GetBaseException().Message)"; return $false }
 }
 
 function Resolve-CodexExe {
@@ -576,7 +687,9 @@ function Resolve-CodexExe {
         [Parameter(Mandatory = $true)][string]$RealExe,
         [Parameter(Mandatory = $true)][bool]$ReadLane,
         [Parameter(Mandatory = $true)][string]$PinFile,
-        [Parameter(Mandatory = $true)][string]$PinRoot
+        [Parameter(Mandatory = $true)][string]$PinRoot,
+        [Parameter(Mandatory = $true)]$Clock,
+        [Parameter(Mandatory = $true)][double]$BudgetMs
     )
     $r = [ordered]@{
         path = $ConfiguredExe; version = $null; pinState = $null; pinVersion = $null
@@ -587,7 +700,7 @@ function Resolve-CodexExe {
         $r.pinState = 'PIN_NOT_APPLICABLE'; $r.detail = 'producer lane (-AllowEdits) keeps the global codex'
     } elseif ($ConfiguredExe -ne $RealExe) {
         $r.pinState = 'PIN_SKIPPED_EXE_OVERRIDDEN'; $r.detail = "configured exe '$ConfiguredExe' is not the launcher's own '$RealExe'"
-    } elseif (-not (Test-Path -LiteralPath $PinFile -PathType Leaf)) {
+    } elseif (-not (Test-CodexPinPath -Path $PinFile)) {
         $r.pinState = 'PIN_ABSENT'; $r.detail = "no pin file at $PinFile"
     } else {
         $pin = $null
@@ -612,7 +725,8 @@ function Resolve-CodexExe {
             # [IO.Path]::Combine, not Join-Path: Join-Path throws for a drive PowerShell does not
             # know, and this function must never throw.
             $candidate = [System.IO.Path]::Combine($PinRoot, $pinVersion, $CODEX_PIN_EXE_RELATIVE)
-            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $CODEX_VERSION_PROBE.Clock.Start(); $installed = Test-CodexPinPath -Path $candidate; $CODEX_VERSION_PROBE.Clock.Stop()
+            if (-not $installed) {
                 $r.pinState = 'PIN_EXE_MISSING'; $r.detail = "pinned exe absent: $candidate"
             } else {
                 $actual = Get-CodexCliVersion -CodexExe $candidate
@@ -628,10 +742,32 @@ function Resolve-CodexExe {
                     $r.pinWindowsSandbox = $pinSandbox; $r.detail = "pinned codex $actual ($pinSandbox sandbox)"
                 }
             }
+            if (@('PIN_EXE_MISSING', 'PIN_VERSION_MISMATCH') -ccontains $r.pinState) {
+                $pinnedExe = Use-PreviousCodexPin -Stamp $r -Pin $pin -PinRoot $PinRoot -Clock $Clock -BudgetMs $BudgetMs
+            }
         }
     }
     if ($null -eq $pinnedExe) { $r.version = Get-CodexCliVersion -CodexExe $ConfiguredExe }
+    $r.detail += Get-CodexVersionProbeNote
     return $r
+}
+
+# What the receipt says when a version probe got no answer in time or failed; '' otherwise. The error text of a probe that ended with an exit
+# code is read here, at most 250 ms and inside the shared limit: after the probes that choose the install, so that it takes no time from them.
+# Once the lane's deadline is set, this waits for nothing and takes the error text only if it is already there. Only its first 4096 characters are formatted.
+# A probe that ended with exit code 0 but named no single version is told here with what it printed.
+function Get-CodexVersionProbeNote {
+    $CODEX_VERSION_PROBE.Clock.Start()
+    foreach ($failed in $CODEX_VERSION_PROBE.Failed) {
+        $waitMs = if ($null -ne $script:CodexShimDeadline) { 0 } else { [int][math]::Floor([math]::Max(0.0, [math]::Min(250.0, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))) }
+        $said = try { if ($failed.ErrorText.Wait($waitMs)) { $text = $failed.ErrorText.Result; ($text.Substring(0, [math]::Min(4096, $text.Length)).Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+' } else { 'its error text was not read in time' } }
+            catch { "its error text could not be read: $($_.Exception.GetBaseException().Message)" }
+        $CODEX_VERSION_PROBE.Faults += "a codex --version probe ended with exit code $($failed.ExitCode)$(if ($failed.ExitCode -eq 0) { ' and no single version' })$(if ($said) { ": $said" })"
+    }
+    $CODEX_VERSION_PROBE.Failed = @(); $CODEX_VERSION_PROBE.Clock.Stop()
+    $notes = @($CODEX_VERSION_PROBE.Faults)
+    if ($CODEX_VERSION_PROBE.RanOut) { $notes = @("a codex --version probe ran out of time (limit for all probes of this launch: $([int]$CODEX_VERSION_PROBE.LimitMs) ms)") + $notes }
+    return (-join ($notes | ForEach-Object { "; $_" }))
 }
 
 # MODEL-POSTURE-R16-1: true when the pinned CLI never exec-probed $Model. Case-exact, whole-slug
@@ -661,6 +797,7 @@ function Set-CodexExeStampModelUnprobed {
     $ExeStamp.detail = "resolved model '$Model' is not among the models pinned codex $($ExeStamp.pinVersion) probed ($probedText)"
     $ExeStamp.path = $GlobalExe
     $ExeStamp.version = Get-CodexCliVersion -CodexExe $GlobalExe
+    $ExeStamp.detail += Get-CodexVersionProbeNote
     $ExeStamp.pinWindowsSandbox = $null
 }
 
@@ -2247,10 +2384,12 @@ $CodexModelsClientVersion = $null
 # applies to it; a fallback leaves both variables exactly as declared above.
 $CodexExeStamp = $null
 $CODEX_EXE_GLOBAL = $null
+# The lane's clock. It runs only during the previous pin's version check here, and for good from the receipt slot on.
+$sw = [System.Diagnostics.Stopwatch]::new()
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
-        -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot
-    if ($CodexExeStamp.pinState -eq 'PINNED') {
+        -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot -Clock $sw -BudgetMs ($TimeoutSec * 1000.0)
+    if ($CODEX_PIN_IN_FORCE_STATES -ccontains $CodexExeStamp.pinState) {
         # MODEL-POSTURE-R16-1: the one [codex-pin] line for a pinned lane is written once the model
         # is resolved (the codex branch below), because a pinned exe that never probed that model
         # is demoted to the global CLI first. $CODEX_EXE_GLOBAL is that fallback.
@@ -2323,8 +2462,8 @@ Write-Utf8NoBom $rcptPath (([ordered]@{
 # receipt and a failed run was indistinguishable from one that never ran. That
 # is the exact defect this runner's own card list called SWEEP-RECEIPT-1.
 $startedUtc = (Get-Date).ToUniversalTime()
-$sw         = [System.Diagnostics.Stopwatch]::StartNew()
-$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
+$sw.Start()
+$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0 - $sw.Elapsed.TotalMilliseconds)
 $exitCode   = -999
 $timedOut   = $false
 $final      = ''
@@ -2716,7 +2855,7 @@ if ($cfg.engine -eq 'claude') {
     # probed. A newer model (e.g. gpt-6.1-sol appearing in the catalogue) may be one the pinned
     # CLI silently cannot run, so a pinned read-only lane whose resolved model is not among the
     # pin's probed slugs runs on the global CLI instead, with the typed state PIN_MODEL_UNPROBED.
-    if ($CodexExeStamp -and $CodexExeStamp.pinState -eq 'PINNED') {
+    if ($CodexExeStamp -and $CODEX_PIN_IN_FORCE_STATES -ccontains $CodexExeStamp.pinState) {
         $unprobed = Test-PinModelUnprobed -ExeStamp $CodexExeStamp -Model $codexLaunchModel
         if ($unprobed) {
             Set-CodexExeStampModelUnprobed -ExeStamp $CodexExeStamp -Model $codexLaunchModel -GlobalExe $CODEX_EXE_GLOBAL
@@ -2748,7 +2887,7 @@ if ($cfg.engine -eq 'claude') {
     # (elevated where that version's elevated setup measured working, which enforces deny-read);
     # every fallback keeps #329's unelevated choice. Always explicit, never left to config.toml.
     $windowsSandbox = if ($sandbox -eq 'read-only' -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
-        if ($CodexExeStamp -and $CodexExeStamp.pinState -eq 'PINNED') { $CodexExeStamp.pinWindowsSandbox } else { 'unelevated' }
+        if ($CodexExeStamp -and $CODEX_PIN_IN_FORCE_STATES -ccontains $CodexExeStamp.pinState) { $CodexExeStamp.pinWindowsSandbox } else { 'unelevated' }
     } else { 'default' }
     $windowsSandboxArgs = if ($windowsSandbox -ne 'default') { @('-c', ('windows.sandbox="{0}"' -f $windowsSandbox)) } else { @() }
     # CODEX-KEY-MCP-ESCAPE-1 (HUB RULING wf_d36c1040-11d): a read-only lane gets NO MCP tool,

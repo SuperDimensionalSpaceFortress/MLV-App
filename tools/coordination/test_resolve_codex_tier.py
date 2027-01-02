@@ -1,6 +1,7 @@
 import datetime
 import importlib.util
 import json
+import random
 import subprocess
 import sys
 import unittest
@@ -221,6 +222,100 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
             resolved, error = resolve_codex_tier.resolve("sol", str(cache))
             self.assertIsNone(resolved, bad)
             self.assertTrue(error.startswith("cache-malformed:no-parseable-fetched_at"), (bad, error))
+
+    def test_fails_closed_when_fetched_at_is_not_a_calendar_date_time(self):
+        # datetime.fromisoformat also takes week dates, basic forms and any one-character separator.
+        now = datetime.datetime.now(datetime.timezone.utc)
+        iso = now.isocalendar()
+        for bad in ("%d-W%02d-%dT1959001234569Z" % (iso[0], iso[1], iso[2]), now.strftime("%Y-%m-%d.%H%M%S1Z"),
+                    now.strftime("%Y%m%dT%H%M%S1234569Z"), now.strftime("%Y-%m-%d %H:%M:%SZ")):
+            cache = Path(self._tmp()) / "models_cache.json"
+            _write_cache(cache, ["gpt-6-sol"], fetched_at=bad)
+            resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+            self.assertIsNone(resolved, bad)
+            self.assertTrue(error.startswith("cache-malformed:no-parseable-fetched_at"), (bad, error))
+
+    def test_skips_a_slug_that_ends_in_a_line_feed(self):
+        cache = Path(self._tmp()) / "models_cache.json"
+        _write_cache(cache, ["gpt-6.2-sol", "gpt-6.99-sol\n"])
+        self.assertEqual(resolve_codex_tier.resolve("sol", str(cache)), ("gpt-6.2-sol", None))
+        _write_cache(cache, ["gpt-6.99-sol\n"])
+        self.assertEqual(resolve_codex_tier.resolve("sol", str(cache)), (None, "no-tier-match:sol"))
+
+    def test_generated_slugs_resolve_as_an_exact_oracle_says(self):
+        # The oracle uses no pattern: split on '-', then plain digit and tier checks.
+        rng = random.Random(24)
+        cache = Path(self._tmp()) / "models_cache.json"
+
+        def version_of(slug):
+            parts = slug.split("-")
+            if len(parts) != 3 or parts[0] != "gpt" or parts[2] != "sol":
+                return None
+            numbers = parts[1].split(".")
+            if any(not n or set(n) - set("0123456789") for n in numbers):
+                return None
+            return tuple(int(n) for n in numbers)
+
+        seen_bad_newest = 0
+        for _ in range(300):
+            slugs = []
+            for _ in range(rng.randint(1, 5)):
+                version = ".".join(str(rng.randint(0, 99)) for _ in range(rng.randint(1, 3)))
+                slugs.append(rng.choice(["", "", "", " ", "\n", "x"]) + rng.choice(["gpt", "gpt", "gpt", "GPT"]) + "-" + version
+                             + rng.choice(["", "", "", ".", "\n"]) + "-" + rng.choice(["sol", "sol", "sol", "solar", "Sol"])
+                             + rng.choice(["", "", "\n", "\r\n", " ", "\n\n", "\x0b", "-mini"]))
+            good = [(version_of(s), s) for s in slugs if version_of(s) is not None]
+            best = max(v for v, _ in good) if good else None
+            seen_bad_newest += any(version_of(s) is None and version_of(s.strip()) is not None
+                                   and (best is None or version_of(s.strip()) > best) for s in slugs)
+            _write_cache(cache, slugs)
+            resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+            if best is None:
+                self.assertEqual((resolved, error), (None, "no-tier-match:sol"), slugs)
+            else:
+                self.assertIsNone(error, slugs)
+                self.assertEqual(version_of(resolved), best, slugs)
+        self.assertGreater(seen_bad_newest, 20)
+
+    def test_generated_stamps_are_accepted_exactly_when_every_field_is_in_range(self):
+        rng = random.Random(25)
+        accepted = 0
+        for index in range(2000):
+            year, month, day = rng.randint(2000, 2099), rng.randint(1, 12), rng.randint(1, 28)
+            hour, minute, second = rng.randint(0, 23), rng.randint(0, 59), rng.randint(0, 59)
+            zone_hour, zone_minute = rng.randint(0, 23), rng.randint(0, 59)
+            broken = index % 8
+            if broken == 1:
+                zone_minute = rng.randint(60, 99)
+            elif broken == 2:
+                zone_hour = rng.randint(24, 99)
+            elif broken == 3:
+                hour = rng.randint(24, 99)
+                minute = second = 0
+            elif broken == 4:
+                minute = rng.randint(60, 99)
+            elif broken == 5:
+                second = rng.randint(60, 99)
+            sign = rng.choice([1, -1])
+            text = "%04d-%02d-%02dT%02d:%02d:%02d%s%02d:%02d" % (
+                year, month, day, hour, minute, second, "+" if sign > 0 else "-", zone_hour, zone_minute)
+            got = resolve_codex_tier._parse_fetched_at(text)
+            if 1 <= broken <= 5:
+                self.assertIsNone(got, text)
+                continue
+            accepted += 1
+            want = (datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+                    - sign * datetime.timedelta(hours=zone_hour, minutes=zone_minute))
+            self.assertEqual(got, want, text)
+        self.assertEqual(accepted, 750)
+
+    def test_fails_closed_when_the_zone_has_minute_60(self):
+        cache = Path(self._tmp()) / "models_cache.json"
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        _write_cache(cache, ["gpt-6-sol"], fetched_at=now + "+00:60")
+        resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+        self.assertIsNone(resolved)
+        self.assertTrue(error.startswith("cache-malformed:no-parseable-fetched_at"), error)
 
     def test_fails_closed_when_fetched_at_is_far_in_the_future(self):
         cache = Path(self._tmp()) / "models_cache.json"

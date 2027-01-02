@@ -29,7 +29,8 @@ Promotion gate, in order; the first failure refuses with its exit code and write
   5. one real `codex exec` PER MODEL in the read-only sandbox, MCP servers disabled exactly as
      Invoke-Lane does for a review key, each classified EXEC_OK by the codex-exec-health rule (at
      least one shell exec ran). MODEL-POSTURE-R16-1: the models probed are the ones the resolver
-     currently picks for EVERY lane tier (-Tiers, default sol, luna, astra), because a pinned CLI
+     currently picks for the tiers in -Tiers (default sol, luna, astra; not terra, whose lane runs
+     on the global CLI until a promotion with -Tiers sol,luna,astra,terra), because a pinned CLI
      can silently exclude a newer model (the sol tier moved to gpt-6.1-sol while the pin had only
      ever run luna). Every probed model must pass or nothing is promoted. -Model probes that one
      explicit slug instead. This step spends tokens: one short call per model.
@@ -70,8 +71,8 @@ param(
     # Exec probe model. Default: none -- every tier in -Tiers is resolved by resolve-codex-tier.py,
     # as a lane would, and each resolved model is probed. -Model probes this one slug only.
     [string]$Model = '',
-    # MODEL-POSTURE-R16-1: the lane tiers whose current model the pin must have proven (Invoke-Lane's
-    # codex lanes: sol, luna, astra).
+    # MODEL-POSTURE-R16-1: the lane tiers whose current model the pin must have proven. terra, the
+    # fourth codex lane, is not among them: its lane reads PIN_MODEL_UNPROBED.
     [string[]]$Tiers = @('sol', 'luna', 'astra'),
     # Models cache the resolver reads (default: ~/.codex/models_cache.json); tests point it at a fixture.
     [string]$ModelsCache = '',
@@ -105,6 +106,48 @@ $CLEANUP_BUDGET_SEC = 10
 
 if (-not $PinFile) { $PinFile = Join-Path $PSScriptRoot 'codex-pin.json' }
 if (-not $WorkDir) { $WorkDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path }
+
+# The one reader of resolve-codex-tier.py's answer, carried unchanged by Invoke-Lane.ps1 and Promote-CodexPin.ps1.
+# System.Text.Json hands back every string as the document holds it on every pwsh 7; below 7.5 ConvertFrom-Json turns
+# a date-shaped one into [datetime] and drops its fraction and zone. Throws on a shape the resolver never writes.
+function ConvertFrom-CodexTierResult {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Tier
+    )
+    $kinds = @{}
+    $strings = @{}
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+    try {
+        if ([string]$doc.RootElement.ValueKind -cne 'Object') { throw 'resolver result is not a JSON object' }
+        foreach ($property in $doc.RootElement.EnumerateObject()) {
+            # @{} compares names without case, so this refuses a second spelling of a key as well as a repeated one.
+            if ($kinds.ContainsKey($property.Name)) { throw "resolver result names '$($property.Name)' more than once" }
+            $kinds[$property.Name] = [string]$property.Value.ValueKind
+            $strings[$property.Name] = if ($kinds[$property.Name] -ceq 'String') { $property.Value.GetString() } else { $null }
+        }
+    } finally {
+        $doc.Dispose()
+    }
+    if ($kinds['ok'] -cne 'True') {
+        return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
+    }
+    if ($kinds.ContainsKey('error') -and $kinds['error'] -cne 'Null') { throw "resolver result says ok and also an error: $($strings['error'])" }
+    if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
+    if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+        throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
+    }
+    foreach ($name in 'fetchedAt', 'clientVersion') {
+        if ($kinds.ContainsKey($name) -and @('String', 'Null') -cnotcontains $kinds[$name]) { throw "$name is a JSON $($kinds[$name]), not text" }
+    }
+    # The resolver's own rule for a stamp (_parse_fetched_at): every field in range, a day that exists. The text is kept as it stands.
+    if ($null -ne $strings['fetchedAt']) {
+        $stamp = [regex]::Match($strings['fetchedAt'], '\A[\s\x1c-\x1f]*(?<day>[0-9]{4}-[0-9]{2}-[0-9]{2})T([01][0-9]|2[0-3])(:[0-5][0-9]){2}(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])[\s\x1c-\x1f]*\z')
+        if (-not $stamp.Success) { throw "fetchedAt '$($strings['fetchedAt'])' is not a time stamp in range" }
+        [void][datetime]::ParseExact($stamp.Groups['day'].Value, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+    }
+    return [pscustomobject]@{ Ok = $true; Error = $null; Model = $strings['resolvedModel']; FetchedAt = $strings['fetchedAt']; ClientVersion = $strings['clientVersion'] }
+}
 
 $evidence = [ordered]@{
     schema = 'mlv-app/codex-pin-promotion/v1'; startedUtc = [DateTime]::UtcNow.ToString('o')
@@ -150,6 +193,7 @@ function Invoke-Bounded {
         exit = if ($timedOut -or -not $exited) { $null } else { $p.ExitCode }; timedOut = $timedOut
         out = if ($o.IsCompletedSuccessfully) { $o.Result } else { '' }
         err = if ($e.IsCompletedSuccessfully) { $e.Result } else { '' }
+        errRead = $e.IsCompletedSuccessfully   # a read that failed leaves err '', which is not a blank stream
         seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); argv = @($ArgList)
         killError = $killError; cleanupFailure = $failure
     }
@@ -159,6 +203,8 @@ function Invoke-Bounded {
         Add-Step $Step "FAILED: cleanup $failure" $run
         Stop-Promotion 20 ("{0}: {1} after {2} (cleanup budget {3}s){4}" -f $Step, $failure, $after, $CLEANUP_BUDGET_SEC, $killNote)
     }
+    # The child then ended by itself; not every caller records its run, so the failed kill is recorded here.
+    if ($killError) { Add-Step "$Step-kill" "FAILED after a ${TimeoutSec}s timeout: $killError" $run }
     $run
 }
 
@@ -356,17 +402,16 @@ if ($Model) {
         $resolverArgs = $pyArgs + @($resolver, '--tier', $tierName)
         if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
         $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
-        try { $mj = $mr.out | ConvertFrom-Json } catch { $mj = $null }
-        $okProp = if ($null -ne $mj) { $mj.PSObject.Properties['ok'] } else { $null }
-        if ($null -eq $okProp -or -not [bool]$okProp.Value) {
-            $errProp = if ($null -ne $mj) { $mj.PSObject.Properties['error'] } else { $null }
-            $why = if ($null -ne $errProp) { [string]$errProp.Value } else { 'unparseable resolver output' }
+        try { $mj = ConvertFrom-CodexTierResult -Text $mr.out -Tier $tierName } catch { $mj = $null }
+        # A lane refuses a resolver that ran out of time, ended with another code than 0, or wrote more than white space to stderr.
+        if ($null -eq $mj -or -not $mj.Ok -or $mr.timedOut -or $mr.exit -ne 0 -or -not $mr.errRead -or $mr.err -match '[^ \t\r\n]') {
+            $why = if ($null -eq $mj) { 'unparseable or malformed resolver output' } elseif ($mj.Error) { $mj.Error } elseif ($mr.timedOut) { 'the resolver ran out of time' }
+                elseif ($mr.exit -ne 0) { "the resolver ended with exit code $($mr.exit)" } elseif (-not $mj.Ok) { 'unknown' } elseif (-not $mr.errRead) { 'the error stream of the resolver could not be read' } else { 'the resolver wrote to its error stream' }
             Add-Step "model-$tierName" "FAILED: $why" $mr
             Stop-Promotion 18 "tier '$tierName' did not resolve: $why"
         }
-        $resolved = [string]$mj.resolvedModel
-        $fetchedProp = $mj.PSObject.Properties['fetchedAt']
-        if ($null -ne $fetchedProp) { $modelsFetchedAt = [string]$fetchedProp.Value }
+        $resolved = $mj.Model
+        if ($null -ne $mj.FetchedAt) { $modelsFetchedAt = $mj.FetchedAt }
         if (-not $probeTiersByModel.Contains($resolved)) { $probeModels.Add($resolved); $probeTiersByModel[$resolved] = @() }
         $probeTiersByModel[$resolved] += $tierName
         Add-Step "model-$tierName" "OK: $resolved"
@@ -436,7 +481,7 @@ $pin = [ordered]@{
     windowsSandbox    = $chosen
     installPrefix     = "<Invoke-Lane -CodexPinRoot, default $PinRoot>\$Version (exe $CODEX_PIN_EXE_RELATIVE); written by Promote-CodexPin.ps1"
     promotedAt        = [DateTime]::UtcNow.ToString('o')
-    promotionEvidence = $evidencePath
+    promotionEvidence = 'promotion.json'  # the pin is public: no path and no folder name of this machine
     # MODEL-POSTURE-R16-1: the slugs exec-probed EXEC_OK on this version. Invoke-Lane runs a pinned
     # read-only lane on the pin only when its resolved model is listed here; any other model runs on
     # the global CLI (pinState PIN_MODEL_UNPROBED). probedTiers records which lane tier each slug was
@@ -450,13 +495,40 @@ $pin = [ordered]@{
         execProbe    = $execProbeText
     }
 }
+# The pin being replaced stays as `previous`, so a host that has not installed $Version yet can still run its proven
+# private codex (Invoke-Lane's PINNED_PREVIOUS). A second promotion of the same version keeps the entry it already has.
+# Only "not found" from the read itself means that there is no old pin: File.Exists answers false for "access denied" too.
+function Read-PinText {
+    try { return [System.IO.File]::ReadAllText($PinFile) }
+    catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { return '' }
+}
+# An old pin that is there but cannot be read is a refusal: its entry must not be lost without a word.
+try { $replacedText = Read-PinText } catch { Stop-Promotion 16 "the pin to replace could not be read, nothing was written: $($_.Exception.Message)" }
+try {
+    $replaced = $replacedText | ConvertFrom-Json
+    if ([string]$replaced.version -ceq $Version) { $replaced = $replaced.previous }
+    $replacedVersion = [string]$replaced.version
+    $replacedSandbox = [string]$replaced.windowsSandbox
+    if ($replacedVersion -match $CODEX_PIN_VERSION_PATTERN -and $replacedVersion -cne $Version -and @('elevated', 'unelevated') -ccontains $replacedSandbox) {
+        $listed = $replaced.PSObject.Properties['probedModels']   # an older pin has none: it is kept, with no model proven
+        $pin.previous = [ordered]@{ version = $replacedVersion; windowsSandbox = $replacedSandbox
+            probedModels = @($(if ($listed) { $listed.Value }) | Where-Object { $_ -is [string] -and $_ }) }
+    }
+} catch { }  # no old pin, or one that does not read: there is nothing proven to keep
+$lock = $null
 try {
     $tmp = "$PinFile.tmp$PID"
     [System.IO.File]::WriteAllText($tmp, (($pin | ConvertTo-Json -Depth 4) + "`n"), [System.Text.UTF8Encoding]::new($false))
+    # `previous` names the pin read above, so that pin must still be the one this move replaces. One promoter at a time checks and
+    # moves: the second one cannot open the lock, or finds the pin changed. The lock file goes when it is closed.
+    $lock = [System.IO.FileStream]::new("$PinFile.lock", [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1, [System.IO.FileOptions]::DeleteOnClose)
+    # Ordinal: -cne takes a soft hyphen and other unseen characters for nothing.
+    if (-not [string]::Equals((Read-PinText), $replacedText, [System.StringComparison]::Ordinal)) { throw 'the pin changed during this promotion; promote again' }
     Move-Item -LiteralPath $tmp -Destination $PinFile -Force
 } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
-}
+} finally { if ($lock) { $lock.Dispose() } }
 $evidence.result = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = 0
 Write-Evidence
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"

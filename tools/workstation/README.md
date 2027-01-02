@@ -11,7 +11,7 @@ run for a dry run. The new-machine phases refuse to run on VIRTUAL-TEN unless yo
 |---|---|---|
 | `Host` | new | long paths, power (never sleep on AC), w32time, Defender exclusions, optional `-PagefileMaxGB` |
 | `Layout` | new | `C:\!Layi Wkspc`, `C:\mlvtmp` (optional `-MlvTmpTarget D:\mlvtmp` junction), `C:\ProgramData\MlvWorkstation` |
-| `Packages` | new | winget: pwsh 7, Git, gh, Python install manager + 3.14, Node LTS, VS Code, Claude Desktop, ChatGPT, Codex desktop, Tailscale, ripgrep, 7-Zip; npm: Claude Code CLI, Codex CLI, codex lane pin 0.160.1 |
+| `Packages` | new | winget: pwsh 7, Git, gh, Python install manager + 3.14, Node LTS, VS Code, Claude Desktop, ChatGPT, Codex desktop, Tailscale, ripgrep, 7-Zip; npm: Claude Code CLI, Codex CLI, codex lane pin 0.168.0 |
 | `Ssh` | new | sshd (key-only, pwsh default shell, port 22 from LAN + Tailscale), keys for GitHub and BACHELOR |
 | `Clone` | new | MLV-App (`fork` = SuperDimensionalSpaceFortress, `origin` = ilia3101, master tracks fork/master), doctrine bus. **Push over SSH (SETUP-MLVWORKSTATION-SSH-PUSHURL-1):** when `ssh -T git@github.com` authenticates (BatchMode, bounded, never interactive; the probe runs with its own generated `-F` config, so your `~/.ssh/config` is not parsed and no `Match exec` runs, and `StrictHostKeyChecking=yes` + `CheckHostIP=no` + `UpdateHostKeys=no`, so `~/.ssh` is not written; the probe offers only the `id_ed25519_github` key the Ssh phase creates (`-i`, `IdentitiesOnly yes`), when it exists, so a key your own config assigns to github.com is not what is probed), `remote.fork.pushurl` is set to `git@github.com:<owner>/<repo>.git` and the https fetch url stays; prints `SSH_PUSH_READY remote=fork pushurl=<url>`. If ssh does not authenticate: one owner-only MANUAL line `SSH_KEY_UNREGISTERED` and nothing changes (the script never creates, copies, prints or registers a key). A pushurl that is neither the https url nor the SSH form is left alone (`PUSHURL_FOREIGN`); a `url.<base>.insteadOf` rule over either url, a url that is also a remote name, or a fork remote that names another repository is `PUSHURL_REFUSED`. The setting lives in the repo's own config file, so a Codex lane with another HOME pushes the same way (a push url that only a global, system or `include.path` file supplies is `PUSHURL_FOREIGN`, never ready; the probe config is never written under a `.ssh` folder, nor through a junction or symlink into one); `credential.helper` is not changed by this. Only `fork` is handled (`origin` is the upstream, never pushed to) |
 | `Qt` | new | Qt 6.10.2 win64_mingw + MinGW 13.1 via the repo's hash-locked aqtinstall |
@@ -197,7 +197,13 @@ run for a dry run. The new-machine phases refuse to run on VIRTUAL-TEN unless yo
 3. `claude auth login --claudeai` on the **same org** as Claude Desktop. Check with `claude auth status --json`:
    you need `loggedIn`, `firstParty`, `max`, and the Desktop `orgId`.
 4. `codex login`, sign in to Codex desktop and ChatGPT, then run the lane pin probe:
-   `pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1"`.
+   `pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1" -Version 0.168.0`.
+   The version that a lane looks for is in `tools/coordination/codex-pin.json`; `-CodexPinVersion` does not change it.
+   After a pin move, a lane runs the old version (receipt: `PINNED_PREVIOUS`) only when the new one is missing or
+   does not report its version, the old one reports its own, and the old one proved the lane's model. When neither
+   version fits, it runs the global CLI. Install the new version in the pin folder that the host's lanes use.
+   A pin that differs from the install only in the letter case of its version is invalid: the lane runs the global CLI, not the old version.
+   `-Phase Verify` reports the version that the pinned `codex.cmd` gave, the seconds it took, and each tier whose current model the pin does not list. The launcher decides again for each lane.
 5. Tailscale sign-in, then `tailscale ping bachelor.tail47abfa.ts.net`.
 6. BACHELOR: append `C:\Users\obabalola\.ssh\id_ed25519_bachelor.pub` to user `layib`'s authorized keys
    there, then `ssh bachelor hostname`. If `\\bachelor\mlv-agent` asks for credentials, enter them
