@@ -109,8 +109,6 @@ TEST(BatchRenderStageTiming, ChildRunUnderTheReExec)
 
 TEST(BatchRenderStageTiming, NotesNothingWhenTimingIsOffAndTheExactRecordWhenOn)
 {
-    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
-
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     const QString offFile = dir.filePath(QStringLiteral("stage-timing-off.log"));
