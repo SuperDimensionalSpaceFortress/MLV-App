@@ -1353,6 +1353,7 @@ exit $LASTEXITCODE
                     + appender[0] + "\n"
                     + self.UMRUN_WAITS_STUB +
                     "$script:GateLogPs = $null; $script:GateLogGivenUp = $false\n"
+                    "$t0Ts = [Diagnostics.Stopwatch]::GetTimestamp(); $t0 = [DateTime]::UtcNow\n"
                     f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
                     f"$GateLog = '{log}'; $markerPath = '{marker}'\n"
                     "$script:UmRunWorker = { param($m) [IO.File]::WriteAllText($m, 'ran'); 'ok' }\n"
@@ -2116,6 +2117,620 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         um = um[:um.index("\n}\n") + 3]
         self.assertNotRegex(um, r"(?m)^\s*Write-Gate\b|\bWrite-Gate \"", um)
         self.assertIn("exit 3", um)
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-LOG-ENCODING-PRESERVE-1
+    # Under a hard cutoff the gate log took UTF-8 lines whatever it held, so a run dir reused with a UTF-16 or UTF-32 gate.log lost the new PROBE record from the quiet-rate
+    # history (ConvertFrom-VenueGateLog reads by the mark). r16 (sol r15 B1): the bounded append writes in the encoding of the file's mark, or refuses before a byte changes.
+    BOMS = {"utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\xff", "utf-32-le": b"\xff\xfe\x00\x00", "utf-32-be": b"\x00\x00\xfe\xff", "utf-8": b"\xef\xbb\xbf"}
+    SEED_BUSY = "PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=90,90,90 mean=90.0% state=BUSY note=seed \u00e9\r\n"
+
+    # r4 (adversary-fc8b0d70.json A2): a line logged before a refusal is in the log. A UTF-8 log and a hard cutoff too near for um-run's waits (exit 3).
+    def test_encoding_preserve_1_r4_a_line_logged_before_a_refusal_is_in_the_log(self) -> None:
+        quiet, root = self.fake_umrun_tree("r4-fc8b0d70-a2", [{"samples": [1, 1, 1]}], measured_runtime=True)
+        share = self.case / "share-r4-fc8b0d70-a2"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        work = self.case / "quiet-work-r4-fc8b0d70-a2"
+        work.mkdir()
+        log = work / "gate.log"
+        seed = b"PRIOR line\r\n"
+        log.write_bytes(seed)
+        # 60 s: time enough for a slow start and the first GATE line (adversary-584acda8.json A3), and still far under um-run's least room of 245 s
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=60)).replace(microsecond=0)
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        out, hung = self.run_reaped(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 120)
+        self.assertFalse(hung, out)
+        self.assertRegex(out, r"(?m)^GATE_CUTOFF quiet-probe bachelor ", out)
+        self.assertEqual(self.umrun_call_starts(root), [], out)
+        raw = log.read_bytes()
+        self.assertTrue(raw.startswith(seed), raw[:80])
+        self.assertRegex(raw[len(seed):].decode("utf-8"), r"(?m)^GATE quiet-probe bachelor ", f"the GATE line printed before the refusal is not in the log: {raw!r} {out}")
+
+    # r4: the only script under tools/ that passes -HardCutoffUtc/-HardCutoffTs to the probe is the lease batch, and the -GateLog it passes is its own <RunDir>\gate.log, named in
+    # its output census and pinned before the probe. r8: any spelling PowerShell binds counts (a splat key, a default-value entry, an unambiguous prefix); a name built from pieces
+    # at run time is not seen (TEST-HARDCUTOFF-CALLER-CENSUS-SPELLINGS-1).
+    HARD_CUTOFF_CALLER_RX = r"(?i)HardCutoff[UT]"
+
+    def test_encoding_preserve_1_r4_the_only_hard_cutoff_caller_hands_the_probe_its_own_run_gate_log(self) -> None:
+        def code_of(p: Path) -> str:
+            return "\n".join(l for l in p.read_text(encoding="utf-8", errors="replace").splitlines() if not l.lstrip().startswith("#"))
+        for text in ("& $quiet -HardCutoffUtc $c", "& $quiet -hardcutoffts 1", "$x = @{ HardCutoffUtc = $c; GateLog = $log }; & $quiet @x",
+                     "$PSDefaultParameterValues['*:HardCutoffTs'] = 1", "& $quiet -HardCutoffU $c", "& $quiet -HardCutoffT 1"):
+            self.assertRegex(text, self.HARD_CUTOFF_CALLER_RX, text)
+        for text in ("$hardCutoff = $null", "$hcTs = 1", "-HardCutoff "):
+            self.assertNotRegex(text, self.HARD_CUTOFF_CALLER_RX, text)
+        tools = QUIET.parents[2]
+        callers = sorted(p.relative_to(tools).as_posix() for p in list(tools.rglob("*.ps1")) + list(tools.rglob("*.psm1"))
+                         if p.resolve() != QUIET.resolve() and re.search(self.HARD_CUTOFF_CALLER_RX, code_of(p)))
+        self.assertEqual(callers, ["profiling/dual-venue/Invoke-VenueLeaseBatch.ps1"], callers)
+        batch = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertIn("'-GateLog', (Join-Path $RunDir 'gate.log'),", batch)
+        self.assertEqual(len(re.findall(r"'-GateLog',", batch)), 1, "the batch passes one -GateLog")
+        self.assertIn("'^gate\\.log\\z'", batch)
+        self.assertIn("Lock-VenueChainOutputName -Path (Join-Path $RunDir 'gate.log')", batch)
+        # r9 (adversary-98d446fb.json A2 sibling): the batch's pin note is best-effort, so a stderr that throws never stops the probe
+        self.assertIn("try { [Console]::Error.WriteLine(\"gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\\s+', ' ')\") } catch { }\n", batch)
+
+    # r4: a probe with a hard cutoff and one without, into one absent or empty log, leave strict UTF-8 with no mark and two readable records; without a hard cutoff Add-Content
+    # keeps an existing log's encoding, which is the behaviour the bounded append now matches.
+    def test_encoding_preserve_1_r4_an_owned_gate_log_is_utf8_from_its_first_byte(self) -> None:
+        def probe(name: str, log: Path, hard: bool) -> None:
+            quiet, _root = self.fake_umrun_tree(f"r4-owned-{name}", [{"samples": [1, 1, 1]}])
+            share = self.case / f"share-r4-owned-{name}"
+            (share / "inbox").mkdir(parents=True)
+            (share / "running").mkdir()
+            extra = ["-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=150))] if hard else []
+            # the probe binds -GateLog to its -WorkDir (or a .claude-state directory), so it works in the log's own dir
+            p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(log.parent), "-GateLog", str(log),
+                                  "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                                  "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out, hung = self.run_reaped(p, 120)
+            self.assertFalse(hung, out)
+            self.assertEqual(p.returncode, 0, out)
+            self.assertRegex(out, r"(?m)^QUIET mean=", out)
+            self.assertNotIn("GATE_LOG_LINE_LOST", out)
+
+        def read_states(log: Path) -> list[str]:
+            q = str(log).replace("'", "''")
+            return list(self.ps(f"$r = ConvertFrom-VenueGateLog -Path @('{q}') -Venue bachelor; ConvertTo-Json -Compress -InputObject @{{ s = @($r | ForEach-Object {{ [string]$_.state }}) }}")["s"])
+
+        for start in ("absent", "empty"):
+            with self.subTest(owned=start):
+                log = self.case / f"run-r4-owned-{start}" / "gate.log"
+                log.parent.mkdir()
+                if start == "empty":
+                    log.write_bytes(b"")
+                probe(f"{start}-plain", log, False)
+                probe(f"{start}-hard", log, True)
+                raw = log.read_bytes()
+                self.assertFalse(raw.startswith(tuple(self.BOMS.values())), raw[:8])
+                self.assertEqual(sum(1 for l in raw.decode("utf-8").splitlines() if l.startswith("PROBE venue-quiet-probe-")), 2, raw)
+                self.assertEqual(read_states(log), ["QUIET", "QUIET"])
+        for codec, bom in self.BOMS.items():
+            with self.subTest(no_cutoff=codec):
+                log = self.case / f"run-r4-foreign-{codec}" / "gate.log"
+                log.parent.mkdir()
+                log.write_bytes(bom + self.SEED_BUSY.encode(codec))
+                probe(f"foreign-{codec}", log, False)
+                raw = log.read_bytes()
+                self.assertTrue(raw[len(bom):].decode(codec).startswith(self.SEED_BUSY), raw[:80])
+                self.assertEqual(read_states(log), ["BUSY", "QUIET"])
+
+    # r16 (sol r15 B1), end to end through the batch's own Invoke-QuietProbe (lifted from its AST, with the real preflight module's pin and the real probe script beside a fake
+    # um-run): RunDir\gate.log is seeded, the batch's thermal re-probe with its hard cutoff answers QUIET, and the real history reader reads the log back. $LockBytes > 0 holds a
+    # byte-range lock on the first bytes across the probe (the first read fails; an append at the end does not need those bytes, so the base wrote UTF-8 there).
+    BATCH_PROBE_PS = r"""
+param([string]$Batch, [string]$Preflight, [string]$Thermal, [string]$Chain, [string]$RunDir, [string]$QuietScript, [string]$Share, [string]$Pwsh, [int]$LockBytes)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Batch, [ref]$null, [ref]$null)
+Import-Module $Preflight -Force -DisableNameChecking
+Import-Module $Thermal -Force -DisableNameChecking
+foreach ($n in 'Get-ProbeLaunchVerdict', 'Get-IdleAllowanceSec', 'Get-ThermalElapsedSec', 'Invoke-QuietProbe') {
+    . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+}
+function Test-RunDirWrite { $true }; function Get-VenueClaimKeeperLoss { $null }; function L { }
+function ConvertFrom-VenueProbeHeatLine { [pscustomobject]@{ heat = 'unknown'; text = ''; thresholdsSource = $null; reason = $null } }
+function Invoke-ProbeChild { $global:seenArgs = @($args); & $Pwsh @args -AgentShare $Share -AllowShareOverride -GatePollSec 1 -ReadAttempts 1 -ReadBackoffSec 0 -ForeignFloorProbes 0 -MaxGateSec 60 }
+$pwshExe = 'Invoke-ProbeChild'; $Venue = 'bachelor'; $ThresholdPercent = 20; $RecheckSec = 1
+$claimKeeper = $null; $claim = [pscustomobject]@{ expiresUtc = [DateTime]::UtcNow.AddHours(1) }; $leaseEnd = [DateTime]::UtcNow.AddHours(2); $LeaseMarginSec = 60; $legBudget = 0
+$idleAnchorTs = $null; $probeIdleCap = 600; $ThermalWaitCapSec = 600; $ThermalDispatchGraceSec = 1; $ThermalPollSec = 1
+$deadline = [DateTime]::UtcNow.AddSeconds(150)
+$th = @{ firstHotUtc = [DateTime]::UtcNow; firstHotTs = [Diagnostics.Stopwatch]::GetTimestamp(); slowProbeSec = 0 }
+$global:seenArgs = @()
+$log = Join-Path $RunDir 'gate.log'
+$lk = $null
+if ($LockBytes -gt 0) { $lk = [IO.FileStream]::new($log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $lk.Lock(0, $LockBytes) }
+$q = Invoke-QuietProbe 'leg' 'r16' 120 $th
+if ($null -ne $lk) { $lk.Unlock(0, $LockBytes); $lk.Dispose() }
+if ($script:QuietGatePin) { $script:QuietGatePin.Dispose(); $script:QuietGatePin = $null }
+Import-Module $Chain -Force -DisableNameChecking
+$states = @((ConvertFrom-VenueGateLog -Path @($log) -Venue bachelor) | ForEach-Object { [string]$_.state })
+$lost = @([IO.File]::ReadAllLines((Join-Path $RunDir 'quiet-leg-r16.out.txt')) | Where-Object { $_ -clike 'GATE_LOG_LINE_LOST *' })
+[ordered]@{ verdict = [string]$q.verdict; args = @($global:seenArgs | ForEach-Object { [string]$_ }); states = $states; lost = $lost } | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def run_batch_probe(self, name: str, seed: bytes | None, lock_bytes: int = 0) -> tuple[dict, bytes]:
+        quiet, _root = self.fake_umrun_tree(f"r16-batch-{name}", [{"samples": [1, 1, 1]}])
+        share = self.case / f"share-r16-batch-{name}"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        # the probe binds -GateLog to its -WorkDir or a .claude-state directory; the batch's gate.log sits beside its quiet\ work dir, so the run dir is under .claude-state
+        run = self.case / ".claude-state" / f"run-r16-batch-{name}"
+        run.mkdir(parents=True)
+        if seed is not None:
+            (run / "gate.log").write_bytes(seed)
+        f = self.case / f"r16-batch-probe-{name}.ps1"
+        f.write_text(self.BATCH_PROBE_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Batch", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Preflight", str(DV / "VenueLegSpecPreflight.psm1"), "-Thermal", str(DV / "VenueThermalGate.psm1"), "-Chain", str(MODULE), "-RunDir", str(run),
+                            "-QuietScript", str(quiet), "-Share", str(share), "-Pwsh", PWSH, "-LockBytes", str(lock_bytes)], capture_output=True, text=True, timeout=240)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads([l for l in r.stdout.splitlines() if l.strip()][-1])
+        self.assertEqual(got["verdict"], "QUIET", f"{got} {r.stderr}")
+        self.assertIn("-HardCutoffUtc", got["args"], "the re-probe ran without the hard cutoff, so this is not B1's path")
+        self.assertIn("-GateLog", got["args"])
+        return got, (run / "gate.log").read_bytes()
+
+    def test_encoding_preserve_1_r16_a_hard_cutoff_probe_appends_in_the_reused_gate_logs_encoding(self) -> None:
+        # RED on e213a3fc: the four UTF-16 / UTF-32 rows read ["BUSY"], and their bytes do not decode in the file's encoding
+        # the -open rows (adversary-6935b4ea.json A1): the old record has no line break after it, and must stay a record of its own
+        rows = [(codec, codec, bom) for codec, bom in self.BOMS.items()] + [("utf-8-plain", "utf-8", b""), ("absent", "utf-8", None)]
+        rows += [(f"{codec}-open", codec, bom) for codec, bom in self.BOMS.items() if codec != "utf-8"]
+        for label, codec, bom in rows:
+            with self.subTest(seed=label):
+                old = self.SEED_BUSY.split(" note=")[0] if label.endswith("-open") else self.SEED_BUSY
+                seed = None if bom is None else bom + old.encode(codec)
+                got, raw = self.run_batch_probe(label, seed)
+                self.assertTrue(raw.startswith(seed or b"GATE "), raw[:80])
+                lines = raw[len(bom or b""):].decode(codec).splitlines()   # strict: every byte is in the one encoding
+                self.assertEqual(sum(1 for l in lines if l.startswith("PROBE venue-quiet-probe-")), 1 if seed is None else 2, lines)
+                self.assertEqual(got["states"], ["QUIET"] if seed is None else ["BUSY", "QUIET"], f"{label}: the quiet-rate history lost a probe record")
+                self.assertEqual(got["lost"], [])
+
+    def test_encoding_preserve_1_r16_a_gate_log_whose_encoding_cannot_be_told_is_refused_typed_and_unchanged(self) -> None:
+        # RED on e213a3fc: each row gets UTF-8 bytes and no typed line. The probe's own verdict does not change (QUIET, asserted in run_batch_probe).
+        busy16 = self.SEED_BUSY.encode("utf-16-le")
+        for label, seed, lock_bytes, why, states in (
+                ("first-read-fails", b"\xff\xfe" + busy16, 1, "ENCODING_UNREADABLE", ["BUSY"]),
+                ("utf-16-no-mark", busy16, 0, "ENCODING_UNKNOWN", []),
+                ("utf-16-odd-length", b"\xff\xfe" + busy16 + b"x", 0, "ENCODING_UNKNOWN", ["BUSY"])):
+            with self.subTest(seed=label):
+                got, raw = self.run_batch_probe(label, seed, lock_bytes)
+                self.assertEqual(raw, seed, f"{label}: the refused log's bytes changed")
+                self.assertEqual([l.split(" log=")[0] for l in got["lost"]], [f"GATE_LOG_LINE_LOST reason={why}"], "one typed reason, said once")
+                self.assertEqual(got["states"], states)
+
+    def appender_line(self) -> str:
+        got = [l for l in QUIET.read_text(encoding="utf-8").splitlines() if l.startswith("$script:GateLogAppender = ")]
+        self.assertEqual(len(got), 1, "the appender is one top-level line")
+        return got[0]
+
+    # r16: the appender as a parser of first bytes, against an exact oracle on every file of 0 to 4 bytes over the bytes marks are made of (and P), and longer ones built on each
+    # mark. The appended bytes must be the text in the mark's encoding, or the file unchanged with the typed reason; and .NET's own ReadAllLines (the history's reader) must read
+    # the text back. The last row holds the log with a reader that shares only write: the base could append there, but nothing can read the mark, so it is refused.
+    APPENDER_ORACLE_PS = r"""
+param([string]$In, [string]$Dir)
+$ErrorActionPreference = 'Stop'
+$c = [IO.File]::ReadAllText($In) | ConvertFrom-Json
+. ([scriptblock]::Create($c.appender))
+$f = Join-Path $Dir 'gate.log'
+$tail = $c.text.TrimEnd()
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($hex in $c.seeds) {
+    $seed = [Convert]::FromHexString($hex)
+    [IO.File]::WriteAllBytes($f, $seed)
+    $why = @(& $script:GateLogAppender $f $c.text ([long[]]@([long]::MaxValue, 0, 0, 0, [long]::MaxValue, 0)) ([Threading.SemaphoreSlim]::new(1, 1))) -join ' '
+    $lines = [IO.File]::ReadAllLines($f)
+    $out.Add(@($why, [Convert]::ToHexString([IO.File]::ReadAllBytes($f)), [bool]($lines.Count -and $lines[-1].EndsWith($tail, [StringComparison]::Ordinal))))
+}
+[IO.File]::WriteAllText($f, 'PRIOR')
+$h = [IO.FileStream]::new($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Write)
+try { $held = @(& $script:GateLogAppender $f $c.text ([long[]]@([long]::MaxValue, 0, 0, 0, [long]::MaxValue, 0)) ([Threading.SemaphoreSlim]::new(1, 1))) -join ' ' } finally { $h.Dispose() }
+[ordered]@{ rows = $out; held = $held; heldText = [IO.File]::ReadAllText($f) } | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r16_the_appender_matches_the_mark_oracle_on_every_short_file(self) -> None:
+        import itertools
+        import random
+        text = "PROBE \u00e9 \u6f22 \U0001f600 end\r\n"
+        seeds = [bytes(t) for n in range(5) for t in itertools.product((0x00, 0xFE, 0xFF, 0xEF, 0xBB, 0xBF, 0x50), repeat=n)]
+        rnd = random.Random(20261223)
+        for codec, bom in self.BOMS.items():
+            for _ in range(40):
+                body = "".join(rnd.choice("GATE q=0 \u00e9\u6f22\r\n") for _ in range(rnd.randint(0, 40))).encode(codec)
+                seeds.append(bom + body + bytes(rnd.randint(1, 255) for _ in range(rnd.choice((0, 0, 1, 2, 3)))))
+
+        def oracle(raw: bytes) -> bytes | None:
+            for bom, codec, unit in ((b"\xfe\xff", "utf-16-be", 2), (b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\xff\xfe", "utf-16-le", 2), (b"\x00\x00\xfe\xff", "utf-32-be", 4)):
+                if raw.startswith(bom):
+                    open_line = len(raw) > unit and raw[-unit:] not in ("\r".encode(codec), "\n".encode(codec))
+                    return (("\r\n" if open_line else "") + text).encode(codec) if len(raw) % unit == 0 else None
+            return None if 0 in raw[:4] and not raw.startswith(b"\xef\xbb\xbf") else text.encode("utf-8")
+
+        d = self.case / "r16-oracle"
+        d.mkdir()
+        (d / "in.json").write_text(json.dumps({"appender": self.appender_line(), "text": text, "seeds": [s.hex() for s in seeds]}), encoding="utf-8")
+        f = d / "oracle.ps1"
+        f.write_text(self.APPENDER_ORACLE_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-In", str(d / "in.json"), "-Dir", str(d)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got["rows"]), len(seeds))
+        wrong, refused = [], 0
+        for seed, (why, after, back) in zip(seeds, got["rows"]):
+            add = oracle(seed)
+            refused += add is None
+            want = ("ENCODING_UNKNOWN", seed) if add is None else ("", seed + add)
+            if (why, bytes.fromhex(after)) != want or (add is not None and not back):
+                wrong.append((seed.hex(), why, after, back))
+        self.assertEqual(len(wrong), 0, f"{len(wrong)} of {len(seeds)} files: {wrong[:5]}")
+        self.assertGreater(refused, 100)
+        self.assertGreater(len(seeds) - refused, 100)
+        self.assertEqual((got["held"], got["heldText"]), ("OPEN_FAILED", "PRIOR"))
+
+    # r16 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the hard cutoff still holds inside the append. The production literal runs on a fake clock and a fake stream whose open, read and
+    # length query take time; the start delay, each of those and the cutoff are swept across the bound. No step may start at or after the cutoff, and the line is written exactly when the
+    # write could start before it, else HARD_CUTOFF with no write. The same literal without its asks must fail the sweep, so the sweep can see the defect.
+    APPENDER_SWEEP_PS = r"""
+param([string]$In)
+$ErrorActionPreference = 'Stop'
+class FakeClock { static [long]$t; static [System.Collections.Generic.List[object]]$steps; static [long]$openMs; static [long]$readMs; static [long]$lenMs; static [long]$posMs; static [bool]$utf16 }
+class FakeStream {
+    [void] SetPosition([long]$p) { [FakeClock]::t += [FakeClock]::posMs }
+    FakeStream([object]$p, [object]$m, [object]$a, [object]$s, [object]$b) { [FakeClock]::steps.Add(@('open', [FakeClock]::t)); [FakeClock]::t += [FakeClock]::openMs }
+    [int] Read([byte[]]$b, [int]$o, [int]$n) { [FakeClock]::steps.Add(@('read', [FakeClock]::t)); [FakeClock]::t += [FakeClock]::readMs; for ($i = 0; $i -lt $n; $i++) { $b[$o + $i] = 0x50 }; if ([FakeClock]::utf16 -and $n -eq 4) { $b[0] = 0xFF; $b[1] = 0xFE }; return $n }
+    [void] Write([byte[]]$b, [int]$o, [int]$n) { [FakeClock]::steps.Add(@('write', [FakeClock]::t)) }
+    [long] Len() { [FakeClock]::steps.Add(@('length', [FakeClock]::t)); [FakeClock]::t += [FakeClock]::lenMs; return 100 }
+    [void] Dispose() { }
+}
+$c = [IO.File]::ReadAllText($In) | ConvertFrom-Json
+$out = [ordered]@{}
+foreach ($k in 'head', 'noAsks', 'askThenPosition', 'noLimit') {
+    . ([scriptblock]::Create($c.$k))
+    $bad = [System.Collections.Generic.List[string]]::new(); $points = 0; $wrote = 0
+    foreach ($u in $false, $true) { [FakeClock]::utf16 = $u; foreach ($budget in 100000, 200) { foreach ($start in 0, 300) { foreach ($open in 0, 25, 300) { foreach ($read in 0, 25, 300) { foreach ($len in 0, 25, 300) { foreach ($pos in 0, 25, 300) { for ($cut = -25; $cut -le 2225; $cut += 75) {
+        $points++
+        [FakeClock]::t = $start; [FakeClock]::openMs = $open; [FakeClock]::readMs = $read; [FakeClock]::lenMs = $len; [FakeClock]::posMs = $pos; [FakeClock]::steps = [System.Collections.Generic.List[object]]::new()
+        $once = [Threading.SemaphoreSlim]::new(1, 1)
+        $why = @(& $script:GateLogAppender 'x' 'line' ([long[]]@($cut, 0, 0, 0, $budget, 0)) $once) -join ' '
+        $late = @([FakeClock]::steps | Where-Object { $_[1] -ge $cut }).Count
+        $w = @([FakeClock]::steps | Where-Object { $_[0] -ceq 'write' }).Count
+        $wrote += $w
+        # the oracle: every step must start before the cutoff, and the lookup (from the open's end to the write) must end before its limit
+        $begin = $start + $open; $limit = $begin + [Math]::Floor([Math]::Min($budget, ($cut - $begin) / 4))
+        # (adversary-6f04c388 A3: no lookup step starts at or past the limit either); the first ask that fails names the reason
+        $asks = @($begin, ($begin + $read)) + $(if ($u) { $begin + $read + $len + $pos }) + ($begin + $read + $len + $pos + $(if ($u) { $read + $pos }))
+        $i = 0; while ($i -lt $asks.Count -and $asks[$i] -lt $limit) { $i++ }
+        $want = $(if ($start -ge $cut) { 'HARD_CUTOFF' } elseif ($i -eq $asks.Count) { '' } elseif ($asks[$i] -ge $cut -and $i -lt $asks.Count - 1) { 'HARD_CUTOFF' } else { 'ENCODING_READ_TIMEOUT' })
+        $late += @([FakeClock]::steps | Where-Object { $_[0] -cne 'open' -and $_[1] -ge $limit }).Count
+        if ($late -or $w -ne [int]($want -ceq '') -or $why -cne $want -or $once.CurrentCount -ne 1 - $w) { $bad.Add("utf16=$u budget=$budget start=$start open=$open read=$read len=$len pos=$pos cut=$cut why=$why want=$want late=$late writes=$w") }
+    } } } } } } } }
+    $out[$k] = [ordered]@{ points = $points; wrote = $wrote; bad = $bad.Count; first = @($bad | Select-Object -First 3) }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r16_no_append_step_starts_past_the_hard_cutoff_swept_on_a_fake_clock(self) -> None:
+        line = self.appender_line()
+        self.assertEqual(line.count("$fs.Length"), 1)
+        self.assertNotIn(".Seek(", line, "Seek from the end is a second length query")
+        self.assertEqual(line.count("[IO.FileStream]::new("), 1, "one handle: the mark is read from the file that is written")
+        # the order r16 shipped: the position set after the ask
+        back, read = "$fs.Position = $len - $unit; ", "$k = $fs.Read("
+        old_order = line.replace(back, "").replace(read, back + read)
+        fake = lambda s: re.sub(r"\$fs\.Position = ([^;]+);", r"$fs.SetPosition(\1);", s).replace("[Diagnostics.Stopwatch]::GetTimestamp()", "[FakeClock]::t").replace("[IO.FileStream]::new(", "[FakeStream]::new(").replace("$fs.Length", "$fs.Len()")
+        (self.case / "r16-sweep.json").write_text(json.dumps({"head": fake(line), "noAsks": fake(line.replace("-ge $ctl[0])", "-lt 0)").replace("-ge $ctl[2])", "-lt 0)")), "askThenPosition": fake(old_order),
+                                                              "noLimit": fake(line.replace("$ctl[5] -ge $ctl[2] -or ", "").replace("-ge $ctl[2])", "-ge $ctl[0])"))}), encoding="utf-8")
+        f = self.case / "r16-sweep.ps1"
+        f.write_text(self.APPENDER_SWEEP_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-In", str(self.case / "r16-sweep.json")], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["head"]["points"], 2 * 2 * 2 * 81 * 31)
+        self.assertEqual(got["head"]["bad"], 0, got["head"])
+        self.assertTrue(0 < got["head"]["wrote"] < got["head"]["points"], got["head"])
+        self.assertGreater(got["noAsks"]["bad"], 100, got["noAsks"])
+        self.assertGreater(got["askThenPosition"]["bad"], 100, got["askThenPosition"])
+        self.assertGreater(got["noLimit"]["bad"], 100, got["noLimit"])
+        # adversary-584acda8.json A2: each ask is the statement right before the step it guards (a read's ask is also its start time)
+        for step in ("$fs = [IO.FileStream]::new(", "$n = $fs.Read(", "$len = $fs.Length", "$k = $fs.Read(", "$fs.Write("):
+            self.assertRegex(line, r"-ge \$ctl\[[02]\]\) \{ return (?:'HARD_CUTOFF'|\$\(if \(\$t -ge \$ctl\[0\]\) \{ 'HARD_CUTOFF' \} else \{ 'ENCODING_READ_TIMEOUT' \}\)) \}; " + re.escape(step), step)
+
+    # r16 (adversary-ccfd02b1.json A3, adversary-6935b4ea.json A4): every way the caller loses a line says so on stdout, once per run of lines lost for one reason, and a loss at
+    # the cutoff gives the log up. The production function with stub appenders. RED on ccfd02b1: a passed cutoff and an append still running at it say nothing; RED on 6935b4ea:
+    # a launch that throws says nothing on stdout.
+    def run_lost_lines(self, offset: str, stub: str, calls: int, setup: str = "") -> str:
+        script = (self.lift("Test-HardCutoffPassed", "Add-GateLogLineByHardCutoff")
+                  + f"$script:GateLogAppender = {{ param($path, $text) {stub} }}\n"
+                  + "$script:GateLogPs = $null; $script:GateLogGivenUp = $false; $script:GateLogLostWhy = ''; $GateLog = 'x.log'\n"
+                  + "$t0Ts = [Diagnostics.Stopwatch]::GetTimestamp(); $t0 = [DateTime]::UtcNow\n"
+                  + f"$hardCutoff = $t0.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n{setup}\n"
+                  + f"for ($i = 0; $i -lt {calls}; $i++) {{ Add-GateLogLineByHardCutoff \"$i line\" }}\n"
+                  + "\"givenUp=$($script:GateLogGivenUp)\"; \"cutoffTs=$([long]($t0Ts + ($hardCutoff - $t0).TotalSeconds * [double][Diagnostics.Stopwatch]::Frequency))\"\n"
+                  + "[Environment]::Exit(0)\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_encoding_preserve_1_r16_every_lost_gate_log_line_has_one_typed_reason(self) -> None:
+        for name, offset, stub, calls, setup, want in (
+                ("cutoff-passed", "-5", "'NOT_RUN'", 2, "", ["HARD_CUTOFF"]),
+                ("still-running", "2", "Start-Sleep -Seconds 60", 2, "", ["NOT_FINISHED_BY_CUTOFF"]),
+                ("a-lookup-stalls", "60", "$args[0][2] = 1; $args[0][1] = 1; Start-Sleep -Seconds 60", 2, "", ["ENCODING_READ_TIMEOUT"]),
+                ("a-lookup-stalls-and-ends", "60", "if ($text -match '^0') { $args[0][2] = 1; $args[0][1] = 1; Start-Sleep -Milliseconds 500 }", 3, "function Test-HardCutoffPassed { $script:GateLogLookupLeft = [long]::MaxValue; Start-Sleep -Milliseconds 600; $false }", ["ENCODING_READ_TIMEOUT"]),
+                ("the-lookups-time-is-spent", "60", "'STARTED'", 2, "$script:GateLogLookupLeft = 0", ["ENCODING_READ_TIMEOUT"]),
+                ("a-late-lookup-fails-otherwise", "60", "$args[0][2] = 5; $args[0][5] = 6; 'ENCODING_UNREADABLE'", 2, "", ["ENCODING_READ_TIMEOUT"]),
+                ("refused-by-the-appender-at-the-cutoff", "60", "'HARD_CUTOFF'", 2, "", ["HARD_CUTOFF"]),
+                ("one-reason-twice", "60", "'ENCODING_UNKNOWN'", 2, "", ["ENCODING_UNKNOWN"]),
+                ("lost-written-lost", "60", "if ($text -notmatch '^1') { 'OPEN_FAILED' }", 3, "", ["OPEN_FAILED", "OPEN_FAILED"]),
+                ("launch-throws", "60", "", 2, "$script:GateLogPs = 'not a runspace'", ["APPEND_FAILED"]),
+                ("written", "60", "", 2, "", [])):
+            with self.subTest(case=name):
+                out = self.run_lost_lines(offset, stub, calls, setup)
+                self.assertEqual([l.strip() for l in out.splitlines() if l.startswith("GATE_LOG_LINE_LOST ")], [f"GATE_LOG_LINE_LOST reason={w} log=x.log" for w in want], out)
+                self.assertIn(f"givenUp={any(w.endswith('CUTOFF') for w in want)}", out)
+
+    # adversary-6935b4ea.json A2: the cutoff handed to the append is the caller's own, whatever pause falls between the caller's clock reads (here 2 s at each). RED on 6935b4ea:
+    # it was made from two clock reads, so the pause moved it 2 s earlier and an append with time left was refused.
+    def test_encoding_preserve_1_r16_a_pause_between_clock_reads_does_not_move_the_appends_cutoff(self) -> None:
+        out = self.run_lost_lines("60", "'TS' + $args[0][0]", 1, "function Get-WaitNowUtc { Start-Sleep -Seconds 2; [DateTime]::UtcNow }")
+        handed = re.search(r"reason=TS(\d+) ", out)
+        exact = re.search(r"cutoffTs=(\d+)", out)
+        self.assertTrue(handed and exact, out)
+        self.assertLess(abs(int(handed.group(1)) - int(exact.group(1))), 1000, out)
+
+    # r16 (sol r15 B2): the history read adds nothing to the time before the chain's deadline guard (Invoke-VenueChain.ps1: the rate table is read, then the first leg asks
+    # [DateTime]::UtcNow -ge $deadline). One cold process reads a one-record log and COUNTS the code builds on that path: each Add-Type command and each .Compile() call in the
+    # module (found by AST) has a breakpoint. An injected clock then sweeps the shared work, the cost of one build and the time left: the leg must be admitted exactly when the
+    # base's is. RED on e213a3fc: one build, so every point with shared < left <= shared + build is NOT_RUN DEADLINE there. The first three points are sol's.
+    READER_BUILDS_PS = r"""
+param([string]$Module, [string]$Dir)
+$ErrorActionPreference = 'Stop'
+$log = Join-Path $Dir 'gate.log'
+[IO.File]::WriteAllText($log, 'PROBE venue-quiet-probe-20261219T013000001Z bachelor samples=1/1/1 mean=1.0% state=QUIET' + "`r`n")
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Module, [ref]$null, [ref]$null)
+$sites = @($ast.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Add-Type') -or
+    ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and "$($n.Member)" -eq 'Compile') }, $true) | ForEach-Object { $_.Extent.StartLineNumber } | Sort-Object -Unique)
+Import-Module $Module -Force -DisableNameChecking
+$global:r16Builds = 0
+$bps = @(if ($sites.Count) { Set-PSBreakpoint -Script $Module -Line $sites -Action { $global:r16Builds++ } })
+try { $ids = @((ConvertFrom-VenueGateLog -Path @($log) -Venue bachelor) | ForEach-Object { [string]$_.jobId }) } finally { $bps | Remove-PSBreakpoint }
+[ordered]@{ ids = $ids; builds = $global:r16Builds } | ConvertTo-Json -Compress
+"""
+
+    def test_encoding_preserve_1_r16_the_history_read_builds_nothing_before_the_deadline_guard(self) -> None:
+        f = self.case / "r16-builds.ps1"
+        f.write_text(self.READER_BUILDS_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Dir", str(self.case)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["ids"], ["venue-quiet-probe-20261219T013000001Z"], got)
+        points = [(20, 70, 50), (500, 81, 575), (10, 61, 75)]
+        points += [(shared, build, left) for shared in (0, 10, 20, 500, 3000) for build in (0, 10, 61, 70, 81, 500, 3000) for left in range(0, 6101, 25)]
+        wrong = [(s, b, left) for s, b, left in points if (s + got["builds"] * b < left) != (s < left)]
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(points)} points (shared, build, left ms) are admitted by the base and refused here: {got['builds']} build(s) before the guard")
+        self.assertEqual(got["builds"], 0)
+
+    # r17 (adversary-584acda8.json A1; the class: 7eeef4f1 A4, 2267c3be A3, a78f1c4b A2, 42996713 A1), then adversary-b647c1fa.json A1, A3, A5: what this append does beyond the base's
+    # open and write never takes the probe or its verdict. The production function runs on a fake clock of 0.1 ms ticks; a fake runspace plays an append (open, lookup, write) by the
+    # appender's own rules (its limit and token are tested on the literal above). The three durations and the time left are swept across the cutoff and um-run's least room (245 s).
+    # A sleep ends up to 16 ms late, as on Windows, so the lookups cost the caller at most 0.5 s and one sleep of 41 ms in a run. 'sleepy' is the wait that always slept 25 ms (b647c1fa A1), 'noLimit' the one r16 shipped: both must fail the sweep.
+    READ_LIMIT_SWEEP_PS = r"""
+param([string]$In)
+$ErrorActionPreference = 'Stop'
+class FakeClock { static [long]$t }
+class FakeRun {
+    static [long]$open; static [long]$read; static [long]$write; static [long]$t0; static [long[]]$ctl; static [object]$once; static [string]$result; static [long]$wroteAt; static [bool]$looked; static [long]$end; static [bool]$stopped; static [object]$handle
+    static [void] Begin() { [FakeRun]::t0 = [FakeClock]::t; [FakeRun]::result = ''; [FakeRun]::looked = $false; [FakeRun]::end = -1; [FakeRun]::wroteAt = -1 }
+    static [bool] Advance([long]$ticks) {
+        $to = [FakeClock]::t + $ticks; $c = [FakeRun]::ctl; $r0 = [FakeRun]::t0 + [FakeRun]::open; $r1 = $r0 + [FakeRun]::read
+        if ($to -ge $r0 -and $c[1] -eq 0) { $spare = $c[0] - $r0; if ($spare -gt $c[3]) { $spare -= $c[3] }; $c[2] = $r0 + [Math]::Floor([Math]::Min($c[4], $spare / 4)); $c[1] = $r0 }
+        if ($to -ge $r1 -and -not [FakeRun]::looked) {
+            [FakeRun]::looked = $true; $c[5] = $r1
+            if ($r1 -ge $c[2] -or -not [FakeRun]::once.Wait(0)) { [FakeRun]::result = 'ENCODING_READ_TIMEOUT'; [FakeRun]::end = $r1 } else { [FakeRun]::wroteAt = $r1; [FakeRun]::end = $r1 + [FakeRun]::write }
+        }
+        $done = [FakeRun]::end -ge 0 -and [FakeRun]::end -le $to
+        [FakeClock]::t = $(if ($done) { [Math]::Max([FakeClock]::t, [FakeRun]::end) } else { $to })
+        return $done
+    }
+}
+class FakeWait { [bool] WaitOne([int]$ms) { return [FakeRun]::Advance($(if ($ms -gt 0) { $ms * 10 + 160 } else { 1 })) } }
+class FakeHandle { [object]$AsyncWaitHandle = [FakeWait]::new(); [bool]$IsCompleted = $false }
+class FakeList { [void] Clear() { } }
+class FakeStreams { [object]$Error = [FakeList]::new() }
+class FakePs {
+    [object]$Commands = [FakeList]::new(); [object]$Streams = [FakeStreams]::new()
+    [object] AddScript([object]$x) { return $this }
+    [object] AddArgument([object]$x) { if ($x -is [long[]]) { [FakeRun]::ctl = $x } elseif ($x -is [Threading.SemaphoreSlim]) { [FakeRun]::once = $x }; return $this }
+    [object] BeginInvoke() { [FakeRun]::Begin(); [FakeRun]::handle = [FakeHandle]::new(); return [FakeRun]::handle }
+    [object] EndInvoke([object]$h) { return @([FakeRun]::result) }
+    [object] BeginStop([object]$a, [object]$b) { [FakeRun]::stopped = $true; return $null }
+}
+$c = [IO.File]::ReadAllText($In) | ConvertFrom-Json
+$out = [ordered]@{}
+$UmRunProbeRunSec = 120; $UmRunProbeGraceSec = 120; $UmRunSlackSec = 4; $room = 2450000
+$GateLog = 'x.log'; $script:GateLogAppender = { }; $t0 = [DateTime]::new(2026, 12, 23, 18, 0, 0, [DateTimeKind]::Utc); $t0Ts = 1000
+function Get-WaitNowUtc { $t0.AddTicks(([FakeClock]::t - $t0Ts) * 1000) }
+foreach ($k in 'head', 'noLimit', 'sleepy') {
+    . ([scriptblock]::Create($c.$k))
+    $bad = [System.Collections.Generic.List[string]]::new(); $points = 0; $timedOut = 0
+    foreach ($left in 150, 1000, 6000, 12000, 40000, 90000, 600000, 2449900, 2450150, 2450500, 2452000, 2462000, 2490000, 3000000) {
+        foreach ($open in 0, 10, 6000000) { foreach ($write in 0, 10, 6000000) { foreach ($read in 0, 5, 60, 200, 800, 1240, 2450, 4950, 5100, 20500, 60000, 6000000) { foreach ($shape in @(1, 0), @(6, 0), @(6, 30000)) {
+            $lines, $gap0 = $shape   # the gap: 3 s between lines, in which a late lookup can end (adversary-6f04c388 A2)
+            if ($left -gt 90000 -and ($open -gt 10 -or $write -gt 10 -or $read -gt 60000)) { continue }   # minutes of idle slices, no new shape
+            $points++
+            [FakeRun]::open = $open; [FakeRun]::read = $read; [FakeRun]::write = $write; [FakeRun]::stopped = $false
+            [FakeClock]::t = 1000; $hardCutoff = $t0.AddTicks($left * 1000)
+            $script:GateLogPs = [FakePs]::new(); $script:GateLogLookupLeft = $null; $script:GateLogLate = $null; $script:GateLogGivenUp = $false; $script:GateLogLostWhy = ''
+            $said = @(); $looked = 0; $lied = $false; $inCalls = 0; $script:h = $null
+            for ($i = 0; $i -lt $lines; $i++) {
+                [FakeRun]::wroteAt = -1; $was = [FakeClock]::t; $one = @(Add-GateLogLineByHardCutoff 'line') -join ' '; $said += $one
+                if ([FakeRun]::wroteAt -ge 0) { $looked += $read; if ($one -clike '*READ_TIMEOUT*') { $lied = $true } }
+                $inCalls += [FakeClock]::t - $was; [FakeClock]::t += $gap0
+                if ($gap0 -and [FakeRun]::handle -and [FakeRun]::end -lt 0 -and [FakeClock]::t -ge [FakeRun]::t0 + $open + $read) { [FakeRun]::handle.IsCompleted = $true }
+            }
+            $said = $said -join ' '; $took = [FakeClock]::t - 1000; $base = [Math]::Min($left, ($open + $write) * $lines)
+            $where = "left=$left open=$open read=$read write=$write lines=$lines took=$took base=$base said=$said"
+            $prompt = $open -le 10 -and $write -le 10
+            if ($said -clike '*READ_TIMEOUT*') { $timedOut++ }
+            if ($lied) { $bad.Add("written and reported lost $where") }
+            if ($looked -ge 5000) { $bad.Add("written past the run's 0.5 s $where") }
+            if ($inCalls -gt [Math]::Min($left + 10, $base + 5000 + 410 + 20)) { $bad.Add("too long gap=$gap0 in=$inCalls $where") }
+            if ($gap0) { continue }
+            if ($prompt -and $took -ge $left -and $base * 2 -lt $left) { $bad.Add("verdict lost $where") }
+            if ($prompt -and $lines -eq 1 -and $left - $took -lt $left * 3 / 4 - $base - 5) { $bad.Add("over a quarter of the time left used $where") }
+            $over = $left - $room
+            if ($prompt -and $over -gt 0) {
+                if ($over -gt 2 * $base + 20 -and $left - $took -lt $room) { $bad.Add("probe lost $where") }
+                if ($lines -eq 1 -and $left - $took - $room -lt $over * 3 / 4 - $base - 5) { $bad.Add("over a quarter of the room's margin used $where") }
+            }
+            if (($open -gt 10 -or ($write -gt 10 -and $read -lt 60 -and $left -gt 150)) -and ($took -lt $left -or $said -cnotlike '*NOT_FINISHED_BY_CUTOFF*')) { $bad.Add("the base's own step not waited for $where") }
+            # under 20 ms from either bound a quarter can be less than a prompt read: that line is lost, typed, and the bound is kept
+            if ($prompt -and $read -le 5 -and $left -ne 150 -and ($over -le 0 -or $over -gt 200) -and ($said.Trim() -or $took -ne ($open + $read + $write) * $lines)) { $bad.Add("a prompt append lost $where") }
+        } } } }
+    }
+    $out[$k] = [ordered]@{ points = $points; timedOut = $timedOut; bad = $bad.Count; first = @($bad | Select-Object -First 5) }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r17_a_stalled_added_read_never_takes_the_probe_or_its_verdict_swept_on_a_fake_clock(self) -> None:
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        at = src.index("function Add-GateLogLineByHardCutoff")
+        code = (src[at:src.index("\n}\n", at) + 3] + re.search(r"(?m)^function Test-HardCutoffPassed .*$", src).group(0)).replace("[Diagnostics.Stopwatch]::GetTimestamp()", "[FakeClock]::t").replace("[Diagnostics.Stopwatch]::Frequency", "10000")
+        limit, sleep = "elseif ($once.Wait(0)) { $why = 'ENCODING_READ_TIMEOUT'; break } else", "if ($gap -lt 60) { 0 } else { [Math]::Min(25.0, $gap - 50) }"
+        self.assertEqual((code.count(limit), code.count(sleep)), (1, 1))
+        (self.case / "r17-limit.json").write_text(json.dumps({"head": code, "noLimit": code.replace(limit, "else"), "sleepy": code.replace(sleep, "25")}), encoding="utf-8")
+        f = self.case / "r17-limit.ps1"
+        f.write_text(self.READ_LIMIT_SWEEP_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-In", str(self.case / "r17-limit.json")], capture_output=True, text=True, timeout=500)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["head"]["points"], 6 * 9 * 12 * 3 + 8 * 4 * 11 * 3)
+        self.assertEqual(got["head"]["bad"], 0, got["head"])
+        self.assertGreater(got["head"]["timedOut"], 100, got["head"])
+        self.assertGreater(got["noLimit"]["bad"], 100, got["noLimit"])
+        self.assertGreater(got["sleepy"]["bad"], 10, got["sleepy"])
+
+    # r17 (adversary-584acda8.json A1), end to end: the real script beside a fake um-run, its header read held until 30 s past the cutoff for one line (a slow share). RED on 584acda8: exit 3,
+    # no verdict. The held line and the later ones are not in the log and stdout says why; every byte that was there stays.
+    def test_encoding_preserve_1_r17_a_stalled_header_read_leaves_the_measured_verdict(self) -> None:
+        # length-probe-line (adversary-b647c1fa.json A2): RED on b647c1fa, which timed the reads and not the length query between them
+        for name, pattern, read in (("gate-line", r"^GATE quiet-probe ", "$n = $fs.Read($b, 0, 4)"), ("probe-line", r"^PROBE ", "$n = $fs.Read($b, 0, 4)"),
+                                    ("length-probe-line", r"^PROBE ", "$len = $fs.Length")):
+            with self.subTest(case=name):
+                quiet, root = self.fake_umrun_tree(f"r17-read-{name}", [{"samples": [1, 1, 1]}])
+                text = quiet.read_text(encoding="utf-8")
+                self.assertEqual(text.count(read), 1)
+                quiet.write_text(text.replace(read, self.APPEND_STALL + read), encoding="utf-8")
+                share = self.case / f"share-r17-read-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-r17-read-{name}"
+                work.mkdir()
+                log = work / "gate.log"
+                log.write_bytes(b"PRIOR\r\n")
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=40)).replace(microsecond=0)
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+                env = {**os.environ, "WVQ_APPEND_STALL_PATTERN": pattern, "WVQ_STALL_UNTIL": (cutoff + timedelta(seconds=30)).isoformat()}
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                out, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, f"a stalled header read held the caller: {out}")
+                self.assertEqual(p.returncode, 0, out)
+                self.assertRegex(out, r"(?m)^QUIET mean=", out)
+                self.assertEqual(len(self.umrun_call_starts(root)), 1, out)
+                self.assertEqual(re.findall(r"(?m)^GATE_LOG_LINE_LOST reason=(\S+) ", out), ["ENCODING_READ_TIMEOUT"], out)
+                logged = log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(logged[0], "PRIOR")
+                self.assertEqual([l.split(" ")[0] for l in logged[1:]], [] if name == "gate-line" else ["GATE"], logged)
+
+    # r17 (adversary-ccfd02b1.json A4): while an append holds its write handle the chain's history reader reads what is there (RED on 584acda8: a sharing violation that ended the chain).
+    # adversary-b647c1fa.json A6: a last line without a line break is then still being written and is left for the next query (RED on b647c1fa: counted); in a log nobody is writing
+    # it is a record, as on the base. An error that is no sharing violation is thrown as before.
+    READER_SHARES_PS = r"""
+param([string]$Module, [string]$Log)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$read = { try { @((ConvertFrom-VenueGateLog -Path @($Log) -Venue bachelor) | ForEach-Object { [string]$_.state }) } catch { 'THREW' } }
+$w = [IO.FileStream]::new($Log, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read, 1)
+try { $during = @(& $read) } finally { $w.Dispose() }
+$after = @(& $read)
+$x = [IO.FileStream]::new($Log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+try { $x.Lock(0, 1); $locked = @(& $read); $x.Unlock(0, 1) } finally { $x.Dispose() }
+$ln = (Select-String -LiteralPath $Module -SimpleMatch '$fs = [IO.FileStream]::new($p,').LineNumber
+$global:w17 = [IO.FileStream]::new($Log, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read, 1)
+$bp = Set-PSBreakpoint -Script $Module -Line $ln -Action { $global:w17.Dispose() }
+try { $left = @(& $read) } finally { Remove-PSBreakpoint -Breakpoint $bp; $global:w17.Dispose() }
+[ordered]@{ during = $during; after = $after; locked = $locked; left = $left } | ConvertTo-Json -Compress
+"""
+
+    def test_encoding_preserve_1_r17_the_history_reader_reads_beside_an_append(self) -> None:
+        f = self.case / "r17-shares.ps1"
+        f.write_text(self.READER_SHARES_PS, encoding="utf-8")
+        last = "PROBE venue-quiet-probe-20261202T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET"
+        self.assertNotIn("ReadToEnd", MODULE.read_text(encoding="utf-8").split("function ConvertFrom-VenueGateLog")[1].split("\nfunction ")[0], "one string of the whole log (adversary-6f04c388 A4)")
+        for codec, bom, end in [*((c, b, "") for c, b in self.BOMS.items()), ("utf-8", b"", ""), ("utf-8", b"", "\r\n"), ("utf-8", b"", "\r"), ("utf-8", b"", "\n"), ("utf-16-le", b"\xff\xfe", "\r\n")]:
+            with self.subTest(codec=codec, bom=bom, end=end):
+                log = self.case / "r17-shares.log"
+                log.write_bytes(bom + (self.SEED_BUSY + last + end).encode(codec))
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Log", str(log)], capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), {"during": ["BUSY", "QUIET"] if end else ["BUSY"], "after": ["BUSY", "QUIET"], "locked": ["THREW"], "left": ["BUSY", "QUIET"]})
+
+    # r11 (adversary-014fc339.json A1, A2 siblings): the lazy Add-Type of Invoke-VenueLeaseBatch.ps1 Get-PhysicalPath also runs in the claim-guard worker's runspace, and the
+    # script can be called in-process (& script), where the caller's $PSDefaultParameterValues applies. The function is lifted by AST into a cold pwsh process.
+    #   passthru: a caller's Add-Type:PassThru. RED on the base: type objects came out of the function beside the path.
+    #   race: another runspace registers the same type between the function's type check and its Add-Type. RED on the base: TYPE_ALREADY_EXISTS.
+    TYPE_INIT_BATCH_PS = r"""
+param([string]$Batch, [string]$Dir, [string]$Case)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Batch, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-PhysicalPath' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$out = [ordered]@{ case = $Case; preloaded = [bool]('VenueLeaseBatchFinalPath' -as [type]) }
+$global:r11Race = @{ done = $false; err = '' }
+$global:r11Race.src = [regex]::Match($fn.Extent.Text, "(?s)-TypeDefinition @'\r?\n(.*?)\r?\n'@").Groups[1].Value + "`n// another runspace's compile of the same class"
+$bp = $null
+if ($Case -ceq 'passthru') { $global:PSDefaultParameterValues['Add-Type:PassThru'] = $true }
+if ($Case -ceq 'race') {
+    $bp = Set-PSBreakpoint -Command Add-Type -Action {
+        if (-not $global:r11Race.done) {
+            $global:r11Race.done = $true
+            try { Add-Type -TypeDefinition $global:r11Race.src -ErrorAction Stop } catch { $global:r11Race.err = [string]$_.FullyQualifiedErrorId }
+        }
+    }
+}
+try {
+    $r = @(Get-PhysicalPath $Dir)
+    $out.answer = @($r | ForEach-Object { if ($_ -is [string]) { 'string' } else { [string]$_.GetType().Name } })
+} catch { $out.threw = [string]$_.FullyQualifiedErrorId }
+finally { if ($null -ne $bp) { Remove-PSBreakpoint -Breakpoint $bp } }
+$out.raced = $global:r11Race.done
+$out.raceErr = $global:r11Race.err
+$out | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r11_the_batch_path_type_compile_survives_a_concurrent_registration_and_the_callers_add_type_defaults(self) -> None:
+        f = self.case / "r11-type-init-batch.ps1"
+        f.write_text(self.TYPE_INIT_BATCH_PS, encoding="utf-8")
+        for case in ("passthru", "race"):
+            with self.subTest(case=case):
+                d = self.case / f"r11-batch-{case}"
+                d.mkdir()
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Batch", str(DV / "Invoke-VenueLeaseBatch.ps1"), "-Dir", str(d),
+                                    "-Case", case], capture_output=True, text=True, encoding="utf-8", timeout=300)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                got = json.loads(r.stdout.strip().splitlines()[-1])
+                self.assertFalse(got["preloaded"], got)
+                self.assertNotIn("threw", got, f"{case}: Get-PhysicalPath threw: {got}")
+                if case == "race":
+                    self.assertTrue(got["raced"], got)
+                    self.assertEqual(got["raceErr"], "", got)
+                self.assertEqual(got["answer"], ["string"], f"{case}: Get-PhysicalPath's output is not its one path: {got}")
 
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
