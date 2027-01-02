@@ -154,6 +154,8 @@ FEED_LINK_RE = re.compile(
 # by itself, not as the end of a path that can lead to another thread
 CITED_LINK_RE = re.compile(r"(?<![\w/#-])#?issuecomment-([0-9]{1,18})(?!\w)")
 NUMBER_RE = re.compile(r"(?<![\w-])[0-9]{1,18}(?!\w)")
+# lines far in after a blank line: code, or the next paragraph of a list item; neither way do they name anything
+INDENTED_RE = re.compile(r"^[ \t]*\n(?:(?: {4}| {0,3}\t).*(?:\n|\Z))+", re.MULTILINE)
 
 SCHEMA = (
     """CREATE TABLE asks (
@@ -518,7 +520,8 @@ def cited_ids(body: str, asks: Container[int], repo: str, thread: int | None = N
     """The comments an answer names in what is visible of it: every linked one of this thread, and every known ask by its number.
 
     Of a link only the comment it leads to counts, not its label. An answer with a link in another form (OTHER_LINK_RE)
-    names nothing. Only what both readings of `own_text` show names anything.
+    names nothing. Only what both readings of `own_text` show names anything, and nothing named in lines that stand
+    four spaces in after a blank line.
     """
     first, second = (cited_in(body, asks, repo, thread, contained) for contained in (False, True))
     return first & second
@@ -549,6 +552,7 @@ def cited_in(body: str, asks: Container[int], repo: str, thread: int | None, con
             take(whole)
         return " "
 
+    body = INDENTED_RE.sub("\n", "\n".join(re.split(r"\r\n?|\n", body)))
     text = GITHUB_LINK_RE.sub(take, visible_text(body, follow, contained))
     return linked | {int(n) for n in CITED_LINK_RE.findall(text)} | {int(n) for n in NUMBER_RE.findall(text) if int(n) in asks}
 

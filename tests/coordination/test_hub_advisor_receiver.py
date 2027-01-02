@@ -1996,6 +1996,15 @@ class SixthPassTests(ReceiverCase):
         # the item ends before the second mark, so GitHub shows these words as code
         self.assertIsNone(ar.answer_kind("ACK: Seen.\n\n- ok\n  ```\n  log\n```\nThe repair lands by noon.\n```"))
 
+    def test_number_in_an_indented_code_block_names_no_ask(self):
+        for body in (f"ACK: Plan by noon.\n\n    {self.A}", f"ACK: Plan by noon.\r\n\r\n\t#issuecomment-{self.A}\r\n",
+                     f"ACK: Plan by noon.\n \n    log\n\n    see {self.A}"):
+            with self.subTest(body):
+                self.assertEqual(ar.cited_ids(body, {self.A}, REPO), set())
+        for body in (f"ACK: Plan for\n    {self.A} by noon.", f"ACK: Plan by noon.\n\n    log\n\nFor {self.A}."):
+            with self.subTest(body):   # a line that runs on from its paragraph is shown as text
+                self.assertEqual(ar.cited_ids(body, {self.A}, REPO), {self.A})
+
     def test_long_character_reference_neither_stops_the_reading_nor_hides_an_ask(self):
         self.hub.write(10, self.A, "A note &#%s;" % ("1" * 5000))
         self.hub.write(20, self.B, ASK % "B")
