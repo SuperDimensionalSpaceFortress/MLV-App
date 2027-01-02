@@ -12,6 +12,7 @@ Named mutations (each turns the named test red, then is reverted):
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -56,6 +57,9 @@ _GIT_LOCAL_ENV_VARS = _read_git_local_env_vars()
 @pytest.fixture(autouse=True)
 def _hermetic_git_environment(monkeypatch):
     for name in _GIT_LOCAL_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    # An inherited commit date would age every fixture commit out of the Stop hook's 24 h window, so a Stop test would pass on silence.
+    for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
         monkeypatch.delenv(name, raising=False)
 
 GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
@@ -1074,6 +1078,1232 @@ def test_merge_commits_are_not_checked_but_their_branch_commits_are(tmp_path):
     _commit(src, {"src/m.cpp": "m\n"}, "master moves on")
     git(src, "merge", "--no-ff", "feature", "-m", "Merge pull request #2 from feature")
     assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+SIDE_ITEM = "doctrine-outbox/20260929-side-item.md"
+
+
+def _side_branch_item_repo(tmp_path):
+    """A merged side branch that adds an outbox item and then removes it, so the merge is TREESAME to
+    master under doctrine-outbox/ and a path-limited `git log` simplifies the whole branch away."""
+    src, base = _range_repo(tmp_path)
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {"agents/a.md": "a\n", SIDE_ITEM: item_text()},
+            "side adds the item\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(src, "rm", "-q", SIDE_ITEM)
+    git(src, "commit", "-m", "side retires the item")
+    git(src, "checkout", "master")
+    _commit(src, {"src/m.cpp": "m\n"}, "master moves on")
+    git(src, "merge", "--no-ff", "feature", "-m", "Merge pull request #2 from feature")
+    return src, base
+
+
+def test_an_item_from_a_merged_side_branch_that_nets_to_zero_still_counts_as_added_in_range(tmp_path):
+    src, base = _side_branch_item_repo(tmp_path)
+    assert ob.range_added_items(src, f"{base}..HEAD") == {SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_the_stop_hook_counts_an_item_from_a_merged_side_branch_that_nets_to_zero(tmp_path, monkeypatch, capsys):
+    src, base = _side_branch_item_repo(tmp_path)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_an_item_added_then_removed_counts_as_added_in_a_linear_and_a_merged_history_alike(tmp_path, monkeypatch, capsys):
+    """The one behaviour `--full-history` changes: a linear history already counted such an item."""
+    linear, linear_base = _range_repo(tmp_path / "linear")
+    _commit(linear, {"agents/a.md": "a\n", SIDE_ITEM: item_text()},
+            "adds the item\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(linear, "rm", "-q", SIDE_ITEM)
+    git(linear, "commit", "-m", "retires the item")
+    merged, merged_base = _side_branch_item_repo(tmp_path / "merged")
+    for src, base in ((linear, linear_base), (merged, merged_base)):
+        assert ob.range_added_items(src, f"{base}..HEAD") == {SIDE_ITEM}
+        assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+        monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+        assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+        assert capsys.readouterr().out == ""
+
+
+def _stop_output(src, rev_range, monkeypatch, capsys, payload="{}"):
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO(payload))
+    assert ob.cmd_stop(src, rev_range, []) == 0
+    return capsys.readouterr().out
+
+
+def _same_name_other_card_repo(tmp_path):
+    """A valid card is on master before the range and a range commit cites it. A sibling branch deletes it, adds a DIFFERENT card
+    (which does not validate) under the same name, then restores the first card's bytes; the merge is TREESAME under doctrine-outbox/."""
+    src, _ = _range_repo(tmp_path)
+    base = _commit(src, {SIDE_ITEM: item_text()}, "the card lands before the range")
+    git(src, "checkout", "-b", "sibling")
+    git(src, "rm", "-q", SIDE_ITEM)
+    git(src, "commit", "-m", "sibling deletes it")
+    _commit(src, {SIDE_ITEM: item_text(kind="typo")}, "sibling adds a different card")
+    _commit(src, {SIDE_ITEM: item_text()}, "sibling restores the first card")
+    git(src, "checkout", "master")
+    citing = _commit(src, {"agents/a.md": "a\n"}, "cites the older card\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(src, "merge", "--no-ff", "sibling", "-m", "Merge pull request #3 from sibling")
+    return src, base, citing
+
+
+def test_a_same_named_card_added_on_a_sibling_branch_does_not_discharge_a_citation_of_an_older_card(tmp_path, monkeypatch, capsys):
+    src, base, citing = _same_name_other_card_repo(tmp_path)
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {citing: [f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {SIDE_ITEM}"]}
+    said = json.loads(_stop_output(src, f"{base}..HEAD", monkeypatch, capsys))
+    assert said["decision"] == "block" and "OUTBOX_ITEM_NOT_ADDED_IN_RANGE" in said["reason"]
+
+
+def test_a_card_added_in_range_counts_for_a_later_commit_after_it_is_edited_and_merged(tmp_path):
+    src, base = _range_repo(tmp_path)
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {SIDE_ITEM: item_text()}, "adds the card")
+    git(src, "checkout", "master")
+    _commit(src, {"src/m.cpp": "m\n"}, "master moves on")
+    git(src, "merge", "--no-ff", "feature", "-m", "Merge pull request #4 from feature")
+    _commit(src, {SIDE_ITEM: item_text(body="### Edited finding\nBody.\n")}, "edits the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites it\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_a_new_card_copied_from_an_older_one_counts_as_added_with_log_follow_on(tmp_path):
+    """`log.follow` turns a one-file `git log` into a rename/copy chase, so a copied card would read as the older card's add."""
+    src, _ = _range_repo(tmp_path)
+    base = _commit(src, {"doctrine-outbox/20260929-older-item.md": item_text()}, "older card")
+    git(src, "config", "log.follow", "true")
+    _commit(src, {"agents/a.md": "a\n", SIDE_ITEM: item_text()}, "copies it\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_the_stop_hook_judges_added_in_range_over_the_same_range_as_pre_push(tmp_path, monkeypatch, capsys):
+    """The 24 h window picks which commits Stop judges; a card the range added earlier than that is still added in range."""
+    src, base = _range_repo(tmp_path)
+    for name, value in dated(30 * 3600).items():
+        monkeypatch.setenv(name, value)
+    _commit(src, {SIDE_ITEM: item_text()}, "adds the card 30 hours ago")
+    for name in dated(0):
+        monkeypatch.delenv(name)
+    _commit(src, {"agents/a.md": "a\n"}, "cites it now\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("payload", ["not json", "null", "[]", '"text"', '{"stop_hook_active": false}',
+                                     '{"stop_hook_active": "false"}', '{"stop_hook_active": null}'])
+def test_the_stop_hook_checks_the_range_unless_the_hook_input_says_it_is_active(tmp_path, monkeypatch, capsys, payload):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    assert json.loads(_stop_output(src, f"{base}..HEAD", monkeypatch, capsys, payload))["decision"] == "block"
+
+
+@pytest.mark.parametrize("payload", ['{"stop_hook_active": true}', '{"stop_hook_active": "true"}'])
+def test_the_stop_hook_yields_when_the_hook_input_says_it_is_active(tmp_path, monkeypatch, capsys, payload):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys, payload) == ""
+
+
+@pytest.mark.parametrize("variable", ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"])
+def test_an_inherited_git_trace_destination_is_not_written_by_the_tools_git_reads(tmp_path, monkeypatch, variable):
+    src = init_source(tmp_path)
+    sink = tmp_path / "inherited-trace.log"
+    monkeypatch.setenv(variable, str(sink))
+    reads = {
+        "git": lambda: ob.git(src, "rev-parse", "HEAD"),
+        "git_paths": lambda: ob.git_paths(src, "ls-tree", "--name-only", "HEAD"),
+        "git_show_item_text": lambda: ob.git_show_item_text(src, "HEAD:absent.md"),
+        "cat_file_blob": lambda: ob.cat_file_blob(src, "HEAD", "absent.md"),
+        "cat_file_blob with extra_env": lambda: ob.cat_file_blob(src, "HEAD", "absent.md", extra_env=ob.NO_LAZY_FETCH_ENV),
+        "git_version_text": ob.git_version_text.__wrapped__,
+    }
+    wrote = []
+    for name, read in reads.items():
+        read()
+        if sink.exists():
+            wrote.append(name)
+            sink.unlink()
+    assert wrote == []
+
+
+@pytest.mark.parametrize("caller", [None, "0"], ids=["unset", "caller-disabled"])
+@pytest.mark.parametrize("key,variable", [("normalTarget", "GIT_TRACE2"), ("perfTarget", "GIT_TRACE2_PERF"),
+                                          ("eventTarget", "GIT_TRACE2_EVENT")])
+def test_a_configured_trace2_target_is_not_written_by_the_tools_git_reads(tmp_path, monkeypatch, key, variable, caller):
+    """Git config can name the target too, and only the variable set to 0 turns that off: dropping it turns it back on."""
+    src = init_source(tmp_path)
+    sink = tmp_path / "configured-trace.log"
+    config = tmp_path / "trace.cfg"
+    config.write_text(f"[trace2]\n\t{key} = {sink.as_posix()}\n", encoding="utf-8")
+    monkeypatch.delenv(variable, raising=False) if caller is None else monkeypatch.setenv(variable, caller)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    ob.git(src, "rev-parse", "HEAD")
+    ob.git_show_item_text(src, "HEAD:absent.md")
+    ob.cat_file_blob(src, "HEAD", "absent.md")
+    ob.git_version_text.__wrapped__()
+    assert not sink.exists(), sink.read_text(encoding="utf-8", errors="replace")[:400]
+
+
+def test_the_bridge_pin_check_turns_git_trace_off_rather_than_dropping_it(monkeypatch):
+    spec = importlib.util.spec_from_file_location("check_bridge_native_pin",
+                                                  REPO_ROOT / "tools" / "coordination" / "check_bridge_native_pin.py")
+    pin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pin)
+    seen = {}
+
+    def capture(*_args, env=None, **_kwargs):
+        seen.update(env or {})
+        raise LookupError("stop before the archive is read")
+
+    monkeypatch.setenv("GIT_TRACE_PACKET", "somewhere.log")
+    monkeypatch.setattr(pin.subprocess, "check_output", capture)
+    with pytest.raises(LookupError):
+        pin._parent("HEAD", None, None)
+    names = ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_PACKET")
+    assert {name: seen.get(name) for name in names} == dict.fromkeys(names, "0")
+
+
+@pytest.mark.parametrize("moves_after", range(14))
+@pytest.mark.parametrize("check", ["stop", "check-commits"])
+def test_a_base_ref_that_moves_between_two_reads_changes_no_verdict(tmp_path, monkeypatch, capsys, check, moves_after):
+    """The base catches up with HEAD after the n-th git call of one check. Every read must see one snapshot."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {SIDE_ITEM: item_text()}, "adds the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites it\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(src, "branch", "moving", base)
+    real, calls = ob._run_git, []
+
+    def run_then_move(*args, **kwargs):
+        done = real(*args, **kwargs)
+        calls.append(args)
+        if len(calls) == moves_after:
+            git(src, "branch", "-f", "moving", "HEAD")
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", run_then_move)
+    if check == "stop":
+        assert _stop_output(src, "moving..HEAD", monkeypatch, capsys) == ""
+    else:
+        assert ob.check_commits(src, "moving..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("char,length", [("x", 12000), ("\u20ac", 6000), ("\U0001f600", 6000)], ids=["ascii", "3-byte", "4-byte"])
+def test_stop_ends_before_its_long_unchecked_range_line_is_read(tmp_path, char, length):
+    """A hook's caller may wait for the exit before it reads stderr, and a Windows pipe holds 4096 bytes."""
+    src, _ = _range_repo(tmp_path)
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.Popen([sys.executable, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"), "stop", str(src),
+                             "--ref", char * length], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        proc.stdin.write(b"{}")
+        proc.stdin.close()
+        code = proc.wait(timeout=60)
+        out, err = proc.stdout.read(), proc.stderr.read()
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+    assert (code, out) == (0, b"")
+    assert len(err) <= 4096 and len(err.decode("utf-8").splitlines()) == 1 and b"did NOT run" in err, (len(err), err[:200])
+
+
+@pytest.mark.parametrize("moves_after", range(12))
+@pytest.mark.parametrize("check", ["stop", "check-commits"])
+def test_a_tip_that_moves_between_two_reads_of_an_empty_range_judges_nothing(tmp_path, monkeypatch, capsys, check, moves_after):
+    """`HEAD..HEAD` is empty at every instant, so both ends have to come from one look at HEAD."""
+    src, _ = _range_repo(tmp_path)
+    old = git(src, "rev-parse", "HEAD")
+    new = _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    git(src, "reset", "-q", "--hard", old)
+    real, calls = ob._run_git, []
+
+    def run_then_move(*args, **kwargs):
+        done = real(*args, **kwargs)
+        calls.append(args)
+        if len(calls) == moves_after:
+            git(src, "reset", "-q", "--hard", new)
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", run_then_move)
+    if check == "stop":
+        assert _stop_output(src, "HEAD..HEAD", monkeypatch, capsys) == ""
+    else:
+        assert ob.check_commits(src, "HEAD..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("variable", ["GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS"])
+def test_an_inherited_pathspec_mode_does_not_reach_the_tools_git_reads(tmp_path, monkeypatch, variable):
+    """With GIT_ICASE_PATHSPECS a card that differs only in case answered for the cited one."""
+    src, _ = _range_repo(tmp_path)
+    added = _commit(src, {"doctrine-outbox/20260929-Side-item.md": "other\n"}, "a name that differs in case")
+    monkeypatch.setenv(variable, "1")
+    assert variable not in ob._git_env()
+    assert not ob.added_in_range_from(src, added, SIDE_ITEM, {added})
+
+
+@pytest.mark.skipif(os.name == "nt" and sys.version_info < (3, 12), reason="os.set_blocking takes a pipe on Windows from 3.12")
+@pytest.mark.parametrize("prefill", [0, 1000, 3000, None], ids=["empty", "1000", "3000", "full"])
+@pytest.mark.parametrize("fault,code", [("first-read", 0), ("later-read", 2)])
+def test_stop_ends_whatever_an_unread_stderr_pipe_already_holds(tmp_path, fault, code, prefill):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    ref = "x" * 12000 if fault == "first-read" else base
+    reader, writer = os.pipe()
+    proc = None
+    try:
+        os.set_blocking(writer, False)
+        held = 0
+        for size in (512, 1):
+            while prefill is None or held < prefill:
+                try:
+                    sent = os.write(writer, b"x" * (size if prefill is None else min(size, prefill - held)))
+                except BlockingIOError:
+                    break
+                if not sent:
+                    break
+                held += sent
+        os.set_blocking(writer, True)
+        proc = subprocess.Popen([sys.executable, "-c", _FAILING_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                                 fault, "works", "stop", str(src), "--ref", ref], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=writer)
+        assert proc.wait(timeout=60) == code
+        assert proc.stdout.read() == b""
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        os.close(reader)
+        os.close(writer)
+
+
+@pytest.mark.parametrize("bound", [0.0, 0.001, 0.01, 0.05, 0.25])
+@pytest.mark.parametrize("reader", ["reading", "never"])
+def test_the_stop_write_gives_an_unread_stream_up_at_its_bound(monkeypatch, bound, reader):
+    """The raw write blocks until the reader is there. With no reader the call still returns, with the write unfinished;
+    with one the whole line arrives. The events stand in for the reader, so no assertion reads a clock."""
+    threading = __import__("threading")
+    release, done = threading.Event(), threading.Event()
+    got = []
+
+    class Raw:
+        def write(self, data):
+            release.wait(30)
+            got.append(bytes(data))
+            done.set()
+            return len(data)
+
+    stream = type("S", (), {"encoding": "utf-8", "flush": lambda self: None, "buffer": type("B", (), {"raw": Raw()})()})()
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    monkeypatch.setattr(ob, "STOP_WRITE_WAIT_S", bound)
+    if reader == "reading":
+        release.set()
+    try:
+        ob._say_failure("one line", wait=False)
+        if reader == "never":
+            assert got == [] and not done.is_set()
+    finally:
+        release.set()
+    assert done.wait(30) and got == [f"one line{os.linesep}".encode("utf-8")]
+
+
+# The tool as a process, entered the way the script is. `pending` leaves a partial line in stderr's buffer before the run.
+_PROCESS_CHILD = """\
+import importlib.util, sys
+tool, fault, pending = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("doctrine_outbox", tool)
+ob = sys.modules["doctrine_outbox"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ob)
+if fault == "later-read":
+    real = ob.git
+    def git(repo, *args, **kwargs):
+        if args[0] == "rev-list":
+            raise ob.GitError("whole-range rev-list failed")
+        return real(repo, *args, **kwargs)
+    ob.git = git
+if fault == "uncaught":
+    def raising(*_args):
+        raise KeyError("whole-range read raised")
+    ob.range_added_items = raising
+if pending == "pending":
+    sys.stderr.write("earlier partial diagnostic")
+sys.argv = [tool, *sys.argv[4:]]
+getattr(ob, "entry_point", lambda: sys.exit(ob.main()))()
+"""
+
+# (fault, arguments, exit code, what stderr says). {src} is the fixture repository, {base} its first commit.
+_STOP_FAILURES = {
+    "first-read": (["stop", "{src}", "--ref", "missing-base"], 0, "did NOT run"),
+    "later-read": (["stop", "{src}", "--ref", "{base}"], 2, "whole-range rev-list failed"),
+    "uncaught": (["stop", "{src}", "--ref", "{base}"], 1, "whole-range read raised"),
+    "startup-refusal": (["--config", "{src}/review-missing-config.json", "stop", "{src}"], 1, "review-missing-config.json"),
+    "usage-error": (["stop", "{src}", "--no-such-flag"], 2, "--no-such-flag"),
+}
+
+
+def _fill_pipe(writer: int) -> None:
+    os.set_blocking(writer, False)
+    for size in (512, 1):
+        while True:
+            try:
+                if not os.write(writer, b"x" * size):
+                    break
+            except BlockingIOError:
+                break
+    os.set_blocking(writer, True)
+
+
+@pytest.mark.parametrize("pending", ["clean", "pending"])
+@pytest.mark.parametrize("pipe", ["reading", "closed", "full"])
+@pytest.mark.parametrize("fault", list(_STOP_FAILURES))
+def test_every_stop_failure_keeps_its_exit_code_and_ends_whatever_stderr_is(tmp_path, fault, pipe, pending):
+    """A child process: only a real one reaches the interpreter's flush at exit, which hangs on a full pipe and turns the
+    exit code into 120 on a closed one."""
+    if pipe == "full" and os.name == "nt" and sys.version_info < (3, 12):
+        pytest.skip("os.set_blocking takes a pipe on Windows from 3.12")
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    template, code, said = _STOP_FAILURES[fault]
+    args = [word.format(src=src, base=base) for word in template]
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}  # unbuffered hides the fault
+    reader, sink, proc = None, subprocess.PIPE, None
+    if pipe != "reading":
+        reader, sink = os.pipe()
+    try:
+        if pipe == "closed":
+            os.close(reader)
+            reader = None
+        elif pipe == "full":
+            _fill_pipe(sink)
+        proc = subprocess.Popen([sys.executable, "-c", _PROCESS_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                                 fault, pending, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=sink, env=env)
+        if pipe == "reading":
+            out, err = proc.communicate(timeout=60)
+        else:
+            proc.wait(timeout=30)
+            out, err = proc.stdout.read(), b""
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.communicate()
+        for end in (reader, sink):
+            if isinstance(end, int) and end >= 0:
+                os.close(end)
+    assert (proc.returncode, out) == (code, b""), err
+    if pipe == "reading":
+        text = err.decode("utf-8", errors="replace")
+        assert said in text, text
+        if pending == "pending":
+            assert text.index("earlier partial diagnostic") < text.index(said), text
+
+
+class _FakeClock:
+    """Stands in for `threading` and for stderr: the flush and the write spend simulated seconds, a thread's work is
+    charged to the thread, and only a join (up to its timeout) or work outside a thread costs the caller time."""
+
+    def __init__(self, flush_s: float, write_s: float):
+        self.flush_s, self.write_s = flush_s, write_s
+        self.caller = self.work = 0.0
+        self.threaded, self.joins = False, []
+        clock = self
+
+        class Thread:
+            def __init__(self, target, args=(), daemon=None):
+                self.target, self.args = target, args
+
+            def start(self):
+                clock.threaded, clock.work = True, 0.0
+                self.target(*self.args)
+                clock.threaded = False
+
+            def join(self, timeout=None):
+                clock.joins.append(timeout)
+                clock.caller += clock.work if timeout is None else min(timeout, clock.work)
+
+            def is_alive(self):
+                return clock.work > clock.joins[-1]
+
+        class Raw:
+            def write(self, data):
+                clock.spend(clock.write_s)
+                return len(data)
+
+        class Stream:
+            encoding = "utf-8"
+            buffer = type("B", (), {"raw": Raw()})()
+
+            def flush(self):
+                clock.spend(clock.flush_s)
+
+        self.Thread, self.stream = Thread, Stream()
+
+    def spend(self, seconds: float) -> None:
+        if self.threaded:
+            self.work += seconds
+        else:
+            self.caller += seconds
+
+
+@pytest.mark.parametrize("bound", [0.0, 0.001, 0.05, 1.0, 2.0])
+def test_the_stop_wait_covers_the_flush_and_the_write_together(monkeypatch, bound):
+    """Every pair of flush and write durations on both sides of the bound: the caller spends at most the bound, and the
+    answer is True only when both finished inside it."""
+    durations = sorted({0.0, bound / 2, bound, bound + 0.001, bound * 10, 1e9})
+    monkeypatch.setattr(ob, "STOP_WRITE_WAIT_S", bound)
+    for flush_s, write_s in itertools.product(durations, durations):
+        clock = _FakeClock(flush_s, write_s)
+        monkeypatch.setattr(ob, "threading", clock)
+        monkeypatch.setattr(ob.sys, "stderr", clock.stream)
+        answer = ob._say_failure("one line", wait=False)
+        assert clock.caller <= bound and clock.joins == [bound], (flush_s, write_s, clock.caller, clock.joins)
+        assert answer is (flush_s + write_s <= bound), (flush_s, write_s, answer)
+
+
+@pytest.mark.parametrize("fault", ["first-read", "startup-refusal", "usage-error"])
+def test_a_whole_stop_run_waits_on_stderr_once_and_at_most_its_bound(tmp_path, monkeypatch, capsys, fault):
+    src, base = _range_repo(tmp_path)
+    template, code, _said = _STOP_FAILURES[fault]
+    clock = _FakeClock(1e9, 1e9)
+    monkeypatch.setattr(ob, "threading", clock)
+    monkeypatch.setattr(ob.sys, "stderr", clock.stream)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    try:
+        got = ob.main([word.format(src=src, base=base) for word in template])
+    except SystemExit as usage:
+        got = usage.code
+    assert got == code
+    assert (clock.joins, clock.caller) == ([ob.STOP_WRITE_WAIT_S], ob.STOP_WRITE_WAIT_S)
+
+
+@pytest.mark.parametrize("appears_after,moves_after", [(a, m) for m in range(2, 8) for a in range(1, m)])
+def test_a_base_ref_that_appears_and_then_moves_never_mixes_two_bases_in_stop(tmp_path, monkeypatch, capsys,
+                                                                              appears_after, moves_after):
+    """The ref is absent when Stop pins the range. One commit adds and cites the card, so the range from either of the
+    ref's two values passes on its own; reading the name again for each step blocked it."""
+    src, before = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n", SIDE_ITEM: item_text()}, "adds and cites\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    real, calls = ob._run_git, []
+
+    def run_then_move(*args, **kwargs):
+        done = real(*args, **kwargs)
+        calls.append(args)
+        if len(calls) == appears_after:
+            git(src, "branch", "moving", before)
+        if len(calls) == moves_after:
+            git(src, "branch", "-f", "moving", "HEAD")
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", run_then_move)
+    assert _stop_output(src, "moving..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("rev_range", ["HEAD..@", "@..HEAD", "HEAD^0..HEAD", "HEAD..HEAD^0", "master..HEAD", "HEAD...master~0"])
+def test_two_spellings_of_one_commit_are_never_pinned_from_a_torn_read(tmp_path, monkeypatch, rev_range):
+    """git reads each spelling on its own, so a commit landing inside one `rev-parse` answers with two ids for one ref.
+    The first answer is staged that way; only an answer that two reads agree on may pin the range."""
+    src, _ = _range_repo(tmp_path)
+    old = git(src, "rev-parse", "HEAD")
+    new = _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    real, reads = ob._run_git, []
+
+    def torn_once(repo, args, *rest, **kwargs):
+        done = real(repo, args, *rest, **kwargs)
+        if args[0] == "rev-parse":
+            reads.append(args)
+            if len(reads) == 1:
+                done.stdout = f"{old}\n{new}\n"
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", torn_once)
+    dots = "..." if "..." in rev_range else ".."
+    assert ob.pin_range(src, rev_range) == f"{new}{dots}{new}"
+    assert len(reads) == 3
+
+
+def test_a_range_that_never_reads_the_same_twice_is_not_pinned(tmp_path, monkeypatch):
+    src, _ = _range_repo(tmp_path)
+    real, reads = ob._run_git, []
+
+    def always_moving(repo, args, *rest, **kwargs):
+        done = real(repo, args, *rest, **kwargs)
+        reads.append(args)
+        done.stdout = f"{len(reads):040x}\n{len(reads):040x}\n"
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", always_moving)
+    assert ob.pin_range(src, "master..HEAD") is None and len(reads) == 3
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("git", 120), OSError(8, "cannot start")], ids=["timeout", "oserror"])
+@pytest.mark.parametrize("command", ["rev-parse", "rev-list"])
+def test_a_git_that_times_out_or_will_not_start_on_the_first_reads_is_an_unchecked_range(tmp_path, monkeypatch, capsys,
+                                                                                         command, error):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    real = ob._run_git
+
+    def failing(repo, args, *rest, **kwargs):
+        if args[0] == command:
+            raise error
+        return real(repo, args, *rest, **kwargs)
+
+    monkeypatch.setattr(ob, "_run_git", failing)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+    said = capsys.readouterr()
+    assert said.out == "" and "did NOT run" in said.err, said
+
+
+def _plain_add(src, path):
+    """The one-file log that issues a card's publication key, under the clone's own settings: None when it lists no add."""
+    return git(src, "log", "--diff-filter=A", "--format=%H", "-n", "1", "HEAD", "--", path) or None
+
+
+@pytest.mark.parametrize("follow", [None, "true", "false"])
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_a_card_moved_out_of_a_directory_of_its_own_name_is_still_an_add(tmp_path, monkeypatch, capsys, renames, follow):
+    """The one-file log of `name.md` also matches `name.md/...`, so both ends of that move are in it and it reads as a rename.
+    Both gates count the move as an add; the publication key stays what the plain log answers under the same settings."""
+    src, _ = _range_repo(tmp_path)
+    for key, value in (("diff.renames", renames), ("log.follow", follow)):
+        if value is not None:
+            git(src, "config", key, value)
+    held = f"{SIDE_ITEM}/20260928-held-item.md"
+    base = _commit(src, {held: item_text()}, "the card sits under a directory of its final name")
+    git(src, "rm", "-q", held)
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "moves it up\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    issued = _plain_add(src, SIDE_ITEM)
+    assert ob.added_in(src, "HEAD", SIDE_ITEM) == issued
+    assert [i["source_commit"] for i in ob.load_outbox_items(src, "HEAD") if i["path"] == SIDE_ITEM] == [issued or "PENDING"]
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("follow", [None, "true", "false"])
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_the_publication_key_of_a_moved_card_is_the_plain_logs_answer_under_the_same_settings(tmp_path, renames, follow):
+    src, _ = _range_repo(tmp_path)
+    for key, value in (("diff.renames", renames), ("log.follow", follow)):
+        if value is not None:
+            git(src, "config", key, value)
+    held = "doctrine-outbox/held/20260929-side-item.md"
+    _commit(src, {held: item_text()}, "adds it in a directory")
+    git(src, "mv", held, SIDE_ITEM)
+    git(src, "commit", "-m", "moves it up")
+    assert ob.added_in(src, "HEAD", SIDE_ITEM) == _plain_add(src, SIDE_ITEM)
+
+
+def test_a_sent_card_moved_between_directories_stays_sent_with_log_follow_on(tmp_path, capsys):
+    """The receipt was issued under the clone's own settings, so debt must still find it."""
+    src = init_source(tmp_path)
+    git(src, "config", "log.follow", "true")
+    held = "doctrine-outbox/held/20260929-side-item.md"
+    first = _commit(src, {held: item_text()}, "adds it in a directory")
+    git(src, "mv", held, SIDE_ITEM)
+    git(src, "commit", "-m", "moves it up")
+    assert _plain_add(src, SIDE_ITEM) == first  # followed: what issued the receipt
+    ledger = tmp_path / "sent.jsonl"
+    body = "### Example finding\nBody text describing the finding.\n"
+    ob.append_ledger_rows(ledger, [{"key": ob.idempotency_key(first, "TRAPS.md", body)}])
+    code = ob.main(["--repo", str(src), "debt", "--ref", "master", "--ledger", str(ledger), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert (code, out["status"], out["count"]) == (0, "OK", 0), out
+
+
+@pytest.mark.parametrize("rev_range", ["..", "...", "...."])
+def test_a_range_with_dots_and_no_end_named_is_refused_not_read_as_head(tmp_path, capsys, rev_range):
+    src, _ = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    assert ob.pin_range(src, rev_range) is None
+    assert ob.main(["check-commits", str(src), rev_range]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and f"RANGE_UNRESOLVED: {rev_range}" in said.err, said
+
+
+def test_pin_range_agrees_with_the_written_rule_on_generated_ranges(tmp_path):
+    """Oracle, from how each input is built: dots with no end named are refused; an empty end beside a named one is HEAD;
+    an end that names no commit is refused; any other end is the commit it names."""
+    src, _ = _range_repo(tmp_path)
+    _commit(src, {"src/a.cpp": "a\n"}, "second")
+    commits = {name: git(src, "rev-parse", name) for name in ("HEAD", "HEAD~1")}
+    commits[""] = commits["HEAD"]
+    ends = ["", "HEAD", "HEAD~1", "nosuch"]
+    cases = {"." * n: None for n in range(1, 10)}
+    for left, dots, right in itertools.product(ends, ["..", "..."], ends):
+        named = (left or right) and left in commits and right in commits
+        cases[f"{left}{dots}{right}"] = f"{commits[left]}{dots}{commits[right]}" if named else None
+    cases.update({"HEAD": commits["HEAD"], "nosuch": None, "": None})
+    assert {spec: ob.pin_range(src, spec) for spec in cases} == cases
+
+
+def _config_that_makes_re_warn(tmp_path):
+    config = tmp_path / "warns.json"
+    config.write_text(json.dumps({"schema": ob.CONFIG_SCHEMA, "project": "x", "tool_rel": "t.py", "default_ref": "master",
+                                  "state_dir": ".s", "finding_path_regexes": ["[a&&b]"]}), encoding="utf-8")
+    return config
+
+
+def _run_with_warnings_as_errors(tmp_path, argv):
+    env = {**os.environ, ob.CONFIG_ENV: str(_config_that_makes_re_warn(tmp_path)), "PYTHONWARNINGS": "error::FutureWarning"}
+    return subprocess.run([sys.executable, *argv], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60)
+
+
+@pytest.mark.parametrize("command", [("check-commits", "HEAD..HEAD"), ("session-start",)], ids=["check-commits", "session-start"])
+def test_a_warning_made_an_error_still_ends_a_command_that_is_not_stop(tmp_path, command):
+    src, _ = _range_repo(tmp_path)
+    tool = str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py")
+    done = _run_with_warnings_as_errors(tmp_path, [tool, command[0], str(src), *command[1:]])
+    assert (done.returncode, done.stdout) == (1, b"") and b"FutureWarning" in done.stderr, done
+
+
+def test_a_warning_made_an_error_does_not_reach_stop_run_as_a_script(tmp_path):
+    src, _ = _range_repo(tmp_path)
+    tool = str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py")
+    done = _run_with_warnings_as_errors(tmp_path, [tool, "stop", str(src), "--ref", "missing-base"])
+    assert (done.returncode, done.stdout) == (0, b""), done
+    assert b"did NOT run" in done.stderr and b"FutureWarning" not in done.stderr, done
+
+
+def test_an_import_of_the_tool_keeps_the_callers_warning_filters_whatever_its_argv_says(tmp_path):
+    code = "import sys; sys.path.insert(0, sys.argv[2]); import doctrine_outbox"
+    done = _run_with_warnings_as_errors(tmp_path, ["-c", code, "stop", str(REPO_ROOT / "tools" / "coordination")])
+    assert done.returncode == 1 and b"FutureWarning" in done.stderr, done
+
+
+@pytest.mark.parametrize("argv,code", [(["--help", "stop"], 1), (["-h", "stop"], 1), (["stop", ".", "--ref", "missing-base"], 0)],
+                         ids=["long-help-before-stop", "short-help-before-stop", "control-plain-stop"])
+def test_a_warning_made_an_error_is_ignored_for_stop_only_when_stop_is_what_runs(tmp_path, argv, code):
+    """Global help asked before `stop` runs instead of it, so the caller's warning filter stays."""
+    done = _run_with_warnings_as_errors(tmp_path, [str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"), *argv])
+    assert (done.returncode, done.stdout) == (code, b""), done
+    assert (b"FutureWarning" in done.stderr) is (code == 1), done
+
+
+def test_the_stop_command_is_the_one_the_parser_hands_the_line_to(capsys):
+    """Differential against argparse over every command line of up to three of these words, the refused ones too: the
+    oracle is the real parser, marked where it hands the line to the `stop` command."""
+    parser = ob.build_parser()
+    stop = next(action for action in parser._actions if action.dest == "cmd").choices["stop"]
+    reached, parse = [], stop.parse_known_args
+    stop.parse_known_args = lambda *args, **kwargs: reached.append(True) or parse(*args, **kwargs)
+    words = ["stop", "check-commits", "x", "-", "-1", "--", "a b", "-a b", "-h", "--help", "--he", "--help=1", "-hx",
+             "--config", "--conf", "--config=x", "--repo", "--r", "--repo=stop", "--ref", "--bogus"]
+    cases = [list(argv) for length in range(1, 4) for argv in itertools.product(words, repeat=length)]
+    capsys.readouterr()
+    answers = [ob._is_stop_command(argv) for argv in cases]
+    assert capsys.readouterr() == ("", "")  # it runs before every bound on stderr, so it writes nothing
+    wrong = []
+    for argv, answer in zip(cases, answers):
+        reached.clear()
+        try:
+            parser.parse_args(argv)
+        except SystemExit:
+            pass
+        if answer is not bool(reached):
+            wrong.append(argv)
+    capsys.readouterr()
+    assert not wrong, (len(wrong), wrong[:20])
+
+
+@pytest.mark.parametrize("show_root", ["false", "true"])
+def test_a_first_push_counts_a_card_the_root_commit_adds_whatever_log_show_root_says(tmp_path, monkeypatch, capsys, show_root):
+    """A new branch with no remote base is judged over its whole history, root commit included. The root adds and cites
+    the card, and a later commit cites it again."""
+    src = tmp_path / "rooted"
+    src.mkdir()
+    subprocess.run(["git", "init", "-b", "master", str(src)], check=True, capture_output=True, text=True)
+    git(src, "config", "log.showRoot", show_root)
+    trailer = "\n\nDoctrine-Export: outbox 20260929-side-item.md"
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "root adds and cites" + trailer)
+    head = _commit(src, {"agents/b.md": "b\n"}, "cites it again" + trailer)
+    assert ob.check_commits(src, head, []) == {}
+    line = f"refs/heads/topic {head} {sorted(ob.PRE_PUSH_REFS)[0]} {'0' * 40}\n"
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO(line))
+    code = ob.main(["pre-push", str(src), "origin", "url"])
+    assert code == 0, capsys.readouterr()
+
+
+def _drop_tree(src, rev):
+    """Take the root tree of `rev` out of the object store, as a tree-filtered partial clone lacks it."""
+    oid = git(src, "rev-parse", f"{rev}^{{tree}}")
+    loose = src / ".git" / "objects" / oid[:2] / oid[2:]
+    loose.chmod(0o600)
+    loose.unlink()
+
+
+def _range_behind_a_tree_of_its_own(tmp_path):
+    """Q -> P -> B -> C, where only P holds P's root tree and C adds and cites a card."""
+    src, _ = _range_repo(tmp_path)
+    p = _commit(src, {"src/p-only.txt": "p\n"}, "P")
+    git(src, "rm", "-q", "src/p-only.txt")
+    git(src, "commit", "-m", "B")
+    b = git(src, "rev-parse", "HEAD")
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "C\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    return src, p, b
+
+
+@pytest.mark.parametrize("dots", ["..", "..."])
+def test_a_tree_missing_outside_the_range_does_not_stop_a_citation(tmp_path, monkeypatch, capsys, dots):
+    src, p, b = _range_behind_a_tree_of_its_own(tmp_path)
+    _drop_tree(src, p)
+    assert ob.check_commits(src, f"{b}{dots}HEAD", []) == {}
+    assert _stop_output(src, f"{b}{dots}HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("command", ["check-commits", "stop"])
+def test_a_tree_missing_inside_the_range_is_not_checked(tmp_path, monkeypatch, capsys, command):
+    src, base = _range_repo(tmp_path)
+    mid = _commit(src, {"src/mid-only.txt": "m\n"}, "mid")
+    git(src, "rm", "-q", "src/mid-only.txt")
+    git(src, "commit", "-m", "takes it out again")
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "cites\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    _drop_tree(src, mid)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    argv = [command, str(src), f"{base}..HEAD"] if command == "check-commits" else [command, str(src), "--ref", base]
+    assert ob.main(argv) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "[doctrine-outbox]" in said.err and "Traceback" not in said.err, said
+
+
+@pytest.mark.parametrize("merged_into", ["the-range-base", "an-older-commit"])
+def test_a_merge_that_takes_the_cited_card_from_outside_the_range_does_not_count_the_other_sides_add(
+        tmp_path, monkeypatch, capsys, merged_into):
+    """The limit of the one-file walk must not change which side of a merge git follows: the other side, in the range,
+    deleted the card, added a different one under its name and restored it."""
+    src, _ = _range_repo(tmp_path)
+    old = _commit(src, {SIDE_ITEM: item_text()}, "the card lands before the range")
+    base = old
+    if merged_into == "an-older-commit":
+        base = _commit(src, {"src/m.cpp": "m\n"}, "the range base")
+        git(src, "checkout", "-q", "-b", "older", old)
+    git(src, "checkout", "-q", "-b", "sibling", old)
+    git(src, "rm", "-q", SIDE_ITEM)
+    git(src, "commit", "-m", "sibling deletes it")
+    _commit(src, {SIDE_ITEM: item_text(kind="typo")}, "sibling adds a different card")
+    _commit(src, {SIDE_ITEM: item_text()}, "sibling restores the first card")
+    git(src, "checkout", "-q", "master" if merged_into == "the-range-base" else "older")
+    git(src, "merge", "--no-ff", "sibling", "-m", "Merge pull request #5 from sibling")
+    citing = _commit(src, {"agents/a.md": "a\n"}, "cites the older card\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    refused = f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {SIDE_ITEM}"
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {citing: [refused]}
+    assert refused in json.loads(_stop_output(src, f"{base}..HEAD", monkeypatch, capsys))["reason"]
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("git", 120), OSError(8, "cannot start")], ids=["timeout", "oserror"])
+@pytest.mark.parametrize("mode", ["default", "bare"])
+def test_a_git_that_times_out_or_will_not_start_on_a_later_read_of_stop_exits_2(tmp_path, monkeypatch, capsys, mode, error):
+    """Every Git call of one whole Stop run is failed in turn. The pin and the first history read end 0 with the
+    unchecked-range line; every read after them ends 2."""
+    if mode == "bare":
+        monkeypatch.setattr(ob, "TRAILER_MODE", "bare")
+    src, base = _range_repo(tmp_path)
+    trailer = "Doctrine-Export: outbox" + ("" if mode == "bare" else " 20260929-side-item.md")
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, f"adds and cites\n\n{trailer}")
+    real = ob.subprocess.run
+
+    def stop(fail_at):
+        calls = []
+
+        def run(argv, *args, **kwargs):
+            calls.append(argv)
+            if len(calls) == fail_at:
+                raise error
+            return real(argv, *args, **kwargs)
+
+        monkeypatch.setattr(ob.subprocess, "run", run)
+        monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+        code = ob.main(["stop", str(src), "--ref", base])
+        monkeypatch.setattr(ob.subprocess, "run", real)
+        return code, calls, capsys.readouterr()
+
+    code, calls, said = stop(0)
+    assert (code, said.out, said.err) == (0, "", "")
+    first_read = next(n for n, argv in enumerate(calls, 1) if any(a.startswith("--since=") for a in argv))
+    assert len(calls) - first_read >= 5, calls
+    for at in range(1, len(calls) + 1):
+        code, _, said = stop(at)
+        assert (code, said.out) == (0 if at <= first_read else 2, ""), (at, calls[at - 1], said.err)
+        assert "did NOT run" in said.err and "Traceback" not in said.err, (at, calls[at - 1], said.err)
+
+
+def test_stop_reads_nothing_more_when_no_commit_in_the_range_is_recent(tmp_path, monkeypatch, capsys):
+    src, base = _range_repo(tmp_path)
+    (src / "agents").mkdir(exist_ok=True)
+    (src / "agents" / "a.md").write_text("a\n", encoding="utf-8")
+    git(src, "add", "agents/a.md")
+    git(src, "commit", "-m", "old, no trailer", env=dated(3 * 86400))
+
+    def unreadable(*_args, **_kwargs):
+        raise ob.GitError("a read nothing needs")
+
+    monkeypatch.setattr(ob, "range_added_items", unreadable)
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("pipe", ["reading", "full"])
+def test_a_warning_from_the_configs_own_patterns_at_import_does_not_hold_stop(tmp_path, pipe):
+    """The config found at import is compiled before any command runs. `[a&&b]` makes `re` warn."""
+    if pipe == "full" and os.name == "nt" and sys.version_info < (3, 12):
+        pytest.skip("os.set_blocking takes a pipe on Windows from 3.12")
+    src, _ = _range_repo(tmp_path)
+    config = tmp_path / "warns.json"
+    config.write_text(json.dumps({"schema": ob.CONFIG_SCHEMA, "project": "x", "tool_rel": "t.py", "default_ref": "master",
+                                  "state_dir": ".s", "finding_path_regexes": ["[a&&b]"],
+                                  "law4_extra": [{"name": "n", "pattern": "[c||d]"}]}), encoding="utf-8")
+    env = {**os.environ, ob.CONFIG_ENV: str(config), "PYTHONWARNINGS": "always::FutureWarning"}
+    reader, sink, proc = None, subprocess.PIPE, None
+    if pipe == "full":
+        reader, sink = os.pipe()
+    try:
+        if pipe == "full":
+            _fill_pipe(sink)
+        proc = subprocess.Popen([sys.executable, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"), "stop",
+                                 str(src), "--ref", "missing-base"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=sink, env=env)
+        if pipe == "reading":
+            out, err = proc.communicate(timeout=60)
+            assert b"did NOT run" in err and b"FutureWarning" not in err, err
+        else:
+            proc.wait(timeout=30)
+            out = proc.stdout.read()
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.communicate()
+        for end in (reader, sink):
+            if isinstance(end, int) and end >= 0:
+                os.close(end)
+    assert (proc.returncode, out) == (0, b"")
+
+
+@pytest.mark.parametrize("bound", [0.0, 0.05, 2.0])
+def test_the_stop_wait_covers_a_text_only_stderr_too(monkeypatch, bound):
+    monkeypatch.setattr(ob, "STOP_WRITE_WAIT_S", bound)
+    for write_s in sorted({0.0, bound / 2, bound, bound + 0.001, 1e9}):
+        clock = _FakeClock(0.0, write_s)
+        stream = type("Text", (), {"encoding": "utf-8", "flush": lambda self: None,
+                                   "write": lambda self, text, c=clock: c.spend(c.write_s / 2)})()  # line, then newline
+        monkeypatch.setattr(ob, "threading", clock)
+        monkeypatch.setattr(ob.sys, "stderr", stream)
+        answer = ob._say_failure("one line", wait=False)
+        assert clock.caller <= bound, (write_s, clock.caller)
+        assert answer is (write_s <= bound), (write_s, answer)
+
+
+def test_the_stop_command_is_recognised_exactly_as_the_parser_reads_it(capsys):
+    """Differential against argparse over every short command line of these words that it accepts."""
+    parser = ob.build_parser()
+    words = ["stop", "check-commits", "validate", "--config", "--repo", "--conf", "--r", "--config=x", "--repo=stop", "x", "--ref"]
+    compared = 0
+    for length in range(1, 5):
+        for argv in itertools.product(words, repeat=length):
+            try:
+                command = parser.parse_args(list(argv)).cmd
+            except SystemExit:
+                continue
+            compared += 1
+            assert ob._is_stop_command(list(argv)) is (command == "stop"), argv
+    capsys.readouterr()
+    assert compared > 100
+
+
+def test_a_text_only_stderr_gets_the_bounded_line_too(monkeypatch):
+    stream = __import__("io").StringIO()
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    ob._say_failure("x" * 12000)
+    assert len(stream.getvalue()) <= ob.DIAGNOSTIC_MAX_BYTES and "[... cut ...]" in stream.getvalue()
+
+
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_a_card_renamed_inside_the_outbox_in_range_is_added_under_its_new_name(tmp_path, monkeypatch, capsys, renames):
+    """With `diff.renames` on, the range scan read the rename as R and `--diff-filter=A` dropped the new name."""
+    src, base = _range_repo(tmp_path)
+    if renames is not None:
+        git(src, "config", "diff.renames", renames)
+    old = "doctrine-outbox/20260929-old-name.md"
+    _commit(src, {old: item_text()}, "adds the card")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.range_added_items(src, f"{base}..HEAD") == {old, SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_a_citation_of_a_renamed_card_passes_pre_push_and_stop(tmp_path, monkeypatch, capsys, renames):
+    """The two gates on their own, without the range scan's assertion ahead of them."""
+    src, base = _range_repo(tmp_path)
+    if renames is not None:
+        git(src, "config", "diff.renames", renames)
+    old = "doctrine-outbox/20260929-old-name.md"
+    _commit(src, {old: item_text()}, "adds the card")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    pre_push = ob.check_commits(src, f"{base}..HEAD", [])
+    stop = _stop_output(src, f"{base}..HEAD", monkeypatch, capsys)
+    assert pre_push == {}, f"pre-push refused; Stop said: {stop!r}"
+    assert stop == "", stop
+
+
+# Every casing of "true", then values that are not the marker: falsy and truthy, of each JSON type.
+_TRUE_CASINGS = ["".join(c) for c in itertools.product("tT", "rR", "uU", "eE")]
+_NOT_THE_MARKER = [False, None, 0, 1, 1.0, -1, "", " ", "false", "False", "1", "yes", "on", " true", "true ", "truex",
+                   "tru", [], [True], ["true"], {}, {"true": True}]
+
+
+@pytest.mark.parametrize("value", [True, *_TRUE_CASINGS, *_NOT_THE_MARKER], ids=repr)
+def test_the_stop_hook_yields_only_for_true_or_the_word_true(tmp_path, monkeypatch, capsys, value):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    said = _stop_output(src, f"{base}..HEAD", monkeypatch, capsys, json.dumps({"stop_hook_active": value}))
+    if value is True or (isinstance(value, str) and value.lower() == "true"):
+        assert said == ""
+    else:
+        assert json.loads(said)["decision"] == "block"
+
+
+@pytest.mark.parametrize("rev_range", ["missing-base..HEAD", "HEAD..missing-tip"])
+def test_the_stop_hook_says_on_stderr_that_an_unreadable_range_was_not_checked(tmp_path, monkeypatch, capsys, rev_range):
+    src, _ = _range_repo(tmp_path)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, rev_range, []) == 0
+    said = capsys.readouterr()
+    assert said.out == ""
+    lines = said.err.splitlines()
+    assert len(lines) == 1 and rev_range in lines[0] and "did NOT run" in lines[0], said.err
+
+
+# Every character `str.splitlines` breaks a line on (git and subprocess take all of them in an argument), and CR LF.
+_LINE_BREAKS = ["\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+
+
+@pytest.mark.parametrize("line_break", _LINE_BREAKS, ids=repr)
+def test_the_unchecked_range_line_stays_one_line_whatever_the_range_holds(tmp_path, monkeypatch, capsys, line_break):
+    src, _ = _range_repo(tmp_path)
+    rev_range = f"missing-base{line_break}..HEAD"
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, rev_range, []) == 0
+    said = capsys.readouterr()
+    assert said.out == ""
+    lines = said.err.splitlines()
+    assert len(lines) == 1 and "did NOT run" in lines[0] and repr(rev_range) in lines[0], said.err
+
+
+class _BrokenStderr:
+    encoding = "utf-8"
+
+    def __init__(self, error):
+        self.error = error
+
+    def write(self, _text):
+        raise self.error
+
+    def flush(self):
+        raise self.error
+
+
+@pytest.mark.parametrize("stream", [_BrokenStderr(BrokenPipeError(32, "broken pipe")), _BrokenStderr(OSError(22, "invalid")),
+                                    _BrokenStderr(ValueError("I/O operation on closed file")), None],
+                         ids=["broken-pipe", "oserror", "closed-file", "no-stderr"])
+def test_an_unwritable_stderr_does_not_change_the_outcome_of_an_unchecked_range(tmp_path, monkeypatch, capsys, stream):
+    """`sys.stderr` is None when the process starts without it, and `print(file=None)` then writes to stdout."""
+    src, _ = _range_repo(tmp_path)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    assert ob.cmd_stop(src, "missing-base..HEAD", []) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_a_card_renamed_in_range_from_before_the_range_counts_as_added_under_its_new_name(tmp_path, monkeypatch, capsys):
+    """Accepted limit (DOCTRINE-OUTBOX-PRE-RANGE-RENAME-1): the rule binds the name, not the bytes, as it does for a copy
+    of an older card. This pins the answer; it is not a claim that the card is new."""
+    src, _ = _range_repo(tmp_path)
+    old = "doctrine-outbox/20260929-old-name.md"
+    base = _commit(src, {old: item_text()}, "the card lands before the range")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.range_added_items(src, f"{base}..HEAD") == {SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+def test_a_citation_made_after_the_sibling_merge_of_an_older_card_is_refused_too(tmp_path):
+    src, base, before = _same_name_other_card_repo(tmp_path)
+    after = _commit(src, {"agents/b.md": "b\n"}, "cites it after the merge\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    refused = [f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {SIDE_ITEM}"]
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {before: refused, after: refused}
+
+
+def test_a_git_failure_in_a_later_read_of_stop_is_raised_not_passed(tmp_path, monkeypatch, capsys):
+    """main() turns the GitError into exit 2 with the failing command named."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+
+    def fail(*_args):
+        raise ob.GitError("git log failed")
+
+    monkeypatch.setattr(ob, "range_added_items", fail)
+    with pytest.raises(ob.GitError):
+        _stop_output(src, f"{base}..HEAD", monkeypatch, capsys)
+
+
+# The tool as its own process: `later-read` fails Stop's whole-range rev-list (the first read goes through git_try, not git),
+# `none` is a process whose sys.stderr is None, and `pipe-closed-no-null-device` also cannot open the null device (no free
+# file descriptor), so whatever handles the failed write may not need a new one.
+_FAILING_CHILD = """\
+import builtins, importlib.util, os, sys
+tool, fault, stderr = sys.argv[1:4]
+if stderr == "pipe-closed-no-null-device":
+    real_open = builtins.open
+    def open_without_null_device(path, *args, **kwargs):
+        if path == os.devnull:
+            raise OSError(24, "Too many open files")
+        return real_open(path, *args, **kwargs)
+    builtins.open = open_without_null_device
+spec =importlib.util.spec_from_file_location("doctrine_outbox", tool)
+ob = sys.modules["doctrine_outbox"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ob)
+if fault == "later-read":
+    real = ob.git
+    def git(repo, *args, **kwargs):
+        if args[0] == "rev-list":
+            raise ob.GitError("whole-range rev-list failed")
+        return real(repo, *args, **kwargs)
+    ob.git = git
+if stderr == "none":
+    sys.stderr = None
+sys.exit(ob.main(sys.argv[4:]))
+"""
+
+
+@pytest.mark.parametrize("stderr", ["works", "pipe-closed", "pipe-closed-no-null-device", "none"])
+@pytest.mark.parametrize("fault,code,said", [("first-read", 0, "did NOT run"), ("later-read", 2, "whole-range rev-list failed"),
+                                             ("check-commits", 2, "RANGE_UNRESOLVED")])
+def test_a_diagnostic_that_cannot_be_written_changes_neither_the_exit_code_nor_stdout(tmp_path, fault, code, said, stderr):
+    """A child process, because a stand-in stream in this process never reaches the interpreter's flush at exit, which is
+    what turned the exit code into 120. A pipe with no reader raises BrokenPipeError on Linux and OSError(EINVAL) on
+    Windows; both leave the line buffered, and every row has the same answer on both. `check-commits` is a second caller."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    if fault == "check-commits":
+        args = ["check-commits", str(src), "missing-base..HEAD"]
+    else:
+        args = ["stop", str(src), "--ref", "missing-base" if fault == "first-read" else base]
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}  # unbuffered hides the fault
+    sink = subprocess.PIPE
+    closed = stderr.startswith("pipe-closed")
+    if closed:
+        reader, sink = os.pipe()
+        os.close(reader)
+    try:
+        proc = subprocess.run([sys.executable, "-c", _FAILING_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                               fault, stderr, *args], input=b"{}", stdout=subprocess.PIPE, stderr=sink, env=env, timeout=120)
+    finally:
+        if closed:
+            os.close(sink)
+    assert (proc.returncode, proc.stdout) == (code, b""), proc.stderr
+    if not closed:
+        lines = proc.stderr.decode("utf-8", errors="replace").splitlines()
+        assert [said in line for line in lines] == ([True] if stderr == "works" else []), lines
+
+
+# `validate` of two badly named files with fd 2 on a real nonblocking pipe: full for the first refusal, drained before the
+# second. The child reports what reached the pipe on stdout, so the second refusal is read from the descriptor itself.
+_DRAINED_PIPE_CHILD = """\
+import importlib.util, os, sys
+tool = sys.argv[1]
+spec = importlib.util.spec_from_file_location("doctrine_outbox", tool)
+ob = sys.modules["doctrine_outbox"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ob)
+reader, writer = os.pipe()
+os.dup2(writer, 2)
+os.set_blocking(2, False)
+os.set_blocking(reader, False)
+def drain():
+    got = b""
+    while True:
+        try:
+            chunk = os.read(reader, 65536)
+        except OSError:
+            return got
+        if not chunk:
+            return got
+        got += chunk
+def fill():
+    for size in (4096, 1):
+        while True:
+            try:
+                if not os.write(2, b"x" * size):
+                    break
+            except OSError:
+                break
+real, calls = ob._say_failure, []
+def staged(line):
+    drain() if calls else fill()
+    calls.append(line)
+    real(line)
+ob._say_failure = staged
+code = ob.main(sys.argv[2:])
+sys.stdout.buffer.write(drain())
+sys.exit(code)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt" and sys.version_info < (3, 12), reason="os.set_blocking takes a pipe on Windows from 3.12")
+def test_a_refusal_after_a_transient_stderr_failure_is_still_written(tmp_path):
+    src = init_source(tmp_path)
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
+    proc = subprocess.run([sys.executable, "-c", _DRAINED_PIPE_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                           "--repo", str(src), "validate", str(tmp_path / "first-bad.md"), str(tmp_path / "second-bad.md")],
+                          capture_output=True, env=env, timeout=120)
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    said = proc.stdout.decode("utf-8", errors="replace")
+    assert "second-bad.md" in said and "ITEM_BAD_FILENAME" in said and "first-bad.md" not in said, said
+
+
+class _ShortWrites:
+    """A raw stream that takes `step` bytes a call; `step` of None or 0 is a full nonblocking pipe."""
+
+    def __init__(self, step, room=10_000):
+        self.step, self.room, self.got, self.calls = step, room, b"", 0
+
+    def write(self, data):
+        self.calls += 1
+        if not self.step or len(self.got) >= self.room:
+            return self.step and None
+        sent = bytes(data[:min(self.step, self.room - len(self.got))])
+        self.got += sent
+        return len(sent)
+
+
+@pytest.mark.parametrize("step,room", [(1, 10_000), (3, 10_000), (7, 10_000), (10_000, 10_000), (5, 12), (None, 0), (0, 0)])
+def test_a_diagnostic_survives_short_writes_and_stops_at_a_full_stream(monkeypatch, step, room):
+    raw = _ShortWrites(step, room)
+    stream = type("S", (), {"encoding": "utf-8", "flush": lambda self: None, "buffer": type("B", (), {"raw": raw})()})()
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    ob._say_failure("caf\u00e9 one\ntwo")
+    whole = f"caf\u00e9 one{os.linesep}two{os.linesep}".encode("utf-8")
+    assert raw.got == whole[:min(room, len(whole))]
+    assert raw.calls <= len(whole) + 1
+    assert ob.sys.stderr is stream
+
+
+def test_a_renamed_card_is_listed_and_citable_with_log_follow_on(tmp_path, monkeypatch, capsys):
+    src, base = _range_repo(tmp_path)
+    git(src, "config", "log.follow", "true")
+    old = "doctrine-outbox/20260929-old-name.md"
+    _commit(src, {old: item_text()}, "adds the card")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.range_added_items(src, f"{base}..HEAD") == {old, SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
 
 
 def test_an_unresolvable_range_is_unknown_not_a_pass(tmp_path, capsys):

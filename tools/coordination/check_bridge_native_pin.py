@@ -414,8 +414,11 @@ def _replace(path, source):
 
 def _parent(ref, test_source, server_source):
     """Return (verdict line, exit code). Printing is main()'s job, after cleanup has been attempted."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_TRACE")}
-    data = subprocess.check_output(["git", "archive", ref, AGENT_DIR], env=env, creationflags=_NO_WINDOW)
+    # 0 and not removed: git config can name a Trace2 target too, and only the variable turns that off.
+    env = dict(os.environ)
+    named = [k for k in env if k.startswith("GIT_TRACE")]
+    env.update(dict.fromkeys(["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", *named], "0"))
+    data =subprocess.check_output(["git", "archive", ref, AGENT_DIR], env=env, creationflags=_NO_WINDOW)
     kwargs = {"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}
     with tempfile.TemporaryDirectory(**kwargs) as tmp:
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:

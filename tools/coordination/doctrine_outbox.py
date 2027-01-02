@@ -143,6 +143,7 @@ import argparse
 import functools
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -158,7 +159,9 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
+import warnings
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
@@ -484,6 +487,28 @@ def find_config(start: pathlib.Path) -> pathlib.Path | None:
     return None
 
 
+class _ProbeParser(argparse.ArgumentParser):
+    """Raises where argparse would print and exit."""
+
+    def error(self, message: str):
+        raise ValueError(message)
+
+
+def _is_stop_command(argv: list[str]) -> bool:
+    """True when argparse hands `argv` to `stop`. A Stop run has to know before the config is read or the real parser is
+    built, so argparse reads the global options here and writes nothing. Global help asked before `stop` runs instead."""
+    probe = _ProbeParser(add_help=False)
+    probe.add_argument("-h", "--help", action="store_true")
+    probe.add_argument("--config")
+    probe.add_argument("--repo")
+    probe.add_subparsers(dest="cmd").add_parser("stop", add_help=False)  # any other command word is refused
+    try:
+        known, _rest = probe.parse_known_args(argv)
+    except ValueError:
+        return False
+    return known.cmd == "stop" and not known.help
+
+
 def _autoconfigure() -> None:
     """Import-time: the tool finds its own project's config. A broken config is not fatal at
     import (the module stays unconfigured and main() reports it); nothing is guessed. The refusal is
@@ -493,7 +518,12 @@ def _autoconfigure() -> None:
     try:
         found = find_config(pathlib.Path(__file__).resolve().parent)
         if found is not None:
-            configure(load_config(found), found)
+            with warnings.catch_warnings():
+                # A `stop` run of the script is silent here: `re` warns about some config patterns, and a write here precedes
+                # every bound on stderr. Every other command, and an import, keeps the caller's warning filters.
+                if __name__ == "__main__" and _is_stop_command(sys.argv[1:]):
+                    warnings.simplefilter("ignore")
+                configure(load_config(found), found)
     except Refusal as e:
         CONFIG_ERROR = e
 
@@ -520,7 +550,20 @@ _GIT_VERSION_RE = re.compile(r"^git version (\d+)\.(\d+)(?:\.(\d+))?")
 @functools.lru_cache(maxsize=1)
 def git_version_text() -> str:
     """`git --version`, probed once per process (the seam the tests replace). A git that cannot be run raises OSError."""
-    return subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=30).stdout
+    return subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=30, env=_git_env()).stdout
+
+
+def _git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment of the tool's git reads: the caller's with every GIT_TRACE* set to 0, then `extra_env`. A trace
+    destination is a file every git call appends to. It is 0 and not removed: git config can name a Trace2 target too,
+    and only the variable turns that off. GIT_*_PATHSPECS are removed: under GIT_ICASE_PATHSPECS a card that differs only
+    in case answers for the cited one."""
+    env = {name: value for name, value in os.environ.items()
+           if not (name.upper().startswith("GIT_") and name.upper().endswith("_PATHSPECS"))}
+    named =[name for name in env if name.upper().startswith("GIT_TRACE")]
+    env.update(dict.fromkeys(["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", *named], "0"))
+    env.update(extra_env or {})
+    return env
 
 
 def parse_git_version(text: str) -> tuple[int, int, int] | None:
@@ -553,9 +596,7 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
 
 def _run_git(repo: pathlib.Path, args: list[str], input_text: str | None = None,
              extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    if extra_env:
-        env.update(extra_env)
+    env = _git_env({"GIT_OPTIONAL_LOCKS": "0", **(extra_env or {})})
     # This tool decides line-ending fidelity for the bytes it appends, byte-prefix-verified
     # in Python before any git call; the host's global core.autocrlf must not silently
     # renormalize a committed CRLF target back to LF underneath that check.
@@ -587,10 +628,9 @@ def has_lone_cr(raw: bytes) -> bool:
 def git_show_item_text(repo: pathlib.Path, spec: str) -> tuple[int, str, str, bool]:
     """(returncode, text, stderr, lone_cr) of `git show <spec>`: the text read by item_text_from_bytes and stripped as git_try strips
     it, and whether the blob held a lone CR (has_lone_cr, judged on the raw bytes before any strip)."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     proc = subprocess.run(
         ["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "show", spec],
-        capture_output=True, timeout=120, env=env,
+        capture_output=True, timeout=120, env=_git_env({"GIT_OPTIONAL_LOCKS": "0"}),
     )
     return (proc.returncode, item_text_from_bytes(proc.stdout).strip(),
             proc.stderr.decode("utf-8", errors="replace").strip(), has_lone_cr(proc.stdout))
@@ -626,10 +666,10 @@ def cat_file_blob(repo: pathlib.Path, ref: str, path: str, extra_env: dict[str, 
     path is looked up with `git ls-tree`, which exits 0 with no output only when `ref` is readable
     and carries no such path. Anything else raises Refusal TIP_BLOB_READ_FAILED, so a read failure
     is never mistaken for an empty file. `extra_env` (opt-in, NO_LAZY_FETCH_ENV for a read-only bus) reaches both git calls;
-    None leaves the environment untouched."""
+    None adds nothing to the environment of _git_env."""
     proc = subprocess.run(
         ["git", "-C", str(repo), "cat-file", "blob", f"{ref}:{path}"],
-        capture_output=True, timeout=120, **({"env": {**os.environ, **extra_env}} if extra_env else {}),
+        capture_output=True, timeout=120, env=_git_env(extra_env),
     )
     if proc.returncode == 0:
         return proc.stdout
@@ -1157,7 +1197,9 @@ def require_tool_at_ref(repo: pathlib.Path, ref: str) -> None:
 
 
 def added_in(repo: pathlib.Path, ref: str, path: str) -> str | None:
-    """The commit that ADDED this path on `ref`, or None if it cannot be found."""
+    """The commit that ADDED this path on `ref`, or None if it cannot be found. It names a card's publication key, so the
+    call stays the one keys were issued with: it follows the clone's settings (`log.follow`, `diff.renames`), and setting
+    either one here would give a card already sent from such a clone a new key."""
     out = git(repo, "log", "--diff-filter=A", "--format=%H", "-n", "1", ref, "--", path)
     return out or None
 
@@ -2436,7 +2478,35 @@ def is_finding_path(path: str) -> bool:
 
 
 def range_added_items(repo: pathlib.Path, rev_range: str) -> set[str]:
-    return set(git_paths(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=", rev_range, "--", OUTBOX_DIR))
+    """Outbox paths any commit in `rev_range` adds. `--full-history`: a path-limited log otherwise drops a merged
+    side branch whose net change under OUTBOX_DIR is empty, though its commits are judged one by one.
+    `--no-renames`: with `diff.renames` on (git's default) a renamed card is not listed under its new name.
+    `--root`: with `log.showRoot` off a card the root commit adds is not listed."""
+    return set(git_paths(repo, "log", "--root", "--full-history", "--no-merges", "--no-renames", "--diff-filter=A",
+                         "--name-only", "--format=", rev_range, "--", OUTBOX_DIR))
+
+
+def range_commits(repo: pathlib.Path, pinned: str) -> tuple[list[str], list[str]]:
+    """(the non-merge commits of the range, oldest first; the commits just outside it that a commit of it has as a parent)."""
+    rows = [line.split() for line in git(repo, "rev-list", "--parents", "--reverse", pinned).splitlines()]
+    inside = {row[0] for row in rows}
+    return ([row[0] for row in rows if len(row) <= 2],
+            list(dict.fromkeys(parent for row in rows for parent in row[1:] if parent not in inside)))
+
+
+def added_in_range_from(repo: pathlib.Path, sha: str, path: str, in_range: set[str], below: Iterable[str] = ()) -> bool:
+    """True when a one-file log of `path` from `sha` (no `--full-history`) finds an add by a commit of `in_range`.
+    It matches the name, not the card's bytes. An add on a sibling branch that git simplifies away does not count.
+    Two accepted limits: a merge that differs from both parents walks both, so an add of another card under this
+    name counts; of two independent adds of identical bytes git follows one, so the in-range one can be missed.
+    `log.follow` off: on, a one-file log reads a copied card as a copy, not an add.
+    `--root`: with `log.showRoot` off an add by the root commit is not listed.
+    `below` (range_commits) ends the walk at the start of the range, so no tree further back is needed. Each is named as
+    an exclusion of its own: git still follows a merge to a parent named that way, so it picks the same side of every
+    merge as an unlimited walk would."""
+    adds = git(repo, "-c", "log.follow=false", "log", "--root", "--no-merges", "--no-renames", "--diff-filter=A", "--format=%H",
+               sha, "--stdin", "--", path, input_text="".join(f"^{commit}\n" for commit in below))
+    return not in_range.isdisjoint(adds.split())
 
 
 def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, str]]) -> list[str]:
@@ -2479,9 +2549,10 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
     return problems
 
 
-def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
-                 deny_terms: list[tuple[str, str]]) -> list[str]:
-    """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes."""
+def check_commit(repo: pathlib.Path, sha: str, added_items: set[str], in_range: set[str],
+                 deny_terms: list[tuple[str, str]], below: Iterable[str] = ()) -> list[str]:
+    """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes. `added_items`, `in_range` and `below`
+    are the outbox paths the range adds, its non-merge commits and the commits just outside it (range_commits)."""
     if TRAILER_MODE == "bare":
         return check_commit_bare(repo, sha, deny_terms)
     files = git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
@@ -2512,6 +2583,9 @@ def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
         rc, text, _err, lone_cr = git_show_item_text(repo, f"{sha}:{norm}")
         if rc != 0:
             problems.append(f"DOCTRINE_EXPORT_OUTBOX_ITEM_MISSING_AT_COMMIT: {norm}")
+            continue
+        if not added_in_range_from(repo, sha, norm, in_range, below):  # the name is in the range; the card held here must be too
+            problems.append(f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {norm}")
             continue
         try:
             parsed = parse_item(text + "\n", lone_cr)
@@ -2610,6 +2684,36 @@ def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> 
     return problems
 
 
+PIN_READS = 3  # reads of a two-name range: one may straddle a commit, then two must agree
+
+
+def pin_range(repo: pathlib.Path, rev_range: str) -> str | None:
+    """`rev_range` with each end replaced by the commit it names now (an empty side of `..` is HEAD when another end is
+    named; dots with no end named are no range, as an empty base beside an empty tip would otherwise check nothing and pass),
+    so every read of one check sees the same commits when a ref moves under it. A repeated name is read once, so `HEAD..HEAD` stays empty.
+    git reads two names one after the other even in one call, and two spellings can be one ref (`@`, `HEAD^0`, the branch
+    name), so two names are read until two reads in a row agree: each value then held at one shared instant, unless a ref
+    was moved and moved back between those reads, which git offers no read to rule out. None when an end does not name a
+    commit, or no two reads in a row agree within PIN_READS."""
+    parts = re.split(r"(\.{2,3})", rev_range)
+    if len(parts) > 1 and not any(parts[::2]):
+        return None
+    ends = [end or ("HEAD" if len(parts) > 1 else "") for end in parts[::2]]
+    names = list(dict.fromkeys(ends))
+    previous: list[str] | None = None
+    for _attempt in range(PIN_READS):
+        rc, out, _err = git_try(repo, "rev-parse", *[f"{name}^{{commit}}" for name in names])
+        shas = out.split()
+        if rc != 0 or len(shas) != len(names) or not all(re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
+            return None
+        if len(names) == 1 or shas == previous:
+            named = dict(zip(names, shas))
+            parts[::2] = [named[end] for end in ends]
+            return "".join(parts)
+        previous = shas
+    return None
+
+
 def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str]],
                   ledger: pathlib.Path | None = None, skips: list[str] | None = None) -> dict[str, list[str]]:
     """{sha: problems} for every non-merge commit in `rev_range` that fails. Raises Unknown
@@ -2621,13 +2725,12 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
     that is not a JSON object carrying a well-formed `key` raises Unknown(`sent-ledger-partial`, "<path>: N of M ..."):
     the guard would otherwise run on a partial key set without saying so. Both fail closed (exit 2; pre-push refuses)."""
     require_configured()
-    for end in [e for e in re.split(r"\.{2,3}", rev_range) if e]:
-        rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{end}^{{commit}}")
-        if rc != 0:
-            raise Unknown("RANGE_UNRESOLVED", rev_range)
-    shas = git(repo, "rev-list", "--no-merges", "--reverse", rev_range).split()
-    added = range_added_items(repo, rev_range)
-    found = find_sent_ledger(repo, ledger)
+    pinned = pin_range(repo, rev_range)
+    if pinned is None:
+        raise Unknown("RANGE_UNRESOLVED", rev_range)
+    shas, below = range_commits(repo, pinned)
+    added = range_added_items(repo, pinned)
+    found =find_sent_ledger(repo, ledger)
     sent_keys: set[str] | None = None
     if found is not None:
         sent_keys, _rows = read_sent_ledger(found)
@@ -2635,8 +2738,9 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
         skips.append(f"{SENT_LEDGER_UNREADABLE}: {found}" if found is not None else
                      f"{SENT_LEDGER_ABSENT}: {ledger if ledger is not None else repo / LEDGER_REL}")
     failures: dict[str, list[str]] = {}
+    in_range = set(shas)
     for sha in shas:
-        problems = check_commit(repo, sha, added, deny_terms)
+        problems = check_commit(repo, sha, added, in_range, deny_terms, below)
         if sent_keys:
             problems += check_sent_item_edits(repo, sha, sent_keys)
         if problems:
@@ -2877,8 +2981,8 @@ def cmd_pre_push(repo: pathlib.Path, deny_terms: list[tuple[str, str]], remote: 
 
 
 def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str]]) -> int:
-    """Stop hook: block ONCE (stop_hook_active ends the loop) when a commit from the last 24 h in
-    `rev_range` would be refused at push. A nudge at the seam the session is standing on; the
+    """Stop hook: block ONCE (stop_hook_active, true or the word true in any letter case, ends the loop)
+    when a commit from the last 24 h in `rev_range` would be refused at push. A nudge at the seam the session is standing on; the
     refusing gate is pre-push.
 
     The range is the commits NOT YET on the remote: the config's `default_range` (for a project whose
@@ -2886,22 +2990,40 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     commit already on the remote cannot be repaired by the follow-up commit the nudge asks for, so it
     is never judged. CONSTRAINT: a project must therefore set `default_range` (or pass `--ref`) to a
     base that exists locally; an unresolvable range is no nudge, because a Stop hook never wedges a
-    session."""
+    session. It is not silent: when the range cannot be pinned or the first history read fails, one
+    stderr line names the range and says the check did not run. A git failure on any later read, a time-out
+    or a git that does not start included, raises GitError, which main() ends with exit 2."""
     try:
         data = json.load(sys.stdin)
     except Exception:  # noqa: BLE001 -- no or malformed hook JSON is "not active"
         data = {}
-    if data.get("stop_hook_active"):
+    # Only `true` or the word "true" switches the check off; every other value, and input that is no object, leaves it on.
+    active = data.get("stop_hook_active") if isinstance(data, dict) else None
+    if active is True or (isinstance(active, str) and active.lower() == "true"):
         return 0
     since = int(time.time()) - HOOK_STOP_WINDOW_S
-    rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
+    rc, out = 1, ""
+    try:
+        pinned = pin_range(repo, rev_range)  # one snapshot for the three reads; a range that cannot be pinned is never read by name
+        if pinned is not None:
+            rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", pinned)
+    except (OSError, subprocess.SubprocessError):  # git timed out or did not start
+        rc = 1
     if rc != 0:
+        _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
         return 0
-    added = set(git_paths(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
-                          f"--since={since}", rev_range, "--", OUTBOX_DIR))
+    if not out:  # no recent commit to judge, so nothing else is read
+        return 0
+    # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
     problems: list[str] = []
-    for sha in out.split():
-        problems.extend(check_commit(repo, sha, added, deny_terms))
+    try:
+        added = range_added_items(repo, pinned)
+        shas, below = range_commits(repo, pinned)
+        in_range = set(shas)
+        for sha in out.split():
+            problems.extend(check_commit(repo, sha, added, in_range, deny_terms, below))
+    except (OSError, subprocess.SubprocessError) as e:  # git timed out or did not start: main() ends 2, as on a git error
+        raise GitError(f"stop: the trailer check did NOT run: {e}") from None
     if not problems:
         return 0
     print(json.dumps({"decision": "block",
@@ -5030,12 +5152,72 @@ def _route_say(line: str, stream=None) -> None:
     print(line.encode(encoding, errors="replace").decode(encoding), file=stream)
 
 
-def _say_failure(line: str) -> None:
+DIAGNOSTIC_MAX_BYTES = 3500  # under the 4096 an unread Windows pipe holds, so one diagnostic fits an empty one
+STOP_WRITE_WAIT_S = 2.0      # how long the Stop hook waits for a reader before it gives its diagnostic up
+
+
+def _say_failure(line: str, wait: bool = True) -> bool:
     """THE one way a diagnostic is written on a failure or cleanup path: to stderr, and a stderr that cannot be written (a closed
-    or broken pipe: BrokenPipeError 32, ValueError on a closed file, any OSError) is ignored, so the write can never replace the
-    exception or the typed outcome it reports."""
+    or broken pipe: BrokenPipeError 32, ValueError on a closed file, any OSError) or is missing is ignored, so the write never
+    changes the exception or typed outcome it reports, the exit code or stdout. An empty `line` only flushes.
+
+    The bytes go past the stream's buffer, to the raw file: an unsent line left buffered fails the flush at exit (exit 120).
+    Nothing is opened or replaced, so it needs no free descriptor and a later diagnostic tries the same stderr again.
+
+    `wait=False` is the Stop hook: the flush and the write together get STOP_WRITE_WAIT_S for a reader, then stay on a daemon
+    thread. Windows cannot switch a pipe that holds data to nonblocking (WinError 231), hence the thread. Other commands wait
+    as long as the reader takes, so a slow reader loses no refusal.
+
+    False means the stream may still hold bytes or a blocked writer, which the interpreter's flush at exit would wait on or
+    fail on: entry_point then leaves without that flush."""
+    stream = sys.stderr
+    if stream is None:  # print(file=None) writes to stdout, which a hook's caller reads as the answer
+        return True
+    flushed: list[bool] = []
     try:
-        _route_say(line, sys.stderr)
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        data = (line + "\n").replace("\n", os.linesep).encode(encoding, errors="replace") if line else b""
+        if len(data) > DIAGNOSTIC_MAX_BYTES:  # keep the start (the code) and the end (git's reason)
+            data = (data[:2400].decode(encoding, "ignore") + " [... cut ...] " +
+                    data[-900:].decode(encoding, "ignore")).encode(encoding, errors="replace")
+        buffer = getattr(stream, "buffer", None)
+        raw = getattr(buffer, "raw", buffer)  # under -u the buffer already is the raw file; None for a text-only stand-in
+
+        def send() -> None:  # never raises: on the Stop thread an escaped error would be printed to the same stderr
+            try:
+                stream.flush()  # what was printed before stays before
+                if raw is not None:
+                    flushed.append(True)
+                    _write_raw(raw, data)
+                    return
+                if data:  # a text-only stand-in: there is no buffer to go past
+                    _route_say(data.decode(encoding, "replace").replace(os.linesep, "\n").rstrip("\n"), stream)
+                flushed.append(True)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+        if wait:
+            send()
+        else:
+            writer = threading.Thread(target=send, daemon=True)
+            writer.start()
+            writer.join(STOP_WRITE_WAIT_S)
+            if writer.is_alive():
+                return False
+    except (OSError, ValueError, RuntimeError):  # RuntimeError: no thread can be started, so the line is dropped
+        return False
+    return bool(flushed)
+
+
+def _write_raw(raw, data: bytes) -> None:
+    """Write all of `data` to the raw file, or as much as it takes. It never raises: on the Stop thread an escaped error
+    would be printed to the same stderr."""
+    try:
+        while data:
+            sent = raw.write(data)
+            if not sent:  # a full nonblocking pipe: the rest of this line is dropped
+                return
+            data = data[sent:]
     except (OSError, ValueError):
         pass
 
@@ -5545,8 +5727,51 @@ def _apply_cli_config(argv: list[str]) -> None:
         configure(load_config(known.config), known.config)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, stuck: list[bool] | None = None) -> int:
+    """Run one command. `stuck` is entry_point's: it gets a True when stderr kept something that the interpreter's flush at
+    exit would wait on or fail on.
+
+    A `stop` run writes nothing to the real stderr while it works: every diagnostic, argparse usage error and traceback is
+    held in memory and sent once, by the one bounded write, as the run ends."""
     argv = list(sys.argv[1:] if argv is None else argv)
+    if not _is_stop_command(argv):
+        try:
+            return _run_command(argv)
+        finally:
+            if stuck is not None and not _say_failure(""):
+                stuck.append(True)
+    real, held = sys.stderr, io.StringIO()
+    sys.stderr = held
+    try:
+        return _run_command(argv)
+    except Exception:  # noqa: BLE001 -- the interpreter would print it, with no bound, and exit 1
+        traceback.print_exc()
+        return 1
+    finally:
+        sys.stderr = real
+        if not _say_failure(held.getvalue().rstrip("\n"), wait=False) and stuck is not None:
+            stuck.append(True)
+
+
+def entry_point() -> None:
+    """The process: main(), then its exit code. When stderr kept something (a pipe nobody reads, or one with no reader left),
+    the interpreter's flush at exit would hang on it or turn the code into 120, so the process leaves without that flush."""
+    stuck: list[bool] = []
+    try:
+        code = main(stuck=stuck)
+    except SystemExit as usage:  # argparse: --help, a usage error
+        code = usage.code
+    if not stuck:
+        sys.exit(code)
+    try:
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except (OSError, ValueError):
+        code = 120  # the answer was not delivered: what the interpreter's own flush reports
+    os._exit(code)
+
+
+def _run_command(argv: list[str]) -> int:
     try:
         _apply_cli_config(argv)
         if "-h" not in argv and "--help" not in argv:
@@ -5641,4 +5866,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    entry_point()

@@ -3756,9 +3756,13 @@ def test_a_broken_stderr_never_replaces_the_preparations_own_failure(tmp_path, m
     def git_fails(*_a, **_k):
         raise ob.GitError("first failure")
 
+    said = []
+
     def broken_stderr(line, stream=None):
+        said.append(line)
         raise BrokenPipeError(32, "Broken pipe")
 
+    monkeypatch.setattr(ob.sys, "stderr", _BrokenStderr())     # a stream with no buffer is written through _route_say
     monkeypatch.setattr(ob, "run_isolated_git", git_fails)
     monkeypatch.setattr(ob, "_remove_tree", FlakyScratchRemoval(ob._remove_tree, None))
     monkeypatch.setattr(ob, "ROUTE_SCRATCH_REMOVE_PAUSE", 0)
@@ -3768,6 +3772,7 @@ def test_a_broken_stderr_never_replaces_the_preparations_own_failure(tmp_path, m
         ob.make_exercise_scratch(bus, tmp_path / "scratch")
     assert "first failure" in str(caught.value)
     assert any("EXERCISE_SCRATCH_NOT_REMOVED" in note for note in getattr(caught.value, "__notes__", [])), caught.value
+    assert said, "the broken writer was never reached"
 
 
 # r6 HUB RULING (E): fix the CLASS, not one race shape after another. Threat model (remove_exercise_scratch's docstring): never
