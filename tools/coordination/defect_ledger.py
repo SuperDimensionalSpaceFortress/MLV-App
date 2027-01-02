@@ -71,6 +71,7 @@ does not take part in repeat clustering.
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import subprocess
@@ -94,6 +95,7 @@ COLUMNS = ["Defect", "Source", "Claim", "Regression test", "Regression evidence"
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_RECORD_FILES = 2000
 GIT_TIMEOUT_S = 30
+GIT_PREFILTER_SLACK_S = 3 * 86400
 
 
 def _read_capped(path, cap=MAX_FILE_BYTES):
@@ -466,8 +468,19 @@ def _in_window(utc, lo, hi):
 
 def _git_reverts(repo, lo, hi, notes):
     found = []
-    coarse = fmt_utc(lo - 86400)[:10]
-    cmd = ["git", "-C", repo, "log", "--merges", "--since=%s" % coarse, "--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
+    # The git-side date is only a coarse prefilter; the exact lo <= when <= hi test below is the real filter.
+    # Two traps, each measured: (1) a bare date resolves at the child's LOCAL wall-clock time of day (up to 24 h
+    # after the UTC midnight, or 14 h before it east of UTC), so a replay on a host west of UTC could open the
+    # window after `lo`: pass an integer epoch; (2) git reads a bare integer as an epoch only from 100000000
+    # (1973-03-03) and mangles one from 2**31 on (Windows git): outside that range pass no date at all.
+    # The cutoff is GIT_PREFILTER_SLACK_S before lo, which is never later than the bare date the old scan passed
+    # (a commit dated between the two would otherwise stop the walk before a revert the old scan reached).
+    # ONE call with the whole GIT_TIMEOUT_S: no flag a git might not know, no retry, no split budget. Residual
+    # (the old scan's too): --since stops the walk at the first commit older than the cutoff, so a commit dated
+    # more than the slack before its parent hides the parent.
+    coarse = math.floor(lo - GIT_PREFILTER_SLACK_S)
+    date_arg = ["--since=%d" % coarse] if 100000000 <= coarse < 2 ** 31 - 1 else []
+    cmd = ["git", "-C", repo, "log", "--merges"] + date_arg + ["--format=%H%x1f%ct%x1f%s%x1f%b%x1e"]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=GIT_TIMEOUT_S, creationflags=_NO_WINDOW)
