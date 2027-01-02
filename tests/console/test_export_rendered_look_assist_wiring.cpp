@@ -14,6 +14,8 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
+#include "../../platform/qt/ExportBatchOutcome.h"
+
 #include <QFile>
 #include <QRegularExpression>
 #include <QString>
@@ -963,17 +965,95 @@ TEST(ExportRenderFailureWiring, SingleFrameExportStopsBeforeItsSave)
 TEST(ExportRenderFailureWiring, AFailedRenderEndsTheBatchWithoutTheSuccessActions)
 {
     const QString pipe = exportPipeBody();
-    ASSERT_TRUE(pipe.contains(QStringLiteral("if(stabRenderFailedFrame>=0)m_exportRenderFailed=true;QMessageBox::critical(")));
-    ASSERT_TRUE(pipe.contains(QStringLiteral("if(streamRenderFailedFrame>=0)m_exportRenderFailed=true;QMessageBox::critical(")));
+    ASSERT_TRUE(pipe.contains(QStringLiteral("if(stabRenderFailedFrame>=0)m_exportOutcome.jobFailed();QMessageBox::critical(")));
+    ASSERT_TRUE(pipe.contains(QStringLiteral("if(streamRenderFailedFrame>=0)m_exportOutcome.jobFailed();QMessageBox::critical(")));
     ASSERT_TRUE(exportAvFoundationBody().contains(
-        QStringLiteral("if(avfRenderFailedFrame>=0){m_exportRenderFailed=true;QMessageBox::critical(")));
+        QStringLiteral("if(avfRenderFailedFrame>=0){m_exportOutcome.jobFailed();QMessageBox::critical(")));
     const QString handler = mainWindowBody(QStringLiteral("void MainWindow::exportHandler( void )"),
                                            QStringLiteral("//Play button pressed"));
-    ASSERT_TRUE(handler.contains(QStringLiteral("m_exportAbortPressed=false;m_exportRenderFailed=false;")));
-    const int failed = handler.indexOf(QStringLiteral("if(m_exportRenderFailed&&!m_exportAbortPressed){"));
-    const int success = handler.indexOf(QStringLiteral("}elseif(!m_exportAbortPressed){m_pScripting->executePostExportScript();"));
-    ASSERT_TRUE(failed >= 0 && success > failed);
+    ASSERT_TRUE(handler.contains(QStringLiteral("m_exportAbortPressed=false;m_exportOutcome.beginBatch();")));
+    const int asked = handler.indexOf(QStringLiteral("constExportBatchOutcome::EndbatchEnd=m_exportOutcome.end(m_exportAbortPressed);"
+                                                     "if(batchEnd==ExportBatchOutcome::End::Incomplete){"));
+    const int success = handler.indexOf(QStringLiteral(
+        "}elseif(batchEnd==ExportBatchOutcome::End::Ready){m_pScripting->executePostExportScript();"));
+    ASSERT_TRUE(asked >= 0 && success > asked);
     ASSERT_EQ(1, countOccurrences(handler, QStringLiteral("executePostExportScript(")));
+}
+
+// The end of a batch, for each list of up to four jobs in which each one is written or fails: one failed job anywhere makes it
+// incomplete, an aborted batch is aborted, and the next batch starts again from ready.
+TEST(ExportBatchOutcome, OneFailedJobMakesTheWholeBatchIncomplete)
+{
+    using End = ExportBatchOutcome::End;
+    ExportBatchOutcome outcome;
+    ASSERT_TRUE(outcome.end(false) == End::Ready);
+    for (int jobs = 0; jobs <= 4; ++jobs) {
+        for (int failing = 0; failing < (1 << jobs); ++failing) {
+            outcome.beginBatch();
+            ASSERT_TRUE(outcome.end(false) == End::Ready);
+            for (int job = 0; job < jobs; ++job)
+                if (failing & (1 << job)) outcome.jobFailed();
+            ASSERT_TRUE(outcome.end(false) == (failing ? End::Incomplete : End::Ready));
+            ASSERT_TRUE(outcome.end(true) == End::Aborted);
+        }
+    }
+}
+
+namespace
+{
+
+// What the window does to the outcome of a batch, in the collapsed text of MainWindow.cpp: six failures, one start and one end, and
+// nothing else. So a failure that was noted is still there when the batch ends, whatever stands between the two.
+bool onlyTheNextBatchTakesAFailureBack(const QString & source)
+{
+    const QString name = QStringLiteral("m_exportOutcome");
+    const int failures = countOccurrences(source, name + QStringLiteral(".jobFailed();"));
+    const int starts = countOccurrences(source, name + QStringLiteral(".beginBatch();"));
+    const int ends = countOccurrences(source, name + QStringLiteral(".end(m_exportAbortPressed);"));
+    const int start = source.indexOf(QStringLiteral("numberOfJobs=m_exportQueue.size();m_exportAbortPressed=false;m_exportOutcome.beginBatch();"));
+    return failures == 6 && starts == 1 && ends == 1 && start >= 0
+        && countOccurrences(source, name) == failures + starts + ends;
+}
+
+} // namespace
+
+// The rows above read the place that notes a failure, so they passed also when the next statement took it back. Each such statement at
+// each of the six places fails this one, and so does a place that notes nothing.
+TEST(ExportBatchOutcome, NothingInTheWindowTakesAFailureBackBeforeTheBatchEnds)
+{
+    const QString source = collapseSpaces(stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"))));
+    ASSERT_TRUE(onlyTheNextBatchTakesAFailureBack(source));
+    const QString noted = QStringLiteral("m_exportOutcome.jobFailed();");
+    int places = 0;
+    for (int at = source.indexOf(noted); at >= 0; at = source.indexOf(noted, at + 1)) {
+        ++places;
+        for (const QString & back : { QStringLiteral("m_exportOutcome.beginBatch();"), QStringLiteral("m_exportOutcome=ExportBatchOutcome();"),
+                                      QStringLiteral("m_exportOutcome={};") }) {
+            QString mutated = source;
+            mutated.insert(at + noted.size(), back);
+            ASSERT_FALSE(onlyTheNextBatchTakesAFailureBack(mutated));
+        }
+        QString without = source;
+        without.remove(at, noted.size());
+        ASSERT_FALSE(onlyTheNextBatchTakesAFailureBack(without));
+    }
+    ASSERT_EQ(6, places);
+}
+
+// A frame that failed to decode removed the MLV file, and a DNG sequence went on without the frame or ended there. Both batches still ran
+// the script and said that they were ready. The failure is noted before the message of the MLV export, which the user can leave open.
+TEST(ExportBatchOutcome, AFailedFrameOfAnMlvOrADngExportIsAFailedJob)
+{
+    const QString mlv = mainWindowBody(QStringLiteral("void MainWindow::startExportMlv(QString fileName)"),
+                                       QStringLiteral("void MainWindow::startExportAVFoundation(QString fileName)"));
+    ASSERT_TRUE(mlv.contains(QStringLiteral("errorMessage)){m_exportOutcome.jobFailed();fclose(mlvOut);mlvOut=NULL;QFile(pathName).remove();")));
+    const QString cdng = mainWindowBody(QStringLiteral("void MainWindow::startExportCdng(QString fileName)"),
+                                        QStringLiteral("void MainWindow::startExportMlv(QString fileName)"));
+    const int exported = cdng.indexOf(QStringLiteral("constProcessResultexported=CdngSequenceExport::exportCdngSequence("));
+    const int noted = cdng.indexOf(QStringLiteral(");if(!exported.success)m_exportOutcome.jobFailed();"), exported);
+    const int over = cdng.lastIndexOf(QStringLiteral("emitexportReady();"));
+    ASSERT_TRUE(exported >= 0 && noted > exported && over > noted);
+    ASSERT_EQ(1, countOccurrences(cdng, QStringLiteral("exportCdngSequence(")));
 }
 
 // adversary 4ee573e9 A1: only the script run cleared the "input is TIFF" marker, so a batch that ran no script left it to
@@ -985,7 +1065,7 @@ TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
     const QString handler = mainWindowBody(QStringLiteral("void MainWindow::exportHandler( void )"),
                                            QStringLiteral("//Play button pressed"));
     const int batchStart = handler.indexOf(QStringLiteral("numberOfJobs=m_exportQueue.size();"));
-    const int reset = handler.indexOf(QStringLiteral("m_exportRenderFailed=false;m_pScripting->resetNextScriptInputTiff();"));
+    const int reset = handler.indexOf(QStringLiteral("m_exportOutcome.beginBatch();m_pScripting->resetNextScriptInputTiff();"));
     const int firstJob = handler.indexOf(QStringLiteral("exportRunning=true;"));
     ASSERT_TRUE(batchStart >= 0 && reset > batchStart && firstJob > reset);
     ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("->setNextScriptInputTiff(")));

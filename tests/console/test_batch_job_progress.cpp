@@ -9,11 +9,13 @@
  * Clip paths here carry no extension: the job reader does not look at it (the runner checks it). */
 
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
 
 #include "../../src/batch/BatchJob.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/BatchResume.h"
 
+#include <QFile>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -995,6 +997,67 @@ TEST(BatchProgressJson, WithoutAKnownClipTheRunnerGrammarNamesTheClip)
     }
     ASSERT_EQ(std::string(), wrong);
     ASSERT_EQ(10 + 100 + 1000, checked);
+    BatchProgressJson::resetForTests();
+}
+
+/* LOOK-ASSIST-WORKER-THROW-GUARDS-1 r18: the failure without a clip ("error=<text>" alone) was told from one with a clip by looking for the
+ * current clip's name in it, so a clip that is named like the start of that text took the record. The oracle is the builder of each
+ * record: names of every piece and every beginning of the text, alone and with words around them, each as the current clip, as another
+ * clip's name and with no current clip. The record without a clip names none and has the whole text as its error; the record of the
+ * current clip names it whole, with its own error and counters. */
+TEST(BatchProgressJson, AFailureWithoutAClipIsNeverTakenForAClipThatIsNamedLikeIt)
+{
+    /* the runner's own text, and that it has no counters: those are what tells the two records apart */
+    QFile file(repo_file_path(QStringLiteral("src/batch/BatchRunner.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    const QString opens = QStringLiteral("QString BatchRunner::failRecordWithoutClip()\n{\n    return QStringLiteral(\"");
+    const int at = source.indexOf(opens);
+    ASSERT_TRUE(at >= 0);
+    const int from = at + opens.size();
+    const QString record = source.mid(from, source.indexOf(QStringLiteral("\\n\");"), from) - from);
+    const QString start = QStringLiteral("[BATCH] FAIL ");
+    ASSERT_TRUE(record.startsWith(start + QStringLiteral("error=")));
+    const QString text = record.mid(start.size());
+    for( const char *counter : { "exported=", "skipped=", "elapsed=" } ) ASSERT_FALSE(text.contains(QString::fromLatin1(counter)));
+
+    QStringList names = { QStringLiteral("A"), QStringLiteral("error"), QStringLiteral("error="), QStringLiteral(" error=x"),
+                          QStringLiteral("error=x exported=1 skipped=0 elapsed=1") };
+    for( int i = 1; i <= text.size(); ++i )
+    {
+        const QString begins = text.left(i);
+        names << begins << begins + QStringLiteral(" A") << QStringLiteral("A ") + begins;
+    }
+    std::string wrong;
+    int checked = 0;
+    for( const QString &name : names )
+    {
+        const std::string tag = "[" + s(name) + "] ";
+        for( const QString &current : { name, QString(), QStringLiteral("B") } )
+        {
+            BatchProgressJson::resetForTests();
+            BatchProgressJson::setCurrentClip(current);
+            const QJsonObject o = BatchProgressJson::translate(record);
+            if( o.value("event").toString() != QStringLiteral("fail") || !o.value("clip").toString().isEmpty()
+             || o.value("error").toString() != text.mid(6) || o.contains("exported") || o.contains("clipAmbiguous") )
+                wrong += tag + "without=" + s(o.value("clip").toString()) + "|" + s(o.value("error").toString()) + " ";
+            ++checked;
+        }
+        BatchProgressJson::resetForTests();
+        BatchProgressJson::setCurrentClip(name);
+        for( const QString &error : { QStringLiteral("disk full"), text.mid(6), text } )
+        {
+            const QJsonObject o = BatchProgressJson::translate(start + name + QStringLiteral(" error=") + error
+                                                               + QStringLiteral(" exported=3 skipped=1 elapsed=0.5"));
+            if( o.value("clip").toString() != name || o.value("error").toString() != error || o.value("exported").toInt() != 3
+             || o.value("skipped").toInt() != 1 )
+                wrong += tag + "named=" + s(o.value("clip").toString()) + "|" + s(o.value("error").toString()) + " ";
+            ++checked;
+        }
+        if( wrong.size() > 600 ) break;
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ(6 * names.size(), checked);
     BatchProgressJson::resetForTests();
 }
 

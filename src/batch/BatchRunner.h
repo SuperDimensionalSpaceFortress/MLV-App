@@ -83,6 +83,17 @@ public:
     /* adversary 86382f40 A1: a CDNG clip's FAIL record. Its error text can carry a path in another form than the one
      * registered (the absolute clip path inside an open error), so the text is registered (F5) before it is printed. */
     static void logClipFailure( const QString &clip, const ProcessResult &res );
+    /* LOOK-ASSIST-WORKER-THROW-GUARDS-1 r14 (sol r13 1): writes the FAIL record of a clip that is counted already, on both routes. No
+     * exception comes out of it, so the next clip has its turn. When build throws, a fixed line stands for the record, which takes no
+     * memory. The console, the progress events and the log file get one record each: one that throws gets the fixed line instead. */
+    template <typename Build>
+    static void reportFailedClip( const Build &build )
+    {
+        QString line;
+        try { line = build(); }
+        catch( ... ) { line = failRecordWithoutClip(); }
+        writeFailRecord( line );
+    }
     /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
      * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
@@ -108,6 +119,9 @@ public:
      * frames written so far right before it makes a scaled clip's pool, vars and resizer; a throw there is a failed start. */
     using ExportLoopMlvMutatorForTests = void (*)(mlvObject_t *mlvObject, int framesDone);
     static void setExportLoopMlvMutatorForTests(ExportLoopMlvMutatorForTests fn);
+    /* LOOK-ASSIST-WORKER-THROW-GUARDS-1: runs in a DNG export directly before the Look Assist analysis of the clip. */
+    using LookAssistHookForTests = void (*)(const QString &mlvPath);
+    static void setLookAssistHookForTests(LookAssistHookForTests fn);
     static void setExporterCaptureOverrideForTests(bool enabled, int frozenBlack = -1, int frozenWhite = -1);
     static bool postExportDngLevelsOk(const QString &clipRoot,
                                       const QString &baseName,
@@ -144,6 +158,9 @@ public:
 
 private:
     BatchRunner() = delete; /* Pure static */
+
+    static QString failRecordWithoutClip();
+    static void writeFailRecord( const QString &line );
 
     /* Export a single MLV file.  receipt may be default-constructed
      * (no receipt loaded) or populated from .marxml parsing.

@@ -17747,7 +17747,7 @@ void MainWindow::startExportPipe(QString fileName)
             if( !stabFinished && !m_exportAbortPressed )
             {
                 staberr = true;
-                if( stabRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
+                if( stabRenderFailedFrame >= 0 ) m_exportOutcome.jobFailed();
                 QMessageBox::critical(
                     this, tr( "File export failed" ),
                     stabRenderFailedFrame >= 0
@@ -18402,7 +18402,7 @@ void MainWindow::startExportPipe(QString fileName)
             if( !processFinished && !m_exportAbortPressed )
             {
                 const QString diagnostics = exportPipeline.diagnostics().trimmed();
-                if( streamRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
+                if( streamRenderFailedFrame >= 0 ) m_exportOutcome.jobFailed();
                 QMessageBox::critical(
                     this,
                     tr( "File export failed" ),
@@ -18541,7 +18541,7 @@ void MainWindow::startExportCdng(QString fileName)
     const double cdngEntryExpStops = m_pProcessingObject ? m_pProcessingObject->exposure_stops : 0.0;
     const double cdngEntryKelvin = m_pProcessingObject ? processingGetWhiteBalanceKelvin( m_pProcessingObject ) : 6000.0;
     const double cdngEntryTint = m_pProcessingObject ? processingGetWhiteBalanceTint( m_pProcessingObject ) : 0.0;
-    CdngSequenceExport::exportCdngSequence(
+    const ProcessResult exported = CdngSequenceExport::exportCdngSequence(
         m_pMlvObject,
         exportOutDir,
         exportBaseName,
@@ -18560,6 +18560,8 @@ void MainWindow::startExportCdng(QString fileName)
         nullptr,
         nullptr,
         cdngDynamicActive ? &cdngDynamicCurve : nullptr );
+    //A frame that is missing was reported when it failed; skipped or not, the sequence is not complete
+    if( !exported.success ) m_exportOutcome.jobFailed();
     if( cdngDynamicActive && m_pProcessingObject )
     {
         processingSetExposureStops( m_pProcessingObject, cdngEntryExpStops );
@@ -18634,6 +18636,7 @@ void MainWindow::startExportMlv(QString fileName)
         //Save audio and video frames
         if( ret || saveMlvAVFrame( m_pMlvObject, mlvOut, exportAudio, m_codecOption, m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut(), frame , averagedImage, errorMessage) )
         {
+            m_exportOutcome.jobFailed();   //before the message: the file is removed, so the batch is not complete
             fclose(mlvOut); mlvOut = NULL;
             QFile( pathName ).remove();
 
@@ -18949,7 +18952,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
     freeAVEncoder(encoder);
     if( avfRenderFailedFrame >= 0 )
     {
-        m_exportRenderFailed = true;
+        m_exportOutcome.jobFailed();
         QMessageBox::critical( this, tr( "File export failed" ),
                                tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
                                    .arg( QString::number( avfRenderFailedFrame + 1 ), fileName ) );
@@ -21033,6 +21036,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
          && !m_lookAssistApplied.isApplied( receipt ) )
         {
             applyLookAssistToReceipt( receipt );
+            undoLookAssistAfterAnalysisException( receipt );
             m_lookAssistApplied.markApplied( receipt );
         }
         syncLookAssistDerivedUiToReceipt( receipt );
@@ -21440,9 +21444,7 @@ void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *recei
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
     const QString curve = lookAssistGradationCurveAfterFilmRestore( ui->labelCurves->configuration(),
                                                                     receipt->lookAssistBaselineGradationCurve() );
-    receipt->setGradationCurve( curve );
-    receipt->setLookAssistBaselineGradationCurve( QString() );
-    ui->labelCurves->setConfiguration( curve );
+    look_assist_lifecycle::putCurveBack( *receipt, curve, [this]( const QString &shown ) { ui->labelCurves->setConfiguration( shown ); } );
 }
 
 // Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over the finished balance, on the receipt and on the curve widget
@@ -22216,6 +22218,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
         }
         prepareBaselineBeforeApply( receipt );
         applyLookAssistToReceipt( receipt, analysisFrame );
+        undoLookAssistAfterAnalysisException( receipt );
         return;
     }
 
@@ -22304,6 +22307,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     // changes cannot stall in an unbounded render-idle wait and a drain timeout leaves sliders/receipt untouched.
     prepareBaselineBeforeApply( receipt );
     applyLookAssistToReceipt( receipt, analysisFrame );
+    undoLookAssistAfterAnalysisException( receipt );
 
     if( statusBar() && statusBar()->currentMessage() == analyzingMessage )
         m_lookAssistProgressMessage.clear( statusBar() );
@@ -22344,9 +22348,137 @@ MainWindow::LookAssistApplyTimingScope::~LookAssistApplyTimingScope()
     logInteractionEvent( QStringLiteral("look_assist.apply.timing"), timing.logFields() );
 }
 
+// Called right after an apply. A failed measurement leaves the picture as it was and never counts as a landed grade: what the apply
+// moved before its measurement threw goes back, and the clip ends as after reason=empty_stats, with no automatic retry.
+void MainWindow::undoLookAssistAfterAnalysisException( ReceiptSettings *receipt )
+{
+    const unsigned long long failedCalls = m_lookAssistPump.failedCalls();
+    const bool callFailed = std::exchange( m_lookAssistFailedCallsSeen, failedCalls ) != failedCalls;
+    if( !receipt ) return;
+    // Nothing of an apply that threw is a result, also where a worker still runs and the sliders stay: its landing sets its own.
+    if( callFailed && !receipt->lookAssistGradeLanded() ) m_lastLookAssistDiagnosticsValid = false;
+    if( !look_assist_lifecycle::undoAfterAnalysisException(
+            callFailed, receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) )
+        return;
+    // No exception leaves the undo: a caller behind it still has to end the session of the pump.
+    look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); },
+        [this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]()
+    {
+        // Detached sliders take no baseline (captureLookAssistBaseline), so there is none to put back or to mark.
+        if( !receipt->lookAssistBaselineValid() ) return;
+        restoreLookAssistBaseline( receipt );
+        look_assist_lifecycle::baselineCaptured( *receipt );
+    }, [this]() { tellBaselineSettingsAgain(); } );
+    try { logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") ); }
+    catch( ... ) {}
+}
+
+// For putBackWithTwoTries: the settings that restoreLookAssistBaseline puts back, each in a guard of its own. The values are those that
+// the sliders show, so nothing moves here.
+void MainWindow::tellBaselineSettingsAgain()
+{
+    look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
+    const std::initializer_list<QAbstractSlider *> sliders = {
+        ui->horizontalSliderExposure, ui->horizontalSliderContrast, ui->horizontalSliderPivot, ui->horizontalSliderTemperature,
+        ui->horizontalSliderTint, ui->horizontalSliderVibrance, ui->horizontalSliderShadows, ui->horizontalSliderHighlights,
+        ui->horizontalSliderRawBlack, ui->horizontalSliderRawWhite };
+    for( QAbstractSlider *slider : sliders )
+        look_assist_lifecycle::deliverWithTwoTries( [slider]() { emit slider->valueChanged( slider->value() ); } );
+    look_assist_lifecycle::deliverWithTwoTries( [this]() { toolButtonChromaSmoothChanged(); } );
+}
+
+// An edit ended the analysis on its own thread before the thread threw. The picture is the user's then. What the apply had moved for that
+// analysis is not: the RAW levels and the chroma smoothing go back. A second call finds nothing that is left to do.
+void MainWindow::putBackSettingsMovedByApply( ReceiptSettings *receipt )
+{
+    if( m_slidersDetachedFromReceipt || !receipt->lookAssistBaselineValid() || receipt->lookAssistGradeLanded() ) return;
+    look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
+    const int black = receipt->lookAssistBaselineRawBlack();
+    const int white = receipt->lookAssistBaselineRawWhite();
+    const int chromaSmooth = qBound( 0, receipt->lookAssistBaselineChromaSmooth(), 3 );
+    const bool blackBack = look_assist_lifecycle::movedSettingGoesBack(
+        owned.black, m_movedByApply.rawBlack, black, ui->horizontalSliderRawBlack->value() );
+    const bool whiteBack = look_assist_lifecycle::movedSettingGoesBack(
+        owned.white, m_movedByApply.rawWhite, white, ui->horizontalSliderRawWhite->value() );
+    const bool chromaSmoothBack = look_assist_lifecycle::movedSettingGoesBack(
+        false, m_movedByApply.chromaSmooth, chromaSmooth, toolButtonChromaSmoothCurrentIndex() );
+    if( blackBack ) receipt->setRawBlack( black );
+    if( whiteBack ) receipt->setRawWhite( white );
+    setRawLevelSliders( blackBack ? black : -1, whiteBack ? white : -1 );
+    if( !chromaSmoothBack ) return;
+    receipt->setChromaSmooth( chromaSmooth );
+    setToolButtonChromaSmooth( chromaSmooth );
+    toolButtonChromaSmoothChanged();
+}
+
+// The analysis on its own thread has ended with nothing to land: its time ran out, or its decoder threw. The thread has queued this, and
+// it counts itself out after that.
+void MainWindow::endAsyncLookAssistWithoutResult( int generation, ReceiptSettings *receipt, bool threw )
+{
+    // An edit or another clip since then has another generation.
+    const auto current = [this, generation, receipt]()
+    {
+        return m_lookAssistAsyncGeneration.load() == generation && m_lookAssistAsyncTarget == receipt;
+    };
+    // After an edit, what the apply had moved is still on the sliders as long as this visit of the clip lasts.
+    const auto editedSince = [this, generation, receipt]()
+    {
+        return m_movedByApply.isFrom( generation, receipt, m_clipOpenGeneration ) && m_fileLoaded
+            && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT;
+    };
+    m_lookAssistPump.runWhenIdle( this,
+        // The same condition as for the undo of an apply: putting the settings back drains the threads, and that has no limit.
+        [this, current, editedSince, threw]()
+        {
+            return threw && ( current() || editedSince() ) && m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;
+        },
+        [this, current, editedSince, receipt, threw]()
+        {
+            if( !current() )
+            {
+                if( !threw || !editedSince() ) return;
+                // Two tries, as for the whole baseline. The second one skips a setting that the first one has moved already.
+                look_assist_lifecycle::putBackWithTwoTries( [this, receipt]() { putBackSettingsMovedByApply( receipt ); },
+                    [this]() { tellBaselineSettingsAgain(); } );
+                return;
+            }
+            m_lookAssistAsyncTarget = nullptr;
+            if( !threw ) m_lookAssistApplied.clearIf( receipt );
+            else if( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT
+                     && !receipt->lookAssistGradeLanded() )
+            {
+                // As the undo of an apply that threw: what it moved before the dispatch goes back, and the marker stays,
+                // so there is no automatic retry.
+                m_lastLookAssistDiagnosticsValid = false;
+                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); },
+                    [this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]()
+                {
+                    restoreLookAssistBaseline( receipt );
+                    if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
+                }, [this]() { tellBaselineSettingsAgain(); } );
+                logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
+                return;
+            }
+            clearLookAssistProgress();
+        },
+        // No memory to come back with. The settings stay as the apply left them, and the clip is not in progress any more.
+        [this, current, receipt, threw]()
+        {
+            if( !current() ) return;
+            m_lookAssistAsyncTarget = nullptr;
+            m_lastLookAssistDiagnosticsValid = false;
+            if( !threw ) m_lookAssistApplied.clearIf( receipt );
+            hideAutoPlayNextFullscreenOverlay();
+            clearLookAssistProgress();
+        } );
+}
+
 void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                            int analysisFrame )
 {
+    // Only a throw of this apply counts for its undo. A nested pass belongs to the apply around it.
+    if( m_lookAssistApplyTimingDepth == 0 ) m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();
     m_lastLookAssistDiagnosticsValid = false;
     m_lastLookAssistPostBalanceValid = false;
     m_lastLookAssistPostBalanceR = 0.0;
@@ -22682,6 +22814,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     const auto probeExpired = [deadline = automatedLookWorkDeadline()] {
         return std::chrono::steady_clock::now() >= deadline;
     };
+    // The scene and the white balance go on without an answer, which is right for a budget that ran out. After a throw no
+    // grade may land.
+    const auto analysisThrew = [this, before = m_lookAssistPump.failedCalls()]() { return m_lookAssistPump.failedCalls() != before; };
     // Keep the technical raw fix in sync with the auto look.
     const int beforeRawBlack = ui->horizontalSliderRawBlack->value();
     const int beforeRawWhite = ui->horizontalSliderRawWhite->value();
@@ -22861,7 +22996,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     QByteArray processedThumbnail;
     auto renderProcessed = [&]( double exposureStops, LookAssistStats *out ) -> bool
     {
-        if( colorWidth <= 0 || colorHeight <= 0 ) return false;
+        if( colorWidth <= 0 || colorHeight <= 0 || analysisThrew() ) return false;
         processedThumbnail.resize( colorWidth * colorHeight * 3 );
         bool renderedAtExposure = false;
         if( !automatedLookBudgetAvailable() ) return false;
@@ -22904,6 +23039,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         scene = resolveLookAssistScene(
             &stats, s_lookAssistMasterScenePass ? LookAssistRenderFn() : LookAssistRenderFn( renderProcessed ) );
     }
+    if( analysisThrew() ) return;
     const LookAssistFlavor flavor = currentLookAssistFlavor();
     m_lookAssistFlavorOutcome.begin();   // reported (telemetry, receipt) only once this analysis lands
     // r10: begin() keeps a setSliders baseline mark (the baseline stays on screen until this lands); landed() forgets it.
@@ -23150,6 +23286,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // Bump generation so a stale worker result from a previous clip is discarded.
         const int dispatchGeneration = ++m_lookAssistAsyncGeneration;
         m_lookAssistAsyncTarget = receipt;   // r15: a disable of this receipt invalidates this analysis
+        m_movedByApply = { dispatchGeneration, receipt, m_clipOpenGeneration, ui->horizontalSliderRawBlack->value(),
+                           ui->horizontalSliderRawWhite->value(), toolButtonChromaSmoothCurrentIndex() };
         m_asyncResumeAllowed = captureBaselineAdmission();
 
         // Capture by value for the worker lambda.
@@ -23282,6 +23420,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      restoreLookAssistSafetyBaseline,
                      clipBorrower = std::move( clipBorrower )]() mutable
         {
+            const ReceiptApplier::DecoderThrow decoder;
             /* RAII: the drain in the freeMlvObject paths waits on this. */
             struct WorkerScopeGuard
             {
@@ -23289,28 +23428,23 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 std::function<void()> finish;
                 ~WorkerScopeGuard()
                 {
-                    finish();
+                    try { finish(); } catch( ... ) {}   // no memory to queue it: the app goes on, and the count is given back
                     counter->fetch_sub( 1, std::memory_order_acq_rel );
                 }
-            } worker_scope_guard{ &m_lookAssistWorkersInFlight, [this, workDeadline, dispatchGeneration, receipt]() {
-                if( std::chrono::steady_clock::now() < workDeadline ) return;
-                QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]() {
-                    m_lookAssistPump.runOrHold( [this, dispatchGeneration, receipt]() {
-                        if( m_lookAssistAsyncGeneration.load() != dispatchGeneration
-                            || m_lookAssistAsyncTarget != receipt ) return;
-                        m_lookAssistAsyncTarget = nullptr;
-                        m_lookAssistApplied.clearIf( receipt );
-                        clearLookAssistProgress();
-                    } );
+            } worker_scope_guard{ &m_lookAssistWorkersInFlight, [this, workDeadline, dispatchGeneration, receipt, decoder]() {
+                const bool threw = decoder.threw();
+                if( !threw && std::chrono::steady_clock::now() < workDeadline ) return;
+                QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt, threw]() {
+                    endAsyncLookAssistWithoutResult( dispatchGeneration, receipt, threw );
                 }, Qt::QueuedConnection );
             } };
 
             /* Cheap early-out BEFORE expensive renders/solves: a clip switch or live edit
              * bumps m_lookAssistAsyncGeneration before waiting in drainLookAssistWorkers,
              * so checking this before each probe/render keeps drain waits short. */
-            auto isCancelled = [this, dispatchGeneration, workDeadline]() -> bool
+            auto isCancelled = [this, dispatchGeneration, workDeadline, decoder]() -> bool
             {
-                return std::chrono::steady_clock::now() >= workDeadline
+                return decoder.threw() || std::chrono::steady_clock::now() >= workDeadline
                     || m_lookAssistAsyncGeneration.load( std::memory_order_acquire ) != dispatchGeneration;
             };
             if( isCancelled() )
@@ -24534,13 +24668,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // refinement, asked about the picture through the same renderer the async path and headless use.
     wbRequest.rawWidth = raw_w;
     wbRequest.rawHeight = raw_h;
-    // The shared decisions stay on this thread and call these renderers, each one a heavy call.
-    const auto renderOnAnalysisWorker = [this]( const LookAssistRenderBalanceFn &render ) -> LookAssistRenderBalanceFn
+    // The shared decisions stay on this thread and call these renderers, each one a heavy call. None starts after a throw.
+    const auto renderOnAnalysisWorker = [this, analysisThrew]( const LookAssistRenderBalanceFn &render ) -> LookAssistRenderBalanceFn
     {
         if( !render ) return render;
-        return [this, render]( double exposureStops, int renderTemperature, int renderTint, LookAssistRenderedPicture *picture ) -> bool
+        return [this, analysisThrew, render]( double exposureStops, int renderTemperature, int renderTint, LookAssistRenderedPicture *picture ) -> bool
         {
             bool rendered = false;
+            if( analysisThrew() ) return false;
             if( !automatedLookBudgetAvailable() ) return false;
             if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( rendered, [&]() {
                 rendered = render( exposureStops, renderTemperature, renderTint, picture );
@@ -24572,6 +24707,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // this is the default path now that sync is the default apply. Same decode, solved at the
             // analysis (clip) levels so a render's level sync cannot move it.
             int solved = 0;
+            if( analysisThrew() ) { if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp; return; }
             if( !automatedLookBudgetAvailable() ) { if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp; return; }
             if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
             {
@@ -24597,6 +24733,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         },
         &preset );
     }
+    if( analysisThrew() ) return;
     logLookAssistDaylightRefine( wb, QStringLiteral("sync"), analysisFrame );
     logLookAssistTungstenRefine( wb, QStringLiteral("sync"), analysisFrame );
     if( wb.legacyBalance && !s_lookAssistMasterScenePass )
@@ -24808,15 +24945,17 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     {
         // A failed render must never reuse the previous measurement.
         *out = LookAssistStats();
+        if( analysisThrew() ) return false;   // the apply is over: no further render, and none stands in for the one that threw
         postRender = PostRender::Refused;
         QByteArray postProcessedThumbnail;
         postProcessedThumbnail.resize( colorWidth * colorHeight * 3 );
-        int postRendered = 0;
+        bool postRendered = false;
         if( !automatedLookBudgetAvailable() ) return false;
-        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
+        // A render that throws is one that failed, not one that had no time.
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( postRendered, [&]()
         {
             processingObject_t *postClone = processingCloneForAnalysis( m_pProcessingObject );
-            if( postClone )
+            if( postClone ) try
             {
                 if( testTemperature > 0 )
                     processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );
@@ -24830,10 +24969,18 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                     postClone,
                     &postSettings,
-                    reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) );
+                    reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) ) != 0;
                 processingFreeClone( postClone );
             }
-        } ) ) return false;
+            catch( ... )
+            {
+                // Failed also when the budget is over by now, and counted: no grade lands on a render that threw.
+                processingFreeClone( postClone );
+                postRender = PostRender::Failed;
+                m_lookAssistPump.noteFailedCall();
+                throw;
+            }
+        } ) ) ) return false;
         postRender = PostRender::Failed;
         if( !postRendered ) return false;
         *out = analyzeLookAssistThumbnail(
@@ -25219,6 +25366,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     };
     auto dumpLivePicture = [&]( const QString &fileName ) -> QString
     {
+        if( analysisThrew() ) return QString();
         QByteArray dumpThumbnail;
         dumpThumbnail.resize( colorWidth * colorHeight * 3 );
         int dumpRendered = 0;
@@ -25256,6 +25404,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                            .split( QLatin1Char(';'), Qt::SkipEmptyParts );
         for( const QString &state : dumpStates )
         {
+            if( analysisThrew() ) break;
             const QString label = state.section( QLatin1Char(':'), 0, 0 );
             const QStringList v = state.section( QLatin1Char(':'), 1 ).split( QLatin1Char(','), Qt::SkipEmptyParts );
             if( !lookAssistPictureDumpStateLabelValid( label ) || v.size() != 8 ) continue;   // r2 adversary A1 (pass 3)
@@ -25620,6 +25769,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         scene = lookAssistResolveNightWithDaylightPatch( stats, displayStatsUi, wb, postColorStats );
         m_lastLookAssistScene = lookAssistSceneName( scene );
     }
+    if( analysisThrew() ) return;
     bool recoveredFloor = false;
     if( safetyAction == LookAssistSafetyAction::RevertBaseline )
     {
@@ -25744,8 +25894,11 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             }
         }
     }
+    if( analysisThrew() ) return;   // both landings are below
     if( safetyAction == LookAssistSafetyAction::RevertBaseline )
     {
+        dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
+        if( analysisThrew() ) return;   // the dump measures too, so it comes before the landing
         const int safeChromaSmooth = m_lastLookAssistChromaSmooth;
         const bool safeChromaSmoothAuto = m_lastLookAssistChromaSmoothAutoApplied;
         logInteractionEvent(
@@ -25793,12 +25946,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         syncLookAssistDerivedUiToReceipt( receipt );
         storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, true, baseTemperature, baseTint );
         if( recoveredFloor ) refreshActiveClipLookAssistThumbnail( receipt );
-        dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
         return;
     }
     dumpFinalPicture( receipt->exposure(), retreatKept ? QStringLiteral("retreat") : QStringLiteral("keep") );   // 793-F1
+    if( analysisThrew() ) return;
 
     m_lookAssistSafetyFallbackReceipts.remove( receipt );
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
@@ -25841,18 +25994,25 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             anchorKf.tint = ui->horizontalSliderTint->value();
             LookAssistKeyframeCurve sampledCurve;
             // No question for the time: an export has no deadline, and it needs the whole analysis.
-            const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
-                                                                                 m_pProcessingObject,
-                                                                                 cutIn0,
-                                                                                 cutOut0,
-                                                                                 anchorKf,
-                                                                                 m_lastLookAssistWbBounds,
-                                                                                 colorDownscaleFactor,
-                                                                                 1,
-                                                                                 LookAssistDynamicConfig(),
-                                                                                 &sampledCurve, nullptr, nullptr, {},
-                                                                                 nullptr, nullptr, nullptr, receipt )
-                                   && !sampledCurve.isEmpty();
+            const ReceiptApplier::DecoderThrow decoder;
+            bool sampledOk = false;
+            // Not in the pump, so what it throws ends here.
+            const bool ended = look_assist_lifecycle::deliver( [&]()
+            {
+                sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                                                                          m_pProcessingObject,
+                                                                          cutIn0,
+                                                                          cutOut0,
+                                                                          anchorKf,
+                                                                          m_lastLookAssistWbBounds,
+                                                                          colorDownscaleFactor,
+                                                                          1,
+                                                                          LookAssistDynamicConfig(),
+                                                                          &sampledCurve, nullptr, nullptr, {},
+                                                                          nullptr, nullptr, nullptr, receipt )
+                            && !sampledCurve.isEmpty();
+            } );
+            if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();   // the grade stays, and exportHandler samples no second time
             export_receipt::DynamicPendingTrimDelta pendingTrim;
             const auto pendingTrimIt = m_exportPendingDynamicTrims.find( receipt );
             if( pendingTrimIt != m_exportPendingDynamicTrims.end() )
@@ -26759,8 +26919,11 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 }
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
-                m_preGradedThumbnailClips.insert( result.clipPtrKey );
-                if( targetReceipt->lookAssistGradeLanded() ) return;
+                if( targetReceipt->lookAssistGradeLanded() )
+                {
+                    m_preGradedThumbnailClips.insert( result.clipPtrKey );
+                    return;
+                }
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
@@ -26769,8 +26932,19 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
                     Qt::IgnoreAspectRatio,
                     Qt::SmoothTransformation ) );
+                if( pic.isNull() ) return;   // how Qt says that it found no memory: the old preview stays, and the clip is not counted
                 pic.setDevicePixelRatio( devicePixelRatio() );
-                m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+                const QIcon icon( pic );
+                look_assist_lifecycle::publishGradedPicture(
+                    [&]()
+                    {
+                        if( m_preGradedThumbnailClips.contains( result.clipPtrKey ) ) return false;
+                        m_preGradedThumbnailClips.insert( result.clipPtrKey );
+                        return true;
+                    },
+                    [&]() { m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), icon, Qt::DecorationRole ); },
+                    [&]() { return targetClip->getPreview().cacheKey() == icon.cacheKey(); },
+                    [&]() { m_preGradedThumbnailClips.remove( result.clipPtrKey ); } );
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
@@ -33831,6 +34005,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
             if( candFrame == failedFrame ) continue;
             bool ok = false;
             const auto probeDeadline = automatedLookWorkDeadline();
+            const auto failedCallsBefore = m_lookAssistPump.failedCalls();
             if( !m_lookAssistPump.call( probeDeadline, [&]()
             {
                 if( std::chrono::steady_clock::now() >= probeDeadline ) return;
@@ -33848,7 +34023,24 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                                                               threads,
                                                               reinterpret_cast<unsigned char *>( probeThumb.data() ) ) != 0;
                 }
-            } ) ) { clearLookAssistProgress(); return false; }
+            } ) )
+            {
+                if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }
+                // The probe threw. True for every caller, so nothing lands as a grade. The two queued landings do not come past the
+                // undo, so its work is done here, with its record. The undo behind the direct caller then finds nothing left to do.
+                m_lastLookAssistDiagnosticsValid = false;
+                // The queued callers catch nothing, and none of the three clears the progress after this answer.
+                look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); },
+                    [this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]()
+                {
+                    restoreLookAssistBaseline( receipt );
+                    if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
+                }, [this]() { tellBaselineSettingsAgain(); } );
+                m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();
+                try { logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") ); }
+                catch( ... ) {}
+                return true;
+            }
             if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return false; }
             if( !ok ) continue;
             const LookAssistStats s = analyzeLookAssistThumbnail(
@@ -35713,7 +35905,7 @@ void MainWindow::exportHandler( void )
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
-        m_exportRenderFailed = false;
+        m_exportOutcome.beginBatch();
         m_pScripting->resetNextScriptInputTiff(); //a failed or aborted batch ran no script, which is what clears it otherwise
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
@@ -35776,6 +35968,7 @@ void MainWindow::exportHandler( void )
         m_lookLabelAppliedCloneLookAssist = m_exportQueue.first()->lookAssistEnabled();
         //Set sliders to receipt
         m_lastLookAssistSafetyFallback = false;
+        const auto failedCallsBefore = m_lookAssistPump.failedCalls();
         setSliders( m_exportQueue.first(), false );
         // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting,
         // unless MLVAPP_NO_LOOK_ASSIST=1, the snapshot was already frozen (e.g. settled safety fallback),
@@ -35817,18 +36010,27 @@ void MainWindow::exportHandler( void )
                 anchorKf.tint = ui->horizontalSliderTint->value();
                 lookassist::LookAssistKeyframeCurve exportCurve;
                 // No question for the time: an export has no deadline, and it needs the whole analysis.
-                const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
-                                                                                     m_pProcessingObject,
-                                                                                     cutIn0,
-                                                                                     cutOut0,
-                                                                                     anchorKf,
-                                                                                     m_lastLookAssistWbBounds,
-                                                                                     ds,
-                                                                                     1,
-                                                                                     lookassist::LookAssistDynamicConfig(),
-                                                                                     &exportCurve, nullptr, nullptr, {},
-                                                                                     nullptr, nullptr, nullptr, m_exportQueue.first() )
-                                       && !exportCurve.isEmpty();
+                // After an apply that threw there is no other measurement in its place.
+                const ReceiptApplier::DecoderThrow decoder;
+                bool sampledOk = false;
+                // Not in the pump, so what it throws ends here.
+                const bool ended = look_assist_lifecycle::deliver( [&]()
+                {
+                    sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore
+                                && ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                                                                                 m_pProcessingObject,
+                                                                                 cutIn0,
+                                                                                 cutOut0,
+                                                                                 anchorKf,
+                                                                                 m_lastLookAssistWbBounds,
+                                                                                 ds,
+                                                                                 1,
+                                                                                 lookassist::LookAssistDynamicConfig(),
+                                                                                 &exportCurve, nullptr, nullptr, {},
+                                                                                 nullptr, nullptr, nullptr, m_exportQueue.first() )
+                                && !exportCurve.isEmpty();
+                } );
+                if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();
                 export_receipt::DynamicPendingTrimDelta pendingTrim;
                 const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );
                 if( pendingTrimIt != m_exportPendingDynamicTrims.end() )
@@ -35867,6 +36069,26 @@ void MainWindow::exportHandler( void )
                     --m_lookAssistProgrammaticSliderUpdateDepth;
                 }
             }
+        }
+        // A measurement of this job threw, so its file would have another look than the one that was asked for. The job ends as failed
+        // before anything of it is written, and the rest of the queue goes on.
+        if( m_lookAssistPump.failedCalls() != failedCallsBefore )
+        {
+            m_exportOutcome.jobFailed();   // first: the end of the batch runs no script then and does not say that it is ready
+            look_assist_lifecycle::deliver( [&]()
+            {
+                logInteractionEvent( QStringLiteral("export.job_failed"),
+                                     QStringLiteral("reason=analysis_exception job=%1 jobs=%2").arg( jobNumber ).arg( numberOfJobs ) );
+            } );
+            // In a guard of its own: a record that finds no memory does not take the message with it.
+            look_assist_lifecycle::deliver( [&]()
+            {
+                QMessageBox::warning( this, tr( "Export" ),
+                                      tr( "%1 was not exported: the Look Assist analysis of the clip failed." )
+                                      .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() ) );
+            } );
+            emit exportReady();
+            return;
         }
         //Fill label in StatusDialog
         m_pStatusDialog->ui->label->setText( tr( "%1/%2 - %3" )
@@ -35934,13 +36156,14 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
-        if( m_exportRenderFailed && !m_exportAbortPressed )
+        const ExportBatchOutcome::End batchEnd = m_exportOutcome.end( m_exportAbortPressed );
+        if( batchEnd == ExportBatchOutcome::End::Incomplete )
         {
             //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a file of this batch is incomplete (already reported): no post-export script
             if( ui->actionNotificationExportFinished->isChecked() )
                 QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) );
         }
-        else if( !m_exportAbortPressed )
+        else if( batchEnd == ExportBatchOutcome::End::Ready )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
@@ -43066,6 +43289,7 @@ void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 //Chroma Smooth changed
 void MainWindow::toolButtonChromaSmoothChanged( void )
 {
+    m_movedByApply.chromaSmooth = -1;   // chosen again since that apply, also when it is the same one
     // The new grade of a click on Dynamic would put the baseline over this choice: it is not made, as after a slider edit.
     if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
      && ACTIVE_RECEIPT == m_dynamicRegradeReceipt && ACTIVE_RECEIPT->lookAssistRegradePending() )

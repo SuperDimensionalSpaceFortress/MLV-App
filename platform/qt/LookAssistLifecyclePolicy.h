@@ -10,6 +10,89 @@
 namespace look_assist_lifecycle
 {
 
+// The body of a queued delivery. Whoever posted it is gone, so an exception that leaves it goes up through Qt's event loop and ends the
+// app. True: it ran to its end.
+template<class Body> inline bool deliver( Body &&body ) noexcept
+{
+    try { body(); return true; }
+    catch( ... ) { return false; }
+}
+
+template<class Body> inline bool deliverWithTwoTries( Body &&body ) noexcept
+{
+    return deliver( body ) || deliver( body );
+}
+
+// Putting the settings back takes memory, which can be what ran out, so there are two tries. A slider tells the clip only about a value
+// that changes: one that had moved when the first try threw is in place for the second one, which says nothing, and the clip keeps the
+// value of the failed apply. So after a try that threw, every setting is told to the clip once more, with two tries for each of them
+// (MainWindow::tellBaselineSettingsAgain). Two failures in one recovery leave no setting between two values; three can.
+template<class PutBack, class TellAgain>
+inline void putBackWithTwoTries( PutBack putBack, TellAgain tellAgain ) noexcept
+{
+    if( deliver( putBack ) ) return;
+    deliver( putBack );
+    deliver( tellAgain );
+}
+
+// The curve that a grade had replaced goes back. The stored baseline is cleared last: as long as it is there, a second try puts the curve
+// back after a first one that threw.
+template<class Receipt, class Curve, class Show>
+inline void putCurveBack( Receipt &receipt, const Curve &curve, Show show )
+{
+    receipt.setGradationCurve( curve );
+    show( curve );
+    receipt.setLookAssistBaselineGradationCurve( Curve() );
+}
+
+// What a failed measurement leaves for the window. The progress goes first: nothing that follows can keep it on the screen. The full
+// screen has a progress of its own, which covers the picture, and it goes also when the other one does not.
+template<class ClearProgress, class LeaveOverlay, class PutBack, class TellAgain>
+inline void endAfterAnalysisException( ClearProgress clearProgress, LeaveOverlay leaveOverlay, PutBack putBack, TellAgain tellAgain ) noexcept
+{
+    deliver( clearProgress );
+    deliver( leaveOverlay );
+    putBackWithTwoTries( putBack, tellAgain );
+}
+
+// A setting that an apply moved before it gave its analysis to a thread. An edit of something else ends that analysis, and when the
+// thread has thrown, the setting goes back all the same. A setting that the user owns, or that has moved again since, stays.
+inline bool movedSettingGoesBack( bool owned, int leftByApply, int before, int now )
+{
+    return !owned && before != -1 && leftByApply != before && now == leftByApply;
+}
+
+// Which apply that was, and how it left those settings. The same receipt in a later visit of its clip has other ones.
+struct MovedByApply
+{
+    int generation = 0;   // of the dispatch; 0 is never one
+    const void *receipt = nullptr;
+    quint64 visit = 0;
+    int rawBlack = -1;
+    int rawWhite = -1;
+    int chromaSmooth = -1;
+
+    bool isFrom( int dispatch, const void *of, quint64 now ) const
+    {
+        return dispatch != 0 && generation == dispatch && receipt == of && visit == now;
+    }
+};
+
+// The graded picture of a clip and its mark go in together, or neither does. The mark takes its memory first, and it is taken back when
+// the picture did not get in. A picture that is in keeps its mark, also when somebody who is told about it throws. mark answers whether
+// the clip had none before.
+template<class Mark, class Show, class Shown, class Unmark>
+inline void publishGradedPicture( Mark mark, Show show, Shown shown, Unmark unmark )
+{
+    const bool added = mark();
+    try { show(); }
+    catch( ... )
+    {
+        if( added && !shown() ) unmark();
+        throw;
+    }
+}
+
 inline bool shouldClearLookAssistStatusMessage( const QString &currentMessage,
                                                 const QString &ownedMessage )
 {
@@ -566,6 +649,13 @@ inline void baselineCaptured( Receipt &r )
 {
     r.setLookAssistBaselineValid( true );
     r.setLookAssistRegradePending( true );
+}
+
+// A measurement of this apply threw, and no grade landed: the picture goes back to the baseline. An analysis thread that is still
+// running can land a grade of its own, so then the sliders stay as they are.
+inline bool undoAfterAnalysisException( bool callFailed, bool gradeLanded, int workersInFlight )
+{
+    return callFailed && !gradeLanded && workersInFlight == 0;
 }
 
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new

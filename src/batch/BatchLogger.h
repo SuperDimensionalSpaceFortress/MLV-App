@@ -17,6 +17,11 @@ public:
     /* Write a line to stdout (and mirror to log file if open). */
     static void out(const QString &line);
 
+    /* LOOK-ASSIST-WORKER-THROW-GUARDS-1 r15: out() for a record that each of its readers has to get: the console, the progress sink
+     * and the log file. One of them that throws gets the line `instead`, once, and the others get the record all the same. No
+     * exception comes out. */
+    static void outToEach(const QString &line, const QString &instead);
+
     /* Write a line to stderr (and mirror to log file if open). */
     static void err(const QString &line);
 

@@ -23,6 +23,10 @@ int mlvAnalysisStopped(void)
     return analysisBudget.stop && analysisBudget.stop(analysisBudget.context);
 }
 
+static thread_local unsigned long long decoderThrows = 0;
+unsigned long long mlvDecoderThrowsOfThisThread(void) { return decoderThrows; }
+void stubDecoderThrew(void) { ++decoderThrows; }   // a row says so for the thread that it runs on
+
 mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next)
 {
     const auto prior = analysisBudget;

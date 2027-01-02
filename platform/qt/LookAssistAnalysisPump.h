@@ -14,21 +14,27 @@
 #include <QPointer>
 #include <QString>
 #include <QStringLiteral>
+#include <QTimer>
 #include <QVector>
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+#include "../../src/mlv/analysis_io.h"
+#include "LookAssistLifecyclePolicy.h"
 
 namespace look_assist_pump {
 
@@ -242,6 +248,10 @@ public:
 
     double guiBlockMaxMs() const { return m_guiBlockMaxMs; }
     unsigned long long pumpTicks() const { return m_ticks; }
+    // The calls that threw, over the life of the pump. A call that only ran out of its budget is not one.
+    unsigned long long failedCalls() const { return m_failedCalls; }
+    // For a throw that the heavy call keeps to itself, too. May run on the worker.
+    void noteFailedCall() { ++m_failedCalls; }
 
     void hold( std::function<void()> work ) { m_held.push_back( std::move( work ) ); }
 
@@ -257,6 +267,25 @@ public:
         hold( [this, work]() { runOrHold( work ); } );
     }
 
+    // The same for work that would wait for something without a limit. As long as that is busy, or a session is open, the work comes back
+    // on a later turn of the event loop, so the window never waits here. It is not held for the landing: giving held work out takes
+    // memory once more, outside of this guard. Nothing that is thrown gets out. When there is no memory to come back with, or the work
+    // itself throws, lost runs instead of it or after it. The first question needs no memory. After it the three are held once for every
+    // turn: a copy for a turn would be made in front of the guard, by the timer.
+    template <typename Busy, typename Work, typename Lost>
+    void runWhenIdle( QObject *context, Busy busy, Work work, Lost lost )
+    {
+        std::shared_ptr<Waiting<Busy, Work, Lost>> held;
+        const bool done = look_assist_lifecycle::deliver( [&]()
+        {
+            if( !sessionOpen() && !busy() ) { work(); return; }
+            held = std::make_shared<Waiting<Busy, Work, Lost>>( busy, work, lost );
+            comeBack( context, held );
+        } );
+        // Nothing has been moved yet when there was no memory to hold them.
+        if( !done ) look_assist_lifecycle::deliver( held ? held->lost : lost );
+    }
+
     // gui_block_max_ms: the longest the event queue went unserved, whatever held it (GUI-side code between heavy calls,
     // or a slot that ran long inside a turn).
     void noteTurn()
@@ -270,20 +299,26 @@ public:
     void setBeforeHeavyHookForTest( std::function<void()> hook ) { m_beforeHeavyHook = std::move( hook ); }
 
     // Runs the call on the worker and pumps until it returns; inline when no session is open.
-    void call( const std::function<void()> &heavy )
+    template <typename Heavy>
+    void call( const Heavy &heavy )
     {
         call( std::chrono::steady_clock::time_point::max(), heavy );
     }
 
     // The job can wait in the worker queue. Check its original budget at
     // execution too, and always join a started call before releasing its inputs.
-    bool call( std::chrono::steady_clock::time_point until, const std::function<void()> &heavy )
+    // A call that throws answers false as well, and it is counted: a failed measurement leaves the picture as it was.
+    // So does one that finds no memory to start with. The call is taken as it is for that: a std::function made by the caller would take
+    // its memory in front of this.
+    template <typename Heavy>
+    bool call( std::chrono::steady_clock::time_point until, const Heavy &heavy )
     {
         using Clock = std::chrono::steady_clock;
         if( Clock::now() >= until ) return false;
         if( !m_worker )
         {
-            heavy();
+            try { run( heavy ); }
+            catch( ... ) { noteFailedCall(); return false; }
             return Clock::now() < until;
         }
 #ifdef _OPENMP
@@ -299,16 +334,26 @@ public:
             bool started = false;
             bool cancelled = false;
             bool finished = false;
+            bool failed = false;
         };
         // Shared: the worker may still be leaving the mutex or skipping a
         // cancelled queued job after the caller has returned.
-        const auto completion = std::make_shared<Completion>();
-        const auto beforeHeavy = m_beforeHeavyHook;
-        m_worker->post( [&heavy, completion, until, beforeHeavy
+        std::shared_ptr<Completion> completion;
+        std::function<void()> beforeHeavy;
+        if( !look_assist_lifecycle::deliver( [&]()
+        {
+            completion = std::make_shared<Completion>();
+            beforeHeavy = m_beforeHeavyHook;
+        } ) )
+        {
+            noteFailedCall();
+            return false;
+        }
+        auto job = [&heavy, completion, until, beforeHeavy = std::move( beforeHeavy )
 #ifdef _OPENMP
-                         , callerMaxThreads, callerDynamic
+                    , callerMaxThreads, callerDynamic
 #endif
-                        ]()
+                   ]()
         {
             {
                 std::lock_guard<std::mutex> lock( completion->mutex );
@@ -326,16 +371,28 @@ public:
             if( prevDynamic != callerDynamic ) omp_set_dynamic( callerDynamic );
             if( prevMaxThreads != callerMaxThreads ) omp_set_num_threads( callerMaxThreads );
 #endif
-            if( beforeHeavy ) beforeHeavy();
-            if( until == Clock::time_point::max() || Clock::now() < until ) heavy();
+            // An exception that leaves a thread ends the app. What follows runs either way: the caller waits for finished.
+            bool failed = false;
+            try
+            {
+                if( beforeHeavy ) beforeHeavy();
+                if( until == Clock::time_point::max() || Clock::now() < until ) run( heavy );
+            }
+            catch( ... ) { failed = true; }
 #ifdef _OPENMP
             if( omp_get_dynamic() != prevDynamic ) omp_set_dynamic( prevDynamic );
             if( omp_get_max_threads() != prevMaxThreads ) omp_set_num_threads( prevMaxThreads );
 #endif
             std::lock_guard<std::mutex> lock( completion->mutex );
+            completion->failed = failed;
             completion->finished = true;
             completion->done.notify_all();
-        } );
+        };
+        if( !look_assist_lifecycle::deliver( [&]() { m_worker->post( std::move( job ) ); } ) )
+        {
+            noteFailedCall();   // post has queued nothing then
+            return false;
+        }
         bool timedOutQueued = false;
         pumpUntil( [&completion, until, &timedOutQueued]( int waitMs )
         {
@@ -362,6 +419,16 @@ public:
             }
             return false;
         } );
+        bool failed = false;
+        {
+            std::lock_guard<std::mutex> lock( completion->mutex );
+            failed = completion->failed;
+        }
+        if( failed )
+        {
+            noteFailedCall();
+            return false;
+        }
         return !timedOutQueued && Clock::now() < until;
     }
 
@@ -397,6 +464,41 @@ public:
     }
 
 private:
+    // What runWhenIdle holds while it waits. lost moves last, so a throw on the way here leaves the caller's own.
+    template <typename Busy, typename Work, typename Lost>
+    struct Waiting
+    {
+        Waiting( Busy &b, Work &w, Lost &l ) : busy( std::move( b ) ), work( std::move( w ) ), lost( std::move( l ) ) {}
+        Busy busy;
+        Work work;
+        Lost lost;
+    };
+
+    // The next turn of runWhenIdle. The timer and its event copy one pointer, which takes no memory and throws nothing.
+    template <typename Held>
+    void comeBack( QObject *context, const std::shared_ptr<Held> &held )
+    {
+        QTimer::singleShot( kTurnWaitMs, context, [this, context, held]()
+        {
+            const bool done = look_assist_lifecycle::deliver( [&]()
+            {
+                if( !sessionOpen() && !held->busy() ) held->work();
+                else comeBack( context, held );
+            } );
+            if( !done ) look_assist_lifecycle::deliver( held->lost );
+        } );
+    }
+
+    // The C caller of the raw decoder catches what the decoder throws. The render that asked has no picture then, or a black one, and
+    // some callers go on from both, so the call itself throws.
+    template <typename Heavy>
+    static void run( const Heavy &heavy )
+    {
+        const unsigned long long before = mlvDecoderThrowsOfThisThread();
+        heavy();
+        if( mlvDecoderThrowsOfThisThread() != before ) throw std::runtime_error( "the raw decoder threw" );
+    }
+
     // ExcludeUserInputEvents only binds this pump's own turn. A slot in the turn can run an unrestricted loop of its own
     // (Updater::getReleaseList does), and that loop delivers a click into whatever it reaches: Next Clip would wait on the
     // clip barrier that the suspended analysis holds, forever. So input stops here for the whole session, whichever loop
@@ -458,6 +560,7 @@ private:
     QElapsedTimer m_lastTurn;
     double m_guiBlockMaxMs = 0.0;
     unsigned long long m_ticks = 0;
+    std::atomic<unsigned long long> m_failedCalls{ 0 };
     int m_pumpDepth = 0;
     bool m_drainingRender = false;
     QVector<std::function<void()>> m_held;

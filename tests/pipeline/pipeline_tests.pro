@@ -179,6 +179,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_ring.cpp \
     $$REPO_ROOT/tests/pipeline/test_corrupt_frame_playback.cpp \
     $$REPO_ROOT/tests/pipeline/test_cache_thread_detach.cpp \
+    $$REPO_ROOT/tests/pipeline/test_mcraw_decoder_throw.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_parallel.cpp \
     $$REPO_ROOT/tests/pipeline/test_cpu_dualiso_preview_scale.cpp \
     $$REPO_ROOT/tests/pipeline/test_gpu_dualiso_preview_scale.cpp \
@@ -279,7 +280,16 @@ win32{
     # test_cache_thread_detach.cpp defines the __wrap_ functions: its seam in add_mlv_cache_thread's own pthread calls.
     QMAKE_LFLAGS += -Wl,--wrap=pthread_create -Wl,--wrap=pthread_attr_init -Wl,--wrap=pthread_attr_setdetachstate
     # curve_engine_faults.cpp defines these: malloc and operator new can refuse one request, the hue setter is recorded.
+    # Its operator new (_Znwy) also asks test_mcraw_decoder_throw.cpp, so one program holds one definition.
     QMAKE_LFLAGS += -Wl,--wrap=malloc -Wl,--wrap=_Znwy -Wl,--wrap=processingSetHueVsCurves
+    # test_mcraw_decoder_throw.cpp defines these: the copies of the processing settings, the thumbnail renders.
+    QMAKE_LFLAGS += -Wl,--wrap=processingCloneForAnalysis -Wl,--wrap=processingFreeClone \
+        -Wl,--wrap=get_area_average_downscale_thumnail_with_processing \
+        -Wl,--wrap=get_area_average_downscale_thumnail_with_processing_cachefree \
+        -Wl,--wrap=prepare_area_average_downscale_thumnail_source_cachefree \
+        -Wl,--wrap=render_area_average_downscale_thumnail_from_prepared_rgb16 \
+        -Wl,--wrap=get_area_average_downscale_thumnail -Wl,--wrap=get_area_average_downscale_raw_thumnail \
+        -Wl,--wrap=get_fast_subsampled_raw_thumbnail -Wl,--wrap=findMlvWhiteBalanceAtAnalysisLevels
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
     QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
 }

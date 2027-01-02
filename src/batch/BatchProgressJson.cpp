@@ -510,6 +510,15 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         /* "[BATCH] FAIL <clip> error=<free text> exported=N skipped=N elapsed=S": the error text is free, so
          * the clip ends at " error=" and the counters are matched from the end. */
         o.insert( QStringLiteral("event"), QStringLiteral("fail") );
+        /* A failure whose clip could not be named (BatchRunner::failRecordWithoutClip) is "error=<text>" alone. Every record with a
+         * clip ends with the three counters, so the counters tell the two apart. The words cannot: a clip can be named like them. */
+        static const QRegularExpression counters( QStringLiteral(" exported=\\S+ skipped=\\S+ elapsed=\\S+$") );
+        if( rest.startsWith( QStringLiteral("error=") ) && !counters.match( rest ).hasMatch() )
+        {
+            o.insert( QStringLiteral("clip"), QString() );
+            o.insert( QStringLiteral("error"), rest.mid( 6 ) );
+            return o;
+        }
         const bool knownClip = !s_currentClip.isEmpty() && rest.startsWith( s_currentClip + QStringLiteral(" error=") );
         const int errorAt = knownClip ? s_currentClip.size() : rest.indexOf( QStringLiteral(" error=") );
         const QString failRest = errorAt < 0 ? afterClip : rest.mid( errorAt + 1 );

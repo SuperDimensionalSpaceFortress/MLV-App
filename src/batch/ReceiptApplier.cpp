@@ -1039,6 +1039,13 @@ static RecoveryModel readRecoveryModel( const std::function<bool()> &expired )
     return RecoveryModel::parse( QJsonDocument::fromJson( data ).object() );
 }
 
+// The RAW state is read-only for this thread as long as this lives, and as it was before afterwards, also after a throw.
+struct ReadOnlyAnalysis
+{
+    const int previousReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+    ~ReadOnlyAnalysis() { llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previousReadOnly ); }
+};
+
 static RecoveryIlluminant measureRecoveryLight( mlvObject_t *video, processingObject_t *processing,
                                                 int frame, int scale, int count,
                                                     const std::function<bool()> &expired )
@@ -1051,10 +1058,9 @@ static RecoveryIlluminant measureRecoveryLight( mlvObject_t *video, processingOb
     mlv_processed_thumbnail_settings_t settings{};
     settings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
     if( expired && expired() ) return {};
-    const int previous = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+    const ReadOnlyAnalysis readOnly;
     const bool ok = prepare_area_average_downscale_thumnail_source_cachefree(
         video, frame, scale, 1, clone.get(), &settings, rgb.data() );
-    llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previous );
     if( !ok ) return {};
     return recoveryIlluminant( rgb.data(), count, processingGetBlackLevel( clone.get() ) );
 }
@@ -1308,6 +1314,13 @@ bool ReceiptApplier::asShotWhiteBalanceControls(mlvObject_t *mlvObject, int *tem
     return true;
 }
 
+// Copies of the processing settings with an owner: a throw while a picture is measured frees them as well.
+using ProcessingClone = std::unique_ptr<processingObject_t, decltype(&processingFreeClone)>;
+static ProcessingClone cloneForAnalysis( const processingObject_t *processing )
+{
+    return ProcessingClone( processingCloneForAnalysis( processing ), processingFreeClone );
+}
+
 bool ReceiptApplier::processedThumbnailAtExposure(mlvObject_t *mlvObject,
                                                   int frameIndex,
                                                   int downscaleFactor,
@@ -1318,12 +1331,11 @@ bool ReceiptApplier::processedThumbnailAtExposure(mlvObject_t *mlvObject,
 {
     if( !mlvObject || !mlvObject->processing || !outBuffer || downscaleFactor <= 0 ) return false;
 
-    processingObject_t *clone = processingCloneForAnalysis( mlvObject->processing );
+    const ProcessingClone clone = cloneForAnalysis( mlvObject->processing );
     if( !clone ) return false;
-    processingSetExposureStops( clone, exposureStops );
+    processingSetExposureStops( clone.get(), exposureStops );
     const int rendered = !( expired && expired() ) && get_area_average_downscale_thumnail_with_processing(
-        mlvObject, frameIndex, downscaleFactor, qMax( 1, cpuCores ), clone, nullptr, outBuffer );
-    processingFreeClone( clone );
+        mlvObject, frameIndex, downscaleFactor, qMax( 1, cpuCores ), clone.get(), nullptr, outBuffer );
     return rendered != 0;
 }
 
@@ -1342,7 +1354,7 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
     const int height = mlvObject->RAWI.yRes / downscaleFactor;
     if( width <= 0 || height <= 0 ) return false;
 
-    processingObject_t *displayClone = processingCloneForAnalysis( mlvObject->processing );
+    const ProcessingClone displayClone = cloneForAnalysis( mlvObject->processing );
     if( !displayClone ) return false;
 
     mlv_processed_thumbnail_settings_t displaySettings;
@@ -1368,11 +1380,7 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
 
     for( int s = 0; s < 3; ++s )
     {
-        if( cancelled && cancelled() )
-        {
-            processingFreeClone( displayClone );
-            return false;
-        }
+        if( cancelled && cancelled() ) return false;
         int sampleFrame = analysisFrame;
         if( totalFrames > 1 )
         {
@@ -1380,14 +1388,19 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             sampleFrame = qBound( 0, sampleFrame, totalFrames - 1 );
         }
 
-        if( get_area_average_downscale_thumnail_with_processing_cachefree(
+        // A sample can be missing (a bad frame), and the others answer. A throw of the decoder ends the measurement, also when a
+        // second decode gave the picture.
+        const DecoderThrow decoder;
+        const int sampled = get_area_average_downscale_thumnail_with_processing_cachefree(
                 mlvObject,
                 sampleFrame,
                 downscaleFactor,
                 qMax( 1, cpuCores ),
-                displayClone,
+                displayClone.get(),
                 &displaySettings,
-                reinterpret_cast<unsigned char *>( displayThumb.data() ) ) )
+                reinterpret_cast<unsigned char *>( displayThumb.data() ) );
+        decoder.passOn();
+        if( sampled )
         {
             // Every rendered frame goes to the aggregate: a black (median 0) frame is not read for the exposure, but its
             // clipped pixels still count against the median-one lift (r4 adversary A1).
@@ -1405,7 +1418,6 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
         }
         if( totalFrames <= 1 ) break;
     }
-    processingFreeClone( displayClone );
 
     if( validSamples ) *validSamples = valid > 0 ? valid : renderedCount;
     if( renderedCount <= 0 ) return false;
@@ -1428,7 +1440,8 @@ bool ReceiptApplier::processedThumbnailAtBalance(mlvObject_t *mlvObject,
 {
     if( !mlvObject || !mlvObject->processing || !outBuffer || downscaleFactor <= 0 ) return false;
 
-    processingObject_t *clone = processingCloneForAnalysis( mlvObject->processing );
+    const ProcessingClone owner = cloneForAnalysis( mlvObject->processing );
+    processingObject_t *const clone = owner.get();
     if( !clone ) return false;
 
     // Only the two things the analysis varies: the planned exposure in stops (as processedThumbnailAtExposure()
@@ -1444,27 +1457,21 @@ bool ReceiptApplier::processedThumbnailAtBalance(mlvObject_t *mlvObject,
     settings.white_balance_tint = tint / 10.0;
     settings.exposure_stops = exposureStops;
 
-    if( expired && expired() )
-    {
-        processingFreeClone( clone );
-        return false;
-    }
+    if( expired && expired() ) return false;
     int rendered = 0;
     if( isolated )
     {
         // Cache-free AND read-only on llrawproc: the raw read cannot prepare, search or version the shared pixel maps,
         // reset the force-search state or claim the stripe one-shot (it works on a per-thread shadow instead).
-        const int previousReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+        const ReadOnlyAnalysis readOnly;
         rendered = get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, frameIndex, downscaleFactor, qMax( 1, cpuCores ), clone, &settings, outBuffer );
-        llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previousReadOnly );
     }
     else
     {
         rendered = get_area_average_downscale_thumnail_with_processing(
             mlvObject, frameIndex, downscaleFactor, qMax( 1, cpuCores ), clone, &settings, outBuffer );
     }
-    processingFreeClone( clone );
     return rendered != 0;
 }
 
@@ -1573,7 +1580,7 @@ try
                     int preparedOk = 0;
                     if( preparedCache->levelsClone && !( expired && expired() ) )
                     {
-                        const int previousReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+                        const ReadOnlyAnalysis readOnly;
                         preparedOk = prepare_area_average_downscale_thumnail_source_cachefree(
                             mlvObject,
                             frameIndex,
@@ -1582,7 +1589,6 @@ try
                             preparedCache->levelsClone,
                             &settings,
                             preparedCache->downscaledRgb16.data() );
-                        llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previousReadOnly );
                     }
                     if( !preparedOk )
                     {
@@ -1604,7 +1610,7 @@ try
                     preparedCache->valid = true;
                 }
 
-                processingObject_t *clone = processingCloneForAnalysis( preparedCache->levelsClone );
+                const ProcessingClone clone = cloneForAnalysis( preparedCache->levelsClone );
                 if( !clone ) return false;
                 const int rendered = !( expired && expired() ) && render_area_average_downscale_thumnail_from_prepared_rgb16(
                     frameIndex,
@@ -1612,12 +1618,11 @@ try
                     rawH,
                     downscaleFactor,
                     qMax( 1, cpuCores ),
-                    clone,
+                    clone.get(),
                     preparedCache->levelsClone,
                     &settings,
                     preparedCache->downscaledRgb16.data(),
                     out->rgb.data() );
-                processingFreeClone( clone );
                 if( !rendered ) return false;
                 out->width = thumbWidth;
                 out->height = thumbHeight;
@@ -1652,6 +1657,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, masterScenePass, nullptr );
 }
 
+static bool noLookAssistInThisProcess()
+{
+    static const bool off = qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
+    return off;
+}
+
 bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              mlvObject_t *mlvObject,
                                              processingObject_t *processingObject,
@@ -1660,13 +1671,43 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              const QString &evidenceId,
                                              const std::function<bool()> &expired)
 {
-    const AnalysisIoScope io( expired );
+    // No answer of an analysis counts after a throw of the decoder in it, whatever its renders made of the lost frame. Neither the
+    // receipt nor the result keeps anything of an analysis that threw. The two runtime objects belong to a clip that fails now.
+    // Without an analysis there is nothing to take back, so a clip that gets none needs no memory for the copy.
+    const DecoderThrow decoder;
     if( result ) *result = AnalysisResult{};
-    const auto timedOut = [&]() { return expired && expired(); };
+    const bool analyses = !noLookAssistInThisProcess() && receipt && mlvObject && processingObject && receipt->lookAssistEnabled();
+    const std::unique_ptr<const ReceiptSettings> before( analyses ? new ReceiptSettings( *receipt ) : nullptr );
+    try
+    {
+        const bool applied = runHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, masterScenePass,
+                                                    result, evidenceId, expired );
+        decoder.passOn();
+        return applied;
+    }
+    catch( ... )
+    {
+        if( before ) *receipt = *before;
+        if( result ) *result = AnalysisResult{};
+        throw;
+    }
+}
+
+bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
+                                           mlvObject_t *mlvObject,
+                                           processingObject_t *processingObject,
+                                           uint32_t analysisFrame,
+                                           bool masterScenePass, AnalysisResult *result,
+                                           const QString &evidenceId,
+                                           const std::function<bool()> &expired)
+{
+    const AnalysisIoScope io( expired );
+    const DecoderThrow decoder;
+    // After a throw of the decoder the analysis has no result, so it stops as it does when its time is over.
+    const auto timedOut = [&]() { return decoder.threw() || ( expired && expired() ); };
     if( timedOut() ) return false;
-    static const bool s_noLookAssist =
-        qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
-    if( s_noLookAssist || !receipt || !mlvObject || !processingObject || !receipt->lookAssistEnabled() )
+    const bool noLookAssist = noLookAssistInThisProcess();
+    if( noLookAssist || !receipt || !mlvObject || !processingObject || !receipt->lookAssistEnabled() )
     {
         if( receipt )
             receipt->setLookAssistBaselineValid( false );
@@ -1675,7 +1716,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             restoreHeadlessLookAssistGradationCurve( receipt );
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST skip env_disabled=%1 receipt=%2 mlv=%3 enabled=%4\n" )
-            .arg( s_noLookAssist ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( noLookAssist ? QStringLiteral("true") : QStringLiteral("false") )
             .arg( receipt ? QStringLiteral("true") : QStringLiteral("false") )
             .arg( mlvObject ? QStringLiteral("true") : QStringLiteral("false") )
             .arg( receipt && receipt->lookAssistEnabled()
@@ -1993,9 +2034,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         && displayStatsValid && ReceiptApplier::manualDaytime( mlvObject, stats );
     // One balance search may issue several independent candidate renders.
     const auto guardRenderer = [&]( LookAssistRenderBalanceFn &render ) {
-        if( !expired || !render ) return;
-        render = [expired, next = render]( double ev, int k, int tint, LookAssistRenderedPicture *out ) {
-            return !expired() && next( ev, k, tint, out );
+        if( !render ) return;
+        render = [&timedOut, next = render]( double ev, int k, int tint, LookAssistRenderedPicture *out ) {
+            return !timedOut() && next( ev, k, tint, out );
         };
     };
     guardRenderer( wbRequest.renderBalance );
@@ -2065,6 +2106,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     }
     if( wb.legacyBalance && !masterScenePass )
     {
+        if( timedOut() ) return false;
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST daylight_fallback_to_master frame=%1 reason=%2 refusedAtBase=%3 initialPatchBaseChroma=%4 initialPatchFinalChroma=%5\n" )
             .arg( frameIndex )
@@ -2258,15 +2300,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                 *outStats = LookAssistStats();
                 return false;
             }
-            processingObject_t *clone = processingCloneForAnalysis( processingObject );
+            const ProcessingClone owner = cloneForAnalysis( processingObject );
+            processingObject_t *const clone = owner.get();
             if( !clone ) return false;
             ReceiptSettings probeReceipt = *receipt;
             probeReceipt.setExposure( qBound( -400, testExposure, 400 ) );
-            if( !applyLookAssistGradeToProcessing( &probeReceipt, clone ) )
-            {
-                processingFreeClone( clone );
-                return false;
-            }
+            if( !applyLookAssistGradeToProcessing( &probeReceipt, clone ) ) return false;
             processingSetWhiteBalance( clone, testTemperature, testTint / 10.0 );
             QByteArray postThumb;
             postThumb.resize( colorWidth * colorHeight * 3 );
@@ -2276,7 +2315,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             const int rendered = !timedOut() && get_area_average_downscale_thumnail_with_processing_cachefree(
                 mlvObject, frameIndex, colorDownscaleFactor, 1, clone, &postSettings,
                 reinterpret_cast<unsigned char *>( postThumb.data() ) );
-            processingFreeClone( clone );
+            decoder.passOn();
             if( !rendered )
             {
                 *outStats = LookAssistStats();
@@ -2435,7 +2474,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             if( displayStatsValid && preset.exposure == baselineExposure
              && recoverLookAssistFloor( *receipt, mlvObject, processingObject, frameIndex,
                     colorDownscaleFactor, colorWidth, colorHeight, stats, displayStats,
-                    safetyInput, safetyOutcome.finalWarning, mixedLight, expired ) )
+                    safetyInput, safetyOutcome.finalWarning, mixedLight, timedOut ) )
             {
                 preset.exposure = receipt->exposure();
                 if( mixedLight ) scene = LookAssistScene::ArtificialLights;
@@ -2527,6 +2566,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         }
     }
 
+    decoder.passOn();   // the last render is over: no result, no evidence and no "applied" line after a throw
     if( result )
     {
         if( timedOut() ) return false;
@@ -2546,6 +2586,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         if( !headlessSafetyFallback ) result->warning.clear();
     }
 
+    // Both lines are made before the first of them is written, so that no memory for the second leaves no record of the first.
+    QString controlsLine;
     if( !result && !evidenceId.isEmpty() )
     {
 #ifdef Q_OS_UNIX
@@ -2568,13 +2610,13 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             { "scene", lookAssistSceneName( scene ) }, { "curve", receipt->lookAssistKeyframes() },
             { "fallback", headlessSafetyFallback }
         };
-        BatchLogger::out( QStringLiteral("[BATCH] LOOK_ASSIST controls ")
-            + QString::fromUtf8( QJsonDocument( controls ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n') );
+        controlsLine = QStringLiteral("[BATCH] LOOK_ASSIST controls ")
+            + QString::fromUtf8( QJsonDocument( controls ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n');
     }
 
     const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =
         ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;
-    BatchLogger::out( QStringLiteral(
+    const QString appliedLine = QStringLiteral(
         "[BATCH] LOOK_ASSIST applied frame=%1 scene=%2 median=%3 p95=%4 p99=%5 exposure=%6 temperature=%7 tint=%8 autoWbValid=%9 autoWbSource=%10 autoWbDecision=%11 autoWbDamping=%12 autoWbCandidateTemp=%13 autoWbCandidateTint=%14 chromaSmoothAuto=%15 rawBlack=%16 rawWhite=%17 p05=%18 clipHigh=%19 balanceRGB=%20/%21/%22 balanceSamples=%23 patchValid=%24 patchLuma=%25 patchChroma=%26 patchBlueAmber=%27 patchGreenAxis=%28 refineRenders=%29 refineStartScore=%30 refineScore=%31 refineBlueAmber=%32 refineGreen=%33 masterScenePass=%34 initialPatchChecked=%35 initialPatchRefused=%36 initialPatchBaseChroma=%37 initialPatchFinalChroma=%38 %39 flavor=%40\n" )
         .replace( QLatin1Char('\n'), filmGradeLogTail + QLatin1Char('\n') )
         .arg( frameIndex )
@@ -2616,7 +2658,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( wb.initialPatchBaseChroma, 0, 'f', 1 )
         .arg( wb.initialPatchFinalChroma, 0, 'f', 1 )
         .arg( lookAssistDecisionLogFields( stats, decisionTrace ) )
-        .arg( lookAssistFlavorName( flavor ) ) );
+        .arg( lookAssistFlavorName( flavor ) );
+    if( !controlsLine.isEmpty() ) BatchLogger::out( controlsLine );
+    BatchLogger::out( appliedLine );
 
     return true;
 }
@@ -2721,7 +2765,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Do not combine external corrections from separately opened files.
     if( darkMode == 1 && ( externalFile.isEmpty() || !parallelMlvObjects.empty() ) ) return false;
 
-    processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
+    const ProcessingClone owner = cloneForAnalysis( baseProcessing );
+    processingObject_t *const clone = owner.get();
     if( !clone ) return false;
 
     const auto settings = dynamicLookAssistMeterSettings( anchorKeyframe );
@@ -2729,7 +2774,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     std::vector<unsigned char> thumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
     const int cores = qMax( 1, cpuCores );
     const bool rotated180 = ( baseProcessing->transformation == TR_ROT180 );
-    const int prevReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+    const ReadOnlyAnalysis readOnly;
 
     // RGB can be returned after a correction failed. Verify the mode and
     // outcome on each decoder thread, including Fast and the patch solve.
@@ -2764,6 +2809,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
     LookAssistStats anchorStats;
+    const DecoderThrow anchorDecoder;   // a throw of the decoder ends the run at that frame: a curve with a hole in it is refused anyway
     if( !stopped() && get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
@@ -2772,6 +2818,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
+    if( anchorDecoder.threw() ) return false;
 
     // Never compare a partially rendered anchor or reuse it as serial worker scratch.
     const unsigned char *const anchorRgb = anchorStats.balanceFromWholeImage
@@ -2798,12 +2845,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
-        if( isCancelled && isCancelled() ) return sample;
-        if( !get_area_average_downscale_thumnail_with_processing_cachefree(
-                workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
-        {
-            return sample;
-        }
+        if( stopped() ) return sample;   // also when another thread of the run has stopped it
+        const DecoderThrow decoder;
+        const int rendered = get_area_average_downscale_thumnail_with_processing_cachefree(
+            workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() );
+        // A throw ends the run here, also when a second decode has the picture: neither this sample nor another thread decodes for it.
+        if( decoder.threw() ) cancelled.store( true, std::memory_order_release );
+        if( !rendered || decoder.threw() ) return sample;
 
         if( !checkCorrections( workerMlv ) ) return sample;
         const LookAssistStats sStats = analyzeDynamicLookAssistThumbnail( workerThumb.data(), width, height );
@@ -2895,7 +2943,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
         {
             if( stopped() ) break;
+            const DecoderThrow decoder;
             orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, serialThumb, cores, sampleFrames[idx] );
+            if( decoder.threw() ) cancelled.store( true, std::memory_order_release );
             if( workersSampled && sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid )
                 *workersSampled = 1;
             if( progressCallback )   // after the sample, as the parallel workers report theirs
@@ -2908,11 +2958,14 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     {
         const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
         std::atomic<int> completedCount{ 0 };
+        std::vector<ProcessingClone> owners;
+        owners.reserve( workerMlvs.size() );
         std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
         extraClones[0] = clone;
         for( size_t w = 1; w < workerMlvs.size(); ++w )
         {
-            extraClones[w] = processingCloneForAnalysis( baseProcessing );
+            owners.push_back( cloneForAnalysis( baseProcessing ) );
+            extraClones[w] = owners.back().get();
         }
         // Assign one real frame to each live clone before the shared queue.
         // Hold the copy-only anchor until last and retain original output order.
@@ -2937,7 +2990,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             const size_t first = threads.size();
             threads.emplace_back( [&, wMlv, wProc, w, first]()
             {
-                const AnalysisIoScope workerIo( isCancelled );
+                const AnalysisIoScope workerIo( stopped );
                 const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
                 std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
                 size_t cursor = first;
@@ -2945,7 +2998,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                 {
                     if( stopped() ) break;
                     const size_t idx = order[cursor];
+                    const DecoderThrow decoder;
                     orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                    if( decoder.threw() ) cancelled.store( true, std::memory_order_release );
                     if( sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid ) metered[w] = 1;
                     cursor = nextIdx.fetch_add( 1, std::memory_order_relaxed );
                     const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
@@ -2963,14 +3018,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         if( workersStarted ) *workersStarted = static_cast<int>( threads.size() );
         if( workersSampled ) *workersSampled = static_cast<int>( std::count( metered.begin(), metered.end(), 1 ) );
-        for( size_t w = 1; w < workerMlvs.size(); ++w )
-        {
-            if( extraClones[w] ) processingFreeClone( extraClones[w] );
-        }
     }
-
-    llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
-    processingFreeClone( clone );
 
     // Asked once more after the last decode: a sample that ended too late gives no curve.
     if( stopped() || missingCorrection.load( std::memory_order_relaxed ) ) return false;

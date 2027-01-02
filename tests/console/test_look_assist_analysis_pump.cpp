@@ -5,7 +5,10 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/LookAssistAnalysisPump.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/ReceiptParityPaths.h"
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/LookAssistAnalysis.h"
 
 #include <QTemporaryDir>
 
@@ -25,6 +28,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <QSemaphore>
@@ -249,6 +254,409 @@ TEST(LookAssistAnalysisPump, AHeldResultThatComesBackDuringAnotherSessionIsHeldA
     ASSERT_EQ( 1, ran );
 }
 
+// The cleanup of an analysis on its own thread, as the window runs it: the thread has queued it and is held before it counts itself out.
+// The work here waits for that count like the drain of the window does, up to an outer limit of 5 s, so a window that waits shows it.
+TEST(LookAssistAnalysisPump, AQueuedCleanupWaitsForTheThreadAndTheWindowDoesNot)
+{
+    QObject window;
+    AnalysisPump pump;
+    std::atomic<int> counted{ 1 };
+    QSemaphore queued, mayEnd;
+    int ran = 0, countedAtTheWork = 0, lost = 0;
+    const auto busy = [&counted]() { return counted.load() > 0; };
+    const auto work = [&]()
+    {
+        ++ran;
+        countedAtTheWork = counted.load();
+        for( int i = 0; i < 5000 && counted.load() > 0; ++i ) sleepMs( 1 );
+    };
+    const auto noMemory = [&lost]() { ++lost; };
+    std::thread analysis( [&]()
+    {
+        QMetaObject::invokeMethod( &window, [&]() { pump.runWhenIdle( &window, busy, work, noMemory ); }, Qt::QueuedConnection );
+        queued.release();
+        mayEnd.tryAcquire( 1, 20000 );
+        counted.fetch_sub( 1 );
+    } );
+    const bool posted = queued.tryAcquire( 1, 5000 );
+    QElapsedTimer clock;
+    clock.start();
+    for( int i = 0; i < 20; ++i )
+    {
+        QCoreApplication::processEvents();
+        sleepMs( 2 );
+    }
+    const qint64 whileHeldMs = clock.elapsed();
+    const int ranWhileHeld = ran;
+    mayEnd.release();
+    clock.start();
+    while( !ran && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+    analysis.join();
+    ASSERT_TRUE( posted );
+    ASSERT_EQ( 0, ranWhileHeld );
+    ASSERT_TRUE( whileHeldMs < 4000 );
+    ASSERT_EQ( 1, ran );
+    ASSERT_EQ( 0, countedAtTheWork );
+    ASSERT_EQ( 0, lost );
+}
+
+// The thread ends after the k-th question, for k on both sides of one turn and up to 25 turns later. The work runs once, at the first
+// question that finds no thread, and nothing is asked after that.
+TEST(LookAssistAnalysisPump, AQueuedCleanupRunsOnceAtTheFirstQuestionThatFindsNoThread)
+{
+    for( int k = 0; k <= 25; ++k )
+    {
+        QObject window;
+        AnalysisPump pump;
+        int asked = 0, ran = 0, askedAtTheWork = 0, lost = 0;
+        pump.runWhenIdle( &window, [&]() { return ++asked <= k; }, [&]() { ++ran; askedAtTheWork = asked; }, [&]() { ++lost; } );
+        ASSERT_EQ( k == 0 ? 1 : 0, ran );   // never in the call itself as long as a thread is counted
+        QElapsedTimer clock;
+        clock.start();
+        while( !ran && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+        sleepMs( 2 * AnalysisPump::kTurnWaitMs );
+        QCoreApplication::processEvents();
+        ASSERT_EQ( 1, ran );
+        ASSERT_EQ( k + 1, askedAtTheWork );
+        ASSERT_EQ( k + 1, asked );
+        ASSERT_EQ( 0, lost );
+    }
+}
+
+// Another analysis can open while the cleanup waits. It waits for the end of that session too, and by itself: the window gives the work
+// that a session held out again with memory that it has to find, outside of every guard, so the cleanup is not among that work.
+TEST(LookAssistAnalysisPump, AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits)
+{
+    QObject window;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    bool busy = true;
+    int ran = 0, ranInTheSession = 0;
+    pump.runWhenIdle( &window, [&busy]() { return busy; }, [&]() { ++ran; ranInTheSession += pump.sessionOpen(); }, []() {} );
+    pump.beginSession( &worker );
+    busy = false;
+    pump.call( []() { sleepMs( 100 ); } );
+    ASSERT_EQ( 0, ran );
+    const int held = static_cast<int>( pump.endSession().size() );
+    QElapsedTimer clock;
+    clock.start();
+    while( !ran && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+    sleepMs( 2 * AnalysisPump::kTurnWaitMs );
+    QCoreApplication::processEvents();
+    ASSERT_EQ( 0, held );
+    ASSERT_EQ( 1, ran );
+    ASSERT_EQ( 0, ranInTheSession );
+}
+
+// What a queued delivery throws would go up through the event loop.
+TEST(LookAssistAnalysisPump, AQueuedCleanupThatThrowsLetsNothingOut)
+{
+    QObject window;
+    AnalysisPump pump;
+    int lost = 0;
+    bool escaped = false;
+    try { pump.runWhenIdle( &window, []() { return false; }, []() { throw std::bad_alloc(); }, [&lost]() { ++lost; throw std::bad_alloc(); } ); }
+    catch( ... ) { escaped = true; }
+    ASSERT_FALSE( escaped );
+    ASSERT_EQ( 1, lost );
+}
+
+namespace
+{
+
+// One of the three callables of the cleanup. Once armed, a copy of it is counted and throws, as a copy of a captured string does without
+// memory. Moving it is free.
+struct CopiesAfterArming
+{
+    bool armed = false;
+    int copies = 0;
+};
+
+template <typename Body>
+struct CopyFails
+{
+    CopiesAfterArming *seen;
+    Body body;
+    CopyFails( CopiesAfterArming *s, Body b ) : seen( s ), body( std::move( b ) ) {}
+    CopyFails( const CopyFails &other ) : seen( other.seen ), body( other.body )
+    {
+        if( !seen || !seen->armed ) return;
+        ++seen->copies;
+        throw std::bad_alloc();
+    }
+    CopyFails( CopyFails &&other ) = default;
+    auto operator()() const { return body(); }
+};
+
+template <typename Body>
+CopyFails<Body> copyFails( CopiesAfterArming *seen, Body body ) { return CopyFails<Body>( seen, std::move( body ) ); }
+
+} // namespace
+
+// The timer copied the three callables for each turn, in front of the guard, so a copy that found no memory went up through the event loop.
+// Each of the three in turn cannot be copied after the call, for no wait at all and for one to five turns.
+TEST(LookAssistAnalysisPump, AQueuedCleanupCopiesNothingForATurn)
+{
+    for( int which = 0; which < 3; ++which )
+    {
+        for( int k = 0; k <= 5; ++k )
+        {
+            QObject window;
+            AnalysisPump pump;
+            CopiesAfterArming seen;
+            int asked = 0, ran = 0, lost = 0;
+            bool escaped = false;
+            try
+            {
+                pump.runWhenIdle( &window,
+                                  copyFails( which == 0 ? &seen : nullptr, [&]() { return ++asked <= k; } ),
+                                  copyFails( which == 1 ? &seen : nullptr, [&]() { ++ran; } ),
+                                  copyFails( which == 2 ? &seen : nullptr, [&]() { ++lost; } ) );
+                seen.armed = true;
+                QElapsedTimer clock;
+                clock.start();
+                while( !ran && !lost && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+            }
+            catch( ... ) { escaped = true; }
+            ASSERT_FALSE( escaped );
+            ASSERT_EQ( 0, seen.copies );
+            ASSERT_EQ( 1, ran );
+            ASSERT_EQ( 0, lost );
+            ASSERT_EQ( k + 1, asked );
+        }
+    }
+}
+
+// The work throws on a later turn: lost runs once after it, and nothing gets out.
+TEST(LookAssistAnalysisPump, AQueuedCleanupThatThrowsOnALaterTurnIsLostOnce)
+{
+    for( int k = 0; k <= 5; ++k )
+    {
+        QObject window;
+        AnalysisPump pump;
+        int asked = 0, ran = 0, lost = 0;
+        bool escaped = false;
+        try
+        {
+            pump.runWhenIdle( &window, [&]() { return ++asked <= k; }, [&]() { ++ran; throw std::bad_alloc(); }, [&]() { ++lost; } );
+            QElapsedTimer clock;
+            clock.start();
+            while( !lost && clock.elapsed() < 10000 ) QCoreApplication::processEvents( QEventLoop::AllEvents, 10 );
+            sleepMs( 2 * AnalysisPump::kTurnWaitMs );
+            QCoreApplication::processEvents();
+        }
+        catch( ... ) { escaped = true; }
+        ASSERT_FALSE( escaped );
+        ASSERT_EQ( 1, ran );
+        ASSERT_EQ( 1, lost );
+        ASSERT_EQ( k + 1, asked );
+    }
+}
+
+// The progress stood behind the settings, so two throws on their way back left it on the screen for good. The full screen has its own
+// one, and that stayed on the picture.
+TEST(LookAssistAnalysisPump, TheProgressGoesAlsoWhenTheSettingsDoNotGoBack)
+{
+    for( int throws = 0; throws <= 3; ++throws )
+    {
+        bool progress = true, overlay = true, escaped = false, back = false;
+        int tries = 0, toldAgain = 0;
+        try
+        {
+            look_assist_lifecycle::endAfterAnalysisException( [&]() { progress = false; }, [&]() { overlay = false; }, [&]()
+            {
+                if( ++tries <= throws ) throw std::bad_alloc();
+                back = true;
+            }, [&]() { ++toldAgain; if( throws == 3 ) throw std::bad_alloc(); } );
+        }
+        catch( ... ) { escaped = true; }
+        ASSERT_FALSE( escaped );
+        ASSERT_FALSE( progress );
+        ASSERT_FALSE( overlay );
+        ASSERT_EQ( throws < 2, back );
+        ASSERT_EQ( throws == 0 ? 1 : 2, tries );
+        ASSERT_EQ( throws == 0 ? 0 : 1, toldAgain );
+    }
+    // And each of the three runs when another one throws.
+    const auto tell = []() {};
+    bool overlay = true, back = false;
+    look_assist_lifecycle::endAfterAnalysisException( []() { throw std::bad_alloc(); }, [&overlay]() { overlay = false; }, [&back]() { back = true; }, tell );
+    ASSERT_FALSE( overlay );
+    ASSERT_TRUE( back );
+    bool progress = true;
+    back = false;
+    look_assist_lifecycle::endAfterAnalysisException( [&progress]() { progress = false; }, []() { throw std::bad_alloc(); }, [&back]() { back = true; }, tell );
+    ASSERT_FALSE( progress );
+    ASSERT_TRUE( back );
+}
+
+// A slider tells the clip about a value only when the value changes. Three of them go back, and telling the clip throws at every place
+// where it can, once and at each pair of two places, also where it is told once more. The clip never ends with another value than its
+// slider shows, and every setting is back unless both tries of putting them back threw.
+TEST(LookAssistAnalysisPump, TheClipFollowsASliderThatMovedInATryThatThrew)
+{
+    const int kSettings = 3, kBaseline = 2048, kMoved = 2040;
+    const int kPlaces = 2 * kSettings + 2 * kSettings;   // two tries of putting all back, and two of telling each again
+    int thrownWhileToldAgain = 0;
+    for( int first = 0; first <= kPlaces; ++first )   // 0: nothing throws
+    {
+        for( int second = first; second <= kPlaces; ++second )   // the same place: only one throw
+        {
+            std::vector<int> slider( kSettings, kMoved ), clip( kSettings, kMoved );
+            int told = 0;
+            bool putBack = false;
+            const auto tell = [&]( int i )
+            {
+                ++told;
+                if( told == first || told == second ) throw std::bad_alloc();
+                clip[i] = slider[i];
+            };
+            look_assist_lifecycle::putBackWithTwoTries( [&]()
+            {
+                for( int i = 0; i < kSettings; ++i )
+                {
+                    if( slider[i] == kBaseline ) continue;
+                    slider[i] = kBaseline;
+                    tell( i );
+                }
+                putBack = true;
+            }, [&]()
+            {
+                const int before = told;
+                for( int i = 0; i < kSettings; ++i ) look_assist_lifecycle::deliverWithTwoTries( [&]() { tell( i ); } );
+                thrownWhileToldAgain += told - before - kSettings;
+            } );
+            ASSERT_TRUE( putBack || second > first );   // one throw never ends both tries
+            for( int i = 0; i < kSettings; ++i )
+            {
+                ASSERT_EQ( slider[i], clip[i] );
+                ASSERT_TRUE( !putBack || clip[i] == kBaseline );
+            }
+        }
+    }
+    ASSERT_TRUE( thrownWhileToldAgain > 0 );
+}
+
+// The Film curve of a grade that failed goes back to the curve of before. The widget here stands in for Curves: it reads four lines, which
+// change together, and then gives each line to its channel of the engine, and every one of these steps can throw. After one throw the
+// widget, the engine and the receipt have the old curve.
+TEST(LookAssistAnalysisPump, TheCurveOfAFailedGradeGoesBackAfterOneThrow)
+{
+    struct Widget
+    {
+        QStringList lines, engine;
+        int step = 0, throwAt = 0;   // below 0: always
+        void mayThrow() { if( ++step == throwAt || throwAt < 0 ) throw std::bad_alloc(); }
+        void setConfiguration( const QString &text )
+        {
+            const QStringList read = text.split( QLatin1Char( '?' ) );
+            QStringList fresh;
+            for( int i = 0; i < 4; ++i ) { mayThrow(); fresh << read.value( i ); }
+            lines = fresh;
+            for( int i = 0; i < 4; ++i ) { mayThrow(); engine[i] = lines[i]; }
+        }
+    };
+    const QString base = ReceiptSettings().gradationCurve();
+    using namespace lookassist;
+    const QString film = lookAssistFilmGradationCurve( LookAssistScene::Night );
+    const QStringList baseLines = base.split( QLatin1Char( '?' ) ).mid( 0, 4 );
+    const QStringList filmLines = film.split( QLatin1Char( '?' ) ).mid( 0, 4 );
+    ASSERT_TRUE( baseLines.size() == 4 && filmLines.size() == 4 && baseLines != filmLines );
+    for( int throwAt = -1; throwAt <= 9; ++throwAt )   // 0 and 9: nothing throws
+    {
+        ReceiptSettings receipt;
+        receipt.setGradationCurve( film );
+        receipt.setLookAssistBaselineGradationCurve( base );
+        Widget widget;
+        widget.lines = widget.engine = filmLines;
+        widget.throwAt = throwAt;
+        look_assist_lifecycle::putBackWithTwoTries( [&]()
+        {
+            // As MainWindow::restoreLookAssistBaselineGradationCurve, whose text is compared by TheCurveGoesBackThroughTheHelper.
+            if( receipt.lookAssistBaselineGradationCurve().isEmpty() ) return;
+            const QString curve = lookAssistGradationCurveAfterFilmRestore( widget.lines.join( QLatin1Char( '?' ) ),
+                                                                            receipt.lookAssistBaselineGradationCurve() );
+            look_assist_lifecycle::putCurveBack( receipt, curve, [&]( const QString &shown ) { widget.setConfiguration( shown ); } );
+        }, []() {} );
+        if( throwAt < 0 )
+        {
+            ASSERT_TRUE( receipt.lookAssistBaselineGradationCurve() == base );   // not back, so what it takes to put it back stays
+            continue;
+        }
+        ASSERT_TRUE( lookAssistIsDefaultGradationCurve( widget.lines.join( QLatin1Char( '?' ) ) ) );
+        ASSERT_TRUE( widget.engine == widget.lines );
+        ASSERT_TRUE( lookAssistIsDefaultGradationCurve( receipt.gradationCurve() ) );
+        ASSERT_TRUE( receipt.lookAssistBaselineGradationCurve().isEmpty() );
+    }
+}
+
+// A graded thumbnail and its mark, with a throw at each place where one can happen: the mark finds no memory, the picture does not get in,
+// and the picture is in but somebody who is told about it throws. Each with and without a mark from before.
+TEST(LookAssistAnalysisPump, AThumbnailAndItsMarkGoInTogetherOrNotAtAll)
+{
+    enum Fault { None, InTheMark, BeforeThePicture, AfterThePicture };
+    for( const bool markedBefore : { false, true } )
+    {
+        for( const Fault fault : { None, InTheMark, BeforeThePicture, AfterThePicture } )
+        {
+            bool marked = markedBefore, newPicture = false, threw = false;
+            try
+            {
+                look_assist_lifecycle::publishGradedPicture(
+                    [&]()
+                    {
+                        if( marked ) return false;
+                        if( fault == InTheMark ) throw std::bad_alloc();
+                        marked = true;
+                        return true;
+                    },
+                    [&]()
+                    {
+                        if( fault == BeforeThePicture ) throw std::bad_alloc();
+                        newPicture = true;
+                        if( fault == AfterThePicture ) throw std::bad_alloc();
+                    },
+                    [&]() { return newPicture; },
+                    [&]() { marked = false; } );
+            }
+            catch( const std::bad_alloc & ) { threw = true; }
+            const bool in = fault == None || fault == AfterThePicture || ( fault == InTheMark && markedBefore );
+            ASSERT_EQ( in, newPicture );
+            ASSERT_EQ( in || markedBefore, marked );
+            ASSERT_EQ( fault != None && !( fault == InTheMark && markedBefore ), threw );
+        }
+    }
+}
+
+// The settings that an apply moved before its analysis threw, after an edit of something else. Every combination of the values 0 to 3 and
+// of an owner: one goes back exactly when the apply moved it, nobody has moved it again and the user does not own it.
+TEST(LookAssistAnalysisPump, AMovedSettingGoesBackUnlessItIsTheUsers)
+{
+    int wentBack = 0;
+    for( const bool owned : { false, true } )
+        for( int before = 0; before <= 3; ++before )
+            for( int left = 0; left <= 3; ++left )
+                for( int now = 0; now <= 3; ++now )
+                {
+                    const bool back = look_assist_lifecycle::movedSettingGoesBack( owned, left, before, now );
+                    ASSERT_EQ( !owned && left != before && now == left, back );
+                    wentBack += back;
+                }
+    ASSERT_EQ( 12, wentBack );
+    // No value from before, and one that was chosen again since the apply.
+    ASSERT_FALSE( look_assist_lifecycle::movedSettingGoesBack( false, 2, -1, 2 ) );
+    ASSERT_FALSE( look_assist_lifecycle::movedSettingGoesBack( false, -1, 0, 1 ) );
+
+    int receipt = 0, other = 0;
+    look_assist_lifecycle::MovedByApply moved;
+    ASSERT_FALSE( moved.isFrom( 0, nullptr, 0 ) );   // no dispatch yet
+    moved = { 7, &receipt, 3, 100, 200, 1 };
+    ASSERT_TRUE( moved.isFrom( 7, &receipt, 3 ) );
+    ASSERT_FALSE( moved.isFrom( 6, &receipt, 3 ) );
+    ASSERT_FALSE( moved.isFrom( 7, &other, 3 ) );
+    ASSERT_FALSE( moved.isFrom( 7, &receipt, 4 ) );   // the same clip, opened again
+}
+
 TEST(LookAssistAnalysisPump, ExpiredWorkDoesNotRunOnEitherRoute)
 {
     AnalysisWorker worker;
@@ -443,6 +851,167 @@ TEST(LookAssistAnalysisPump, DeadlineAndTurnSliceSweepHoldsInvariants)
         }
     }
     pump.endSession();
+}
+
+// LOOK-ASSIST-WORKER-THROW-GUARDS-1: an exception out of a heavy call ended the app: on the worker nothing caught it, and with no
+// session it went up the GUI thread. The call now answers false, and the worker goes on.
+TEST(LookAssistAnalysisPump, AThrowOnTheWorkerAnswersFalseAndTheSameThreadTakesTheNextCall)
+{
+    const auto noDeadline =std::chrono::steady_clock::time_point::max();
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+    std::thread::id before, after;
+    ASSERT_TRUE( pump.call( noDeadline,[&]() { before = std::this_thread::get_id(); } ) );
+    ASSERT_FALSE( pump.call( noDeadline,[]() { throw std::bad_alloc(); } ) );
+    ASSERT_TRUE( pump.call( noDeadline,[&]() { after = std::this_thread::get_id(); } ) );
+    pump.endSession();
+    ASSERT_TRUE( before != std::this_thread::get_id() );
+    ASSERT_TRUE( before == after );
+}
+
+TEST(LookAssistAnalysisPump, AThrowWithNoSessionAnswersFalseAndDoesNotLeaveTheCall)
+{
+    const auto noDeadline =std::chrono::steady_clock::time_point::max();
+    AnalysisPump pump;
+    ASSERT_FALSE( pump.call( noDeadline,[]() { throw std::bad_alloc(); } ) );
+    ASSERT_FALSE( pump.call( noDeadline,[]() { throw 1; } ) );
+    ASSERT_TRUE( pump.call( noDeadline,[]() {} ) );
+}
+
+TEST(LookAssistAnalysisPump, AThrowBeforeTheHeavyCallAnswersFalseAndTheSameThreadTakesTheNextCall)
+{
+    const auto noDeadline =std::chrono::steady_clock::time_point::max();
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+    std::thread::id hookRanOn, after;
+    pump.setBeforeHeavyHookForTest( [&]()
+    {
+        hookRanOn = std::this_thread::get_id();
+        throw std::bad_alloc();
+    } );
+    bool heavyRan = false;
+    ASSERT_FALSE( pump.call( noDeadline,[&]() { heavyRan = true; } ) );
+    pump.setBeforeHeavyHookForTest( nullptr );
+    ASSERT_FALSE( heavyRan );
+    ASSERT_TRUE( pump.call( noDeadline,[&]() { after = std::this_thread::get_id(); } ) );
+    pump.endSession();
+    ASSERT_TRUE( hookRanOn != std::this_thread::get_id() );
+    ASSERT_TRUE( hookRanOn == after );
+}
+
+#ifdef _OPENMP
+TEST(LookAssistAnalysisPump, AThrowLeavesTheWorkerItsOwnThreadCount)
+{
+    struct Team
+    {
+        int threads = omp_get_max_threads();
+        int dynamic = omp_get_dynamic();
+        bool operator==( const Team &o ) const { return threads == o.threads && dynamic == o.dynamic; }
+    };
+    struct RestoreCaller
+    {
+        Team team;
+        ~RestoreCaller()
+        {
+            omp_set_num_threads( team.threads );
+            omp_set_dynamic( team.dynamic );
+        }
+    } restoreCaller;
+
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    // Posted past the pump: what the worker itself is set to, outside every call.
+    const auto teamOfTheWorker = [&worker]()
+    {
+        const auto team = std::make_shared<Team>();
+        const auto read = std::make_shared<QSemaphore>();
+        worker.post( [team, read]()
+        {
+            *team = Team();
+            read->release();
+        } );
+        ASSERT_TRUE( read->tryAcquire( 1, 10000 ) );
+        return *team;
+    };
+    const Team before = teamOfTheWorker();
+    omp_set_num_threads( before.threads + 1 );
+    omp_set_dynamic( !before.dynamic );
+    const Team caller;
+    ASSERT_FALSE( caller == before );
+
+    pump.beginSession( &worker );
+    Team during;
+    const bool ok = pump.call( std::chrono::steady_clock::time_point::max(), [&during]()
+    {
+        during = Team();
+        throw std::bad_alloc();
+    } );
+    pump.endSession();
+    ASSERT_FALSE( ok );
+    ASSERT_TRUE( during == caller );   // the call did change the worker, so there was something to put back
+    ASSERT_TRUE( teamOfTheWorker() == before );
+}
+#endif
+
+// Every caller that undoes a failed measurement goes by this count, so a budget that ran out must not be in it.
+TEST(LookAssistAnalysisPump, AThrowIsCountedOnceAndAnExpiredBudgetIsNot)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto noDeadline =Clock::time_point::max();
+    const auto outlast = []( AnalysisPump &pump )
+    {
+        const auto until = Clock::now() + std::chrono::milliseconds( 20 );
+        return pump.call( until, [until]() { while( Clock::now() < until ) {} } );
+    };
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    unsigned long long expected = 0;
+    ASSERT_EQ( expected, pump.failedCalls() );
+    for( const bool session : { false, true } )
+    {
+        if( session ) pump.beginSession( &worker );
+        ASSERT_TRUE( pump.call( noDeadline,[]() {} ) );
+        ASSERT_FALSE( pump.call( Clock::now(), []() {} ) );
+        ASSERT_FALSE( outlast( pump ) );
+        ASSERT_EQ( expected, pump.failedCalls() );
+        ASSERT_FALSE( pump.call( noDeadline,[]() { throw std::bad_alloc(); } ) );
+        ASSERT_EQ( ++expected, pump.failedCalls() );
+        ASSERT_TRUE( pump.call( noDeadline,[]() {} ) );
+        ASSERT_EQ( expected, pump.failedCalls() );
+    }
+    pump.endSession();
+    ASSERT_EQ( expected, pump.failedCalls() );
+}
+
+// The C caller of the raw decoder catches what the decoder throws. The render that asked has no picture then, or a black one, and some
+// callers go on from both. So the call answers for the throw, whatever its render said.
+extern "C" void stubDecoderThrew( void );
+TEST(LookAssistAnalysisPump, ACallInWhichTheDecoderThrewIsAFailedCall)
+{
+    const auto noDeadline = std::chrono::steady_clock::time_point::max();
+    AnalysisWorker worker;
+    for( const bool session : { false, true } )
+    {
+        AnalysisPump pump;
+        if( session ) pump.beginSession( &worker );
+        ASSERT_TRUE( pump.call( noDeadline, []() {} ) );
+        ASSERT_FALSE( pump.call( noDeadline, []() { stubDecoderThrew(); } ) );
+        ASSERT_EQ( 1ull, pump.failedCalls() );
+        ASSERT_TRUE( pump.call( noDeadline, []() {} ) );
+        if( session ) pump.endSession();
+        ASSERT_EQ( 1ull, pump.failedCalls() );
+    }
+}
+
+TEST(LookAssistAnalysisPump, AnApplyIsUndoneOnlyAfterAThrowWithNoGradeAndNoThreadStillRunning)
+{
+    for( const bool failed : { false, true } )
+        for( const bool landed : { false, true } )
+            for( const int inFlight : { 0, 1, 2 } )
+                ASSERT_EQ( failed && !landed && inFlight == 0,
+                           look_assist_lifecycle::undoAfterAnalysisException( failed, landed, inFlight ) );
 }
 
 TEST(LookAssistAnalysisPump, LateIdleIsNeverAccepted)
@@ -812,16 +1381,26 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     // The worker's deadline cleanup is a third delivery. It must be held too,
     // and must never clear a different generation or receipt after the hold.
     ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
-    const int expiry = source.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]()" ) );
+    const int expiry = source.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt, threw]()" ) );
     ASSERT_TRUE( expiry >= 0 );
     const int end = source.indexOf( QStringLiteral( "}, Qt::QueuedConnection );" ), expiry );
     ASSERT_TRUE( end > expiry );
-    const auto cleanup = source.mid( expiry, end - expiry );
-    const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) );
-    const int generation = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() != dispatchGeneration" ) );
-    const int target = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget != receipt ) return;" ) );
-    const int clear = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
-    ASSERT_TRUE( hold >= 0 && generation > hold && target > generation && clear > target );
+    ASSERT_TRUE( source.mid( expiry, end - expiry ).contains( QStringLiteral( "endAsyncLookAssistWithoutResult( dispatchGeneration, receipt, threw );" ) ) );
+    // runWhenIdle keeps it out of an open session, as runOrHold does (AQueuedCleanupIsHeldByASessionThatOpensWhileItWaits).
+    const QString cleanup = functionBody( source, QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) );
+    const int current = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() == generation && m_lookAssistAsyncTarget == receipt;" ) );
+    const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runWhenIdle( this," ) );
+    // The work and the way without memory each ask, and each leaves before it clears the target when the answer is no.
+    const QString question = QStringLiteral( "if( !current() )" );
+    const QString cleared = QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" );
+    const int asked = cleanup.indexOf( question );
+    const int clear = cleanup.indexOf( cleared );
+    ASSERT_TRUE( current > 0 && hold > current && asked > hold && clear > asked );
+    ASSERT_TRUE( cleanup.mid( asked, clear - asked ).simplified().endsWith( QStringLiteral( "return; }" ) ) );
+    const int askedLost = cleanup.indexOf( question + QStringLiteral( " return;" ), clear );
+    ASSERT_TRUE( askedLost > clear && cleanup.indexOf( cleared, clear + 1 ) > askedLost );
+    ASSERT_EQ( 2, static_cast<int>( cleanup.count( question ) ) );
+    ASSERT_EQ( 2, static_cast<int>( cleanup.count( cleared ) ) );
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
@@ -1315,6 +1894,474 @@ TEST(LookAssistAnalysisPumpWiring, EachRendererOfTheAnalysisIsWrapped)
         ASSERT_TRUE( pumpCall >= 0 );
         ASSERT_TRUE( at - pumpCall < 160 );
     }
+}
+
+namespace
+{
+
+// The undo of an apply whose measurement threw, in the simplified text of MainWindow.cpp: it follows the apply at the three
+// places that own one, before the session ends, never at the nested master pass, and it leaves the clip as not graded.
+bool undoIsWired( const QString &source )
+{
+    const auto between = [&source]( const char *from, const char *to )
+    {
+        const int begin = source.indexOf( QString::fromLatin1( from ) );
+        const int end = begin < 0 ? -1 : source.indexOf( QString::fromLatin1( to ), begin );
+        return end > begin ? source.mid( begin, end - begin ) : QString();
+    };
+    const QString undone = QStringLiteral( "undoLookAssistAfterAnalysisException( receipt );" );
+    const QString route = between( "void MainWindow::applyLookAssistFromFrameReady(", "MainWindow::LookAssistApplyTimingScope::LookAssistApplyTimingScope(" );
+    const QString routed = QStringLiteral( "prepareBaselineBeforeApply( receipt ); applyLookAssistToReceipt( receipt, analysisFrame ); " ) + undone;
+    const int inlineAt = route.indexOf( routed + QStringLiteral( " return; }" ) );
+    const int sessionAt = inlineAt < 0 ? -1 : route.indexOf( routed, inlineAt + 1 );
+    if( sessionAt < 0 || route.indexOf( QStringLiteral( "m_lookAssistPump.endSession()" ), sessionAt ) < 0 ) return false;
+    if( !source.contains( QStringLiteral( "applyLookAssistToReceipt( receipt ); " ) + undone + QStringLiteral( " m_lookAssistApplied.markApplied( receipt );" ) ) ) return false;
+    if( source.count( undone ) != 3 ) return false;
+
+    const QString undo = between( "void MainWindow::undoLookAssistAfterAnalysisException(", "void MainWindow::applyLookAssistToReceipt(" );
+    // Before the decision, which leaves the sliders alone while a worker still runs: nothing of the abandoned apply is a result.
+    const int withdraw = undo.indexOf( QStringLiteral(
+        "if( callFailed && !receipt->lookAssistGradeLanded() ) m_lastLookAssistDiagnosticsValid = false;" ) );
+    const int decide = undo.indexOf( QStringLiteral( "look_assist_lifecycle::undoAfterAnalysisException( callFailed, "
+        "receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) ) return;" ) );
+    // Putting the settings back takes memory, and so does the record. The caller behind it ends the session of the pump, so neither lets
+    // an exception out, and both progress displays are gone before.
+    const int guarded = undo.indexOf( QStringLiteral( "look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, "
+        "[this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]() {" ) );
+    const int restore = undo.indexOf( QStringLiteral( "if( !receipt->lookAssistBaselineValid() ) return; restoreLookAssistBaseline( receipt );" ) );
+    const int captured = undo.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt ); }, [this]() { tellBaselineSettingsAgain(); } );" ) );
+    const int log = undo.indexOf( QStringLiteral( "try { logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), "
+        "QStringLiteral(\"reason=analysis_exception\") ); } catch( ... ) {}" ) );
+    return withdraw > 0 && decide > withdraw && guarded > decide && restore > guarded && captured > restore && log > captured;
+}
+
+} // namespace
+
+TEST(LookAssistAnalysisPumpWiring, AnApplyWhoseMeasurementThrewIsUndoneAtItsThreeCallers)
+{
+    const QString source = mainWindowSource().simplified();
+    ASSERT_TRUE( undoIsWired( source ) );
+    const int undoAt = source.indexOf( QStringLiteral( "void MainWindow::undoLookAssistAfterAnalysisException(" ) );
+    for( const char *step : { "m_lastLookAssistDiagnosticsValid = false;", "restoreLookAssistBaseline( receipt );", "look_assist_lifecycle::baselineCaptured( *receipt );", "hideAutoPlayNextFullscreenOverlay();", "clearLookAssistProgress();",
+             "tellBaselineSettingsAgain();", "look_assist_lifecycle::endAfterAnalysisException(", "catch( ... ) {}" } )
+    {
+        QString without = source;
+        without.remove( without.indexOf( QString::fromLatin1( step ), undoAt ), static_cast<int>( std::strlen( step ) ) );
+        ASSERT_EQ( source.size() - static_cast<int>( std::strlen( step ) ), without.size() );
+        ASSERT_FALSE( undoIsWired( without ) );
+    }
+}
+
+// With Dynamic off, "no answer" keeps the measurement of an earlier picture, and the grade lands on it. That is for a budget that ran
+// out. A render that threw is a render that failed, so the exception must not reach the pump.
+TEST(LookAssistAnalysisPumpWiring, AThrowInTheMeasurementAfterTheLookIsAFailedRender)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int measure = apply.indexOf( QStringLiteral( "auto measurePostLook = [&]" ) );
+    ASSERT_TRUE( measure > 0 );
+    const QString body = apply.mid( measure, apply.indexOf( QStringLiteral( "auto analyzePostAppliedLook = [&]" ), measure ) - measure );
+    ASSERT_TRUE( body.contains( QStringLiteral( "bool postRendered = false;" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( body.count( QStringLiteral( "m_lookAssistPump.call(" ) ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( postRendered, [&]()" ) ) );
+}
+
+// Most calls end the apply when they have no answer. These three go on without one, so after a throw a grade would land on a
+// measurement that was never made: the scene, the white balance, and the search for a brighter frame.
+TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAThrowInACallThatTheApplyGoesOnFrom)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    ASSERT_TRUE( apply.contains( QStringLiteral(
+        "s_lookAssistMasterScenePass ? LookAssistRenderFn() : LookAssistRenderFn( renderProcessed ) ); } if( analysisThrew() ) return;" ) ) );
+    const int solved = apply.indexOf( QStringLiteral( "wb = resolveLookAssistWhiteBalance(" ) );
+    const int stopped = apply.indexOf( QStringLiteral( "&preset ); } if( analysisThrew() ) return;" ), solved );
+    ASSERT_TRUE( solved > 0 && stopped > solved );
+    ASSERT_TRUE( stopped < apply.indexOf( QStringLiteral( "if( wb.legacyBalance && !s_lookAssistMasterScenePass )" ) ) );
+    // The search answers true after a throw, and each of its callers, the two queued landings as well, returns on true.
+    const QString search = functionBody( mainWindowSource(), QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) ).simplified();
+    const int asked = search.indexOf( QStringLiteral( "const auto failedCallsBefore = m_lookAssistPump.failedCalls(); if( !m_lookAssistPump.call(" ) );
+    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }" ) );
+    ASSERT_TRUE( asked > 0 && threw > asked );
+    const int captured = search.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ), threw );
+    const int answered = search.indexOf( QStringLiteral( "return true; }" ), threw );
+    ASSERT_TRUE( captured > threw && answered > captured );
+    const QString between = search.mid( threw, answered - threw );
+    ASSERT_EQ( between.count( QLatin1Char( '{' ) ), between.count( QLatin1Char( '}' ) ) );   // the answer of that same branch
+    ASSERT_EQ( 3, static_cast<int>( apply.count( QStringLiteral( "tryRetryLookAssistOnBrighterProcessedFrame(" ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( apply.count( QStringLiteral(
+        "if( tryRetryLookAssistOnBrighterProcessedFrame( activeReceipt, r.analysisFrame ) ) { return; }" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( apply.count( QStringLiteral(
+        "tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) ) { return; }" ) ) ) );
+}
+
+// A post-look render that threw leaves no statistics, and with none the safety check can keep the look. So the throw is counted
+// where it is caught, also when the budget ran out meanwhile, and nothing lands after one: not the look, not the safety fallback.
+TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAPostLookRenderThatThrew)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int measure = apply.indexOf( QStringLiteral( "auto measurePostLook = [&]" ) );
+    const QString body = apply.mid( measure, apply.indexOf( QStringLiteral( "auto analyzePostAppliedLook = [&]" ), measure ) - measure );
+    ASSERT_TRUE( body.contains( QStringLiteral( "processingFreeClone( postClone ); postRender = PostRender::Failed; m_lookAssistPump.noteFailedCall(); throw; }" ) ) );
+    // The walk, the raw candidates and the flavor ask for the next render without a look at the last one. After a throw there is none.
+    const int over = body.indexOf( QStringLiteral( "if( analysisThrew() ) return false;" ) );
+    ASSERT_TRUE( over > 0 && over < body.indexOf( QStringLiteral( "postRender = PostRender::Refused;" ) ) );
+
+    ASSERT_EQ( 1, static_cast<int>( apply.count( QStringLiteral( "if( analysisThrew() ) return; bool recoveredFloor = false;" ) ) ) );
+    const int guard = apply.indexOf( QStringLiteral(
+        "if( analysisThrew() ) return; // both landings are below if( safetyAction == LookAssistSafetyAction::RevertBaseline )" ) );
+    const int landed = apply.indexOf( QStringLiteral( "receipt->setLookAssistGradeLanded( true );" ), guard );
+    ASSERT_TRUE( guard > measure && landed > guard );
+    ASSERT_EQ( 2, static_cast<int>( apply.mid( guard ).count( QStringLiteral( "receipt->setLookAssistGradeLanded( true );" ) ) ) );
+    // After the last measurement and before both: none is asked for between the check and the second landing.
+    const int second = apply.indexOf( QStringLiteral( "receipt->setLookAssistGradeLanded( true );" ), landed + 1 );
+    ASSERT_FALSE( apply.mid( guard, second - guard ).contains( QStringLiteral( "analyzePostAppliedLook()" ) ) );
+    ASSERT_FALSE( apply.mid( guard, second - guard ).contains( QStringLiteral( "measurePostLook(" ) ) );
+}
+
+// The queued landings publish their diagnostics before that search and do not come past the undo, so the search withdraws them.
+TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWithdrawsTheDiagnosticsOfAQueuedLanding)
+{
+    const QString search = functionBody( mainWindowSource(), QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) ).simplified();
+    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }" ) );
+    const int withdraw = search.indexOf( QStringLiteral( "m_lastLookAssistDiagnosticsValid = false;" ), threw );
+    ASSERT_TRUE( threw > 0 && withdraw > threw );
+    // The landing put the grade back but not the RAW levels, which the undo of an apply does. So the whole baseline goes back here.
+    const int restore = search.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ), withdraw );
+    ASSERT_TRUE( restore > withdraw && restore < search.indexOf( QStringLiteral( "return true; }" ), threw ) );
+}
+
+namespace
+{
+
+// One record for a search that threw, whoever asked for it, in the simplified text of MainWindow.cpp. The search writes it, and it marks
+// the failed call as undone first, so the undo behind the direct caller finds nothing left to do. The queued landings must not take the
+// undo instead: the worker counts itself out only after its landing is queued, and the undo writes nothing while one is counted.
+bool aSearchThatThrewHasOneRecord( const QString &source )
+{
+    const int begin = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
+    const int threw = source.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) { clearLookAssistProgress(); return false; }" ), begin );
+    const int ends = source.indexOf( QStringLiteral( "return true; }" ), threw );
+    if( begin < 0 || threw < begin || ends < threw ) return false;
+    const QString branch = source.mid( threw, ends - threw );
+    const QString record = QStringLiteral( "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" );
+    const int undone = branch.indexOf( QStringLiteral( "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();" ) );
+    // The record takes memory, so it comes last: without any, the settings and the diagnostics are back all the same, as in the undo.
+    const int restored = branch.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ) );
+    // Putting them back takes memory too, and so does the record. The queued callers catch nothing, so neither lets an exception out. And
+    // no caller clears the progress after this answer, so it has to go also when the settings do not go back. So has that of the full screen.
+    const int guarded = branch.indexOf( QStringLiteral( "look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, "
+        "[this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]() { restoreLookAssistBaseline( receipt );" ) );
+    if( guarded < 0 || restored < guarded || undone < restored || branch.count( record ) != 1 ) return false;
+    if( branch.indexOf( QStringLiteral( "}, [this]() { tellBaselineSettingsAgain(); } ); m_lookAssistFailedCallsSeen = " ) ) < restored ) return false;
+    if( branch.indexOf( QStringLiteral( "try { " ) + record + QStringLiteral( " } catch( ... ) {}" ) ) < undone ) return false;
+    // The undo asks for a failed call that is not marked, before anything else. It holds the second record, and the third is for a
+    // thread that threw, which queues no landing.
+    return source.count( record ) == 3 && source.contains( QStringLiteral(
+        "const bool callFailed = std::exchange( m_lookAssistFailedCallsSeen, failedCalls ) != failedCalls;" ) );
+}
+
+} // namespace
+
+// There is no harness that drives the window, so this reads its text.
+TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWritesOneRecordForEachOfItsThreeCallers)
+{
+    const QString source = mainWindowSource().simplified();
+    ASSERT_TRUE( aSearchThatThrewHasOneRecord( source ) );
+    const int search = source.indexOf( QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) );
+    for( const char *step : { "m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();",
+             "look_assist_lifecycle::endAfterAnalysisException(", "tellBaselineSettingsAgain();",
+             "logInteractionEvent( QStringLiteral(\"look_assist.apply.skip\"), QStringLiteral(\"reason=analysis_exception\") );" } )
+    {
+        QString without = source;
+        without.remove( without.indexOf( QString::fromLatin1( step ), search ), static_cast<int>( std::strlen( step ) ) );
+        ASSERT_EQ( source.size() - static_cast<int>( std::strlen( step ) ), without.size() );
+        ASSERT_FALSE( aSearchThatThrewHasOneRecord( without ) );
+    }
+    // The failed calls count from the start of an apply, so the mark of one search is not taken for the next apply's own failure.
+    ASSERT_TRUE( source.contains( QStringLiteral(
+        "if( m_lookAssistApplyTimingDepth == 0 ) m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();" ) ) );
+}
+
+// The opt-in analysis on its own thread does not run in the pump, so it asks for a throw of the decoder itself, and does so before each
+// render and before it delivers. Then nothing lands, the baseline goes back, and there is no automatic retry. The end of the thread
+// must not throw either: it is a destructor, so that would end the app with the worker still counted.
+TEST(LookAssistAnalysisPumpWiring, AnAnalysisOutsideThePumpAsksWhetherTheDecoderThrew)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int thread = apply.indexOf( QStringLiteral( "std::thread([this," ) );
+    const int made = apply.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder;" ), thread );
+    const int ends = apply.indexOf( QStringLiteral( "const bool threw = decoder.threw(); if( !threw && std::chrono::steady_clock::now() < workDeadline ) return;" ), made );
+    const int cancel = apply.indexOf( QStringLiteral( "auto isCancelled = [this, dispatchGeneration, workDeadline, decoder]() -> bool { return decoder.threw() || " ), ends );
+    const int landing = apply.indexOf( QStringLiteral( "std::function<void()> landAsyncResult" ), ends );
+    ASSERT_TRUE( thread > 0 && made > thread && ends > made && cancel > ends && landing > cancel );
+    ASSERT_TRUE( apply.lastIndexOf( QStringLiteral( "if( isCancelled() ) { return; }" ), landing ) > landing - 400 );
+    ASSERT_TRUE( apply.mid( made, ends - made ).contains( QStringLiteral( "try { finish(); } catch( ... ) {}" ) ) );
+    ASSERT_TRUE( apply.mid( ends, cancel - ends ).contains( QStringLiteral( "endAsyncLookAssistWithoutResult( dispatchGeneration, receipt, threw );" ) ) );
+    const QString finish = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) ).simplified();
+    const int marker = finish.indexOf( QStringLiteral( "if( !threw ) m_lookAssistApplied.clearIf( receipt ); else if( " ) );
+    const int withdraw = finish.indexOf( QStringLiteral( "m_lastLookAssistDiagnosticsValid = false;" ), marker );
+    const int restore = finish.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ), marker );
+    ASSERT_TRUE( marker > 0 && withdraw > marker && restore > withdraw );
+}
+
+// The thread of that analysis counts itself out only after it has queued its end, and putting the settings back drains every counted
+// thread without a limit. So the window asks first, as the undo of an apply does, and comes back later. This reads the text of the
+// window; what runWhenIdle does with the question is run by the rows AQueuedCleanup*.
+TEST(LookAssistAnalysisPumpWiring, TheEndOfAnAnalysisThreadIsPutOffWhileOneIsCounted)
+{
+    const QString finish = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) ).simplified();
+    const int later = finish.indexOf( QStringLiteral( "m_lookAssistPump.runWhenIdle( this," ) );
+    const int asks = finish.indexOf( QStringLiteral(
+        "return threw && ( current() || editedSince() ) && m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;" ), later );
+    const int ends = finish.indexOf( QStringLiteral( "look_assist_lifecycle::endAfterAnalysisException( [this]() { clearLookAssistProgress(); }, "
+        "[this]() { hideAutoPlayNextFullscreenOverlay(); }, [this, receipt]() { restoreLookAssistBaseline( receipt );" ), asks );
+    ASSERT_TRUE( later > 0 && asks > later && ends > asks );
+    ASSERT_EQ( 1, static_cast<int>( finish.count( QStringLiteral( "restoreLookAssistBaseline(" ) ) ) );
+    ASSERT_TRUE( finish.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt ); }, [this]() { tellBaselineSettingsAgain(); } );" ), ends ) > ends );
+    // Without the memory to come back, the clip does not stay in progress.
+    const int lost = finish.lastIndexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
+    ASSERT_TRUE( lost > ends && finish.indexOf( QStringLiteral( "clearLookAssistProgress();" ), lost ) > lost );
+    ASSERT_TRUE( finish.indexOf( QStringLiteral( "hideAutoPlayNextFullscreenOverlay();" ), lost ) > lost );
+}
+
+// An edit ends the analysis, and its cleanup did nothing after that: the RAW white that the apply had raised stayed. The window cannot be
+// built here, so this reads what is recorded at the dispatch, that the cleanup goes on after an edit, and what goes back then. Which of
+// the settings that is: AMovedSettingGoesBackUnlessItIsTheUsers.
+TEST(LookAssistAnalysisPumpWiring, AnEditDoesNotKeepWhatAFailedApplyHadMoved)
+{
+    const QString source = mainWindowSource();
+    const QString apply = functionBody( source, QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int levels = apply.indexOf( QStringLiteral( "applyRawLevelsAutoFix( receipt );" ) );
+    const int chroma = apply.indexOf( QStringLiteral( "toolButtonChromaSmoothChanged(); receipt->setChromaSmooth( 1 );" ), levels );
+    const int recorded = apply.indexOf( QStringLiteral( "m_movedByApply = { dispatchGeneration, receipt, m_clipOpenGeneration, "
+        "ui->horizontalSliderRawBlack->value(), ui->horizontalSliderRawWhite->value(), toolButtonChromaSmoothCurrentIndex() };" ), chroma );
+    ASSERT_TRUE( levels > 0 && chroma > levels && recorded > chroma );
+    ASSERT_TRUE( recorded < apply.indexOf( QStringLiteral( "std::thread([this," ) ) );
+
+    const QString finish = functionBody( source, QStringLiteral( "void MainWindow::endAsyncLookAssistWithoutResult(" ) ).simplified();
+    ASSERT_TRUE( finish.contains( QStringLiteral( "return m_movedByApply.isFrom( generation, receipt, m_clipOpenGeneration ) && m_fileLoaded "
+        "&& SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && receipt == ACTIVE_RECEIPT;" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "if( !current() ) { if( !threw || !editedSince() ) return; // Two tries, as for the whole baseline. "
+        "The second one skips a setting that the first one has moved already. "
+        "look_assist_lifecycle::putBackWithTwoTries( [this, receipt]() { putBackSettingsMovedByApply( receipt ); }, "
+        "[this]() { tellBaselineSettingsAgain(); } ); return; }" ) ) );
+
+    const QString back = functionBody( source, QStringLiteral( "void MainWindow::putBackSettingsMovedByApply(" ) ).simplified();
+    ASSERT_TRUE( back.contains( QStringLiteral( "if( m_slidersDetachedFromReceipt || !receipt->lookAssistBaselineValid() || receipt->lookAssistGradeLanded() ) return;" ) ) );
+    ASSERT_TRUE( back.contains( QStringLiteral( "owned.black, m_movedByApply.rawBlack, black, ui->horizontalSliderRawBlack->value() );" ) ) );
+    ASSERT_TRUE( back.contains( QStringLiteral( "owned.white, m_movedByApply.rawWhite, white, ui->horizontalSliderRawWhite->value() );" ) ) );
+    ASSERT_TRUE( back.contains( QStringLiteral( "setRawLevelSliders( blackBack ? black : -1, whiteBack ? white : -1 );" ) ) );
+    ASSERT_TRUE( back.contains( QStringLiteral( "setToolButtonChromaSmooth( chromaSmooth );" ) ) );
+    // The edit itself stays: no slider of the grade is touched.
+    for( const char *edited : { "setExposure(", "setContrast(", "setTemperature(", "restoreLookAssistBaseline(" } )
+        ASSERT_FALSE( back.contains( QString::fromLatin1( edited ) ) );
+    // A choice of the chroma smoothing since then is not the apply's any more.
+    ASSERT_TRUE( functionBody( source, QStringLiteral( "void MainWindow::toolButtonChromaSmoothChanged(" ) ).contains(
+        QStringLiteral( "m_movedByApply.chromaSmooth = -1;" ) ) );
+}
+
+// What is told again after a try that threw is everything that goes back. The names come from the text of the two functions that move the
+// sliders, so a slider that is added there and not here fails this row.
+TEST(LookAssistAnalysisPumpWiring, EverySettingThatGoesBackIsToldAgain)
+{
+    const QString source = mainWindowSource();
+    const QString tell = functionBody( source, QStringLiteral( "void MainWindow::tellBaselineSettingsAgain(" ) ).simplified();
+    // The whole body apart from the names, so nothing can stand in front of the loop or of a call.
+    const auto withoutNames = []( const QString &body )
+    {
+        const int from = body.indexOf( QStringLiteral( "{ ui->" ) ), to = body.indexOf( QStringLiteral( " };" ), from );
+        return from > 0 && to > from ? body.left( from ) + body.mid( to + 1 ) : QString();
+    };
+    const QString expected = QStringLiteral( "void MainWindow::tellBaselineSettingsAgain() { "
+        "look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth ); "
+        "const std::initializer_list<QAbstractSlider *> sliders = }; for( QAbstractSlider *slider : sliders ) "
+        "look_assist_lifecycle::deliverWithTwoTries( [slider]() { emit slider->valueChanged( slider->value() ); } ); "
+        "look_assist_lifecycle::deliverWithTwoTries( [this]() { toolButtonChromaSmoothChanged(); } );" );
+    ASSERT_TRUE( withoutNames( tell ) == expected );
+    ASSERT_FALSE( withoutNames( QString( tell ).replace( QStringLiteral( "for( QAbs" ), QStringLiteral( "if( false ) for( QAbs" ) ) ) == expected );
+    int moved = 0;
+    for( const char *signature : { "void MainWindow::restoreLookAssistBaseline(", "void MainWindow::setRawLevelSliders(" } )
+    {
+        const QStringList parts = functionBody( source, QString::fromLatin1( signature ) ).split( QStringLiteral( "->setValue(" ) );
+        ASSERT_TRUE( parts.size() > 1 );
+        for( int i = 0; i + 1 < parts.size(); ++i )
+        {
+            const QString name = parts[i].mid( parts[i].lastIndexOf( QStringLiteral( "ui->" ) ) );
+            ASSERT_TRUE( name.startsWith( QStringLiteral( "ui->horizontalSlider" ) ) );
+            ASSERT_TRUE( tell.contains( name + QLatin1Char( ',' ) ) || tell.contains( name + QStringLiteral( " }" ) ) );
+            ++moved;
+        }
+    }
+    ASSERT_EQ( 12, moved );   // eight of the grade, and black and white in both orders
+}
+
+// What TheCurveOfAFailedGradeGoesBackAfterOneThrow runs is what the window does.
+TEST(LookAssistAnalysisPumpWiring, TheCurveGoesBackThroughTheHelper)
+{
+    const QString restore = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::restoreLookAssistBaselineGradationCurve(" ) ).simplified();
+    ASSERT_TRUE( restore == QStringLiteral( "void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *receipt ) { "
+        "if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return; "
+        "const QString curve = lookAssistGradationCurveAfterFilmRestore( ui->labelCurves->configuration(), "
+        "receipt->lookAssistBaselineGradationCurve() ); "
+        "look_assist_lifecycle::putCurveBack( *receipt, curve, [this]( const QString &shown ) { ui->labelCurves->setConfiguration( shown ); } );" ) );
+}
+
+// The export of a clip with a moving look measures a curve when its apply left none. An apply that threw is over, so nothing is measured.
+TEST(LookAssistAnalysisPumpWiring, AnExportMeasuresNoCurveAfterAnApplyThatThrew)
+{
+    const QString handler = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::exportHandler(" ) ).simplified();
+    const int before = handler.indexOf( QStringLiteral( "const auto failedCallsBefore = m_lookAssistPump.failedCalls();" ) );
+    const int apply = handler.indexOf( QStringLiteral( "setSliders( m_exportQueue.first(), false );" ) );
+    const int sampled = handler.indexOf( QStringLiteral(
+        "sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore && ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
+    ASSERT_TRUE( before > 0 && apply > before && sampled > apply );
+    ASSERT_EQ( 1, static_cast<int>( handler.count( QStringLiteral( "sampleDynamicLookAssistCurve(" ) ) ) );
+    // The apply of an export can have measured a curve itself, after its grade landed and not in the pump. A throw in it counts as well.
+    const QString landed = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    // It is called straight from the window's own thread, so an exception of its own code ends in the guard and counts too.
+    const int first = landed.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder; bool sampledOk = false; "
+        "// Not in the pump, so what it throws ends here. const bool ended = look_assist_lifecycle::deliver( [&]() "
+        "{ sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
+    ASSERT_TRUE( first > 0 );
+    ASSERT_TRUE( landed.mid( first, 800 ).contains( QStringLiteral(
+        "&& !sampledCurve.isEmpty(); } ); if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();" ) ) );
+}
+
+// The picture of a thumbnail can find no memory in the window, and the app goes on now. The clip counts as one with a graded picture
+// only when it has it. Qt answers a scaling without memory with an empty picture and throws nothing, so that is asked for before anything
+// of the clip changes. The window is not built here, so this reads its text; the order is run by AThumbnailAndItsMarkGoInTogetherOrNotAtAll.
+TEST(LookAssistAnalysisPumpWiring, AThumbnailCountsAsGradedOnlyWhenItsPictureIsThere)
+{
+    const QString source = mainWindowSource().simplified();
+    const int landing = source.indexOf( QStringLiteral( "m_sessionThumbnailLookAssistWorker.setCallback(" ) );
+    const int landed = source.indexOf( QStringLiteral(
+        "if( targetReceipt->lookAssistGradeLanded() ) { m_preGradedThumbnailClips.insert( result.clipPtrKey ); return; }" ), landing );
+    const int empty = source.indexOf( QStringLiteral( "if( pic.isNull() ) return;" ), landed );
+    const int made = source.indexOf( QStringLiteral( "const QIcon icon( pic );" ), empty );
+    const int published = source.indexOf( QStringLiteral( "look_assist_lifecycle::publishGradedPicture(" ), made );
+    const int counted = source.indexOf( QStringLiteral( "m_preGradedThumbnailClips.insert( result.clipPtrKey ); return true; }" ), published );
+    const int picture = source.indexOf( QStringLiteral( "m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), icon, Qt::DecorationRole );" ), counted );
+    const int shown = source.indexOf( QStringLiteral( "return targetClip->getPreview().cacheKey() == icon.cacheKey();" ), picture );
+    const int taken = source.indexOf( QStringLiteral( "m_preGradedThumbnailClips.remove( result.clipPtrKey );" ), shown );
+    ASSERT_TRUE( landing > 0 && landed > landing && empty > landed && made > empty && published > made );
+    ASSERT_TRUE( counted > published && picture > counted && shown > picture && taken > shown );
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "m_preGradedThumbnailClips.insert(" ) ) ) );
+    // Nothing of the clip changes in front of that question.
+    ASSERT_FALSE( source.mid( landed, empty - landed ).contains( QStringLiteral( "setData(" ) ) );
+}
+
+// On master such a throw ended the app. The export went on instead, wrote a file with the look of the baseline, ran the script and said
+// that it was ready. The job fails now, for the throw of its apply and for that of its own curve, before it writes a file. There is no
+// harness that drives an export of the window, so this reads its text.
+TEST(LookAssistAnalysisPumpWiring, AnExportWhoseMeasurementThrewIsAFailedJob)
+{
+    const QString handler = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::exportHandler(" ) ).simplified();
+    const int measured = handler.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder; bool sampledOk = false; "
+        "// Not in the pump, so what it throws ends here. const bool ended = look_assist_lifecycle::deliver( [&]()" ) );
+    const int counted = handler.indexOf( QStringLiteral(
+        "&& !exportCurve.isEmpty(); } ); if( !ended || decoder.threw() ) m_lookAssistPump.noteFailedCall();" ), measured );
+    const int failed = handler.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() != failedCallsBefore ) { m_exportOutcome.jobFailed();" ), counted );
+    ASSERT_TRUE( measured > 0 && counted > measured && failed > counted );
+    const int over = handler.indexOf( QStringLiteral( "emit exportReady(); return; }" ), failed );
+    ASSERT_TRUE( over > failed );
+    const QString branch = handler.mid( failed, over - failed );
+    ASSERT_TRUE( branch.contains( QStringLiteral( "reason=analysis_exception" ) ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral( "was not exported: the Look Assist analysis of the clip failed." ) ) );
+    // The record and the message take memory. Each has a guard, so a lost record leaves the message, and the next job has its turn.
+    ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]() { logInteractionEvent(" ) ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral( "look_assist_lifecycle::deliver( [&]() { QMessageBox::warning(" ) ) );
+    // No writer starts in front of it. What the end of the batch is then, and that nothing takes the failure back: ExportBatchOutcome.*.
+    for( const char *writer : { "startExportCdng(", "startExportAVFoundation(", "startExportMlv(", "startExportPipe(" } )
+        ASSERT_TRUE( handler.indexOf( QLatin1String( writer ) ) > over );
+}
+
+// The evidence of a rendered export is two lines. The first one was written before the second one was made, so without memory for the
+// second a failed analysis had left a record. QString takes its memory inside Qt, where no seam of the test programs reaches it, so this
+// reads the text. A reader of the log that refuses the second line still leaves the first one.
+TEST(LookAssistAnalysisPumpWiring, TheEvidenceOfABatchAnalysisIsMadeBeforeItIsWritten)
+{
+    QFile file( repo_file_path( QStringLiteral( "src/batch/ReceiptApplier.cpp" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QString::fromUtf8( file.readAll() ).simplified();
+    const int controls = source.indexOf( QStringLiteral( "controlsLine = QStringLiteral(\"[BATCH] LOOK_ASSIST controls \")" ) );
+    const int applied = source.indexOf( QStringLiteral( "const QString appliedLine = QStringLiteral( \"[BATCH] LOOK_ASSIST applied " ), controls );
+    const int written = source.indexOf( QStringLiteral(
+        "if( !controlsLine.isEmpty() ) BatchLogger::out( controlsLine ); BatchLogger::out( appliedLine ); return true;" ), applied );
+    ASSERT_TRUE( controls > 0 && applied > controls && written > applied );
+    ASSERT_FALSE( source.mid( controls, written - controls ).contains( QStringLiteral( "BatchLogger::out(" ) ) );
+}
+
+// Everything that the white balance still asks for after a throw is refused, so nothing renders for a grade that cannot land. That is
+// the solve of the patch and every render, in either order, and the scene's own render too.
+TEST(LookAssistAnalysisPumpWiring, NothingIsRenderedForTheSceneOrTheWhiteBalanceAfterAThrow)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const auto refusesBeforeItsCall = [&apply]( const char *begin, const char *refusal )
+    {
+        const int at = apply.indexOf( QString::fromLatin1( begin ) );
+        const int refuses = at < 0 ? -1 : apply.indexOf( QString::fromLatin1( refusal ), at );
+        return refuses > at && refuses < apply.indexOf( QStringLiteral( "m_lookAssistPump.call(" ), at );
+    };
+    ASSERT_TRUE( refusesBeforeItsCall( "auto renderProcessed = [&]", "|| analysisThrew() ) return false;" ) );
+    ASSERT_TRUE( refusesBeforeItsCall( "const auto renderOnAnalysisWorker = [this, analysisThrew]", "if( analysisThrew() ) return false;" ) );
+    ASSERT_TRUE( refusesBeforeItsCall( "solveSegment( &m_lookAssistApplyTiming.solveMs ); wb = resolveLookAssistWhiteBalance( wbRequest, [&]",
+        "if( analysisThrew() ) { if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp; return; }" ) );
+    // Each renderer that the shared decisions get goes through that check.
+    ASSERT_EQ( 4, static_cast<int>( apply.count( QStringLiteral( "= renderOnAnalysisWorker( ReceiptApplier::lookAssist" ) ) ) );
+}
+
+// The dump of the final picture measures as well, and it was the last thing before one landing and after the other.
+TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAPictureDumpThatThrew)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const QString landing = QStringLiteral( "receipt->setLookAssistGradeLanded( true );" );
+    const int guard = apply.indexOf( QStringLiteral( "if( analysisThrew() ) return; // both landings are below" ) );
+    const int revert = apply.indexOf( QStringLiteral( "dumpFinalPicture( receipt->exposure(), QStringLiteral(\"revert\") );" ), guard );
+    const int revertStops = apply.indexOf( QStringLiteral( "if( analysisThrew() ) return;" ), revert );
+    const int revertLands = apply.indexOf( landing, guard );
+    ASSERT_TRUE( guard > 0 && revert > guard && revertStops > revert && revertLands > revertStops );
+    const int keep = apply.indexOf( QStringLiteral( "dumpFinalPicture( receipt->exposure(), retreatKept" ), revertLands );
+    const int keepStops = apply.indexOf( QStringLiteral( "if( analysisThrew() ) return;" ), keep );
+    const int keepLands = apply.indexOf( landing, revertLands + 1 );
+    ASSERT_TRUE( keep > revertLands && keepStops > keep && keepLands > keepStops );
+    ASSERT_EQ( 2, static_cast<int>( apply.count( QStringLiteral( "dumpFinalPicture( receipt->exposure()," ) ) ) );
+    // A dump that threw is not followed by another one.
+    ASSERT_TRUE( apply.contains( QStringLiteral(
+        "auto dumpLivePicture = [&]( const QString &fileName ) -> QString { if( analysisThrew() ) return QString();" ) ) );
+    ASSERT_TRUE( apply.contains( QStringLiteral( "for( const QString &state : dumpStates ) { if( analysisThrew() ) break;" ) ) );
+}
+
+// The decoder says itself how a first decode went, also after a throw. The window must not answer for it: a claim that it took back
+// could belong to a decode that still ran, and then two readers had the frame at once.
+TEST(LookAssistAnalysisPumpWiring, TheWindowTakesNoClaimFromAReaderThatStillDecodes)
+{
+    ASSERT_FALSE( mainWindowSource().contains( QStringLiteral( "MLV_FRAME_HEALTH_" ) ) );
+    ASSERT_FALSE( mainWindowSource().contains( QStringLiteral( "->frame_health" ) ) );
+}
+
+// The hook of the two batch rows throws in front of the analysis, so they cannot tell whether the analysis is inside the try as well.
+TEST(LookAssistAnalysisPumpWiring, TheBatchCatchHoldsTheAnalysisAndTheCurveOfADngClip)
+{
+    QFile file( repo_file_path( QStringLiteral( "src/batch/BatchRunner.cpp" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QString::fromUtf8( file.readAll() ).simplified();
+    const int begin = source.indexOf( QStringLiteral( "try { if( s_lookAssistHookForTests ) s_lookAssistHookForTests( mlvPath );" ) );
+    ASSERT_TRUE( begin > 0 );
+    const QString body = source.mid( begin, source.indexOf( QStringLiteral( "} catch( ... ) {" ), begin ) - begin );
+    ASSERT_TRUE( body.contains( QStringLiteral( "ReceiptApplier::applyHeadlessLookAssist(" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "ReceiptApplier::resolveBatchDynamicLookAssistCurve(" ) ) );
+}
+
+// A thread that made its job first and asked for the stop after could never end with no memory left: the job threw each time.
+TEST(LookAssistAnalysisPumpWiring, AThumbnailThreadAsksForTheStopBeforeItTakesMemory)
+{
+    QFile file( repo_file_path( QStringLiteral( "platform/qt/SessionThumbnailLookAssistWorker.h" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QString::fromUtf8( file.readAll() ).simplified();
+    const int loop = source.indexOf( QStringLiteral( "while (true) try {" ) );
+    const int stop = source.indexOf( QStringLiteral( "if (m_stopped->load(std::memory_order_acquire)) break;" ), loop );
+    ASSERT_TRUE( loop > 0 && stop > loop );
+    ASSERT_FALSE( source.mid( loop, stop - loop ).contains( QStringLiteral( "Job job" ) ) );
+    ASSERT_TRUE( source.indexOf( QStringLiteral( "Job job = std::move(m_queue.front());" ), stop ) > stop );
 }
 
 // Dot B1 regression pin: the progress callback passed to lookAssistDisplayMeter inside m_lookAssistPump.call

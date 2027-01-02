@@ -444,6 +444,7 @@ HEADERS += MainWindow.h \
            PlaybackPresentTrace.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \
+           ExportBatchOutcome.h \
            ExportReceiptClone.h \
            HdrClipProbe.h \
            LookLabelPolicy.h \

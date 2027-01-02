@@ -7,6 +7,7 @@
 #include "LookAssistAnalysis.h"
 #include "../mlv/analysis_io.h"
 #include <functional>
+#include <stdexcept>
 #include <utility>
 
 class ReceiptSettings;
@@ -42,6 +43,16 @@ public:
         ~AnalysisIoScope() { if (stop) mlvSwapAnalysisBudget(previous); }
         AnalysisIoScope(const AnalysisIoScope &) = delete;
         AnalysisIoScope &operator=(const AnalysisIoScope &) = delete;
+    };
+
+    // Made before a measurement, asked after it on the same thread. The C caller of the raw decoder catches what the decoder
+    // throws, so a render only says "no picture", as for a bad or a cancelled frame, or paints black. The throw goes on here.
+    class DecoderThrow
+    {
+        const unsigned long long before = mlvDecoderThrowsOfThisThread();
+    public:
+        bool threw() const { return mlvDecoderThrowsOfThisThread() != before; }
+        void passOn() const { if( threw() ) throw std::runtime_error( "the raw decoder threw" ); }
     };
 
     /* Apply all CDNG-relevant receipt settings to the MLV pipeline.
@@ -142,6 +153,11 @@ public:
                                         bool masterScenePass, AnalysisResult *result,
                                         const QString &evidenceId = QString(),
                                         const std::function<bool()> &expired = {});
+private:
+    static bool runHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video, processingObject_t *processing, uint32_t frame,
+                                      bool masterScenePass, AnalysisResult *result, const QString &evidenceId,
+                                      const std::function<bool()> &expired);
+public:
 
     /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
      * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the

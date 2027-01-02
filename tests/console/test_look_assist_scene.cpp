@@ -8383,7 +8383,7 @@ TEST(LookAssistScene, AMeasurementRefusedAtTheDeadlineKeepsTheEarlierOneWithDyna
         "return look_assist_lifecycle::takePostMeasurement( postRender, preset.dynamicLook, fresh, &postColorStats, &lastPostRendered ) "
         "&& postColorStats.median > 0.0") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::takePostMeasurement( postRender, preset.dynamicLook, fresh, &postColorStats, &lastPostRendered )") ) );
-    ASSERT_EQ( 1, src.count( QStringLiteral("} ) ) return false; postRender = PostRender::Failed; if( !postRendered ) return false;") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("} ) ) ) return false; postRender = PostRender::Failed; if( !postRendered ) return false;") ) );
 }
 
 // A click that makes a grade again puts the baseline on the sliders first. A session saved before the new grade lands reads as not

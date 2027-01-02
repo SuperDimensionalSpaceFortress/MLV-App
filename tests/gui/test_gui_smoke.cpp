@@ -95,10 +95,13 @@ extern "C" {
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <utility>
 #include <vector>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <malloc.h>
 #endif
 #include "../../platform/qt/ViewerMouseRetrievalHook.h"   // after <windows.h>
 
@@ -682,6 +685,9 @@ private slots:
     void curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure();
     void curveText_aUsableHueTextIsDrawnPointByPoint();
     void curveText_healthyTextsSurviveTheWidgets();
+    void curveText_aFailureNeverMixesTwoGradations();
+    void curveText_aPictureWithoutMemoryKeepsTheOldOne();
+    void curveText_aPictureWithoutPixelsIsDrawnOnTheOldOne();
     void playerShortcutMap_tableIsTheStandardMap();
     void playerShortcutMap_uiActionsExist();
     void playerShortcutMap_bindAppliesExactlyTheTable();
@@ -8549,6 +8555,190 @@ void GuiSmokeTest::curveText_healthyTextsSurviveTheWidgets()
         QCOMPARE(widget.configuration(), written);
     }
     QCOMPARE(healthy, 14);
+}
+
+/* One call into a DLL finds no memory. A program, and each DLL, keeps the address of every function that it calls in
+ * another DLL in a table of its own, by name, so a row can put a function of its own there for a while. That changes the
+ * calls of this program, or of the one DLL that the row names. Only a 64-bit MinGW program has the table in this form.
+ * Everywhere else, and when the table cannot be changed, works() is false, and the rows fail. */
+namespace refusing {
+
+class Import
+{
+public:
+    Import(const char *name, void *ours, void **theirs, const wchar_t *dll = nullptr)
+        : m_place(placeOf(name, dll)), m_theirs(m_place ? *m_place : nullptr)
+    {
+        *theirs = m_theirs;   // before the change, because ours calls it
+        m_works = m_theirs && put(ours);
+    }
+    ~Import() { if( m_works ) put(m_theirs); }
+    bool works() const { return m_works; }
+
+private:
+    Q_DISABLE_COPY(Import)
+#if defined(Q_OS_WIN64) && defined(__MINGW32__)
+    static void **placeOf(const char *name, const wchar_t *ofDll)
+    {
+        unsigned char *base = reinterpret_cast<unsigned char *>(GetModuleHandleW(ofDll));
+        if( !base ) return nullptr;
+        const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + reinterpret_cast<const IMAGE_DOS_HEADER *>(base)->e_lfanew);
+        const auto *dll = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR *>(
+            base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+        for( ; dll->Name; ++dll )
+        {
+            const auto *names = reinterpret_cast<const IMAGE_THUNK_DATA *>(base + dll->OriginalFirstThunk);
+            auto *places = reinterpret_cast<IMAGE_THUNK_DATA *>(base + dll->FirstThunk);
+            for( ; names->u1.AddressOfData; ++names, ++places )
+                if( !IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)
+                    && qstrcmp(reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(base + names->u1.AddressOfData)->Name, name) == 0 )
+                    return reinterpret_cast<void **>(&places->u1.Function);
+        }
+        return nullptr;
+    }
+    bool put(void *function)
+    {
+        DWORD before = 0;
+        if( !VirtualProtect(m_place, sizeof(void *), PAGE_READWRITE, &before) ) return false;
+        *m_place = function;
+        VirtualProtect(m_place, sizeof(void *), before, &before);
+        return true;
+    }
+#else
+    static void **placeOf(const char *, const wchar_t *) { return nullptr; }
+    bool put(void *) { return false; }
+#endif
+    void **m_place;
+    void *m_theirs;
+    bool m_works = false;
+};
+
+bool allocated(const void *at)   // is this still a block of the heap?
+{
+#ifdef Q_OS_WIN
+    return HeapValidate(reinterpret_cast<HANDLE>(_get_heap_handle()), 0, at) != FALSE;
+#else
+    Q_UNUSED(at);
+    return false;
+#endif
+}
+
+int textsLeft = 0;   // the text that makes it 0 is refused
+void *theirText = nullptr;
+void text(QString *self, const QChar *from, qsizetype size)   // QString::QString(const QChar *, qsizetype)
+{
+    if( textsLeft > 0 && --textsLeft == 0 ) throw std::bad_alloc();
+    reinterpret_cast<void (*)(QString *, const QChar *, qsizetype)>(theirText)(self, from, size);
+}
+
+bool nextPicture = false;
+void *lastPicture = nullptr;
+void *theirPicture = nullptr;
+void picture(QImage *self, int width, int height, QImage::Format format)   // QImage::QImage(int, int, QImage::Format)
+{
+    if( std::exchange(nextPicture, false) ) throw std::bad_alloc();
+    reinterpret_cast<void (*)(QImage *, int, int, QImage::Format)>(theirPicture)(self, width, height, format);
+    lastPicture = self;
+}
+
+bool nextPixels = false;
+void *theirMalloc = nullptr;
+void *pixels(size_t size)   // malloc, as Qt6Gui.dll calls it; the first large block of a paint is the one of the new picture
+{
+    if( size >= 100000 && std::exchange(nextPixels, false) ) return nullptr;
+    return reinterpret_cast<void *(*)(size_t)>(theirMalloc)(size);
+}
+const char *const kNoPixelSeam = "Missing seam: the import table of Qt6Gui.dll has no malloc that can be replaced";
+
+} // namespace refusing
+
+/* LOOK-ASSIST-WORKER-THROW-GUARDS-1, sol r19 2. One step of the reading of a text finds no memory, at every place where
+ * the widget takes a part out of it. The widget then shows one of the two curves whole: lines of both would read as an
+ * edit of the user, which is kept. And loading the text again puts it in the widget and in the engine. */
+void GuiSmokeTest::curveText_aFailureNeverMixesTwoGradations()
+{
+    const auto restore = qScopeGuard([]() { refusing::textsLeft = 0; curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    const QString before = QString::fromLatin1(curve_text_cases::kOtherClipGradation);
+    const QString after = QString::fromLatin1(curve_text_cases::kDefaultGradation);
+    const refusing::Import seam("_ZN7QStringC1EPK5QCharx", reinterpret_cast<void *>(&refusing::text), &refusing::theirText);
+    QVERIFY2(seam.works(), "Missing seam: the import table of this program has no QString(const QChar *, qsizetype) that can be replaced");
+    QStringList mixed;
+    int refused = 0;
+    for( bool threw = true; threw; )
+    {
+        QWidget parent;
+        Curves widget(&parent);
+        widget.setProcessingObject(processing.get());
+        widget.setConfiguration(before);
+        refusing::textsLeft = refused + 1;
+        try { widget.setConfiguration(after); threw = false; }
+        catch( const std::bad_alloc & ) { ++refused; }
+        refusing::textsLeft = 0;
+        const QString shown = widget.configuration();
+        if( shown != after && ( !threw || shown != before ) ) mixed << QStringLiteral("%1: %2").arg(refused).arg(shown);
+        widget.setConfiguration(after);
+        QCOMPARE(widget.configuration(), after);
+        for( int channel = 0; channel < 4; ++channel )
+            QCOMPARE(curve_engine_recorder::gradation[channel].points, curve_text_cases::defaultGradationPoints(channel));
+    }
+    QVERIFY2(refused >= 15, qPrintable(QString::number(refused)));   // four lines of four values, the last one may need no copy
+    QCOMPARE(mixed.join(QLatin1String(", ")), QString());
+}
+
+/* The same card, sol r19 3. There is no memory for the new picture. The widget must not point to the old one when that
+ * is gone: the next paint and the end of the widget would free it again. So the heap is asked about the old one, and a
+ * widget that fails here is left behind. */
+void GuiSmokeTest::curveText_aPictureWithoutMemoryKeepsTheOldOne()
+{
+    const QString before = QString::fromLatin1(curve_text_cases::kOtherClipGradation);
+    const QString after = QString::fromLatin1(curve_text_cases::kDefaultGradation);
+    const refusing::Import seam("_ZN6QImageC1EiiNS_6FormatE", reinterpret_cast<void *>(&refusing::picture), &refusing::theirPicture);
+    QVERIFY2(seam.works(), "Missing seam: the import table of this program has no QImage(int, int, QImage::Format) that can be replaced");
+    const refusing::Import pixelSeam("malloc", reinterpret_cast<void *>(&refusing::pixels), &refusing::theirMalloc, L"Qt6Gui.dll");
+    QVERIFY2(pixelSeam.works(), refusing::kNoPixelSeam);
+    refusing::lastPicture = nullptr;
+    auto widget = std::make_unique<Curves>();
+    widget->setConfiguration(before);
+    const void *const held = refusing::lastPicture;
+    QVERIFY(held && refusing::allocated(held));
+
+    bool threw = false;
+    refusing::nextPicture = true;
+    try { widget->setConfiguration(after); }
+    catch( const std::bad_alloc & ) { threw = true; }
+    QVERIFY(threw && !refusing::nextPicture);
+    if( !refusing::allocated(held) )
+    {
+        (void)widget.release();
+        QFAIL("the widget points to a picture that is gone");
+    }
+    refusing::nextPixels = true;   // the widget does point to the old one: the next paint has no other picture to draw on
+    widget->setConfiguration(after);
+    QVERIFY(!refusing::nextPixels && !widget->pixmap().isNull());
+    widget->setConfiguration(after);
+    QCOMPARE(widget->configuration(), after);
+    QVERIFY(refusing::lastPicture != held);
+}
+
+/* The same card, adversary r22 A1. Without memory for the pixels Qt throws nothing: the new picture is an empty one. The
+ * widget then draws on the one that it has, and shows the same as a widget that had the memory. */
+void GuiSmokeTest::curveText_aPictureWithoutPixelsIsDrawnOnTheOldOne()
+{
+    const QString after = QString::fromLatin1(curve_text_cases::kDefaultGradation);
+    const refusing::Import seam("malloc", reinterpret_cast<void *>(&refusing::pixels), &refusing::theirMalloc, L"Qt6Gui.dll");
+    QVERIFY2(seam.works(), refusing::kNoPixelSeam);
+    Curves healthy, widget;
+    for( Curves *each : { &healthy, &widget } ) each->setConfiguration(QString::fromLatin1(curve_text_cases::kOtherClipGradation));
+    const QImage before = widget.pixmap().toImage();
+    healthy.setConfiguration(after);
+    refusing::nextPixels = true;
+    widget.setConfiguration(after);
+    QVERIFY(!refusing::nextPixels);
+    QCOMPARE(widget.configuration(), after);
+    QVERIFY(!before.isNull() && before != healthy.pixmap().toImage());
+    QVERIFY2(!widget.pixmap().isNull(), "the widget took the empty picture");
+    QCOMPARE(widget.pixmap().toImage(), healthy.pixmap().toImage());
 }
 
 int main(int argc, char ** argv)

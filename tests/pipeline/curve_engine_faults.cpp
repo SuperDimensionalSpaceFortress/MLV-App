@@ -12,6 +12,11 @@
 using curve_engine_faults::HueCallRecorder;
 using curve_engine_faults::MemoryRefusal;
 
+/* test_mcraw_decoder_throw.cpp: a row there can have the n-th operator new of its own thread throw. The program holds one
+ * __wrap__Znwy, so the one below asks it first. It returns after one atomic read until a row there arms it. Then it does
+ * use thread_local; the comment there says why that does not come back into it. */
+void mcrawThrowWhenItsTurnComes();
+
 namespace {
 /* The thread whose requests are refused or whose calls are recorded, 0 = none. Every allocation of the program reads the
  * first one. Nothing on that way may allocate or use thread_local: both would come back into the wrapped calls. */
@@ -49,6 +54,7 @@ void *__wrap_malloc(std::size_t bytes)
 
 void *__wrap__Znwy(std::size_t bytes)
 {
+    mcrawThrowWhenItsTurnComes();
     if( refuses(MemoryRefusal::OperatorNew, bytes) ) throw std::bad_alloc();
     return __real__Znwy(bytes);
 }

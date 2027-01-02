@@ -16,6 +16,8 @@ typedef struct {
 
 mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next);
 int mlvAnalysisStopped(void);
+/* Raw decodes of the calling thread that ended in a C++ exception, counted since the thread began. */
+unsigned long long mlvDecoderThrowsOfThisThread(void);
 
 static inline size_t mlvAnalysisRead(void *dst, size_t size, size_t count, FILE *file)
 {

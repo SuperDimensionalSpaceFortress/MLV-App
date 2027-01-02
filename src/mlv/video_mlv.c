@@ -67,6 +67,13 @@ int mlvAnalysisStopped(void)
     return analysis_budget.stop && analysis_budget.stop(analysis_budget.context);
 }
 
+static MLV_STAGE_THREAD_LOCAL unsigned long long decoder_throws = 0;
+
+unsigned long long mlvDecoderThrowsOfThisThread(void)
+{
+    return decoder_throws;
+}
+
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_disk_read_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_decompress_ms = 0.0;
@@ -4922,7 +4929,11 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
 
         const double decompress_start = mlv_stage_timing_now();
         if (mlvAnalysisStopped()) { free(raw_frame); return MLV_RAW_DECODE_RESOURCE_FAILURE; }
+        /* Read before the decode: the first use of a thread-local takes memory, and after a throw there may be none. */
+        const unsigned long long throws_before = decoder_throws;
+        errno = 0;
         int64_t ret = mr_decode_video_frame((uint8_t*)unpackedFrame, raw_frame, frame_size, width, height, video->compression_type);
+        const int decode_error = errno;
         g_mlv_last_raw_uint16_decompress_execute_ms = (mlv_stage_timing_now() - decompress_start) * 1000.0;
         g_mlv_last_raw_uint16_decompress_ms = g_mlv_last_raw_uint16_decompress_execute_ms;
 
@@ -4930,7 +4941,8 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         {
             DEBUG( printf("mcraw decoder: Failed with error code (%d)\n", ret); )
             free(raw_frame);
-            return 1;
+            if (decode_error == ENOMEM) decoder_throws = throws_before + 1;
+            return decode_error == ENOMEM ? MLV_RAW_DECODE_RESOURCE_FAILURE : MLV_RAW_DECODE_DATA_FAILURE;
         }
 
         if (video->RAWI.raw_info.cfa_pattern == 0x01000201)   // gbrg
@@ -12418,9 +12430,13 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
         case MLV_JP2K_VERYHIGH:
         case MLV_JP2K_VISULOSSLESS:
         {
-            /* TODO ilia3101: maybe add some error handling to getMlvRawFrameUint16 */
             uint16_t * frame = malloc(pixel_count * sizeof(uint16_t));
-            getMlvRawFrameUint16(video, frame_index, frame);
+            if (getMlvRawFrameUint16(video, frame_index, frame) != 0)
+            {
+                sprintf(error_message, "Could not decompress frame #%u", frame_index);
+                free(frame);
+                return 1;
+            }
 
             uint16_t encode_lut[16384];
             uint16_t bl = getMlvBlackLevel(video);

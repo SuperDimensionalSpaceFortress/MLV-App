@@ -49,6 +49,44 @@ void BatchLogger::setProgressSink(void (*sink)(const QString &line), void (*reco
     s_pendingSinkLine.clear();
 }
 
+// A POSIX path can contain a newline followed by any event
+// marker. Frame the complete record at its source for opt-in
+// evidence stdout only. Keep log files and progress sinks intact.
+static QString framedForStdout(const QString &line)
+{
+    const int lf = line.indexOf( QLatin1Char('\n') );
+    if( lf < 0 || lf >= line.size() - 1 || qgetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT") != "1" ) return line;
+    const QJsonArray record{ line.endsWith( QLatin1Char('\n') ) ? line.chopped( 1 ) : line };
+    return QStringLiteral("[BATCH] LOOK_ASSIST multiline ")
+           + QString::fromUtf8( QJsonDocument( record ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n');
+}
+
+void BatchLogger::outToEach(const QString &line, const QString &instead)
+{
+    const auto give = [&line, &instead]( auto write )
+    {
+        try { write( line ); return; }
+        catch( ... ) {}
+        try { write( instead ); }
+        catch( ... ) {}
+    };
+    /* Encoded before the first byte goes out, so a write that throws has written nothing. A QTextStream that throws in flush()
+     * keeps its text and writes it from its destructor. */
+    give( []( const QString &text )
+    {
+        const QByteArray bytes = ( s_progressSink ? text : framedForStdout( text ) ).toUtf8();
+        FILE *const to = s_progressSink ? stderr : stdout;
+        fwrite( bytes.constData(), 1, static_cast<size_t>( bytes.size() ), to );
+        fflush( to );
+    } );
+    if( s_progressSink ) give( s_progressSink );
+    if( s_logOpen ) give( []( const QString &text )
+    {
+        s_logFile.write( text.toUtf8() ); /* s_logStream is flushed after each line, so nothing waits in it */
+        s_logFile.flush();
+    } );
+}
+
 void BatchLogger::out(const QString &line)
 {
     if( s_progressSink )
@@ -62,17 +100,7 @@ void BatchLogger::out(const QString &line)
     else
     {
         QTextStream o(stdout);
-        // A POSIX path can contain a newline followed by any event
-        // marker. Frame the complete record at its source for opt-in
-        // evidence stdout only. Keep log files and progress sinks intact.
-        const int lf = line.indexOf( QLatin1Char('\n') );
-        if( lf >= 0 && lf < line.size() - 1 && qgetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT") == "1" )
-        {
-            const QJsonArray record{ line.endsWith( QLatin1Char('\n') ) ? line.chopped( 1 ) : line };
-            o << QStringLiteral("[BATCH] LOOK_ASSIST multiline ")
-              << QString::fromUtf8( QJsonDocument( record ).toJson( QJsonDocument::Compact ) ) << '\n';
-        }
-        else o << line;
+        o << framedForStdout( line );
         o.flush();
     }
 

@@ -40,6 +40,7 @@
 #include "Updater/Updater.h"
 #include "DynamicLookAssistSampler.h"
 #include "SessionThumbnailLookAssistWorker.h"
+#include "ExportBatchOutcome.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
 #include <QSet>
@@ -1102,7 +1103,7 @@ private:
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
-    bool m_exportRenderFailed = false; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame of this batch could not be rendered
+    ExportBatchOutcome m_exportOutcome; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: whether a job of this batch has failed
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;
@@ -1232,6 +1233,8 @@ private:
     int m_lookAssistApplyTimingDepth = 0;
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
+    // The pump's failedCalls() when this apply began, or when its failure was last undone.
+    unsigned long long m_lookAssistFailedCallsSeen = 0;
     // Open while the Transcode and Import dialog runs: prompts that arrive by themselves wait for its import.
     ModalPromptHold m_modalPromptHold;
     // Those prompts go through here: they wait for that import, for an analysis and for any other running work.
@@ -1339,6 +1342,7 @@ private:
     // LOOK-FULLSCREEN-PARITY-1 r15 (sol r14 B1): the receipt the newest async analysis was dispatched for. Identity only (UI
     // thread), never dereferenced: turning Look Assist off on it invalidates that analysis (invalidateLookAssistAsyncOnDisable).
     const void *m_lookAssistAsyncTarget = nullptr;
+    look_assist_lifecycle::MovedByApply m_movedByApply;   // of the newest dispatch; the receipt is compared, never read
     int m_lookAssistResumeSuppressDepth = 0;
     ReceiptSettings *m_lookAssistSuppressedResumeReceipt = nullptr;
     uint64_t m_lookAssistSuppressedResumeManualEditSerial = 0;
@@ -2896,6 +2900,10 @@ private:
                                       lookassist::LookAssistFlavor flavor );
     void applyLookAssistToReceipt( ReceiptSettings *receipt,
                                    int analysisFrame = -1 );
+    void undoLookAssistAfterAnalysisException( ReceiptSettings *receipt );
+    void endAsyncLookAssistWithoutResult( int generation, ReceiptSettings *receipt, bool threw );
+    void putBackSettingsMovedByApply( ReceiptSettings *receipt );
+    void tellBaselineSettingsAgain();
     void syncLookAssistDerivedUiToReceipt( ReceiptSettings *receipt );
     lookassist::LookAssistFlavor currentLookAssistFlavor();
     void updateLookAssistFlavorSummary( void );
