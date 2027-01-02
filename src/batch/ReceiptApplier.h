@@ -116,6 +116,8 @@ public:
     /* Batch/headless equivalent of Auto Look Assist.
      * Generates fresh clip-local DNG defaults from the currently opened MLV
      * instead of reusing a GUI receipt baseline captured from another clip.
+     * processingObject has to be the one attached to the clip (setMlvProcessing). With Look Assist on and another one
+     * attached, the call returns false with a WARNING line and changes nothing.
      * masterScenePass is internal: a corroborated daylight clip that neither an accepted patch nor a
      * verified surface backs re-runs itself with the recorded-exposure daylight hypothesis off, i.e. exactly
      * as master analysed it. Callers leave it false. */

@@ -1686,6 +1686,15 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         return false;
     }
 
+    // The balance is written to the given object, but the first pictures are rendered from the one attached to the clip. Two
+    // different objects are refused before anything is changed.
+    if( mlvObject->processing && mlvObject->processing != processingObject )
+    {
+        BatchLogger::err( QStringLiteral(
+            "[BATCH] WARNING LOOK_ASSIST skipped: the processing object is not the one attached to the clip\n" ) );
+        return false;
+    }
+
     const int totalFrames = static_cast<int>( getMlvFrames( mlvObject ) );
     if( totalFrames <= 0 )
     {
@@ -2592,9 +2601,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         }
     }
 
+    // The last question for the time, whether or not the caller takes a result: the sampling above may have run past it.
+    if( timedOut() ) return false;
     if( result )
     {
-        if( timedOut() ) return false;
         result->raw = stats;
         result->processed = useProcessedColorStats;
         result->balance = useProcessedColorStats ? processedColorStats : stats;
