@@ -187,17 +187,15 @@ jobs:
           test "$SHARDS_RESULT" = "success"
 
   repo-hygiene-python-windows-shard:
-    # The runs-on of the nine Windows jobs (CI-MQ-SELF-HOSTED-RUNNERS-1): the repository variable
-    # CI_MQ_SELF_HOSTED is a switch, not a label list. The value `on`, in any letter case (GitHub compares
-    # strings without case, so `ON` too), sends merge_group runs to the self-hosted labels written in the
-    # line; every other value, and every other event, stays hosted.
-    # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
-    # test_repo_hygiene pins the nine jobs and this one expression.
+    # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: hosted in every event. Only parts 2-8 of windows-product-oracles-part can move
+    # to our own runners; its runs-on says why. The nine Windows jobs all keep what a run there needs, so that one can
+    # move with a change of its runs-on alone: the step that unpacks a pinned Python (setup-python runs an installer,
+    # which failed under the service account of our own runners) and the env values below.
     name: Repo Hygiene Python windows shard ${{ matrix.shard }}/8
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     # One Windows runner took 39-61 min for the whole suite (73.5 min on PR #225, cap 75).
     # Shards 1-7 each run a seventh of the unittest classes, weighted by measured seconds
     # (about 9.5 min of tests), and shard 8 runs the pytest guardrails plus the remaining
@@ -207,7 +205,7 @@ jobs:
     # shards 1 and 5 until the shard 1 fix and a weight rebalance land.
     timeout-minutes: 50
     # CI-MQ-SELF-HOSTED-RUNNERS-1 r5: what a self-hosted machine hands down must not narrow or soften a
-    # test run; an empty value reads as unset. Every job that can move and runs Python tests carries these.
+    # test run; an empty value reads as unset. Every Windows job that runs Python tests carries these.
     env:
       PYTEST_ADDOPTS: ""
       PYTEST_PLUGINS: ""
@@ -232,9 +230,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -248,6 +252,12 @@ jobs:
         # together hold exactly the test ids `unittest discover` collects, each once.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
         run: python -m tools.repo_hygiene.ci_unittest_shard --profile windows --of 7 --verify-partition
+
+      # A hosted runner has gcc; test_raw_uint16_per_frame_keys fails in CI without one.
+      - name: Put a C compiler on PATH (self-hosted)
+        if: runner.environment == 'self-hosted' && matrix.shard <= 7
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool mingw'
 
       - name: Run repo hygiene unittest shard ${{ matrix.shard }}/7
         if: matrix.shard <= 7
@@ -311,7 +321,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     # About 15-20 min measured; 45 leaves more than 2x for runner variance.
     timeout-minutes: 45
     # r5: see the shard job.
@@ -328,9 +338,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -355,7 +371,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
     # r5: see the shard job.
@@ -376,9 +392,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -417,7 +439,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     # About 20 min expected (18 min of tests plus setup); 45 leaves more than 2x for runner variance, the
     # same cap as the other split-out coordination jobs.
     timeout-minutes: 45
@@ -435,9 +457,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -468,7 +496,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     # About 10-19 min expected per part after splitting the 2 files across 2 matrix runners; 45 leaves >2x for variance.
     timeout-minutes: 45
     # r5: see the shard job.
@@ -489,9 +517,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -535,7 +569,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     # The shard job's cap and budget: each part is expected at about 16-18 min including setup.
     timeout-minutes: 50
     # r5: see the shard job.
@@ -563,9 +597,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -637,7 +677,15 @@ jobs:
     name: Windows Product Oracles part ${{ matrix.part }}/8
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    # The one runner selector of this file (CI-MQ-SELF-HOSTED-RUNNERS-1). The repository variable CI_MQ_SELF_HOSTED is a
+    # switch, not a label list. The value `on`, in any letter case (GitHub compares strings without case, so `ON` too),
+    # sends merge_group runs of parts 2-8 to the self-hosted labels written in the line; every other value, every other
+    # event, part 1 and every other Windows job stay hosted.
+    # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
+    # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: a job belongs here only when it passed on our own runners and all of them
+    # together need at most 45 minutes on three runners. Merge group run 52813042528 measured 11.3-13.9 min for each of
+    # parts 2-8, 87.2 min together; part 1 failed there. test_repo_hygiene pins the list with its minutes.
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     # PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: at 3 parts, the 14 newest green merge_group runs
     # (47368969657 back to 46833990684, 2026-12-02..04, 42 part jobs) took 21.6-58.7 min a part,
     # median about 40 min, and 4 jobs ran over 45 min (the slowest 1.3 min under this cap). The
@@ -662,7 +710,7 @@ jobs:
     # CI-MQ-SELF-HOSTED-RUNNERS-1 r6: what a self-hosted machine hands down must not let qmake or make end with
     # 0 and build nothing (MAKEFLAGS=n does). An empty value reads as unset. Two need a value: an empty MAKE
     # breaks the sub-make call, and -nocache keeps qmake from reading a .qmake.conf or .qmake.cache in a folder
-    # above the checkout. Every job that can move and calls make carries these.
+    # above the checkout. Every Windows job that calls make carries these.
     env:
       QT_VERSION: 6.10.2
       QT_OUTPUT_DIR: ${{ github.workspace }}\qt
@@ -726,9 +774,15 @@ jobs:
           & tools\profiling\test-gui-smoke-color-artifact-scan.ps1
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Record explicit product-oracle N/A
         if: needs.protected-check-route.outputs.product == 'false'
@@ -1279,7 +1333,7 @@ jobs:
     name: Windows GUI Pilot
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     timeout-minutes: 60
 
     defaults:
@@ -1340,9 +1394,15 @@ jobs:
           if ($actualTree -ne $expectedTree) { throw "GUI checkout tree mismatch" }
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Record explicit GUI-pilot N/A
         if: needs.protected-check-route.outputs.gui == 'false'
@@ -1436,7 +1496,7 @@ jobs:
     # gate leaves it red, never skipped).
     needs: windows-dispatch-order
     if: ${{ always() }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: windows-latest
     timeout-minutes: 30
 
     defaults:
@@ -1471,9 +1531,15 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install aqtinstall
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
