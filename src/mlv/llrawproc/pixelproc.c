@@ -1182,6 +1182,9 @@ void interpolate_focus_pixel_map(const pixel_map * focus_pixel_map,
         int x = focus_pixel_map->pixels[m].x - cropX;
         int y = focus_pixel_map->pixels[m].y - cropY;
 
+        /* a pixel beside the picture would land in another row */
+        if (x < 0 || x >= w || y < 0 || y >= h) continue;
+
         int i = x + y*w;
         if (x > 2 && x < w - 3 && y > 2 && y < h - 3)
         {
@@ -1275,6 +1278,9 @@ void interpolate_bad_pixel_map(const pixel_map * bad_pixel_map,
     {
         int x = bad_pixel_map->pixels[m].x - cropX;
         int y = bad_pixel_map->pixels[m].y - cropY;
+
+        /* a pixel beside the picture would land in another row */
+        if (x < 0 || x >= w || y < 0 || y >= h) continue;
 
         int i = x + y*w;
         if (x > 2 && x < w - 3 && y > 2 && y < h - 3)
