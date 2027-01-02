@@ -71,7 +71,14 @@ suite. The `perf_tests` workflow specifically is documented separately in
   any suite). Per frame of a dual-ISO clip it prints the camera frame number,
   the raw mod-4 row-group means and the phase they imply, the resolver's
   cached and resolved pattern with its probe flags, and a row-banding metric
-  plus a hash of the processed frame. `--synthetic` drives the resolver with a
+  plus a hash of the processed frame. Nine last columns show what each reader
+  of the row pattern sees on that frame alone: the probe's interquartile row
+  means, the full detector's level spreads and the pattern it names. That
+  `detector` pattern comes from a separate query with no cached pattern, so it
+  can differ from the one the frame was drawn with; `resolved` is the
+  resolver's attempt, also when the reconstruction then failed. The
+  `truth` column is only the order of the raw row means; a black offset can
+  invert it on a dim frame. `--synthetic` drives the resolver with a
   phase-rotating 1920x804 scene at a chosen signal level.
 
 ### Selecting tests (`console_tests` and `pipeline_tests`)
