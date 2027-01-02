@@ -1187,7 +1187,7 @@ if ($outcome -eq 'CAPTURED') {
     }
     elseif ($sheetMissing -and $null -ne $composeUnavailable) { $outcome = 'VENUE_TOOLING'; $detail = "CAPTURED but the venue could not compose the LOOK contact sheet ($composeUnavailable); the raw frames are kept locally for composition elsewhere. A venue condition, not a product result" }
     elseif ($sheetMissing) { $outcome = 'FAIL'; $detail = 'CAPTURED but the LOOK leg produced no contact sheet' }
-    elseif (-not $verdictCriteria.pass) { $outcome = 'FAIL'; $detail = 'CAPTURED; criteria failed: ' + ($verdictCriteria.failures -join '; ') }
+    elseif (-not $verdictCriteria.pass) { $outcome = 'FAIL'; $detail = 'CAPTURED; criteria failed: ' + $verdictCriteria.failureText }
     else { $outcome = 'PASS'; $detail = $(if ($verdictCriteria.informational) { 'CAPTURED; no gating criteria for this role/backend (informational)' } else { 'CAPTURED; every criterion for this role/backend held' }) }
     # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r2 (fable r1 H2): an in-flight tail credit the criteria were judged with is written into the receipt's detail
     if ($outcome -in @('PASS', 'FAIL')) { $detail += Get-DvTailCreditDetail -CriteriaMetrics $criteriaMetrics }

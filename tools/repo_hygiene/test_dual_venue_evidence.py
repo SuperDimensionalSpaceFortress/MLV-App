@@ -22274,6 +22274,443 @@ class ConformMeasuredFieldsAreJudgedTests(unittest.TestCase):
                                                                   "(Get-DvCriteriaMetrics -Metrics $metrics -Playback $derived"], calls)   # + -Visual (Get-DvTailVisualEvidence ...): EveryFrameTailInFlightVsNeverPaintedTests
 
 
+UNREADABLE_NOTE = " [METRICS_UNREADABLE (could not be measured, which is no missed target): {}]"
+
+
+@requires_windows_pwsh
+class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase):
+    """CORE-PARTITION-NULL-METRIC-OUTCOME-1: a metric that is absent or null was not measured. It still blocks (the outcome stays FAIL and the failure stays
+    in `failures`), but the verdict lists it in `unreadable` and the receipt detail names it, so it no longer reads as a target the app missed."""
+
+    FAKE_REASON = "the measured session wrote no such record"
+
+    def judge(self, cases: dict[str, tuple[list[dict], dict | None]]) -> dict[str, dict]:
+        """{case: (criteria, metrics)} -> {case: the whole verdict of Test-DvCriteria}; one pwsh for the table. A case that throws gives {"threw": text}. The
+        cases go through a file: a table can pass the 32 KB limit of an environment variable."""
+        script = ("$out = [ordered]@{}\n"
+                  "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                  "  try {\n"
+                  "    $v = Test-DvCriteria -Criteria $c.criteria -Metrics $c.metrics\n"
+                  "    $out[[string]$c.name] = [ordered]@{ pass = $v.pass; informational = $v.informational; failures = @($v.failures)\n"
+                  "      unreadable = @($v.unreadable | Where-Object { $null -ne $_ }); failureText = $v.failureText }\n"
+                  "  } catch { $out[[string]$c.name] = [ordered]@{ threw = [string]$_ } }\n"
+                  "}\nConvertTo-Json -InputObject $out -Compress -Depth 6")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"name": n, "criteria": c, "metrics": m} for n, (c, m) in cases.items()]), encoding="utf-8")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(out), sorted(cases))
+        return out
+
+    def test_an_unreadable_metric_is_listed_apart_from_a_missed_target_and_both_block(self) -> None:
+        fps = {"metric": "fps", "op": "gt", "value": 0}
+        why = self.FAKE_REASON
+        absent = "metric absent"
+        # name: (criteria, metrics, failures, unreadable as (metric, reason))
+        table = {
+            "null": ([fps], {"fps": None}, [f"fps: {absent}"], [("fps", absent)]),
+            "absent": ([fps], {"other": 1}, [f"fps: {absent}"], [("fps", absent)]),
+            "no metrics at all": ([fps], None, [f"fps: {absent}"], [("fps", absent)]),
+            "null with a reason": ([fps], {"fps": None, "fpsCouldNotCheck": why}, [f"fps: {why}"], [("fps", why)]),
+            "absent with a reason": ([fps], {"fpsCouldNotCheck": why}, [f"fps: {why}"], [("fps", why)]),
+            "a blank reason": ([fps], {"fps": None, "fpsCouldNotCheck": " "}, [f"fps: {absent}"], [("fps", absent)]),
+            "null under ne": ([dict(fps, op="ne")], {"fps": None}, [f"fps: {absent}"], [("fps", absent)]),
+            "null under le": ([dict(fps, op="le")], {"fps": None}, [f"fps: {absent}"], [("fps", absent)]),
+            "zero is a value that misses": ([fps], {"fps": 0}, ["fps gt 0 failed (actual 0)"], []),
+            "false is a value that misses": ([dict(fps, op="eq", value=True)], {"fps": False}, ["fps eq True failed (actual False)"], []),
+            "zero is a value that meets": ([dict(fps, op="eq")], {"fps": 0}, [], []),
+            "one unreadable and one missed": ([fps, {"metric": "rows", "op": "gt", "value": 5}], {"rows": 3, "fpsCouldNotCheck": why},
+                                              [f"fps: {why}", "rows gt 5 failed (actual 3)"], [("fps", why)]),
+            "one unreadable and one met": ([fps, {"metric": "rows", "op": "gt", "value": 1}], {"rows": 3}, [f"fps: {absent}"], [("fps", absent)]),
+            "two unreadable": ([fps, {"metric": "rows", "op": "gt", "value": 1}], {}, [f"fps: {absent}", f"rows: {absent}"], [("fps", absent), ("rows", absent)]),
+            "a metric named like a collection member": ([dict(fps, metric="Keys"), dict(fps, metric="Count")], {"Count": 0}, [f"Keys: {absent}", "Count gt 0 failed (actual 0)"], [("Keys", absent)]),
+            "two criteria on one unreadable metric": ([fps, dict(fps, op="lt", value=60)], {}, [f"fps: {absent}", f"fps: {absent}"], [("fps", absent)]),
+        }
+        got = self.judge({name: (criteria, metrics) for name, (criteria, metrics, _, _) in table.items()})
+        for name, (_, _, failures, unreadable) in table.items():
+            with self.subTest(case=name):
+                v = got[name]
+                self.assertIs(v["pass"], not failures, v)
+                self.assertIs(v["informational"], False, v)
+                self.assertEqual(v["failures"], failures, v)
+                self.assertEqual([(u["metric"], u["reason"]) for u in v["unreadable"]], unreadable, v)
+                note = UNREADABLE_NOTE.format(", ".join(m for m, _ in unreadable)) if unreadable else ""
+                self.assertEqual(v["failureText"], "; ".join(failures) + note, v)
+
+    # r5 (sol r4 B1): values that are no finite number, and the reason each one gives
+    NO_NUMBER = (("null", None, "metric absent"), ("empty text", "", "not a finite number (string '')"), ("blank text", "   ", "not a finite number (string '   ')"),
+                 ("n/a", "n/a", "not a finite number (string 'n/a')"), ("NaN", "NaN", "not a finite number (string 'NaN')"),
+                 ("Infinity", "Infinity", "not a finite number (string 'Infinity')"), ("-Infinity", "-Infinity", "not a finite number (string '-Infinity')"),
+                 ("a text past the double range", "1e999", "not a finite number (string '1e999')"), ("true", True, "not a finite number (boolean 'true')"),
+                 ("false", False, "not a finite number (boolean 'false')"), ("an array of one", [5], "not a finite number (array '<array>')"),
+                 ("an array of two", [5, 6], "not a finite number (array '<array>')"), ("an empty array", [], "not a finite number (array '<array>')"),
+                 ("an object", {"a": 1}, "not a finite number (object '<object>')"), ("the number NaN", math.nan, "not a finite number (number 'NaN')"),
+                 ("the number Infinity", math.inf, "not a finite number (number 'Infinity')"), ("grouped digits", "1,000", "not a finite number (string '1,000')"),
+                 ("the number -Infinity", -math.inf, "not a finite number (number '-Infinity')"), ("a decimal comma", "1,5", "not a finite number (string '1,5')"),
+                 ("a hex text", "0x10", "not a finite number (string '0x10')"), ("a size text", "1kb", "not a finite number (string '1kb')"),
+                 ("a date text", "2026-12-28T00:00:00Z", "not a finite number (string '<string>')"))
+
+    def test_a_value_that_is_no_finite_number_is_unreadable_under_every_numeric_operator(self) -> None:
+        table = {f"{name} {op} {want}": ([{"metric": "rows", "op": op, "value": want}], {"rows": value}, reason)
+                 for name, value, reason in self.NO_NUMBER for op, want in (("gt", 0), ("ge", 0), ("lt", 10), ("le", 0), ("eq", 0), ("eq", 1), ("eq", 5), ("ne", 0))}
+        got = self.judge({name: (criteria, metrics) for name, (criteria, metrics, _) in table.items()})
+        for name, (_, _, reason) in table.items():
+            with self.subTest(case=name):
+                v = got[name]
+                self.assertNotIn("threw", v)
+                self.assertIs(v["pass"], False, v)
+                self.assertEqual(v["failures"], [f"rows: {reason}"], v)
+                self.assertEqual([(u["metric"], u["reason"]) for u in v["unreadable"]], [("rows", reason)], v)
+                self.assertEqual(v["failureText"], f"rows: {reason}" + UNREADABLE_NOTE.format("rows"), v)
+
+    def test_a_number_a_plain_number_text_and_a_text_criterion_keep_their_result(self) -> None:
+        """Green before r5 too: (value, op, wanted, passes). None of them is unreadable."""
+        rows = [(3, "gt", 2, True), (3, "lt", 2, False), (0, "le", 0, True), (2.5, "ge", 2.5, True), (-1, "gt", 0, False), (99999999999999999999, "gt", 0, True), (3, "ne", 4, True), (0, "eq", 0, True),
+                ("3", "gt", 2, True), (" 3 ", "ge", 3, True), ("+3", "eq", 3, False), ("3", "eq", 3, True), ("3.0", "eq", 3, False), ("3.", "le", 3, True), (".5", "lt", 1, True), ("1e3", "gt", 999, True),
+                ("-3", "lt", 0, True), ("1.5", "gt", 1, True), ("+3", "gt", 2, True), ("3", "gt", "2", True), ("ok", "eq", "ok", True), ("n/a", "eq", "ok", False), ("n/a", "ne", "ok", True), ("", "eq", "ok", False), ("n/a", "eq", "3", False),
+                (True, "eq", True, True), (0, "eq", False, False), ("true", "eq", True, False)]
+        got = self.judge({f"{n}": ([{"metric": "m", "op": op, "value": want}], {"m": value}) for n, (value, op, want, _) in enumerate(rows)})
+        for n, (value, op, want, passes) in enumerate(rows):
+            with self.subTest(value=value, op=op, want=want):
+                v = got[f"{n}"]
+                self.assertNotIn("threw", v)
+                self.assertEqual((v["pass"], v["unreadable"]), (passes, []), v)
+                self.assertNotIn("METRICS_UNREADABLE", v["failureText"], v)
+
+    def test_generated_texts_and_numbers_are_judged_as_an_exact_oracle_judges_them(self) -> None:
+        """r5 differential: the oracle is Python's own grammar and exact Fraction arithmetic on the double a text names, never the runner's parser."""
+        plain = re.compile(r"[\t-\r ]*[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[\t-\r ]*")
+        holds = {"gt": lambda a, b: a > b, "ge": lambda a, b: a >= b, "lt": lambda a, b: a < b, "le": lambda a, b: a <= b, "eq": lambda a, b: a == b, "ne": lambda a, b: a != b}
+        rng = random.Random(20261228)
+        atoms = ["0", "1", "3", "9", "10", "25", ".", ".5", "-", "+", "e", "E", "e2", "e-2", "e400", ",", " ", "\t", "\n", "x", "kb", "d", "NaN", "Infinity", "true", "$", "(", ")", "_"]
+        cases, want_of = {}, {}
+        for n in range(400):
+            text = rng.random() < 0.7
+            pool = atoms if rng.random() < 0.5 else atoms[:8]   # half of the texts from the digits and points alone, so plain numbers are common
+            value = "".join(rng.choice(pool) for _ in range(rng.randint(0, 4))) if text else rng.choice([rng.randint(-5, 5), rng.randint(-10**15, 10**15), round(rng.uniform(-5, 5), rng.randint(0, 6))])
+            op, want = rng.choice(["gt", "ge", "lt", "le"] if text else list(holds)), rng.choice([0, 1, 3, -2, 0.5, 100, value if not text else 25])   # (eq and ne over a text keep the text rule)
+            number = (float(value) if plain.fullmatch(value) else math.nan) if text else value
+            cases[f"{n}"] = ([{"metric": "m", "op": op, "value": want}], {"m": value})
+            want_of[f"{n}"] = (value, op, want, holds[op](_IdentFraction(number), _IdentFraction(want)) if math.isfinite(number) else None)
+        self.assertGreater(sum(w[3] is None for w in want_of.values()), 60)
+        self.assertGreater(sum(w[3] is not None and isinstance(w[0], str) for w in want_of.values()), 60)
+        got = self.judge(cases)
+        for name, (value, op, want, passes) in want_of.items():
+            with self.subTest(value=value, op=op, want=want):
+                v = got[name]
+                self.assertNotIn("threw", v)
+                self.assertEqual((v["pass"], [u["metric"] for u in v["unreadable"]]), (passes is True, ["m"] if passes is None else []), v)
+
+    # r7 (sol r6): the number types a metric or a threshold may hold. JSON text yields only int, long, double and bigint, so the typed rows name the type beside the text.
+    NUMBER_TYPES = ("sbyte", "byte", "int16", "uint16", "int", "uint32", "long", "uint64", "single", "double", "decimal", "bigint")
+    TYPED = ("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+             "function Typed($pair) { [System.Management.Automation.LanguagePrimitives]::ConvertTo([string]$pair[1], [string]$pair[0]) }\n"
+             "$module = Get-Module DualVenueRunner\n")
+
+    def typed(self, body: str, cases: list) -> list:
+        """One pwsh over a table whose values are [type, text] pairs: `body` gets each row as $c and returns its result; the results come back in order."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, out = run_pwsh_json(self.TYPED + f"$out = foreach ($c in $cases) {{\n{body}\n}}\nConvertTo-Json -InputObject @($out) -Compress -Depth 6", DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(cases), proc.stderr)
+        return out
+
+    JUDGE_TYPED = ("$v = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'rows'; op = $c.op; value = (Typed $c.want) }) -Metrics ([pscustomobject]@{ rows = (Typed $c.value) })\n"
+                   "[pscustomobject]@{ pass = $v.pass; failures = @($v.failures); unreadable = @($v.unreadable | ForEach-Object { $_.metric }) }")
+
+    def test_every_number_type_is_a_number_as_the_metric_and_as_the_threshold(self) -> None:
+        """sol r6: [uint16] and [sbyte] were in no list, so rows=[uint16]3 against gt 0 read as unreadable and rows=true against ne [uint16]0 passed."""
+        true_why = "rows: not a finite number (boolean 'true')"
+        cases, want = [], []
+        for t in self.NUMBER_TYPES:
+            for value, op, wanted, passes, failures, unreadable in (
+                    ([t, "3"], "gt", ["int", "0"], True, [], []), (["int", "3"], "gt", [t, "0"], True, [], []), ([t, "3"], "ne", [t, "0"], True, [], []),
+                    ([t, "0"], "gt", ["int", "0"], False, ["rows gt 0 failed (actual 0)"], []), (["int", "0"], "gt", [t, "0"], False, ["rows gt 0 failed (actual 0)"], []),
+                    (["bool", "true"], "ne", [t, "0"], False, [true_why], ["rows"]), (["bool", "true"], "eq", [t, "1"], False, [true_why], ["rows"]),
+                    # a wanted text keeps its rule: a number metric meets the text of the same number, and no other
+                    ([t, "3"], "eq", ["string", "3.0"], True, [], []), ([t, "3"], "eq", ["string", "3.5"], False, ["rows eq 3.5 failed (actual 3)"], []),
+                    ([t, "3"], "ne", ["string", "3.5"], True, [], []), ([t, "3"], "eq", ["string", "x"], False, ["rows eq x failed (actual 3)"], [])):
+                cases.append({"value": value, "op": op, "want": wanted})
+                want.append({"pass": passes, "failures": failures, "unreadable": unreadable})
+        for text in ("NaN", "Infinity", "-Infinity"):
+            for t in ("single", "double"):
+                cases.append({"value": [t, text], "op": "ne", "want": ["int", "0"]})
+                want.append({"pass": False, "failures": [f"rows: not a finite number (number '{text}')"], "unreadable": ["rows"]})
+        cases.append({"value": ["char", "3"], "op": "gt", "want": ["int", "0"]})   # a character is no number, whatever it spells
+        want.append({"pass": False, "failures": ["rows: not a finite number (object '<object>')"], "unreadable": ["rows"]})
+        for case, expected, got in zip(cases, want, self.typed(self.JUDGE_TYPED, cases)):
+            with self.subTest(**case):
+                self.assertEqual(got, expected)
+
+    def test_the_export_outcome_reads_every_number_type(self) -> None:
+        """exportFps=3 against gt 2 passes, and `framesExported eq 30` hands 24 of 30 frames to the criteria (FAIL, no EXPORT_FRAMES_MISMATCH), whatever types hold them."""
+        body = ("$m = [pscustomobject]@{ framesRequested = 30; framesExported = [int]$c.exported; exportFps = (Typed $c.fps); largestStage = 'llrawproc' }\n"
+                "$e = [pscustomobject]@{ metrics = $m; stages = $null; problems = @(); classMismatch = $false; classDetail = $null }\n"
+                "$criteria = @([pscustomobject]@{ metric = 'exportFps'; op = 'gt'; value = 2 }, [pscustomobject]@{ metric = 'framesExported'; op = 'eq'; value = (Typed $c.frames) })\n"
+                "$o = Get-DvExportOutcome -ResultToken 'EXPORT_CAPTURED' -ExitCode 0 -Evidence $e -Criteria $criteria\n"
+                "[pscustomobject]@{ outcome = $o.outcome; detail = $o.detail }")
+        cases, want = [], []
+        for t in self.NUMBER_TYPES:
+            cases += [{"exported": 30, "fps": [t, "3"], "frames": ["int", "30"]}, {"exported": 24, "fps": ["int", "3"], "frames": [t, "30"]}]
+            want += [{"outcome": "PASS", "detail": "EXPORT_CAPTURED: all criteria met; largest stage llrawproc"},
+                     {"outcome": "FAIL", "detail": "EXPORT_CAPTURED: framesExported eq 30 failed (actual 24)"}]
+        for case, expected, got in zip(cases, want, self.typed(body, cases)):
+            with self.subTest(**case):
+                self.assertEqual(got, expected)
+
+    def test_generated_pairs_of_number_types_are_judged_as_exact_arithmetic_judges_them(self) -> None:
+        """r7 differential: every type of metric against every type of threshold; the oracle is Fraction arithmetic on values each type holds exactly. A [bigint]
+        metric is in it for `eq` a fraction: PowerShell turns the wanted 3.5 into the integer 3 first, so 3 passed `eq 3.5`."""
+        fractional, signed = {"single", "double", "decimal"}, {"sbyte", "int16", "int", "long", "single", "double", "decimal", "bigint"}
+        past_int64 = {"single", "double", "decimal", "bigint"}
+        holds = {"gt": lambda a, b: a > b, "ge": lambda a, b: a >= b, "lt": lambda a, b: a < b, "le": lambda a, b: a <= b, "eq": lambda a, b: a == b, "ne": lambda a, b: a != b}
+
+        def values(t: str) -> list[str]:
+            return (["0", "1", "2", "3", "100"] + (["-1", "-3"] if t in signed else []) + (["0.5", "2.5", "3.5"] if t in fractional else [])
+                    + (["36893488147419103232"] if t in past_int64 else []) + (["-0.5"] if t in fractional else []))
+
+        rng = random.Random(20261229)
+        cases = []
+        for mt in self.NUMBER_TYPES:
+            for wt in self.NUMBER_TYPES:
+                pairs = [(rng.choice(values(mt)), rng.choice(list(holds)), rng.choice(values(wt))) for _ in range(6)] + [("3", "eq", "3"), ("3", "ne", "3")]
+                if wt in fractional:
+                    pairs += [("3", "eq", "3.5"), ("3", "ne", "3.5")]
+                cases += [{"value": [mt, a], "op": op, "want": [wt, b]} for a, op, b in pairs]
+        for case, got in zip(cases, self.typed(self.JUDGE_TYPED, cases)):
+            with self.subTest(**case):
+                passes = holds[case["op"]](_IdentFraction(case["value"][1]), _IdentFraction(case["want"][1]))
+                self.assertEqual((got["pass"], got["unreadable"]), (passes, []), got)
+
+    def test_every_other_reader_that_decides_an_outcome_by_a_number_type_takes_every_type(self) -> None:
+        """r7 sibling sweep: the metric copy, the PresentMon gap, the export timing, the export leg's threshold, the window-toggle criteria, the canonical JSON and
+        the type word all ask the one test. A boolean, a character, a text, a date and an enum are no number to it."""
+        body = ("$x = Typed $c.three\n"
+                "$copied = Get-DvVerbatimMetrics -Summary ([pscustomobject]@{ rows = $x }) -EvidenceManifest $null\n"
+                "$gapMetrics = [pscustomobject]@{ presentMonStatus = 'ok'; presentMonTemporalMaxGapMs = $x; presentMonTemporalAppSwapMaxGapMs = $x; presentMonTemporalWindowSource = 'app_swap_window' }\n"
+                "$gap = Get-DvPresentMonGapVerdict -Metrics $gapMetrics -Backend 'cuda'\n"
+                "$rows = @(foreach ($n in 'Requested', 'Driven', 'KeptPlaying', 'Advanced') { [pscustomobject]@{ metric = \"windowToggles$n\"; op = 'eq'; value = (Typed $c.four) } }) + @([pscustomobject]@{ metric = 'windowToggleEvidenceReason'; op = 'eq'; value = 'ok' })\n"
+                "$roles = [pscustomobject]@{ cuda = $rows }\n"
+                "$toggle = [pscustomobject]@{ backends = @('cuda'); generatorArgs = [pscustomobject]@{ midPlayWindowToggles = $true }; criteria = [pscustomobject]@{ acceptance = $roles; supplementary = $roles } }\n"
+                "$export = [pscustomobject]@{ backends = @('cpu'); scaleFactor = 1; generatorArgs = [pscustomobject]@{ cpuQuiescenceThresholdPercent = $x }; export = [pscustomobject]@{ format = 'none' } }\n"
+                "[pscustomobject]@{ number = (& $module { param($v) Test-DvNumber $v } $x); word = (& $module { param($v) Get-DvJsonTypeWord $v } $x)\n"
+                "    timing = (& $module { param($v) Get-DvExportTimingProblem $v } $x); copied = ($null -ne $copied.PSObject.Properties['rows'])\n"
+                "    gap = @($gap.verdict, $gap.appSwapMaxGapMs); toggleGap = (& $module { param($s) Get-DvWindowToggleCriteriaGap -Spec $s } $toggle)\n"
+                "    shape = [string](& $module { param($s) Get-DvExportShapeRefusal -Spec $s -IsExportLeg $true } $export); canonical = (ConvertTo-DvCanonicalJson $x) }")
+        no_number = [["bool", "true"], ["char", "3"], ["string", "3"], ["datetime", "2026-12-29"], ["System.DayOfWeek", "3"]]
+        got = self.typed(body, [{"three": [t, "3"], "four": [t, "4"]} for t in self.NUMBER_TYPES] + [{"three": pair, "four": ["int", "4"]} for pair in no_number])
+        for t, row in zip(self.NUMBER_TYPES, got):
+            with self.subTest(type=t):
+                self.assertTrue(row.pop("shape").startswith("export.format must be one of"), row)   # (past the threshold: the next refusal of the shape)
+                self.assertEqual(row, {"number": True, "word": "number", "timing": None, "copied": True, "gap": ["WITHIN_BOUND", 3], "toggleGap": None, "canonical": "3"})
+        for pair, row in zip(no_number, got[len(self.NUMBER_TYPES):]):
+            with self.subTest(no_number=pair):
+                self.assertIs(row["number"], False, row)
+                self.assertIn("not a JSON number", row["timing"], row)
+                self.assertEqual(row["gap"], ["PRESENTMON_GAP_UNMEASURED", None], row)
+                self.assertIn("cpuQuiescenceThresholdPercent", row["shape"], row)
+
+    def test_an_integer_past_int64_is_a_metric_and_is_compared_exactly_with_the_stored_one(self) -> None:
+        """JSON yields a [bigint] there. The metric copy dropped it (`metric absent`); the receipt comparison must not round two of them to one double."""
+        proc, out = run_pwsh_json("$s = '{\"rows\":99999999999999999999}' | ConvertFrom-Json\n$m = Get-DvVerbatimMetrics -Summary $s -EvidenceManifest $null\n"
+                                  "$v = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'rows'; op = 'gt'; value = 0 }) -Metrics $m\n"
+                                  "$stored = '{\"rows\":99999999999999999999}' | ConvertFrom-Json\n$other ='{\"rows\":99999999999999999998}' | ConvertFrom-Json\n"
+                                  "$same = { param($a, $b) Test-DvJsonEquivalent $a $b }; $module = Get-Module DualVenueRunner\n"
+                                  "[pscustomobject]@{ pass = $v.pass; stored = (& $module $same $stored $m); other = (& $module $same $other $m) } | ConvertTo-Json -Compress")
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out, {"pass": True, "stored": True, "other": False})
+
+    def test_an_export_leg_and_a_mixed_verdict_name_the_value_that_is_no_number(self) -> None:
+        """sol r4's export input (exportFps gt 2 over "n/a") threw into RUNNER_ERROR; the mixed row keeps the measured miss apart."""
+        why = "not a finite number (string 'n/a')"
+        rows, gpu, missed = {"metric": "rows", "op": "gt", "value": 0}, {"metric": "gpuFramesTotal", "op": "gt", "value": 5000}, "gpuFramesTotal gt 5000 failed (actual 900)"
+        mixed = self.judge({"mixed": ([rows, gpu], {"rows": "n/a", "gpuFramesTotal": 900})})["mixed"]
+        self.assertEqual(mixed.get("failureText"), f"rows: {why}; {missed}" + UNREADABLE_NOTE.format("rows"), mixed)
+        script = ("$m = '{\"framesRequested\":30,\"framesExported\":30,\"exportFps\":\"n/a\",\"largestStage\":\"llrawproc\"}' | ConvertFrom-Json\n"
+                  "$e = [pscustomobject]@{ metrics = $m; stages = $null; problems = @(); classMismatch = $false; classDetail = $null }\n"
+                  "$o = Get-DvExportOutcome -ResultToken 'EXPORT_CAPTURED' -ExitCode 0 -Evidence $e -Criteria @([pscustomobject]@{ metric = 'exportFps'; op = 'gt'; value = 2 })\n"
+                  "[ordered]@{ outcome = $o.outcome; detail = $o.detail } | ConvertTo-Json -Compress")
+        proc, out = run_pwsh_json(script)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["outcome"], out["detail"]), ("FAIL", f"EXPORT_CAPTURED: exportFps: {why}" + UNREADABLE_NOTE.format("exportFps")))
+
+    def test_a_playback_leg_whose_metric_is_no_number_ends_fail_and_not_a_runner_error(self) -> None:
+        self.make_harness()
+        self.write_artifacts(summary={"rows": "n/a"})
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec())
+        self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+        self.assertEqual(receipt["outcome"], "FAIL", receipt["outcomeDetail"])
+        self.assertTrue(receipt["outcomeDetail"].startswith("CAPTURED; criteria failed: rows: not a finite number (string 'n/a')" + UNREADABLE_NOTE.format("rows")), receipt["outcomeDetail"])
+
+    def test_an_empty_criteria_list_is_still_informational_and_lists_nothing(self) -> None:
+        v = self.judge({"empty": ([], {"fps": None})})["empty"]
+        self.assertEqual((v["pass"], v["informational"], v["failures"], v["unreadable"], v["failureText"]), (True, True, [], [], ""), v)
+
+    def test_an_export_leg_names_the_unreadable_metric_in_its_detail(self) -> None:
+        metrics = {"framesRequested": 30, "framesExported": 30, "exportFps": 1.5, "stageFramesSeen": None, "stageFramesSeenCouldNotCheck": self.FAKE_REASON, "largestStage": "llrawproc"}
+        seen, fps = {"metric": "stageFramesSeen", "op": "eq", "value": 30}, {"metric": "exportFps", "op": "gt", "value": 2}
+        script = ("$m = $env:DVE_METRICS | ConvertFrom-Json\n"
+                  "$e = [pscustomobject]@{ metrics = $m; stages = $null; problems = @(); classMismatch = $false; classDetail = $null }\n"
+                  "$out = foreach ($c in ($env:DVE_CRITERIA | ConvertFrom-Json)) { $o = Get-DvExportOutcome -ResultToken 'EXPORT_CAPTURED' -ExitCode 0 -Evidence $e -Criteria $c.list\n"
+                  "  [ordered]@{ outcome = $o.outcome; detail = $o.detail } }\nConvertTo-Json -InputObject @($out) -Compress -Depth 4")
+        proc, out = run_pwsh_json(script, DVE_METRICS=json.dumps(metrics), DVE_CRITERIA=json.dumps([{"list": [seen]}, {"list": [seen, fps]}, {"list": [fps]}]))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        note = UNREADABLE_NOTE.format("stageFramesSeen")
+        missed = "exportFps gt 2 failed (actual 1.5)"
+        self.assertEqual([(o["outcome"], o["detail"]) for o in out],
+                         [("FAIL", f"EXPORT_CAPTURED: stageFramesSeen: {self.FAKE_REASON}{note}"),
+                          ("FAIL", f"EXPORT_CAPTURED: stageFramesSeen: {self.FAKE_REASON}; {missed}{note}"),
+                          ("FAIL", f"EXPORT_CAPTURED: {missed}")])
+
+    def test_a_playback_leg_writes_the_unreadable_metric_into_the_receipt_detail(self) -> None:
+        """End to end through Invoke-VenueLeg: the committed-shape criterion is rows gt 0; gpuFramesTotal gt 5000 is a target this run misses."""
+        self.make_harness()
+        spec = self.write_spec()
+        body = json.loads(spec.read_text(encoding="utf-8"))
+        for role in body["criteria"].values():
+            role["cuda"].append({"metric": "gpuFramesTotal", "op": "gt", "value": 5000})
+        both = self.tmp / "spec-both.json"
+        both.write_text(json.dumps(body), encoding="utf-8")
+        note, missed = UNREADABLE_NOTE.format("rows"), "gpuFramesTotal gt 5000 failed (actual 900)"
+        for name, spec_path, rows, want in (("unreadable alone", spec, None, "rows: metric absent" + note), ("unreadable and missed", both, None, f"rows: metric absent; {missed}{note}"),
+                                            ("a real zero", spec, 0, "rows gt 0 failed (actual 0)")):
+            with self.subTest(case=name):
+                self.write_artifacts(summary={"rows": rows})
+                proc, receipt, _ = self.run_leg("ultra-magnus", spec_path)
+                self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+                self.assertEqual(receipt["outcome"], "FAIL", receipt["outcomeDetail"])
+                self.assertTrue(receipt["outcomeDetail"].startswith("CAPTURED; criteria failed: " + want), receipt["outcomeDetail"])
+                self.assertEqual("METRICS_UNREADABLE" in receipt["outcomeDetail"], rows is None, receipt["outcomeDetail"])
+
+    def test_a_receipt_written_before_the_note_existed_still_validates_and_an_unreadable_metric_never_derives_a_pass(self) -> None:
+        self.make_harness()
+        repo = self.prod_repo()
+        ev = self.evidence("unread", summary={"rows": None})
+        old = dict(self.receipt_for(repo, ev, outcome="FAIL"), outcomeDetail="CAPTURED; criteria failed: rows: metric absent")
+        new = dict(old, outcomeDetail=old["outcomeDetail"] + UNREADABLE_NOTE.format("rows"))
+        got = self.status_batch(repo, [(old, None), (new, None), (self.receipt_for(repo, ev, outcome="PASS"), None)])
+        self.expect(got[0], "ADVISORY", "a receipt from before the note")
+        self.expect(got[1], "ADVISORY", "a receipt with the note")
+        self.expect(got[2], "INVALID", "a PASS over an unreadable metric", "OUTCOME_NOT_DERIVED")
+
+    def test_the_note_lists_exactly_the_unreadable_names_whatever_characters_they_hold(self) -> None:
+        """adversary r3 A1: metric names are free text in a leg spec. The note must read back as exactly the unreadable names (exact oracle: a reader of the note's
+        own grammar), and a name or a reason that spells the marker must not start a second note. r5 (hub ruling on sol r4 B2): a measured miss keeps its recorded
+        value as it is, brackets included; it gets no note, and the validators know the text as the evidence's own."""
+        head = UNREADABLE_NOTE.split("{}")[0]
+        marker = "[metrics_unreadable"
+        atoms = ["a", "b", "Z", "7", "_", ".", "-", " ", ",", ", ", '"', "\\", "[", "]", "(", ")", ":", ";", "\n", "\t", "rows", "gpuFramesTotal",   # ASCII: the pwsh harness decodes stdout in the console code page
+                 "] " + head.strip(), "[METRICS_UNREADABLE (", "[metrics_unreadable ("]
+        rng = random.Random(20261225)
+        lists = {"one name that looks like two": ["rows, gpuFramesTotal"], "the two names": ["rows", "gpuFramesTotal"],
+                 "a name that spells a second note": ["x] " + head.strip() + " y"], "a quoted name": ['"rows"'], "an escape spelled out": ["\\u005b", "["]}
+        for case in range(40):
+            names = ["".join(rng.choice(atoms) for _ in range(rng.randint(1, 5))) for _ in range(rng.randint(1, 4))]
+            lists[f"random {case}"] = list({n.casefold(): n for n in names}.values())
+        cases = {name: ([{"metric": n, "op": "gt", "value": 0} for n in names], {}) for name, names in lists.items()}
+        cases["a reason that spells the marker"] = ([{"metric": "fps", "op": "gt", "value": 0}], {"fpsCouldNotCheck": head + "rows]"})
+        cases["a value that spells the marker"] = ([{"metric": "s", "op": "eq", "value": "x"}], {"s": head + "rows]"})
+        lists["a reason that spells the marker"] = ["fps"]
+        got = self.judge(cases)
+        measured = got["a value that spells the marker"]
+        self.assertEqual((measured["unreadable"], measured["failureText"]), ([], f"s eq x failed (actual {head}rows])"), measured)
+        for name, names in lists.items():
+            with self.subTest(case=name, names=names):
+                text = got[name]["failureText"]
+                self.assertEqual(text.casefold().count(marker), 1 if names else 0, text)
+                if names:
+                    self.assertEqual(read_note(text[text.index(head) + len(head):]), names, text)
+
+    def test_a_note_the_evidence_does_not_derive_is_refused(self) -> None:
+        """adversary r3 A2: the note is a claim about the evidence. A receipt may omit it (written before it existed); one it does carry is the derived one."""
+        self.make_harness()
+        repo = self.prod_repo()
+        unread = self.evidence("unread", summary={"rows": None, "gpuFramesTotal": 900})
+        missed = self.evidence("missed", summary={"rows": 0})
+        met = self.evidence("met")
+        base, note = "CAPTURED; criteria failed: rows: metric absent", UNREADABLE_NOTE.format
+        refused = "OUTCOME_DETAIL_UNREADABLE_NOTE_NOT_DERIVED"
+        # name: (evidence, outcome, outcomeDetail, believed)
+        table = {
+            "the derived note": (unread, "FAIL", base + note("rows"), True),
+            "the derived note inside a prefix and a suffix": (unread, "FAIL", f"ADVISORY (x): {base}{note('rows')}; more", True),
+            "another metric": (unread, "FAIL", base + note("gpuFramesTotal"), False),
+            "a second metric added": (unread, "FAIL", base + note("rows, gpuFramesTotal"), False),
+            "a second note": (unread, "FAIL", base + note("rows") + note("gpuFramesTotal"), False),
+            "the derived note twice": (unread, "FAIL", base + note("rows") + note("rows"), False),
+            "a second note in lower case": (unread, "FAIL", base + note("rows") + note("gpuFramesTotal").lower(), False),
+            "a note over a missed target": (missed, "FAIL", "CAPTURED; criteria failed: rows gt 0 failed (actual 0)" + note("rows"), False),
+            "a note on a pass": (met, "PASS", "CAPTURED; every criterion for this role/backend held" + note("rows"), False),
+        }
+        got = self.status_batch(repo, [(dict(self.receipt_for(repo, ev, outcome=outcome), outcomeDetail=detail), None) for ev, outcome, detail, _ in table.values()])
+        for (name, (_, _, _, believed)), verdict in zip(table.items(), got):
+            with self.subTest(case=name):
+                self.expect(verdict, "ADVISORY" if believed else "INVALID", name, None if believed else refused)
+
+    def test_the_marker_inside_recorded_text_is_no_note(self) -> None:
+        """sol r4 B2: a recorded value or a metric name that spells the marker, or a whole note, is ordinary text in a receipt from before the note and in a new
+        one. A structured note the evidence does not derive is refused beside it all the same."""
+        self.make_harness()
+        body = json.loads(self.write_spec().read_text(encoding="utf-8"))
+        named = "x [METRICS_UNREADABLE]"
+        for role in body["criteria"].values():
+            role["cuda"] += [{"metric": "s", "op": "eq", "value": "ok"}, {"metric": named, "op": "eq", "value": "ok"}]
+        spec = self.tmp / "spec-marker.json"
+        spec.write_text(json.dumps(body), encoding="utf-8")
+        repo = self.prod_repo(spec=spec)
+        note = UNREADABLE_NOTE.format
+        marker, whole = "[METRICS_UNREADABLE]", "y" + note("rows")
+        value = self.evidence("value", summary={"rows": 3, "s": marker, named: "ok"})
+        quoted = self.evidence("quoted", summary={"rows": 3, "s": whole, named: "ok"})
+        name_missed = self.evidence("name-missed", summary={"rows": 3, "s": "ok", named: "bad"})
+        name_unread = self.evidence("name-unread", summary={"rows": 3, "s": "ok"})
+        both = self.evidence("both", summary={"rows": None, "s": marker, named: "ok"})
+        base = "CAPTURED; criteria failed: "
+        sol, told = f"{base}s eq ok failed (actual {marker})", f"{base}s eq ok failed (actual {whole})"
+        name_note = note(json.dumps(named).replace("[", "\\u005b").replace("]", "\\u005d"))
+        # name: (evidence, outcomeDetail, believed)
+        table = {
+            "sol r4's old receipt": (value, sol, True),
+            "sol r4's old receipt with a suffix": (value, sol + "; more", True),
+            "a claimed note after the value": (value, sol + note("rows"), False),
+            "a claimed note for the value's own metric": (value, sol + note("s"), False),
+            "a value that spells a whole note": (quoted, told, True),
+            "a claimed note after a value that spells it": (quoted, told + note("rows"), False),
+            "a missed metric named with the marker": (name_missed, f"{base}{named} eq ok failed (actual bad)", True),
+            "an unreadable metric named with the marker, before the note": (name_unread, f"{base}{named}: metric absent", True),
+            "an unreadable metric named with the marker, with its note": (name_unread, f"{base}{named.replace('[', '(')}: metric absent{name_note}", True),
+            "that note naming another metric": (name_unread, f"{base}{named.replace('[', '(')}: metric absent{note('rows')}", False),
+            "the derived note after the value": (both, f"{base}rows: metric absent; s eq ok failed (actual {marker}){note('rows')}", True),
+            "another note after the value": (both, f"{base}rows: metric absent; s eq ok failed (actual {marker}){note('s')}", False),
+        }
+        got = self.status_batch(repo, [(dict(self.receipt_for(repo, ev, outcome="FAIL"), outcomeDetail=detail), None) for ev, detail, _ in table.values()])
+        for (name, (_, _, believed)), verdict in zip(table.items(), got):
+            with self.subTest(case=name):
+                self.expect(verdict, "ADVISORY" if believed else "INVALID", name, None if believed else "OUTCOME_DETAIL_UNREADABLE_NOTE_NOT_DERIVED")
+
+
+def read_note(tail: str) -> list[str]:
+    """The names of an unreadable-metrics note, from the text after its head: plain tokens or JSON strings, joined by ', ' and closed by ']'."""
+    names, at, plain = [], 0, re.compile(r"[A-Za-z0-9_.\-]+")
+    while True:
+        if tail.startswith('"', at):
+            name, at = json.JSONDecoder().raw_decode(tail, at)
+        else:
+            found = plain.match(tail, at)
+            if not found:
+                raise AssertionError(f"not a name at {at}: {tail!r}")
+            name, at = found.group(0), found.end()
+        names.append(name)
+        if tail[at:] == "]":
+            return names
+        if not tail.startswith(", ", at):
+            raise AssertionError(f"not a separator at {at}: {tail!r}")
+        at += 2
+
+
 class EveryFrameOldestFirstLegSpecTests(unittest.TestCase):
     """EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1: the unpinned every-frame leg. Master acquires the oldest ready frame first on every drop-frame-off Play,
     pinned or not (PlaybackFrameRange.h playbackAcquiresOldestReadyFirst; the call site's pinned flag is m_playbackSmokeTargetPresentedFrames > 0, which no venue

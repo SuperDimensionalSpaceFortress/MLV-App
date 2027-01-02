@@ -42,6 +42,7 @@
         "tools.repo_hygiene.test_dual_venue_evidence.SelfHealLegGatesTheL1ToL4FactsTests",
         "tools.repo_hygiene.test_dual_venue_evidence.SmokeSessionStartReadClassTests",
         "tools.repo_hygiene.test_dual_venue_evidence.TeamPartitionEvidenceTests",
+        "tools.repo_hygiene.test_dual_venue_evidence.UnreadableMetricIsNotAMissedTargetTests",
         "tools.repo_hygiene.test_dual_venue_evidence.VenueProbeIdentityCallDeadlineTests",
         "tools.repo_hygiene.test_dual_venue_evidence.VenueProbeIdentityNoArgumentTextR5Tests",
         "tools.repo_hygiene.test_dual_venue_evidence.VenueQuietAttributionTests",
