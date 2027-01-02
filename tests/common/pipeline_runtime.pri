@@ -42,6 +42,7 @@ SOURCES += \
     $$REPO_ROOT/src/processing/cafilter/ColorAberrationCorrection.c \
     $$REPO_ROOT/src/processing/tinyexpr/tinyexpr.c \
     $$REPO_ROOT/src/dng/dng.c \
+    $$REPO_ROOT/src/batch/BatchConsoleGuard.cpp \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \

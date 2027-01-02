@@ -20,8 +20,21 @@ public:
     /* Write a line to stderr (and mirror to log file if open). */
     static void err(const QString &line);
 
-    /* Flush and close the log file. */
+    /* Flush and close the log file. With a guarded console (guardConsole) it first gives the console readers their bounded
+     * time and leaves the record of a stream that failed in the log. */
     static void shutdown();
+
+    /* BATCH-LOGGER-STDERR-READER-GONE-1: call first in a batch process. A console reader that closed its pipe or does not
+     * read it can then neither end nor stop the run (BatchConsoleGuard.h; every writer of descriptors 1 and 2 is covered,
+     * the engine's printf too, and nothing at a call site is needed). A stream that failed leaves ONE record per run,
+     * "[BATCH] WARNING STREAM_DISABLED stream=stderr reason=broken_pipe undelivered_bytes=122", never an event: in the
+     * --log file, or, when that is absent, closed, failed or not a regular file, through fileOnlyRecord, which must not
+     * write to the console and returns false when it kept nothing. With neither, the record goes to the other console
+     * stream if a write to that one cannot wait (it is guarded and did not fail, or it is a file; never a terminal) and it is not
+     * the event stream; else the record is dropped.
+     * The end of the process is covered too (std::atexit); call finishConsole() before _exit(). */
+    static void guardConsole(bool (*fileOnlyRecord)(const QString &record));
+    static void finishConsole();
 
     /* INAPP-BATCH-SPLIT-B-RUNNER-1: --progress-json. With a sink set, out() writes the human line to stderr
      * (stdout carries the events) and hands the line to the sink.

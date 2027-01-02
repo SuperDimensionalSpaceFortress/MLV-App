@@ -19,6 +19,7 @@ extern "C" {
 }
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "batch_console_test_child.h"
 #include "corrupt_clip_fixture.h"
 #include "mlv_pipeline_fixture.h"
 #include "../../src/batch/ReceiptSafety.h"
@@ -3615,6 +3616,33 @@ void assertAFailedFrameIsRenderedAgain(const char *row, RenderEntry entry, bool 
 }
 
 } // namespace
+
+/* BATCH-LOGGER-STDERR-READER-GONE-1: see batch_console_test_child.h. */
+int batchConsoleExport(const QString &folder, const QString &logPath, int failedCall, bool progressJson)
+{
+    const QString clip = QDir(folder).filePath(QStringLiteral("plain.mlv"));
+    const QString receipt = QDir(folder).filePath(QStringLiteral("plain.marxml"));
+    const QString out = QDir(folder).filePath(QStringLiteral("out"));
+    if( !QDir().mkpath(out) || !writePlainClip(clip) || !writePlainReceipt(receipt) ) return 31;
+    BatchCliScope scope(logPath);
+    EncoderStandInScope standIn;
+    RenderFailureScope failure;
+    if( progressJson )
+    {
+        if( !BatchProgressJson::setEnabled(true) ) return 32;
+        BatchLogger::setProgressSink(&BatchProgressJson::emitText, &BatchProgressJson::emitRecord);
+    }
+    static bool interrupt = false;
+    interrupt = failedCall < 0;
+    ExportLoopMutatorScope engine([](mlvObject_t *, int) {
+        std::fprintf(stderr, "[engine] the clip's frames start\n");
+        if( interrupt ) std::raise(SIGINT);
+    });
+    useRenderedH264(QCoreApplication::applicationFilePath());
+    BatchContext::setReceiptPath(receipt);
+    if( failedCall > 0 ) amazeDemosaicSetAllocationFailureForTesting(failedCall + 1);
+    return BatchRunner::run(clip, out);
+}
 
 /* R1: the second of three frames runs out of memory once. The export used to publish it black with exit 0. */
 TEST(BatchRunnerCli, RenderFailureRefusesTheExport)

@@ -113,6 +113,7 @@ SOURCES += \
     $$REPO_ROOT/src/dng/dng.c \
     $$REPO_ROOT/src/dng/dng_reader.c \
     $$REPO_ROOT/platform/mlv_blender/MLVBlender.c \
+    $$REPO_ROOT/src/batch/BatchConsoleGuard.cpp \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
     $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
     $$REPO_ROOT/src/batch/BatchJob.cpp \
@@ -165,6 +166,8 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_phase3_parity.cpp \
     $$REPO_ROOT/tests/pipeline/test_cdng_sequence_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_batch_runner_cli.cpp \
+    $$REPO_ROOT/tests/pipeline/test_batch_console_guard.cpp \
+    $$REPO_ROOT/tests/pipeline/test_batch_console_guard_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_fixture_scene.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_wb_gate_probe.cpp \
     $$REPO_ROOT/tests/pipeline/test_repo_root_pin.cpp \
@@ -258,6 +261,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/DynamicLookAssistProcess.h \
     $$REPO_ROOT/platform/qt/DynamicLookAssistRequest.h \
     $$REPO_ROOT/platform/qt/DynamicLookAssistSource.h \
+    $$REPO_ROOT/tests/pipeline/batch_console_test_child.h \
     $$REPO_ROOT/tests/pipeline/look_assist_sampler_test_child.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \
     $$REPO_ROOT/src/batch/CdngSequenceExport.h \

@@ -41,6 +41,14 @@ namespace CrashForensics {
 QString install(int argc, char * argv[]);
 
 /*!
+ * BATCH-LOGGER-STDERR-READER-GONE-1: append one WARNING record to the rotating log and to nothing else. It does not go
+ * through Qt's message handler, so it never reaches stderr. Safe to call from std::atexit.
+ * \return false when nothing was written (install() was not called, or the file cannot be opened or written, or what has its
+ *         name is no regular file).
+ */
+bool appendFileOnly(const QString & record);
+
+/*!
  * Absolute path of the rotating log file for today.  Returns the same
  * path install() returned (or empty if install() wasn't called yet).
  */

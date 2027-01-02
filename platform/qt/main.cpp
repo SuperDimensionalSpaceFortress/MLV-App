@@ -20,6 +20,7 @@
 #include "ReceiptParityPaths.h"
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchRunner.h"
+#include "../../src/batch/BatchConsoleGuard.h"
 #include "../../src/batch/BatchLogger.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/MlvTrim.h"
@@ -56,6 +57,16 @@ static bool hasBatchFlag(int argc, char *argv[])
     }
     return false;
 }
+
+#ifdef Q_OS_LINUX
+/* BATCH-LOGGER-STDERR-READER-GONE-1: the loader runs the executable's .preinit_array before the initialisers of the shared
+ * libraries, and one of those may write (BatchConsoleGuard.h, holdEarlyOutput). main() installs the guard before its first return. */
+static void holdEarlyBatchOutput(int argc, char **argv, char **)
+{
+    if (hasBatchFlag(argc, argv)) batch_console_guard::holdEarlyOutput();
+}
+__attribute__((section(".preinit_array"), used)) static void (*s_holdEarlyBatchOutput)(int, char **, char **) = &holdEarlyBatchOutput;
+#endif
 
 static bool hasTrimMlvFlag(int argc, char *argv[])
 {
@@ -459,7 +470,11 @@ static void exitWithBatchParent()
     if( !ok || parent <= 1 ) return;
     /* r6 (adversary b5b3d699 A3): this worker leads its own group, so the pool's stop and the watch below end its encoder
      * with it. A worker that cannot is not started: its encoder could outlive a stop. */
-    if( ::setpgid( 0, 0 ) != 0 ) ::_exit( 131 );
+    if( ::setpgid( 0, 0 ) != 0 )
+    {
+        BatchLogger::finishConsole(); /* _exit runs no exit handler */
+        ::_exit( 131 );
+    }
     std::thread( [parent]() {
         for( ;; )
         {
@@ -474,6 +489,7 @@ static void exitWithBatchParent()
     if( lockPath.isEmpty() || !takeBatchWorkerLock( lockPath, parent ) )
     {
         QTextStream(stderr) << "batch worker lock unavailable; export not started\n";
+        BatchLogger::finishConsole();
         ::_exit( 131 );
     }
 #endif
@@ -2062,6 +2078,9 @@ int main(int argc, char *argv[])
         || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
     // The application removes its options and their values from argv. Kept from before it: see beforeOrdinaryWindow().
     const bool parityWordBeforeQt = hasReceiptParityFlag(argc, argv);
+    // BATCH-LOGGER-STDERR-READER-GONE-1: before a batch run's first output, which is the refusal right below or the run metadata
+    // Qt's message handler writes to stderr. Batch only: every other start keeps its console as it is.
+    if (hasBatchFlag(argc, argv)) BatchLogger::guardConsole(&CrashForensics::appendFileOnly);
     // HUB-VM-NO-LOCAL-PLAYBACK-1: refused before the run-scoped settings store, CrashForensics or any window exists.
     // r3: every start that constructs a MainWindow is guarded, the ordinary GUI launch included; only the headless
     // --batch / --trim-mlv entries (with no automation request) skip the check.
@@ -2085,6 +2104,7 @@ int main(int argc, char *argv[])
                                                &MainWindow::lookAssistSamplerReceiptXml) ? 0 : 15;
     }
 #endif
+
     bool automationSettingsDirCreated = false;
     QString automationSettingsDir;
     if (automationRun || autoSessionSmoke)

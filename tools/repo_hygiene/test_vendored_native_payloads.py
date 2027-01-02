@@ -1938,6 +1938,7 @@ class VendoredNativePayloadTests(unittest.TestCase):
             "Verify macOS build toolchain",
             "Create build directory",
             "Compile",
+            "Batch console readers that are gone or stuck",
         )
         canary_verify_lines = (
             'test -x "${{ env.QTDIR }}/qmake"',

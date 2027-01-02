@@ -327,6 +327,7 @@ SOURCES += \
     ../../src/batch/BatchRunner.cpp \
     ../../src/batch/CdngSequenceExport.cpp \
     ../../src/batch/MlvTrim.cpp \
+    ../../src/batch/BatchConsoleGuard.cpp \
     ../../src/batch/BatchLogger.cpp \
     ../../src/batch/BatchProgressJson.cpp \
     BatchJobStore.cpp \
@@ -635,6 +636,7 @@ HEADERS += MainWindow.h \
     ../../src/batch/BatchRunner.h \
     ../../src/batch/CdngSequenceExport.h \
     ../../src/batch/MlvTrim.h \
+    ../../src/batch/BatchConsoleGuard.h \
     ../../src/batch/BatchLogger.h \
     ../../src/batch/BatchProgressJson.h \
     ../../src/batch/BatchJob.h \

@@ -170,6 +170,11 @@ jobs:
             PYTHONPATH="${{ github.workspace }}" python -m tools.repo_hygiene.extract_vendored_native_payload --repo-root "${{ github.workspace }}" --payload-id raw2mlv-linux-x86_64 --archive-reference raw2mlvLinux.tar.xz --output-dir . --verify-installed
             ls -al
 
+    - name: Batch console readers that are gone or stuck
+      # BATCH-LOGGER-STDERR-READER-GONE-1: native SIGPIPE and full-pipe rows against the binary built above; no clip, no window.
+      timeout-minutes: 10
+      run: python tools/testing/batch_console_readers.py --app "${{ env.SOURCE_DIR }}/build/mlvapp"
+
     - name: Copy Qt multimedia plugins
       working-directory: ${{ env.SOURCE_DIR }}/build
       run: |

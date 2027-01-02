@@ -66,3 +66,9 @@ jobs:
             ${{ env.QTDIR }}/qmake -r ${{ env.SOURCE_DIR }}/qt/MLVApp.pro MLVAPP_SKIP_LEGACY_PAYLOAD_EXTRACTION=1
             make -j8
             ls -al
+
+    - name: Batch console readers that are gone or stuck
+      # BATCH-LOGGER-STDERR-READER-GONE-1: native SIGPIPE and full-pipe rows against the binary built above; no clip, no window.
+      timeout-minutes: 10
+      run: |
+            python3 tools/testing/batch_console_readers.py --app "${{ env.SOURCE_DIR }}/build/MLV App.app/Contents/MacOS/MLV App"
