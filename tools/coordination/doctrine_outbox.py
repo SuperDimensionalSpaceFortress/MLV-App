@@ -147,6 +147,7 @@ import json
 import math
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import shutil
@@ -1114,6 +1115,121 @@ def screen_card_limits(item: dict) -> None:
         raise Refusal("CARD_INVALID", f"rendered card is {len(rows)} lines; the limit is {MAX_CARD_LINES}")
     if size > MAX_CARD_BYTES:
         raise Refusal("CARD_INVALID", f"rendered card is {size} bytes; the limit is {MAX_CARD_BYTES}")
+
+
+# ---------- a card's `check:` path must be tracked (DOCTRINE-OUTBOX-CHECK-PATH-TRACKED-1) ----------
+# CoS G2 prevention (PR 1011): a card cited a check script that existed only in an untracked run directory, so the check could
+# not be re-run from the repository the card describes.
+
+_CHECK_BARE_EXT_RE = re.compile(r"\.(?:py|ps1|sh|md|mjs)\Z", re.IGNORECASE)   # a token with no separator is a path only with one of these
+_CHECK_ANY_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")                       # a token WITH a separator needs some extension
+_CHECK_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_CHECK_RUNNERS = frozenset({"py", "python", "python3", "pwsh", "powershell", "bash", "sh", "node"})
+_CHECK_INLINE_FLAGS = frozenset({"-m", "-c", "-e", "-command", "-encodedcommand"})   # the rest of the line is code, not a path
+_CHECK_FILE_FLAGS = frozenset({"-file", "-f"})
+
+
+def _check_token_is_path(token: str) -> bool:
+    """A `check:` token that reads as a repo path: not a URL, and either a bare name with a script extension (`run.py`) or a token
+    with a `/` or `\\` and an extension (`tools/x.py`, `./x.ps1`). `n/a`, `and/or` and a bare word have none, so they are prose.
+    A directory, written without an extension, is not read as a path."""
+    if not token or _CHECK_URL_RE.match(token):
+        return False
+    if "/" in token or "\\" in token:
+        return _CHECK_ANY_EXT_RE.search(token) is not None
+    return _CHECK_BARE_EXT_RE.search(token) is not None
+
+
+def check_value_path(value: str) -> str | None:
+    """The repo path a card's `check:` value names, or None when it names none. The value is read as a command line (a wrapping code
+    span, quotes and a leading `&` dropped). A path is (1) the first token, when it reads as a path (_check_token_is_path); or (2)
+    for a first token that is a script runner (py, python, python3, pwsh, powershell, bash, sh, node, with or without `.exe`), the
+    value of `-File`/`-f`, or else the first argument that is not a `-flag`, when it reads as a path. `-m`, `-c`, `-e` and
+    `-Command` end the search: what follows is code, not a file. `py -3 -m pytest tests/x -q`, prose, a bare command and a URL name
+    no path. Only the command's own first path is read: a path quoted inside prose is prose."""
+    text = value.strip()
+    if len(text) > 1 and text[0] == "`" and text[-1] == "`":
+        text = text.strip("`").strip()
+    try:
+        raw_tokens = shlex.split(text, posix=False)
+    except ValueError:
+        raw_tokens = text.split()
+    tokens = [t for t in (r.strip("\"'`").rstrip(",;") for r in raw_tokens) if t]
+    if tokens and tokens[0] == "&":
+        tokens = tokens[1:]
+    if not tokens:
+        return None
+    if _check_token_is_path(tokens[0]):
+        return tokens[0]
+    runner = re.sub(r"\.exe\Z", "", posixpath.basename(tokens[0].replace("\\", "/")).lower())
+    if runner not in _CHECK_RUNNERS:
+        return None
+    args = tokens[1:]
+    for i, arg in enumerate(args):
+        low = arg.lower()
+        if low in _CHECK_INLINE_FLAGS:
+            return None
+        if low in _CHECK_FILE_FLAGS:
+            return args[i + 1] if i + 1 < len(args) else None
+        if arg.startswith("-"):
+            continue
+        return arg if _check_token_is_path(arg) else None
+    return None
+
+
+def card_check_values(body: str) -> list[str]:
+    """The values of the card's `check` field rows, in order, as the bus validator reads a field line (_parse_field_line:
+    `check: value` or `- **check:** value`)."""
+    values: list[str] = []
+    for row in _card_rows(body)[1:]:
+        parsed = _parse_field_line(row)
+        if parsed and parsed[1] == "check":
+            values.append(row[parsed[2]:].strip(_JS_WS_CHARS))
+    return values
+
+
+def _check_path_tracking(repo: pathlib.Path, path: str) -> tuple[str, str]:
+    """`("tracked", "")`, `("untracked", "")` or `("unknown", reason)` for a repo-relative `path`, from `git ls-files --error-unmatch`
+    in `repo` (the worktree being validated; the index, not the disk). A path that leaves the repo (`..`, absolute, `~`, a drive)
+    can never be tracked. The pathspec is literal (no glob, no `:(magic)`) and the file must be listed by exactly that name, so a glob or
+    a directory is untracked. A git that cannot run, times out, or answers anything but 0 or 1 (no repository: 128) is unknown."""
+    posix = path.replace("\\", "/")
+    if posix.startswith(("/", "~")) or re.match(r"[A-Za-z]:", posix):
+        return "untracked", ""
+    norm = posixpath.normpath(posix)
+    if norm == ".." or norm.startswith("../"):
+        return "untracked", ""
+    try:
+        proc = _run_git(repo, ["--literal-pathspecs", "ls-files", "--error-unmatch", "-z", "--", norm])
+    except (OSError, subprocess.SubprocessError) as e:
+        return "unknown", type(e).__name__
+    if proc.returncode == 0:
+        return ("tracked", "") if norm in proc.stdout.split("\0") else ("untracked", "")
+    if proc.returncode == 1:
+        return "untracked", ""
+    reason = (proc.stderr.strip().splitlines() or [f"git exit {proc.returncode}"])[0]
+    return "unknown", re.sub(r"\s+", "_", reason)[:120]
+
+
+def screen_check_paths(item: dict, repo: pathlib.Path) -> str | None:
+    """The ONE typed line for a card whose `check:` names a repo path that is not tracked in `repo`, else None.
+    `CHECK_PATH_UNTRACKED card=<id> path=<path>` when git says the path is not tracked (or it leaves the repo);
+    `CHECK_PATH_UNKNOWN card=<id> path=<path> reason=<...>` when git cannot answer, and unknown is never a pass.
+    Only a card (the cards file target) is read; prose and bare commands name no path (check_value_path)."""
+    if item["meta"]["target"] != CARDS_TARGET:
+        return None
+    heading = card_heading_row(item["body"])
+    card_id = heading[3:].strip() if heading.startswith("## ") else "UNKNOWN"
+    for value in card_check_values(item["body"]):
+        path = check_value_path(value)
+        if path is None:
+            continue
+        state, reason = _check_path_tracking(repo, path)
+        if state == "untracked":
+            return f"CHECK_PATH_UNTRACKED card={card_id} path={path}"
+        if state == "unknown":
+            return f"CHECK_PATH_UNKNOWN card={card_id} path={path} reason={reason}"
+    return None
 
 
 # ---------- repository queries (committed bytes only, never the worktree) ----------
@@ -5376,10 +5492,14 @@ def screen_ruling_candidate(item: dict, bus: pathlib.Path | None = None, own: st
 # ---------- CLI commands ----------
 
 def cmd_validate(paths: list[pathlib.Path], deny_terms: list[tuple[str, str]],
-                 bus: pathlib.Path | None = None, exercise: dict | None = None) -> int:
+                 bus: pathlib.Path | None = None, exercise: dict | None = None,
+                 repo: pathlib.Path | None = None) -> int:
     """Validate item files; `bus` is the bus clone a ruling candidate's targets are read from. With `exercise`
-    (bus, timeout, fills, scratch_root) also check each valid item's routes."""
+    (bus, timeout, fills, scratch_root) also check each valid item's routes. `repo` is the worktree being validated (default:
+    the current directory): a card whose `check:` names a repo path that is not tracked there is refused, with the one typed
+    line CHECK_PATH_UNTRACKED (or CHECK_PATH_UNKNOWN when git cannot say) on stderr; see screen_check_paths and check_value_path."""
     ok = True
+    repo = repo if repo is not None else pathlib.Path.cwd()
     valid: list[tuple[str, dict]] = []
     concern_ids: dict[str, pathlib.Path] = {}
     for p in paths:
@@ -5396,6 +5516,11 @@ def cmd_validate(paths: list[pathlib.Path], deny_terms: list[tuple[str, str]],
             screen_card_limits(item)
             screen_law4(item["body"], deny_terms)
             screen_rendered_card(item)
+            check_path_line = screen_check_paths(item, repo)
+            if check_path_line:
+                _say_failure(check_path_line)
+                ok = False
+                continue
             unchecked = screen_ruling_candidate(item, bus, own_candidate_slug(p.name))
             if unchecked:
                 print(f"[doctrine-outbox] NOTE {p}: touches/supersedes targets NOT checked against the bus (pass --bus <bus clone> "
@@ -5581,7 +5706,7 @@ def main(argv: list[str] | None = None) -> int:
                 exercise = {"bus": bus, "timeout": args.timeout, "fills": fills, "scratch_root": args.scratch_root}
             elif args.fill or args.scratch_root is not None:
                 parser.error("--fill and --scratch-root need --exercise")
-            return cmd_validate(args.items, deny_terms, bus=bus, exercise=exercise)
+            return cmd_validate(args.items, deny_terms, bus=bus, exercise=exercise, repo=repo)
         if args.cmd == "debt":
             ledger = resolve_ledger(repo, args.ledger)
             bus = args.bus.resolve() if args.bus is not None else None
