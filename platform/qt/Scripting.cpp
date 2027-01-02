@@ -12,12 +12,14 @@
 #include <QProcess>
 
 //Constructur
-Scripting::Scripting(QObject *parent) :
-    QObject( parent )
+Scripting::Scripting(QObject *parent, QString handoffFolder) :
+    QObject( parent ),
+    m_handoffFolder( handoffFolder )
 {
     scanScripts();
     m_postExportScriptIndex = 0;
     m_isTiff = false;
+    m_isSequence = false;
 }
 
 //Scan all installed scripts in application folder
@@ -55,6 +57,8 @@ void Scripting::setPostExportScript(uint16_t index)
 void Scripting::setExportDir(QString dir)
 {
     m_exportDir = dir;
+    //called once for each batch, before its first job: the folders of the last batch do not belong to this one
+    m_tiffFolders.clear();
 }
 
 //Set all mlv filenames
@@ -86,6 +90,35 @@ void Scripting::setNextScriptInputTiff(float fps, QString folderName)
     }
 }
 
+//Add a folder that this batch has written TIFF frames to. The script gets one folder per line, so a name with a line break cannot
+//be handed over. Its line says that instead. It does not start with a slash, so no script takes it for a folder
+void Scripting::addNextScriptTiffFolder(QString folderName)
+{
+    if( folderName.contains( '\n' ) || folderName.contains( '\r' ) )
+    {
+        folderName.replace( '\n', ' ' ).replace( '\r', ' ' );
+        folderName.prepend( "not processed because of a line break in its name, its files are kept: " );
+    }
+    if( !m_tiffFolders.contains( folderName ) ) m_tiffFolders.append( folderName );
+}
+
+//Get the TIFF folders of this batch, one per line
+QString Scripting::nextScriptTiffFolders() const
+{
+    return m_tiffFolders.join( "\n" );
+}
+
+//Get the environment of the next script. The files in /tmp/mlvapp_path belong to the newest export, these variables to the
+//export that starts the script. All are always set, so that no inherited value gets through
+QProcessEnvironment Scripting::nextScriptEnvironment() const
+{
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert( "MLVAPP_EXPORT_KIND", m_isSequence ? "sequence" : "plain" );
+    environment.insert( "MLVAPP_OUTPUT_FOLDER", m_exportDir );
+    environment.insert( "MLVAPP_TIFF_FOLDERS", nextScriptTiffFolders() );
+    return environment;
+}
+
 //Get name of chosen export script
 QString Scripting::postExportScriptName()
 {
@@ -105,24 +138,24 @@ void Scripting::executePostExportScript()
     if( !m_postExportScriptIndex ) return;
 
     //Create temp folder
-    QDir().mkdir("/tmp/mlvapp_path/");
+    QDir().mkdir( m_handoffFolder );
 
     //path to MacOS folder(applications. Before appending
-    QString filename = "/tmp/mlvapp_path/app_path.txt";
+    QString filename = m_handoffFolder + "/app_path.txt";
     QFile file2(filename);
     file2.open(QIODevice::WriteOnly);
     file2.write(QCoreApplication::applicationDirPath().toUtf8());
     file2.close();
 
     //path to output folder. Needed for bash script workflows
-    filename = "/tmp/mlvapp_path/output_folder.txt";
+    filename = m_handoffFolder + "/output_folder.txt";
     QFile file1(filename);
     file1.open(QIODevice::WriteOnly);
     file1.write(m_exportDir.toUtf8());
     file1.close();
 
     //path to output folder. Needed for bash script workflows
-    filename = "/tmp/mlvapp_path/file_names.txt";
+    filename = m_handoffFolder + "/file_names.txt";
     QFile file4(filename);
     file4.open(QIODevice::WriteOnly);
     for( int i = 0; i < m_mlvFileNames.count(); i++ )
@@ -131,18 +164,26 @@ void Scripting::executePostExportScript()
     }
     file4.close();
 
+    filename = m_handoffFolder + "/tif_creation";
     if( m_isTiff )
     {
         //working with HDR tif files. Bash script need to know about this. Send a file tmp which bash can look for
-        filename = "/tmp/mlvapp_path/tif_creation";
         QFile file3(filename);
         file3.open(QIODevice::WriteOnly);
         file3.close();
     }
+    else
+    {
+        //a script need not delete the marker, so the one of an earlier export can still be there
+        QFile::remove( filename );
+    }
 
     //enabling HDR processing, no questions asked. Yet.
     QProcess process;
-    process.startDetached("/bin/bash", QStringList() << m_scriptNames.at( m_postExportScriptIndex ) );
+    process.setProgram( "/bin/bash" );
+    process.setArguments( QStringList() << m_scriptNames.at( m_postExportScriptIndex ) );
+    process.setProcessEnvironment( nextScriptEnvironment() );
+    startScript( process );
 
     //set back for next time
     m_isTiff = false;

@@ -982,16 +982,32 @@ writes these files into `/tmp/mlvapp_path/` before launching it:
 
 | File | Contents |
 |---|---|
-| `app_path.txt` | Absolute path of the export directory |
+| `app_path.txt` | Absolute path of the folder that holds the MLV App program |
+| `output_folder.txt` | Absolute path of the export directory |
 | `file_names.txt` | One source `.MLV` path per line, one line per exported clip |
-| `tif_creation` | Empty file, present only after a TIFF sequence export |
+| `tif_creation` | Empty file. Its presence says that the export was a TIFF, PNG or JPEG 2000 sequence |
+
+MLV App updates these files only when it starts a script, so they describe
+the newest export that started one. An export that is aborted, or that runs
+with no script chosen, leaves them as they were, `tif_creation` included. A
+script that starts late can already find the files of a later export.
+
+Three environment variables belong to the export that started the script:
+
+- `MLVAPP_OUTPUT_FOLDER` is the absolute path of its export directory.
+- `MLVAPP_EXPORT_KIND` is `sequence` for the three sequence exports above
+  and `plain` for every other export. It is also `sequence`, without a
+  `tif_creation` file, when a sequence export skipped every clip.
+- `MLVAPP_TIFF_FOLDERS` holds the absolute folders of a TIFF sequence
+  export, one per line, and is empty otherwise. A clip that was not
+  exported completely is not listed. A line that does not start with `/` is
+  a message about a folder whose name contains a line break.
 
 Minimal hook:
 
 ```bash
 #!/bin/bash
-EXPORT_DIR=$(cat /tmp/mlvapp_path/app_path.txt)
-echo "Exported to: $EXPORT_DIR"
+echo "Exported to: $MLVAPP_OUTPUT_FOLDER"
 cat /tmp/mlvapp_path/file_names.txt
 osascript -e 'display notification "Export finished" with title "MLV App"'
 ```

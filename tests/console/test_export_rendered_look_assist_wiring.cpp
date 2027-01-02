@@ -991,6 +991,57 @@ TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
     ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("->setNextScriptInputTiff(")));
 }
 
+// EXPORT-SCRIPT-DELETES-OLDER-TIFF-FOLDERS-1: only a TIFF sequence names its folder to the script. PNG and JPEG 2000 set the
+// marker too, but their folders hold no frame that a bundled script may work on or delete.
+TEST(ExportScriptWiring, OnlyATiffSequenceNamesItsFolder)
+{
+    const QString pipe = exportPipeBody();
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral(
+        "m_pScripting->setNextScriptInputTiff(getMlvFramerate(m_pMlvObject),folderName);"
+        "tiffSequenceFolder=folderName;}else{output.append(QString(\".tif\"));")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("tiffSequenceFolder=")));
+}
+
+// The folder can hold frames of an older export. So it is named only after the encoder has ended well and has got a frame: not
+// when it cannot start, fails later or is stopped.
+TEST(ExportScriptWiring, ATiffFolderIsNamedOnlyAfterItsFramesAreWritten)
+{
+    const QString pipe = exportPipeBody();
+    const int start = pipe.indexOf(QStringLiteral("processStarted=exportPipeline.start(exportStages);"));
+    const int sent = pipe.indexOf(QStringLiteral("if(streamWriteFailed)break;frameWritten=true;"));
+    const int finish = pipe.indexOf(QStringLiteral("processFinished=exportPipeline.finish();"));
+    const int named = pipe.indexOf(QStringLiteral(
+        "if(processFinished&&frameWritten&&!tiffSequenceFolder.isEmpty())"
+        "m_pScripting->addNextScriptTiffFolder(tiffSequenceFolder);"));
+    ASSERT_TRUE(start >= 0 && sent > start && finish > sent && named > finish);
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("frameWritten=true;")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("boolframeWritten=false;")));
+    const QString source = stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("addNextScriptTiffFolder(")));
+}
+
+// The kind comes from the chosen codec. Clips cannot say it: a batch that skips every clip still starts the script.
+TEST(ExportScriptWiring, TheCodecOfTheBatchSaysWhetherItIsASequence)
+{
+    const QString source = stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("setNextScriptExportKind(")));
+    ASSERT_EQ(1, countOccurrences(collapseSpaces(source), QStringLiteral(
+        "m_pScripting->setNextScriptExportKind(m_codecProfile==CODEC_PNG"
+        "||(m_codecProfile==CODEC_TIFF&&m_codecOption==CODEC_TIFF_SEQ)"
+        "||(m_codecProfile==CODEC_JPG2K&&m_codecOption==CODEC_JPG2K_SEQ));")));
+}
+
+// The rows of test_scripting_tiff_marker.cpp see every start, but with their own startScript() and in their own folder. This
+// holds what the app has in those two places: the process really starts, and the files lie where the bundled scripts read them.
+TEST(ExportScriptWiring, TheAppStartsTheProcessAndUsesTheFolderOfTheScripts)
+{
+    const QString header = collapseSpaces(stripComments(readRepoFile(QStringLiteral("platform/qt/Scripting.h"))));
+    ASSERT_EQ(1, countOccurrences(header, QStringLiteral("virtualvoidstartScript(QProcess&process){process.startDetached();}")));
+    ASSERT_EQ(1, countOccurrences(header, QStringLiteral("QStringhandoffFolder=\"/tmp/mlvapp_path\"")));
+    const QString window = collapseSpaces(stripComments(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"))));
+    ASSERT_EQ(1, countOccurrences(window, QStringLiteral("m_pScripting=newScripting(this);")));
+}
+
 // r9, the join with PR 1167: the engine keeps two statuses, and each of the three failures under the 16-bit render sets both.
 // The missing buffer and the scaled render have no row that runs them (RENDER-FAILURE-SCALED-ROUTE-ROW-1), so this reads the source.
 TEST(ExportRenderFailureWiring, EveryEngineFailureSetsBothStatuses)
