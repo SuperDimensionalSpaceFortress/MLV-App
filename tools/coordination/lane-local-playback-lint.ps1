@@ -153,6 +153,30 @@
 # next line of a bare verb) voids C1. Accepted over-refusal: a launch clause with a verb of its own and a venue route ("..., then run the
 # smoke runner on Bachelor") is still no drive, as in r1-r3.
 #
+# Status adjective and negated complement (LOCAL-PLAYBACK-LINT-HERE-FP-1, HUB RULING 2026-12-15T12:53:20Z item 6; accept-only, both fail
+# closed, listed in the PR body). Two producer prompts that ask for NO playback were refused. H1 (rule 3b): "This card closes the gui-smoke
+# sibling that r19 left OPEN here." -- `open` is a LaunchVerbs member, but here it is the status of the sibling card. Rule 3b now needs a
+# launch verb that is not discounted by Test-HereClauseLaunches, whose ONE closed shape is a StatusLaunchWords token directly after a
+# StatusVerbs word, predicated of a StatusCardNouns head (optionally through a "that|which" relative of up to three words), then `here` and
+# only closing punctuation to the clause end, with every playback word of the clause a pre-modifier of that head. Every other launch-verb
+# token, and every `open` outside the shape ("Leave MLVApp open here.", "The MLVApp window is open here.", "... left open the gui-smoke
+# here"), still refuses.
+# r1 fix 2 (adversary 7d8a4f99): the H1 discount belongs to the shape's own `here` only and is read once per clause; only other playback
+# words may stand between a playback word and the status head.
+# r2 (adversary f040fb63 A1; the rule: stop refusing only prose whose governing verb is a status or mention word from a CLOSED list):
+# H1 needs a closed lead before the status NP -- nothing (a sentence-initial clause), a StatusLabels label, or "<StatusSubjects subject>
+# <MentionVerbs verb>" -- so "Double-click the MLVApp playback item that r19 left open here." refuses again.
+# FP-2 r5 (adversary a7d94031 A4): StatusVerbs holds no base form (leave / keep / stay / remain) and no bare `still`, which read as an
+# imperative after a subject NP ("The MLVApp playback item keep open here.").
+# H2 WITHDRAWN (FP-2 r5, adversary a7d94031 A1-A3, A5): H2 made a negated contrast complement (", never launch MLVApp on this host") a
+# prohibition clause. Every pass from r1 to FP-2 r4 reopened its restoration grammar (a prohibition that discounts a launch in another
+# piece across a separator, a comma piece, a bracket or a second launch), so it is gone: a contrast cut is read exactly as on master, and a
+# producer writes the prohibition sentence-initially ("Never launch MLVApp on this host."), which master already passes. Fail closed.
+# Accepted over-refusals: the status shape with another marker ("... left OPEN on this host / locally") or decoration ("is *open here*"),
+# a status `open` of a non-listed noun or with a non-playback modifier, a base-form status verb, an unlisted lead or subject ("Then close
+# the gui-smoke card that r19 left open here.", "r20 closes the ..."), a status NP in a later clause without a mention lead, and every
+# negated contrast complement (", never launch MLVApp on this host", ", nor run playback locally"), as on master.
+#
 # ASCII only (PowerShell 5.1 reads a BOM-less file as the ANSI code page). No Set-StrictMode here: a dot-sourced file would leak it into the caller.
 
 function Get-HubHostConfig {
@@ -268,11 +292,141 @@ function Get-LintClauses {
 }
 
 # The clause a match starting at $Index sits in (the last clause that starts at or before it).
+# LOCAL-PLAYBACK-LINT-HERE-FP-2 (adversary 010bd2f8 A6): clauses are built in ascending Start order, so a binary search returns exactly the
+# clause the old linear scan did (Clauses[0] when none starts at or before $Index) in O(log k) reads instead of k, per marker. The
+# script-scope counter $LintClauseVisits counts the clause reads, so a test pins the scaling ratio deterministically (no wall clock).
+$script:LintClauseVisits = [long]0
 function Get-ClauseAt {
     param([object[]]$Clauses, [int]$Index)
-    $found = $Clauses[0]
-    foreach ($c in $Clauses) { if ($c.Start -le $Index) { $found = $c } }
-    return $found
+    $lo = 0; $hi = $Clauses.Count - 1; $found = 0
+    while ($lo -le $hi) {
+        $mid = [int](($lo + $hi) -shr 1)
+        $script:LintClauseVisits++
+        if ($Clauses[$mid].Start -le $Index) { $found = $mid; $lo = $mid + 1 } else { $hi = $mid - 1 }
+    }
+    return $Clauses[$found]
+}
+
+# FP-2 (adversary 010bd2f8 A4): a piece opens a REAL sentence only when its first letter is upper-case and the text before it ended one:
+# for a later piece of a line, the previous piece's last token is no abbreviation ("e.g.", "i.e.", "etc."); for the first piece of a line,
+# the previous line is absent, blank, a heading, or ends in sentence-final punctuation (closing quotes / brackets allowed) after a token
+# that is no abbreviation. "Double-click<line break>the ..." and "Double-click e.g. The ..." are one sentence. Fail closed: when in doubt,
+# no real start (the bare and label status leads then discount nothing, as on master).
+function Test-RealSentenceStart {
+    # a [string] parameter turns $null into '' -- an empty previous piece / line means none (no piece is ever empty: the caller skips them)
+    param([string]$Piece, [string]$PrevPiece, [string]$PrevLine)
+    if (-not (Get-LintRegex '\A\P{L}*\p{Lu}').IsMatch($Piece)) { return $false }
+    # FP-2 r3 (adversary 804419f4 A4): the previous piece / line must END a sentence (Test-SentenceEndToken) -- "Double-click ..." does not
+    if ($PrevPiece) { return (Test-SentenceEndToken -Text $PrevPiece) -and -not (Test-AbbreviationEnd -Text $PrevPiece) }
+    $pl = $PrevLine.Trim()
+    if (-not $pl -or $pl -match '\A#{1,6}\s') { return $true }
+    # r2 fix 1 (adversary 2d708792 A4): no unanchored scan over the line (a run of white space or closers was re-read from every start):
+    # trim the closers once, then read the last character
+    $core = $pl.TrimEnd([char[]]@(' ', "`t", '"', "'", '`', ')', ']', '}', '*', '_', [char]0x2019, [char]0x201D))
+    if (-not $core -or '.!?'.IndexOf($core[$core.Length - 1]) -lt 0) { return $false }
+    if (-not (Test-SentenceEndToken -Text $pl)) { return $false }
+    return -not (Test-AbbreviationEnd -Text $core)
+}
+
+# FP-2 r3 (adversary 804419f4 A4): the text ends a sentence only when its LAST white-space token (one backward scan, as in
+# Test-AbbreviationEnd) ends in a LETTER, then optional closers (brackets, quotes, emphasis), then ONE [.!?], then optional closers. An
+# ellipsis ("..." or U+2026), a punctuation-only token ("-", "...") and a digit before the mark ("r19.") end nothing. Fail closed: when
+# in doubt, no sentence end (the bare and label status leads then discount nothing, as on master).
+function Test-SentenceEndToken {
+    param([string]$Text)
+    $t = $Text.TrimEnd()
+    $i = $t.Length - 1
+    while ($i -ge 0 -and -not [char]::IsWhiteSpace($t[$i])) { $i-- }
+    $tok = $t.Substring($i + 1)
+    if ($tok.IndexOf([char]0x2026) -ge 0) { return $false }
+    $closers = '[)\]}"''`*_' + [string][char]0x2019 + [string][char]0x201D + ']*'
+    return (Get-LintRegex ('\p{L}' + $closers + '[.!?]' + $closers + '\z')).IsMatch($tok)
+}
+
+# FP-2 r2 fix 1 (adversary 2d708792 A3, A4): the text ends in an abbreviation -- its LAST white-space token (found by one backward scan,
+# never a regex started at every white space) is letters-and-dots ("e.g.", "i.e."), a word of at most four letters and a dot ("ex.",
+# "etc.", "fig.", "Logs."), or a closed longer one ("approx."). Fail closed: a short last word reads as an abbreviation, so no real start.
+function Test-AbbreviationEnd {
+    param([string]$Text)
+    $t = $Text.TrimEnd()
+    $i = $t.Length - 1
+    while ($i -ge 0 -and -not [char]::IsWhiteSpace($t[$i])) { $i-- }
+    $tok = $t.Substring($i + 1)
+    if ((Get-LintRegex '\A\P{L}*(?i:approx|incl|resp|abbr|cont)\.\P{L}*\z').IsMatch($tok)) { return $true }
+    # FP-2 r5 (adversary bfc30366 A1): an open list of shapes ("f.ex." slipped past "letters-and-dots") is replaced by its complement:
+    # the token is NO abbreviation only when it is ONE run of at least five letters with nothing but non-letters, non-digits before it
+    # ("Notes.", "(overlay)."). Any dot, digit, hyphen or apostrophe inside ("f.ex.", "Ph.D.", "co-op.", "v2.", "o'clock.") reads as an
+    # abbreviation (a leading dot or hyphen is no opener either: ".Notes.", "-Notes.").
+    return -not (Get-LintRegex '\A[^\p{L}\p{N}.\-]*\p{L}{5,}\P{L}*\z').IsMatch($tok)
+}
+
+# FP-2 r5 fix 2 (adversary 58849aaa A1): a running count of the quotations and brackets the text has opened so far. Fail closed: an ASCII
+# double quote or backtick open while its count is odd; a bracket or a curly opening quote (U+201C, U+2018) while it outnumbers its closer
+# (a stray closer never cancels a LATER opener: the count floors at zero); a single quote that is not an apostrophe between two letters
+# while its count is odd.
+# FP-2 r6 (adversary 70ec2093 A1): a delimiter is a RUN of one mark, never a single character -- 'Double-click ``Release Notes. The ...``'
+# opens a code span with a two-backtick run, and character parity read it as closed. Each ASCII toggle (" ` and the straight / unmatched
+# curly single quote) also keeps the length of the run that opened it (DqRun, BtRun, SqRun; 0 = none open): a run of the SAME length closes
+# it, a run of another length is content of the open quotation (the Markdown code-span rule). Fail closed: the mark is open while its run is
+# open OR its character count is odd (the r5 test), so the run model only ever adds an open reading.
+# FP-2 r6 fix 1 (adversary 3e26f145 A2): no count can tell an escaped backtick ("\`") or a possessive ("Editors' ") from a delimiter, and
+# each one flips the reading of every mark after it. So the count no longer decides whether a piece opens a real sentence: Marks counts
+# EVERY quotation, code or bracket mark (an apostrophe between two letters aside) seen in the paragraph so far, and a piece after any of
+# them opens none (Get-LocalPlaybackPromptFindings). The balance (Test-LintQuoteOpen) only decides whether a paragraph break resets that
+# count: a quotation or code span still open at the break carries into the next paragraph.
+function New-LintQuoteState {
+    return [pscustomobject]@{ Dq = 0; Bt = 0; Sq = 0; DqRun = 0; BtRun = 0; SqRun = 0; Paren = 0; Square = 0; Brace = 0; Ldq = 0; Lsq = 0; Marks = 0 }
+}
+
+# The opening run length after a run of $Run marks: none open -> it opens; the same length -> it closes; another length -> unchanged.
+function Step-LintQuoteRun {
+    param([int]$Open, [int]$Run)
+    if ($Open -eq 0) { return $Run }
+    if ($Open -eq $Run) { return 0 }
+    return $Open
+}
+
+function Update-LintQuoteState {
+    param([object]$State, [string]$Text)
+    # Marks: the ASCII quotes and backtick and EVERY Unicode opening / closing / initial-quote / final-quote punctuation (brackets, curly and
+    # low-9 quotes, guillemets, CJK corner brackets), a closed set by category; an apostrophe between two letters is taken back below.
+    # FP-2 r6 fix 2 (1 MB bound, PromptLintTests): ONE regex finds each RUN of one such mark (the backreference repeats the same character),
+    # so only the marks are visited, never every character in a PowerShell loop (a per-character category read cost 3x the r6 fix 1 scan).
+    foreach ($mk in (Get-LintRegex '(["`''\p{Ps}\p{Pe}\p{Pi}\p{Pf}])\1*').Matches($Text)) {
+        $i = $mk.Index
+        $ch = $Text[$i]
+        $run = $mk.Length
+        $j = $i + $run
+        $State.Marks += $run
+        switch ([int]$ch) {
+            0x22 { $State.Dq += $run; $State.DqRun = Step-LintQuoteRun -Open $State.DqRun -Run $run }
+            0x60 { $State.Bt += $run; $State.BtRun = Step-LintQuoteRun -Open $State.BtRun -Run $run }
+            0x28 { $State.Paren += $run }
+            0x29 { $State.Paren = [Math]::Max(0, $State.Paren - $run) }
+            0x5B { $State.Square += $run }
+            0x5D { $State.Square = [Math]::Max(0, $State.Square - $run) }
+            0x7B { $State.Brace += $run }
+            0x7D { $State.Brace = [Math]::Max(0, $State.Brace - $run) }
+            0x201C { $State.Ldq += $run }
+            0x201D { $State.Ldq = [Math]::Max(0, $State.Ldq - $run) }
+            0x2018 { $State.Lsq += $run }
+            { $_ -eq 0x27 -or $_ -eq 0x2019 } {
+                # one mark between two letters is an apostrophe ("don't", "O'Neil"); a run of two or more never is
+                $between = ($run -eq 1 -and $i -gt 0 -and [char]::IsLetter($Text[$i - 1]) -and $j -lt $Text.Length -and [char]::IsLetter($Text[$j]))
+                if ($between) { $State.Marks-- }
+                else {
+                    if ($run -eq 1 -and [int]$ch -eq 0x2019 -and $State.Lsq -gt 0) { $State.Lsq-- }
+                    else { $State.Sq += $run; $State.SqRun = Step-LintQuoteRun -Open $State.SqRun -Run $run }
+                }
+            }
+        }
+    }
+}
+
+function Test-LintQuoteOpen {
+    param([object]$State)
+    return (($State.Dq % 2) -eq 1 -or ($State.Bt % 2) -eq 1 -or ($State.Sq % 2) -eq 1 -or $State.Paren -gt 0 -or $State.Square -gt 0 -or
+        $State.Brace -gt 0 -or $State.Ldq -gt 0 -or $State.Lsq -gt 0 -or $State.DqRun -gt 0 -or $State.BtRun -gt 0 -or $State.SqRun -gt 0)
 }
 
 # E2: the marker at $Index is the first thing of a contrast complement ("rather than locally", ", not on this host").
@@ -462,6 +616,70 @@ function Test-ReadOnlyLauncherMention {
     return ($Sentence.IndexOf(')', $to) -ge 0)
 }
 
+# H1 (LOCAL-PLAYBACK-LINT-HERE-FP-1): rule 3b refuses a `here` clause only when a launch verb in it can govern the playback word. A lint
+# cannot prove governance, so it proves the opposite in ONE closed shape and keeps every other reading a launch: the launch-verb token is
+# a StatusLaunchWords member used as a status adjective ($StatusShape: a StatusCardNouns head, an optional "that|which" relative of up to
+# three words, a StatusVerbs word directly before it, then `here` and only closing punctuation to the clause end), and every playback word
+# of the clause is a pre-modifier of that head. "This card closes the gui-smoke sibling that r19 left OPEN here." -> the only launch
+# token is the status of the sibling, so the clause launches nothing. Any OTHER launch-verb token of the clause still counts ("Run the
+# gui-smoke sibling that r19 left OPEN here." refuses), and so does an `open` the shape does not hold ("Leave MLVApp open here.", "The
+# MLVApp window is open here.", "the card that MLVApp left open here", "... left open the gui-smoke here", "Double-click MLVApp for
+# playback here, with the ticket still open here.").
+# r1 fix 2 (adversary 7d8a4f99 A1, A6): the discount belongs to the shape's OWN `here` -- any other `here` of the clause ("Double-click
+# here on the MLVApp playback item that r19 left open here.") still counts `open` -- and the shape is read once per clause
+# (Get-HereStatusDiscount, memoised by rule 3b, which also tries its cheap exemptions first), never once per marker.
+# r2 (adversary f040fb63 A1): "Double-click the MLVApp playback item that r19 left open here." -- an UNLISTED verb governs the status NP,
+# so the clause may be an instruction about that item. What precedes the NP must be CLOSED ($StatusLead): nothing but opening punctuation
+# (the NP is the clause subject: "The gui-smoke row is open here."), a StatusLabels label ("Status: ..."), or "<StatusSubjects subject>
+# <MentionVerbs verb>" ("This card closes the gui-smoke sibling ..."), then an optional determiner. Anything else keeps `open` a launch.
+# r2 fix 1 (adversary b233531b A1): "The MLVApp playback item that you must leave open here." -- after a relative the status verb must be a
+# PAST form ($RelativeStatus: RelativeStatusVerbs, "that r19 left"); a base form or `still` there reads as an instruction. r2 fix 2
+# (d90333f9 A3): the relative holds exactly ONE subject word of a closed shape ($RelativeSubject), so "that you must have left" and "that
+# we need kept" keep `open` a launch. A6: every scan is linear -- the
+# pre-modifier run is walked back from the head once, and the lead is the text before it (no unanchored suffix search).
+function Get-HereStatusDiscount {
+    param([string]$Text, [string]$LaunchVerb, [string]$PlaybackWord, [string]$StatusShape, [string]$StatusLead = '', [bool]$SentenceStart = $false,
+        [string]$RelativeStatus = '', [string]$RelativeSubject = '')
+    if (-not $StatusLead -or -not $RelativeStatus -or -not $RelativeSubject) { return $null }
+    $m = (Get-LintRegex $StatusShape).Match($Text)
+    if (-not $m.Success) { return $null }
+    if ($m.Groups['rel'].Success) {
+        # r2 fix 2 (adversary d90333f9 A3): "that <ONE closed-shape subject> <past-form status verb>" -- "that we need kept open here" and
+        # "that you must have left open here" hold more than the subject, so `open` stays a launch
+        $relWords = @($m.Groups['rel'].Value.Trim() -split '\s+')
+        if ($relWords.Count -ne 2 -or -not (Get-LintRegex $RelativeSubject).IsMatch($relWords[1])) { return $null }
+        if ($m.Groups['sv'].Value -notmatch $RelativeStatus) { return $null }
+    }
+    # Every playback word of the clause must be a PRE-MODIFIER of the status head ("the gui-smoke sibling", "the MLVApp playback card"):
+    # one run of playback words separated by white space only, ending in white space before the head. A playback word anywhere else
+    # ("Double-click MLVApp for playback here, with the ticket still open here.") is not what the status is about, so nothing is
+    # discounted (adversary f60a64e1 A1). A playback word in the relative ("the card that MLVApp left open here") comes after the head and
+    # fails this too; a launch verb in it is counted by Test-HereClauseLaunches like any other launch-verb token.
+    $pms = @((Get-LintRegex $PlaybackWord).Matches($Text))
+    $at = $m.Groups['head'].Index
+    for ($i = $pms.Count - 1; $i -ge 0; $i--) {
+        $after = $pms[$i].Index + $pms[$i].Length
+        if ($after -gt $at) { return $null }
+        if ($after -eq $at -or $Text.Substring($after, $at - $after).Trim().Length -ne 0) { return $null }
+        $at = $pms[$i].Index
+    }
+    # the lead: the text before that run (or before the head) must be a closed lead (r2: f040fb63 A1)
+    $lm = (Get-LintRegex $StatusLead).Match($Text.Substring(0, $at))
+    # FP-2 r5 (adversary bfc30366 A2): EVERY closed lead -- the "<subject> <mention verb>" form too -- needs a real sentence start; a
+    # subject lead after a line break or a separator ("Double-click<LF>The card named MLVApp playback item ...") is the launch's object
+    if ($lm.Success -and $SentenceStart) { return [pscustomobject]@{ Here = $m.Groups['here'].Index; Word = $m.Groups['word'].Index } }
+    return $null
+}
+
+# True when the clause launches for the `here` at $MarkerIndex (an index into $Text): any launch-verb token but the status word of a
+# discount whose own `here` is this marker.
+function Test-HereClauseLaunches {
+    param([string]$Text, [string]$LaunchVerb, [AllowNull()][object]$Discount, [int]$MarkerIndex)
+    $skip = if ($null -ne $Discount -and $Discount.Here -eq $MarkerIndex) { [int]$Discount.Word } else { -1 }
+    foreach ($v in (Get-LintRegex $LaunchVerb).Matches($Text)) { if ($v.Index -ne $skip) { return $true } }
+    return $false
+}
+
 # The CLOSED word lists the exemptions depend on (r5). Every pattern in Get-LocalPlaybackPromptFindings is built from these lists, and
 # tools/repo_hygiene/test_hub_vm_no_local_playback.py (ListMemberDefeaterTests) reads them back and generates one defeater row PER MEMBER,
 # so a word added here is tested by construction. A word joins VenueFollowLocus only with a reason in LOCUS_FOLLOW_REASONS there.
@@ -527,6 +745,34 @@ function Get-LocalPlaybackLintWordLists {
         # parameter could be passed). InvokeWords only DEFEATS: a sentence that holds one calls the launcher, whatever its read-only verb.
         MentionParamWords          = @('ValidateSet', 'ValidateRange', 'ValidatePattern', 'ValidateScript')
         InvokeWords                = @('call', 'calls', 'calling', 'called', 'use', 'uses', 'using', 'used', 'trigger', 'triggers', 'triggering', 'spawn', 'spawns', 'spawning', 'fire', 'fires', 'firing', 'exec', 'dot-source', 'dot-sourcing')
+        # LOCAL-PLAYBACK-LINT-HERE-FP-1 (H1, rule 3b). Closed lists, they only ADMIT (Test-HereClauseLaunches):
+        #   StatusLaunchWords  a LaunchVerbs member that is also a status adjective ("left OPEN"); the only launch-verb tokens H1 may discount.
+        #   StatusVerbs        the copula / resultative verb that must stand directly before it ("r19 left OPEN", "the row is open").
+        #   StatusCardNouns    the head noun the status is predicated of: a work item, never an app, a window, a clip or a session.
+        StatusLaunchWords          = @('open')
+        # FP-2 r5 (adversary a7d94031 A4): NO base form (leave / keep / stay / remain) and no bare `still` -- after a subject NP a base form
+        # reads as an imperative ("The MLVApp playback item keep open here."); only -s, past and copula forms predicate a status.
+        StatusVerbs                = @('left', 'leaves', 'kept', 'keeps', 'stays', 'stayed', 'remains', 'remained', 'is', 'are', 'was', 'were')
+        StatusCardNouns            = @('sibling', 'siblings', 'card', 'cards', 'row', 'rows', 'item', 'items', 'ticket', 'tickets', 'issue', 'issues', 'finding', 'findings', 'ask', 'asks', 'blocker', 'blockers', 'question', 'questions')
+        # r2 (adversary f040fb63 A1): the CLOSED lead before the status NP (Get-HereStatusDiscount). Nothing (the NP is the subject of a
+        # sentence-initial clause), a StatusLabels label, or a StatusSubjects subject with a MentionVerbs verb; any other lead keeps `open`.
+        #   StatusLabels     a label the status line opens with ("Status: the gui-smoke card is open here").
+        #   StatusSubjects   who mentions the status NP ("This card closes ...", "which closes ...").
+        #   MentionVerbs     -s / past forms only: a base form reads as an imperative ("Close the playback card ... here").
+        StatusLabels               = @('status', 'state', 'note')
+        StatusSubjects             = @('card', 'PR', 'round', 'change', 'commit', 'fix', 'patch', 'lane', 'ticket', 'issue', 'it', 'this', 'which')
+        MentionVerbs               = @('closes', 'closed', 'names', 'named', 'tracks', 'tracked', 'supersedes', 'superseded', 'cites', 'cited', 'mentions', 'mentioned', 'references', 'referenced', 'replaces', 'replaced', 'resolves', 'resolved', 'lists', 'listed')
+        # r2 fix 1 (adversary b233531b A1): the only status verbs a RELATIVE may end in -- past forms ("that r19 left open here"); a base form
+        # or `still` after "that you ..." reads as an instruction. A StatusVerbs subset.
+        RelativeStatusVerbs        = @('left', 'kept', 'stayed', 'remained')
+        # r2 fix 2 (adversary d90333f9 A3): the lower-case words that may be the ONE subject of a status relative ("that you left open here");
+        # a round tag (r19) or a capitalised name (Dot) may be it too.
+        RelativeSubjectPronouns    = @('I', 'we', 'you', 'they', 'he', 'she')
+        # FP-2 r6 fix 1 (adversary 3e26f145 A4): the CLOSED names that may be the one subject of a status relative ("that Dot left open
+        # here"), matched case-sensitively. An open "capitalised name" shape was reopened by five passes in a row (an all-capitals modal, a
+        # title-case predicate, a contraction, an apostrophe look-alike, "Shoulda" / "Y'all"); a list has no shape to attack. The
+        # ComplementPredicateWords list that only fed the open shape's exclusions is gone with it.
+        RelativeSubjectNames       = @('Dot', 'Sol', 'Luna', 'Opus', 'Fable', 'Sonnet', 'Haiku', 'Codex')
     }
 }
 
@@ -687,6 +933,29 @@ function Get-LintPatternSet {
     # -- and the InvokeWords that void the mention anywhere in the sentence.
     $mentionPost = "(?i)^\s+(?:$(ConvertTo-LintAlternation -Words @($lists.MentionParamWords)))${e}[\x60\x27\x22]*\s*\)"
     $mentionInvoke = "(?i)${b}(?:$(ConvertTo-LintAlternation -Words @($lists.InvokeWords)))${e}"
+    # H1 (Test-HereClauseLaunches): a status adjective that spells a launch verb, at the END of the `here` clause, predicated of a work item:
+    # "<card noun> [that|which <up to three words>] <status verb> open here" then only closing punctuation / quotes / brackets / emphasis
+    # (adversary f60a64e1 A5; the curly quotes 0x2019 / 0x201D are made at run time, the file is ASCII). The `here` belongs to the shape, so a
+    # `here` elsewhere in the clause is never covered by it (A1). The relative's words are read separately (no launch verb, no playback word).
+    $rsq = [string][char]0x2019; $rdq = [string][char]0x201D
+    # r1 fix 2 (7d8a4f99 A5): the lookahead after `here` is the marker's own ((?![\w\-'])), so a closing 0x2019 the marker accepts reaches the class.
+    $statusTail = '(?![\w\-''])[\s.!?;:,)\]}"''`*_' + $rsq + $rdq + ']*\z'
+    $statusShape = "(?i)${b}(?<head>$(ConvertTo-LintAlternation -Words @($lists.StatusCardNouns)))${e}(?<rel>\s+(?:that|which)(?:\s+[\w'${rsq}\-]+){0,3}?)?\s+(?<sv>$(ConvertTo-LintAlternation -Words @($lists.StatusVerbs)))\s+(?<word>$(ConvertTo-LintAlternation -Words @($lists.StatusLaunchWords)))\s+(?<here>here)" + $statusTail
+    # r2 (adversary f040fb63 A1): the closed lead before the status NP (Get-HereStatusDiscount), read on the text before the head less its
+    # pre-modifier playback words. Group `subj` marks the "<subject> <mention verb>" form; the bare and label forms need a sentence-initial
+    # clause (the caller checks), so an elliptic "..., then the playback card that r19 left open here" keeps `open`.
+    $lsq = [string][char]0x2018; $ldq = [string][char]0x201C
+    # r2 fix 1 (adversary b233531b A6): the opening run is ATOMIC, so a long run of white space is read once, never re-split by backtracking
+    $leadOpen = '(?>[\s"''`(\[{*_' + $lsq + $ldq + ']*)'
+    $statusLead = "(?i)\A${leadOpen}(?:(?:$(ConvertTo-LintAlternation -Words @($lists.StatusLabels)))${e}(?>\s*:?)${leadOpen}|(?<subj>(?:(?:this|the|that|our|its)\s+)?(?:$(ConvertTo-LintAlternation -Words @($lists.StatusSubjects)))\s+(?:$(ConvertTo-LintAlternation -Words @($lists.MentionVerbs)))${e}(?>\s*)))?(?:(?:the|this|that|these|those|its|our|their|a|an)${e})?(?>\s*)\z"
+    # r2 fix 1 (adversary b233531b A1): after a relative, only a RelativeStatusVerbs (past form) status verb.
+    $relativeStatus = "(?i)\A(?:$(ConvertTo-LintAlternation -Words @($lists.RelativeStatusVerbs)))\z"
+    # r2 fix 2 (adversary d90333f9 A3): the relative holds exactly ONE word after that|which, of a closed shape. CASE-SENSITIVE: "that need
+    # kept open here" is no subject.
+    # FP-2 r6 fix 1 (adversary 3e26f145 A4): CLOSED -- a round tag (r19), a RelativeSubjectNames member (Dot) or a RelativeSubjectPronouns
+    # member, and nothing else. The open name shape and its exclusions (an all-capitals word, a closed predicate word, a contraction, a
+    # non-letter) are retired: every word outside the two lists ("Shoulda", "Y'all", "O'Neil", "Should<U+02BC>ve") keeps `open` a launch.
+    $relativeSubject = "\A(?:r\d+|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectNames))|$(ConvertTo-LintAlternation -Words @($lists.RelativeSubjectPronouns)))\z"
     $tailGrammar = $null; $headGrammar = $null; $itemGrammar = $null
     if ($WithGrammars) {
     # r10: the closed allow-grammar of the strictly terminal E1 (Test-VenueTerminalTail), a whitelist tokenizer as ONE anchored regex.
@@ -813,7 +1082,7 @@ function Get-LintPatternSet {
         Incident = $incident; LocalMarker = $localMarker; HostMarker = $hostMarker; HereMarker = $hereMarker
         HostDefeaters = $hostDefeaters; HostDefeatersLaunch = $hostDefeatersLaunch
         CompilePiece = $compilePiece; DriveTail = $driveTail; DriveBare = $driveBare; DriveNext = $driveNext; LaunchObject = $launchObject
-        MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost
+        MentionPre = $mentionPre; MentionRelative = $mentionRelative; MentionPost = $mentionPost; StatusShape = $statusShape; StatusLead = $statusLead; RelativeStatus = $relativeStatus; RelativeSubject = $relativeSubject
         MentionDefeaters = @((New-LintRegex $mentionInvoke), (New-LintRegex $localMarker), (New-LintRegex $hostMarker), (New-LintRegex $hereMarker))
         Direct = $direct; ClipLaunch = $clipLaunch; ClipMention = $clipMention; AppBare = $appBare; AppEnd = $appEnd; ModeFlag = $modeFlag
         # the rule triggers, in the order they were always tried (the incident phrase, the three markers, the mode flag, then the launch patterns)
@@ -853,12 +1122,50 @@ function Get-LocalPlaybackPromptFindings {
     $blockId = 0
     # r3 (sol r2 C1): every item knows its line, so the compile-step exemption can read the line that continues a bare launch verb.
     $lineNo = 0
+    # FP-2 (adversary 010bd2f8 A4): every item knows whether it opens a REAL sentence (RealStart, Test-RealSentenceStart) -- the closed
+    # status lead of rule 3b (H1) reads a bare or label lead only there, never after a line break inside a sentence or an abbreviation.
+    $prevLine = $null
+    # FP-2 r5 fix 2 (adversary 58849aaa A1): no piece opens a real sentence while a quotation or bracket opened earlier in the text is still
+    # open ('Double-click "Release Notes. The MLVApp playback item ... open here."' -- the second piece is inside the command's object).
+    # One running count over the whole text, so the test stays linear.
+    # FP-2 r6 fix 1 (adversary 3e26f145 A2): a piece after ANY quotation, code or bracket mark of its paragraph opens no real sentence
+    # ($quote.Marks); a blank line or a heading starts a new paragraph, and resets the marks only when every quotation, code span and
+    # bracket opened before it is closed (Test-LintQuoteOpen) -- one still open carries its marks into the next paragraph.
+    $quote = New-LintQuoteState
     foreach ($line in ($scan -split "\r?\n")) {
         $lineNo++
         if ($line -match '^\s*#{1,6}\s') { $blockId++ }
+        if ((-not $line.Trim() -or $line -match '^\s*#{1,6}\s') -and -not (Test-LintQuoteOpen -State $quote)) { $quote = New-LintQuoteState }
+        $prevPiece = $null
         foreach ($piece in ($line -split '(?<=[.!?])\s+')) {
-            if ($piece.Trim()) { $items.Add([pscustomobject]@{ Text = $piece.Trim(); Block = $blockId; Line = $lineNo; LineText = $line }) }
+            if ($piece.Trim()) {
+                $real = (Test-RealSentenceStart -Piece $piece.Trim() -PrevPiece $prevPiece -PrevLine $prevLine) -and $quote.Marks -eq 0
+                $items.Add([pscustomobject]@{ Text = $piece.Trim(); Block = $blockId; Line = $lineNo; LineText = $line; RealStart = $real })
+                $prevPiece = $piece.Trim()
+                Update-LintQuoteState -State $quote -Text $piece
+            }
         }
+        $prevLine = $line
+    }
+    # FP-2 r6 (adversary 70ec2093 A2): a piece is no sentence of its own -- the splitter cuts after every [.!?] (an ellipsis, an abbreviation,
+    # "r19.") and at every line break, so "The MLVApp playback item is open here... play the clip." is two pieces of ONE sentence. A REAL
+    # sentence runs from an item that opens one (RealStart) through every later item that does not. $sentenceVerbs[j] is the number of
+    # launch-verb tokens of item j's whole real sentence, which the status discount of rule 3b requires to be exactly one.
+    # FP-2 r6 fix 1 (adversary 3e26f145 A3): the count reads the sentence's pieces JOINED, with every white-space run made one space, so a
+    # multi-word launch verb is found across two spaces, a tab or a line break ("... open here; kick  off the clip.", "kick<LF>off").
+    # One forward pass; each item's text is appended once, so it stays linear.
+    $sentenceVerbs = New-Object 'int[]' $items.Count
+    $sentenceVerbRx = Get-LintRegex $launchVerb
+    $sentenceText = New-Object System.Text.StringBuilder
+    $first = 0
+    for ($j = 0; $j -le $items.Count; $j++) {
+        if ($j -eq $items.Count -or ($j -gt $first -and $items[$j].RealStart)) {
+            $count = $sentenceVerbRx.Matches(($sentenceText.ToString() -replace '\s+', ' ')).Count
+            for ($k = $first; $k -lt $j; $k++) { $sentenceVerbs[$k] = $count }
+            [void]$sentenceText.Clear()
+            $first = $j
+        }
+        if ($j -lt $items.Count) { [void]$sentenceText.Append(' ').Append($items[$j].Text) }
     }
     # NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1: an item holds an ORPHAN mode flag when one of its mode flags sits in no app launch match of
     # that item (`Add <mode>.`). Such a flag reaches the adjacent items of the same block (rule 4 below and the trigger test).
@@ -906,6 +1213,9 @@ function Get-LocalPlaybackPromptFindings {
             $hit = $null
             # (1) the incident phrase: "where a GUI desktop session and the clip exist" and its relatives. A phrase that opens with a quote
             # mark is a QUOTATION of the old wording (an incident report), not an instruction; the clause holding "where" must not be a prohibition.
+            # FP-2 r5 (adversary bfc30366 A3, A4): master's FIRST-match reading again. The every-start scan (010bd2f8 A3) refused a second
+            # start whose `exists` lay past a ';' or that opened a curly / spaced quotation, which master passes; 010bd2f8 A3's own input is
+            # refused by the first match now that H2 is withdrawn (its first start sits in an unnegated contrast complement).
             $m1 = (Get-LintRegex $patterns.Incident).Match($s)
             if ($m1.Success -and -not (Get-ClauseAt -Clauses $clauses -Index $m1.Index).Strong) { $hit = 'where-a-gui-session-exists' }
             # (2) "locally" attached to a playback / smoke / MLVApp / arm instruction. FAIL CLOSED: its own clause must be a prohibition, or
@@ -959,9 +1269,21 @@ function Get-LocalPlaybackPromptFindings {
             }
             # (3b) a bare "here" is weak evidence, so the launch verb and the playback word must sit in the same clause as the word
             if (-not $hit) {
+                $hereStatus = @{}
+                # r2 fix 2 (adversary d90333f9 A6): where the sentence's first word starts, read once (no prefix copy per clause)
+                $sentLead = $s.Length - $s.TrimStart().Length
+                # FP-2 r5 fix 2 (adversary 58849aaa A2): the status discount holds only when the status word is the ONLY launch-verb token of
+                # the whole sentence ("The MLVApp playback item is open here, play the clip." -- the clause cut hid `play` from the `here`
+                # clause). FP-2 r6 (adversary 70ec2093 A2): the whole REAL sentence, the pieces after a non-final cut included ("... open
+                # here... play the clip."); counted once for all items before this loop, so it stays linear.
+                $sentLaunchVerbs = $sentenceVerbs[$itemIndex]
                 foreach ($m in (Get-LintRegex $hereMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
-                    if ($c.HasVerb -and ($c.Text -match $playbackWord) -and -not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-here'; break }
+                    if (-not ($c.HasVerb -and ($c.Text -match $playbackWord)) -or $c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index)) { continue }
+                    # H1: the clause must hold a launch verb that is not the status adjective of a work item ("... sibling that r19 left OPEN
+                    # here") for THIS marker; the status shape is read once per clause (r1 fix 2: 7d8a4f99 A1, A6)
+                    if (-not $hereStatus.ContainsKey([int]$c.Start)) { $hereStatus[[int]$c.Start] = Get-HereStatusDiscount -Text $c.Text -LaunchVerb $launchVerb -PlaybackWord $playbackWord -StatusShape $patterns.StatusShape -StatusLead $patterns.StatusLead -RelativeStatus $patterns.RelativeStatus -RelativeSubject $patterns.RelativeSubject -SentenceStart (([int]$c.Start -le $sentLead) -and $items[$itemIndex].RealStart -and $sentLaunchVerbs -eq 1) }
+                    if (Test-HereClauseLaunches -Text $c.Text -LaunchVerb $launchVerb -Discount $hereStatus[[int]$c.Start] -MarkerIndex ($m.Index - $c.Start)) { $hit = 'run-playback-here'; break }
                 }
             }
             # (4) a direct command line: the app with a playback mode, or a tracked launcher called with a parameter.
