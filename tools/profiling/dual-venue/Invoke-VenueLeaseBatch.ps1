@@ -1843,7 +1843,7 @@ if ($legPlanMode) {
                     $cs = Get-VenueClaimForCheck -Venue $Venue -ClaimDir $ClaimDir
                     # who holds the venue is not known: no call goes to a venue that may be measuring, and only a claim that was read, or a busy venue, puts the check off
                     if ($cs.unread) { $script:RunOutputAliased = $true; Stop-PlanRefused 'BUILD_CHECK_NO_ANSWER' $it.item "the staged build for $short was not checked: kind=claim-unread the venue claim file could not be read (another process holds it or it is half written), so whether another owner holds the venue is unknown; no ssh call was made" }
-                    if ($cs.state -cin @('LIVE', 'BUSY') -and -not ($null -ne $cs.claim -and [string]$cs.claim.ownerPid -ceq [string]$PID)) { $putOff = "claim-held state=$($cs.state)$(if ($null -ne $cs.claim) { " holderPid=$($cs.claim.ownerPid) runDir=$($cs.claim.runDir)" })" }
+                    if ($cs.state -cin @('LIVE', 'BUSY') -and -not ($null -ne $cs.claim -and [string]$cs.claim.ownerPid -ceq [string]$PID)) { $putOff = "claim-held state=$($cs.state)$(if ($null -ne $cs.claim) { " holderPid=$(Format-VenueLogText $cs.claim.ownerPid) runDir=$(Format-VenueLogText $cs.claim.runDir)" })" }
                 }
                 if (-not $putOff) {
                     $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -BuildCheck $script:buildCheck -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }
@@ -2786,7 +2786,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             if (-not $retryRoomGone -and $unfinished -lt $script:ClaimWaitUnfinishedMax -and (Test-ClaimWaitRetryRoom ([DateTime]::UtcNow) $ClaimPollSec $deadline)) {
                 $unfinishedHit = $hit
                 [Console]::Error.WriteLine("$(if ($hit.readAbandoned) { 'CLAIM_WAIT_GUARD_NO_ANSWER' } else { 'CLAIM_WAIT_GUARD_NO_ROOM' }) batch=$batchNo unfinished=$unfinished/$($script:ClaimWaitUnfinishedMax) noAnswers=$noAnswers item=$($hit.item) $($hit.why) (read again in $ClaimPollSec s: no claim is held, and nothing runs or goes into -RunDir before a whole pass finishes)")
-                foreach ($bk in $req.broken) { [Console]::Error.WriteLine("CLAIM_STALE_BROKEN venue=$Venue reason=$($bk.reason) ownerPid=$($bk.claim.ownerPid) runDir=$($bk.claim.runDir) expiresUtc=$($bk.claim.expiresUtc)") }
+                foreach ($bk in $req.broken) { [Console]::Error.WriteLine("CLAIM_STALE_BROKEN venue=$Venue reason=$($bk.reason) ownerPid=$(Format-VenueLogText $bk.claim.ownerPid) runDir=$(Format-VenueLogText $bk.claim.runDir) expiresUtc=$(Format-VenueLogText $bk.claim.expiresUtc)") }
                 Start-Sleep -Seconds $ClaimPollSec
                 # r3 (sol r2 B-01): asked again, as a wakeup that came late can have spent the room; this hit, still unvouched, is then the refusal below
                 if (Test-ClaimWaitRetryRoom ([DateTime]::UtcNow) 0 $deadline) { continue }
@@ -2812,7 +2812,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             Stop-InputIsOutput $hit
         }
         if ($ticketNote) { LogBest $ticketNote; $ticketNote = '' }
-        foreach ($bk in $req.broken) { LogBest "CLAIM_STALE_BROKEN venue=$Venue reason=$($bk.reason) ownerPid=$($bk.claim.ownerPid) runDir=$($bk.claim.runDir) expiresUtc=$($bk.claim.expiresUtc)" }
+        foreach ($bk in $req.broken) { LogBest "CLAIM_STALE_BROKEN venue=$Venue reason=$($bk.reason) ownerPid=$(Format-VenueLogText $bk.claim.ownerPid) runDir=$(Format-VenueLogText $bk.claim.runDir) expiresUtc=$(Format-VenueLogText $bk.claim.expiresUtc)" }
         # r13 pass 2 (adversary A2): the keeper starts only after that guard, whose reads can take a while; a claim granted longer ago than its TTL less one renew interval may lapse
         # (and be taken by another claimant) before the keeper's first renewal, so it is let go and asked for again, never carried into an open.
         $guardSec = ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds
@@ -2826,7 +2826,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         }
         if ($req.granted) { $claim = $req.claim; break }   # the claim itself keeps the line behind this batch waiting; its ticket is removed after the keeper starts (below), never out of the claim's renewal margin
         $holder = $(if ($req.claim) { "pid=$($req.claim.ownerPid) runDir=$($req.claim.runDir) purpose=$($req.claim.purpose)" } else { $req.state })
-        if ($holder -cne $lastHolder) { LogBest "CLAIM_HELD batch=$batchNo state=$($req.state) holder $holder -> wait$(if ($script:batchTicket -and $null -ne $req.PSObject.Properties['position']) { " position=$($req.position)/$(@($req.queue).Count)" })"; $lastHolder = $holder }
+        if ($holder -cne $lastHolder) { LogBest "CLAIM_HELD batch=$batchNo state=$($req.state) holder $(Format-VenueLogText $holder) -> wait$(if ($script:batchTicket -and $null -ne $req.PSObject.Properties['position']) { " position=$($req.position)/$(@($req.queue).Count)" })"; $lastHolder = $holder }
         if ([DateTime]::UtcNow.AddSeconds($ClaimPollSec) -ge $deadline) { break }
         Invoke-StrandedTicketRetry 'claim-wait'
         Start-Sleep -Seconds $ClaimPollSec

@@ -57,6 +57,40 @@ def utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def read_shared(f: Path) -> str:
+    """The text of a file that its owner replaces by a rename (a ticket's heartbeat). open() shares no delete access, so Windows refuses it while the rename still has the file open, and it does not
+    say why (errno 13, winerror None). CreateFile with share mode 7 (read, write, delete) is not refused then, and every refusal it meets has its winerror."""
+    import _winapi
+    handle, parts = _winapi.CreateFile(str(f), _winapi.GENERIC_READ, 7, 0, _winapi.OPEN_EXISTING, 0, 0), []
+    try:
+        while part := _winapi.ReadFile(handle, 65536)[0]:
+            parts.append(part)
+    finally:
+        _winapi.CloseHandle(handle)
+    return b"".join(parts).decode("utf-8")
+
+
+def read_past_a_hold(read, limit_sec: float = 5.0, clock=time.monotonic, sleep=time.sleep) -> str:
+    """read(), again every 50 ms while Windows refuses it for a sharing or a lock violation (winerror 32, 33). One deadline: once the clock has reached it no read() is begun, no sleep is made and no answer is
+    taken; a read() under way is not cut short. Any other error is raised at once."""
+    end, refused = clock() + limit_sec, None
+    while clock() < end:
+        try:
+            text = read()
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (32, 33):
+                raise
+            refused = exc
+        else:
+            if clock() <= end:
+                return text
+            break
+        left = end - clock()
+        if left > 0:
+            sleep(min(0.05, left))
+    raise refused or TimeoutError(f"no answer within {limit_sec} s")
+
+
 @requires_windows_pwsh
 class VenueClaimFifoTests(unittest.TestCase):
     @classmethod
@@ -316,6 +350,26 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         self.assertTrue(any("queue=[#1" in l and "#2" in l for l in self.chain_log(rd_b)), self.chain_log(rd_b))
         self.assertFalse(self.claim_path.exists(), "a claim was left behind")
         self.assertEqual(list(self.ticket_dir.glob("*.ticket.json")), [], "a ticket was left behind")
+
+    def test_a_chain_waiting_behind_a_holder_whose_text_has_line_breaks_logs_one_line_per_record(self) -> None:
+        # the chain's hold, queue and reaped-ticket lines carry another owner's text: a line break in it is written out, so it starts no line of its own
+        holder, gone = self.sleeper(), self.sleeper()
+        foreign = self.ps(f"$r = Request-VenueClaim -Venue bachelor -RunDir \"run`nforeign\" -Purpose \"first`r`nlast -> wait`nX CLAIM_TAKEN leg=forged\" -TtlSec 3600 -ClaimDir $d -OwnerPid {holder.pid}\n"
+                          f"[void](New-VenueTicket -Venue bachelor -RunDir \"run`ndead\" -Purpose dead -ClaimDir $d -OwnerPid {gone.pid})\n"
+                          "[pscustomobject]@{ granted = [bool]$r.granted; nonce = $r.claim.nonce } | ConvertTo-Json -Compress")
+        self.assertTrue(foreign["granted"])
+        gone.kill()
+        gone.wait()
+        rd = self.case / "lane-A"
+        p = self.start_chain(rd, self.specs[0], claim_poll=1)
+        self.wait_for(lambda: self.log_has(rd, "CLAIM_HELD"), "the chain waiting behind the foreign claim")
+        self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
+        out = self.finish(p, 240)
+        self.assertEqual(p.returncode, 0, out)
+        log = self.chain_log(rd)
+        self.assertEqual([line for line in log if not re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ |CHAIN_RESULT=", line)], [], "\n".join(log))   # the run's result line is the one with no stamp
+        self.assertTrue([line for line in log if " CLAIM_HELD " in line and r"purpose=first\u000d\u000alast" in line], "\n".join(log))
+        self.assertTrue([line for line in log if " TICKET_STALE_REMOVED " in line and r"runDir=run\u000adead " in line], "\n".join(log))
 
     def test_a_gate_busy_under_claim_keeps_the_ticket_and_the_leg_still_runs(self) -> None:
         rd = self.case / "lane-K"
@@ -2369,14 +2423,172 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         def ticket() -> dict:
             files = list(self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
             self.assertEqual(len(files), 1, f"one cooldown ticket expected, found {files}\n{self.batch_log(p)}")
-            return json.loads(files[0].read_text(encoding="utf-8"))
+            return json.loads(read_past_a_hold(lambda: read_shared(files[0])))
         t1 = ticket()
         self.assertEqual(t1["phase"], "cooldown")
         self.assertLessEqual(t1["staleAfterSec"], 900, "the ticket's lifetime must not grow with the wait")
         time.sleep(4.0)
-        t2 = ticket()
-        self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
+        self.assert_the_wait_beat(t1, ticket(), p.pid)
         p.wait(timeout=180)
+
+    def assert_the_wait_beat(self, t1: dict, t2: dict, owner_pid: int) -> None:
+        """t2 is t1, the cooldown ticket of owner_pid, with nothing but a new heartbeat. A read that waits out a hold can come late, so a ticket that turned ready or was taken anew must not pass for a beat."""
+        self.assertEqual((t1["venue"], repr(t1["ownerPid"]), t1["phase"]), ("bachelor", str(owner_pid), "cooldown"), "not the batch's own cooldown ticket")
+        self.assertRegex(json.dumps(t1["nonce"]), r'\A"[0-9a-f]{32}"\Z')
+        self.assertTrue(t1["ownerCreatedUtc"], "the ticket does not say which process owns it")
+        for t in (t1, t2):
+            self.assertRegex(json.dumps(t["heartbeatUtc"]), r'\A"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z"\Z')
+            datetime.strptime(t["heartbeatUtc"][:26], "%Y-%m-%dT%H:%M:%S.%f")   # raises on a date or a time that is none
+        self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
+        same = [json.dumps({**t, "heartbeatUtc": ""}, sort_keys=True) for t in (t1, t2)]
+        self.assertEqual(same[0], same[1], "more than the heartbeat changed: not the same ticket still in its cooldown")
+
+    def test_only_a_new_heartbeat_of_the_same_cooldown_ticket_counts_as_a_beat(self) -> None:
+        t1 = {"venue": "bachelor", "ownerPid": 42, "ownerCreatedUtc": "2026-12-26T19:00:00.0000000Z", "phase": "cooldown", "nonce": "a" * 32, "heartbeatUtc": "2026-12-26T20:00:00.0000000Z"}
+        later = {**t1, "heartbeatUtc": "2026-12-26T20:00:01.0000000Z"}
+        self.assert_the_wait_beat(t1, later, 42)
+        both = [("venue", "husbandry"), ("ownerPid", 42.0), ("ownerPid", "42"), ("ownerPid", 43), ("phase", "waiting"), ("nonce", None), ("nonce", ""), ("nonce", True), ("ownerCreatedUtc", None)]
+        bad = [({**t1, k: v}, {**later, k: v}) for k, v in both]
+        bad += [(t1, {**later, k: v}) for k, v in (*both, ("nonce", "b" * 32),("ownerCreatedUtc", "1999-01-01T00:00:00.0000000Z"))]
+        beats = (None, [], "", "x", "2026-02-30T20:00:00.0000000Z", "2026-12-26T25:00:00.0000000Z", "2026-12-26T20:00:01Z", "2026-12-26T20:00:01.0000000Z\n")
+        bad += [(t1, t1), *((t1, {**t1, "heartbeatUtc": b}) for b in beats), *(({**t1, "heartbeatUtc": b}, later) for b in beats)]
+        for a, b in bad:
+            with self.subTest(a=a, b=b), self.assertRaises((AssertionError, ValueError)):
+                self.assert_the_wait_beat(a, b, 42)
+
+    def a_ticket_file(self) -> Path:
+        self.ticket_dir.mkdir(parents=True)
+        f = self.ticket_dir / "0000000000000000101-p1-1.ticket.json"
+        f.write_text('{"phase": "cooldown"}', encoding="utf-8")
+        return f
+
+    def test_a_ticket_that_its_owners_rename_still_has_open_is_read(self) -> None:
+        # hosted job 159515497237: PermissionError [Errno 13] on the heartbeat test's one read. A rename holds the file with DELETE access: open() is refused, read_shared is not
+        import _winapi
+        f = self.a_ticket_file()
+        rename = _winapi.CreateFile(str(f), 0x10000, 7, 0, _winapi.OPEN_EXISTING, 0, 0)
+        self.addCleanup(_winapi.CloseHandle, rename)
+        with self.assertRaises(PermissionError):
+            f.read_text(encoding="utf-8")
+        self.assertEqual(read_shared(f), '{"phase": "cooldown"}')
+
+    def test_a_ticket_held_or_locked_for_a_moment_is_read_again(self) -> None:
+        import msvcrt
+        f = self.a_ticket_file()
+        def held():
+            return self.lease.ExclusiveHold(f).release
+        def locked():
+            other = open(f, "r+b")
+            msvcrt.locking(other.fileno(), msvcrt.LK_NBLCK, 5)
+            return other.close
+        for take, code in ((held, 32), (locked, 33)):
+            with self.subTest(code=code):
+                let_go, naps = take(), []
+                try:
+                    with self.assertRaises(OSError) as got:
+                        read_shared(f)
+                    self.assertEqual(got.exception.winerror, code)
+                    def sleep(sec: float) -> None:   # the other one lets go only after the first read was refused
+                        naps.append(sec)
+                        let_go()
+                    self.assertEqual(read_past_a_hold(lambda: read_shared(f), clock=lambda: 0.0, sleep=sleep), '{"phase": "cooldown"}')
+                    self.assertEqual(naps, [0.05])
+                finally:
+                    let_go()
+
+    def test_every_other_refusal_is_raised_at_once(self) -> None:
+        for exc in (PermissionError(13, "denied", "f", 5), PermissionError(13, "write protected", "f", 19), PermissionError(13, "no winerror"), PermissionError(1, "no winerror"), FileNotFoundError(2, "gone", "f", 2), OSError(5, "I/O error")):
+            reads = []
+            def read() -> str:
+                reads.append(1)
+                raise exc
+            with self.subTest(exc=repr(exc)), self.assertRaises(OSError) as got:
+                read_past_a_hold(read, clock=lambda: 0.0, sleep=lambda sec: self.fail("it waited"))
+            self.assertIs(got.exception, exc)
+            self.assertEqual(len(reads), 1)
+
+    def test_the_ticket_read_keeps_its_one_deadline_for_every_hold_read_and_sleep_time(self) -> None:
+        # TB-01 sweep on a fake clock in whole ms: the limit, when the hold ends, how long a read takes and how late a sleep ends, each on both sides of the limit
+        now, points, wrong = [0], 0, []
+        for limit in (0, 40, 200, 5000):
+            edges = sorted({0, 1, 49, 50, 51, *(max(0, limit + d) for d in (-51, -50, -10, -1, 0, 1, 10, 50, 51)), 2 * limit, 10**9})
+            for hold in edges:
+                for read_ms in sorted({0, 1, 10, 30, max(0, limit - 1), limit, limit + 1, 3 * limit}):
+                    for late_ms in sorted({0, 1, 15, limit, 2 * limit}):
+                        now[0], starts, naps, points = 0, [], [], points + 1
+                        def read() -> str:
+                            starts.append(now[0])
+                            now[0] += read_ms
+                            if starts[-1] < hold:
+                                raise PermissionError(13, "held", "f", 32 + len(starts) % 2)
+                            return "the ticket"
+                        def sleep(sec: float) -> None:
+                            naps.append((now[0], sec))
+                            now[0] += round(sec * 1000) + late_ms
+                        try:
+                            got = read_past_a_hold(read, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep) == "the ticket"
+                        except (PermissionError, TimeoutError):
+                            got = False
+                        ended = now[0]
+                        owed = hold + 2 * read_ms + 50 + late_ms < limit or (hold == 0 and read_ms <= limit and limit > 0)   # the hold ends with time left for one more sleep and read
+                        if (any(s >= limit for s in starts) or any(at >= limit or sec <= 0 for at, sec in naps) or (got and ended > limit) or (owed and not got)
+                                or ended > limit + read_ms + late_ms or (not got and ended < limit)):
+                            wrong.append((limit, hold, read_ms, late_ms, got, ended, starts[-2:], naps[-1:]))
+        self.assertGreater(points, 1500)
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {points} points (limit, hold end, read, late ms, read it, ended, last starts, last sleep)")
+
+    # ---- another owner's text is written into a log line with no line end in it, so every record is one line ----
+    def test_another_owners_text_is_written_as_one_lines_words_whatever_it_holds(self) -> None:
+        # differential: generated texts against an exact oracle. Each breaking character becomes its code, and so does a backslash that would spell one, so the words give the text back; every other character stays
+        import random
+        breaks, rng = tuple(chr(c) for c in (*range(0x20), *range(0x7F, 0xA0), 0x2028, 0x2029)), random.Random(11)
+        values = [*breaks, *(f"a{c}b" for c in breaks), "", "plain", r"C:\runs\lane-A", "first\r\nT CLAIM_TAKEN batch=1 nonce=f\nlast", "C:\\runs\\lane\u2028tail", r"C:\runs\lane\u2028tail", r"C:\users\u12", r"\\u000A"]
+        values += ["".join(rng.choice((*breaks, "\r", "\n", "a", " ", "\\", "\\u", "u", "00", "0a", "-> wait", "=", '"', "'", "$")) for _ in range(rng.randint(1, 12))) for _ in range(600)]
+        source = self.case / "values.json"
+        source.write_text(json.dumps(values), encoding="utf-8")
+        got = self.ps(f"$v = Get-Content -LiteralPath '{source}' -Raw | ConvertFrom-Json\n"
+                      "[pscustomobject]@{ out = @($v | ForEach-Object { Format-VenueLogText $_ }); none = (Format-VenueLogText $null); number = (Format-VenueLogText 42) } | ConvertTo-Json -Compress")
+        want = ["".join(f"\\u{ord(c):04x}" if c in breaks or (c == "\\" and re.match(r"u[0-9A-Fa-f]{4}", value[i + 1:])) else c for i, c in enumerate(value)) for value in values]
+        self.assertEqual((got["out"], got["none"], got["number"]), (want, "", "42"))
+        self.assertEqual([re.sub(r"\\u([0-9a-f]{4})", lambda m: chr(int(m[1], 16)), out) for out in got["out"]], values)
+
+    def test_the_claim_status_the_queue_and_the_idle_holder_are_one_line_each(self) -> None:
+        sleeper = self.sleeper()
+        r = self.ps(f"$t = New-VenueTicket -Venue bachelor -RunDir \"run`nticket\" -Purpose \"why`r`nTICKET\" -ClaimDir $d -OwnerPid {sleeper.pid}\n"
+                    f"$c = Request-VenueClaim -Venue bachelor -RunDir \"run`nholder\" -Purpose \"first`nlast\" -TtlSec 3600 -ClaimDir $d -OwnerPid {sleeper.pid}\n"
+                    "$s = Get-VenueClaimStatus -Venue bachelor -ClaimDir $d\n"
+                    "[pscustomobject]@{ granted = [bool]$c.granted; lines = @(Format-VenueClaimStatus -Status $s); queue = (Format-VenueTicketQueue $s.tickets); holder = (Get-VenueSupplementaryIdle -Venue bachelor -ClaimDir $d).holder } | ConvertTo-Json -Compress")
+        self.assertTrue(r["granted"])
+        self.assertEqual([line for line in (*r["lines"], r["queue"], r["holder"]) if len(line.splitlines()) != 1], [])
+        self.assertIn(r"runDir=run\u000aholder purpose=first\u000alast", r["lines"][0])
+        self.assertIn(r"run=run\u000aticket", r["queue"])
+
+    def test_no_venue_script_writes_an_owners_text_into_a_line_unescaped(self) -> None:
+        # the lines that no test here drives: a supplementary claim, the stderr line of an unfinished guard pass, the baseline and nightly refusals. It finds the spelling "$($x.claim.runDir)" only.
+        # The two hold lines build $holder raw, for the comparison with the last one, and write it out escaped as a whole: the chain and batch tests drive them.
+        raw = re.compile(r"\$\(\$(?:(?:\w+\.)+(?:claim|ticket)|t)\.(?:runDir|purpose|ownerPid|ownerCreatedUtc|expiresUtc)\)")
+        found = [(f.name, line.strip()) for f in sorted(DV.glob("*.ps*1")) for line in f.read_text(encoding="utf-8-sig", errors="replace").split("\n") if raw.search(line)]
+        self.assertEqual([x for x in found if not x[1].startswith("$holder = $(if ($req.claim) {")], [])
+        self.assertEqual([name for name, _ in found], [RUNNER.name, LEASE_RUNNER.name])
+
+    def test_a_batch_behind_a_holder_whose_text_has_line_breaks_logs_one_line_per_record(self) -> None:
+        holder = self.sleeper()
+        forged = "2026-12-28T12:00:01Z CLAIM_TAKEN batch=1 nonce=feed expiresUtc=2026-12-28T15:00:00.0000000Z renewSec=600 ttlSec=10800"
+        self.assertTrue(self.ps(f"$r = Request-VenueClaim -Venue bachelor -RunDir \"run`nforeign\" -Purpose \"first`r`nlast -> wait`n{forged}\" -TtlSec 3600 -ClaimDir $d -OwnerPid {holder.pid}\n"
+                                "[pscustomobject]@{ granted = [bool]$r.granted } | ConvertTo-Json -Compress")["granted"])
+        p = self.start_batch("H", claim_poll=1)
+        self.wait_for(lambda: "CLAIM_HELD" in self.batch_log(p), "waiting behind the foreign claim")
+        holder.kill()   # its claim goes stale, and the batch breaks it
+        holder.wait()
+        p.wait(timeout=180)
+        out = Path(p.out_path).read_text(encoding="utf-8", errors="replace")   # type: ignore[attr-defined]
+        self.assertEqual(p.returncode, 0, out)
+        log = self.batch_log(p)
+        self.assertEqual([line for line in log.splitlines() if not re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ |LEASE_BATCH_RESULT=", line)], [], log)   # the run's result line is the one with no stamp
+        for text in (log, out):
+            self.assertRegex(text, r"(?m)^\S+ CLAIM_HELD .*purpose=first\\u000d\\u000alast -> wait\\u000a")
+            self.assertRegex(text, r"(?m)^\S+ CLAIM_STALE_BROKEN .*runDir=run\\u000aforeign expiresUtc=")
+            self.assertNotRegex(text, r"(?m)^\S+ CLAIM_TAKEN batch=1 nonce=feed ")
 
     def test_the_ticket_is_never_removed_by_unbounded_io_on_a_deadline_bound_path(self) -> None:
         # adversary A1 (r3 pass 1): Close-BatchTicket ran Remove-VenueTicket inline in the input-guard refusal and the DEADLINE break, ahead of the bounded release and the typed refusal;
