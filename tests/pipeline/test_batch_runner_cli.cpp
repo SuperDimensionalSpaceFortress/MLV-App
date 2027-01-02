@@ -5110,6 +5110,13 @@ TEST(BatchRunnerCli, AFirstPictureNeverKeepsTheBalanceOfTheCaller)
             ASSERT_EQ(c.liveKelvin, explicitly.kelvin);
             ASSERT_TRUE(explicitly.meter != opened.meter);
         }
+        else
+        {
+            /* Both arms run the solve, so a tint that it loses in both is equal in both. The camera's tint is worked out here:
+             * the neutral above fits the slider's -27, -2.7 to the setter, which stores -(2.7 / 10)^1.75 * 10. */
+            ASSERT_EQ(-27, customTint);
+            ASSERT_NEAR(-std::pow(0.27, 1.75) * 10.0, opened.tint, 1e-9);
+        }
         if( !same ) ++kept;
     }
     ASSERT_EQ(0, kept);
