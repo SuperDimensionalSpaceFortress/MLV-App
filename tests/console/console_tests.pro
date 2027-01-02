@@ -13,6 +13,10 @@ DEFINES += MLV_PLAYBACK_DUE_WAKE_TIMING_SEAM
 # here; MLVApp.pro never defines it
 DEFINES += MLV_PLAYBACK_RGB16_TO_RGB8_TEAM_SEAM
 
+# EXPORT-PIPELINE-CANCEL-KILL-FIRST-1: the wait seam of the export pipeline's cancel (ExportProcess.h) is compiled only here; MLVApp.pro
+# never defines it
+DEFINES += MLV_EXPORT_PROCESS_WAIT_SEAM
+
 SOURCES += \
     $$REPO_ROOT/tests/console/test_fpm_name_validator.cpp \
     $$REPO_ROOT/tests/console/test_atomic_file_replace.cpp \

@@ -18,9 +18,14 @@
 #include <QStringList>
 #include <QVariant>
 
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
 
 static int run_noisy_pipeline_helper()
 {
@@ -54,6 +59,61 @@ static int run_pipeline_match_helper()
     }
     std::cerr << "PIPELINE-DATA-VERIFIED\n";
     return 0;
+}
+
+/* EXPORT-PIPELINE-CANCEL-KILL-FIRST-1: the stages of the cancel rows in test_export_process.cpp. Neither ends on the polite end of
+ * a cancel (SIGTERM on Unix; a console program gets no WM_CLOSE on Windows). Each says its process id in a file, which appears
+ * whole and only once the helper is ready, and none lives longer than 60 s. */
+static bool write_file_at_once(const QString & path, const QByteArray & text)
+{
+    const QString temporary = path + QStringLiteral(".tmp");
+    QFile file(temporary);
+    if (!file.open(QIODevice::WriteOnly) || file.write(text) != text.size()) {
+        return false;
+    }
+    file.close();
+    return file.error() == QFileDevice::NoError && QFile::rename(temporary, path);
+}
+
+static void ignore_polite_end()
+{
+#ifndef Q_OS_WIN
+    std::signal(SIGTERM, SIG_IGN);
+#endif
+}
+
+/* It first leaves 9000 bytes on its error output, more than the 8192 that the pipeline keeps of it. */
+static int run_pipeline_stubborn_helper(const QString & id_file)
+{
+    ignore_polite_end();
+    const std::string noise(9000, 'x');
+    if (std::fwrite(noise.data(), 1, noise.size(), stderr) != noise.size() || std::fflush(stderr) != 0) {
+        return 14;
+    }
+    if (!write_file_at_once(id_file, QByteArray::number(QCoreApplication::applicationPid()))) {
+        return 11;
+    }
+    QThread::sleep(60);
+    return 0;
+}
+
+/* Its process id goes to FILE.pid, because FILE itself is the marker that says it read its input to the end. The 600 ms before it
+ * stand for an encoder that finishes its file: a stage that gets less than that of its own after the end of its input leaves none. */
+static int run_pipeline_eof_marker_helper(const QString & marker_file)
+{
+    ignore_polite_end();
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+        std::_Exit(12);
+    }).detach();
+    if (!write_file_at_once(marker_file + QStringLiteral(".pid"), QByteArray::number(QCoreApplication::applicationPid()))) {
+        return 11;
+    }
+    char buffer[4096];
+    while (std::fread(buffer, 1, sizeof(buffer), stdin) > 0) {
+    }
+    QThread::msleep(600);
+    return write_file_at_once(marker_file, QByteArrayLiteral("EOF")) ? 0 : 13;
 }
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A2): helpers of BatchWorkerPool.AChildDiesWithTheWindowThatStartedIt.
@@ -262,6 +322,12 @@ int main(int argc, char ** argv)
     }
     if (helper == "--pipeline-match-helper") {
         return run_pipeline_match_helper();
+    }
+    if (helper == "--pipeline-stubborn-helper" && helper_has_value) {
+        return run_pipeline_stubborn_helper(QString::fromLocal8Bit(helper_value.c_str()));
+    }
+    if (helper == "--pipeline-eof-marker-helper" && helper_has_value) {
+        return run_pipeline_eof_marker_helper(QString::fromLocal8Bit(helper_value.c_str()));
     }
     if (helper == "--batch-pool-holder" && helper_has_value) {
         return run_batch_pool_holder(QString::fromLocal8Bit(helper_value.c_str()));
