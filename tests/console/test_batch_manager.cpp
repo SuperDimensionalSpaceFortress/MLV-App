@@ -2218,6 +2218,194 @@ TEST(BatchManager, TheToolTipShowsMarkupInAWarningAsText)
     ASSERT_TRUE(BatchJobStore::rowText( q ).endsWith( QStringLiteral("not found: /d/<b>second & third") ));
 }
 
+namespace {
+
+/* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7: a text over the limit whose one differing word stands where the text is cut */
+QString longWarning( const QString &word )
+{
+    return QStringLiteral("the same start ").repeated( 30 ) + word + QStringLiteral(" the same end").repeated( 60 );
+}
+
+/* the text that a job keeps of one warning */
+QString keptWarning( const QString &text )
+{
+    QueuedJob q;
+    QJsonObject warning = event( "warning" );
+    warning.insert( QStringLiteral("message"), text );
+    BatchJobStore::applyEvent( &q, warning );
+    return q.warnings.value( 0 );
+}
+
+} // namespace
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 blocker 1): two long warnings that differ only in the part that is cut out
+// are two texts. The same long text twice is one, and it stays one after a save and a load.
+TEST(BatchManager, TwoLongWarningsThatDifferWhereTheyAreCutStayTwo)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString red = longWarning( QStringLiteral("red") );
+    const QString blue = longWarning( QStringLiteral("blue") );
+    struct Row { const char *id; QString second; int texts; };
+    const Row rows[] = { { "same", red, 1 }, { "pair", blue, 2 } };
+    for( const Row &r : rows )
+    {
+        const QString id = QString::fromLatin1( r.id );
+        ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), id, QStringLiteral("D:/out") ), 5, &error ));
+        m.store().find( id )->state = QueuedJobState::Running;
+        emit m.pool().jobEvent( id, warningEvent( red ) );
+        emit m.pool().jobEvent( id, warningEvent( r.second ) );
+        emit m.pool().jobFinished( id, 0, false );
+        const QJsonObject entry = savedEntry( store.path(), id );
+        ASSERT_EQ(2, entry.value( QStringLiteral("warningCount") ).toInt());
+        const QJsonArray texts = entry.value( QStringLiteral("warnings") ).toArray();
+        ASSERT_EQ(r.texts, (int)texts.size());
+        for( const QJsonValue &text : texts )
+        {
+            ASSERT_TRUE(text.toString().size() <= 1000);
+            ASSERT_TRUE(text.toString().startsWith( QStringLiteral("the same start the same start ") ));
+            ASSERT_TRUE(text.toString().endsWith( QStringLiteral(" the same end the same end") ));
+        }
+
+        BatchJobStore reread( store.path() );
+        ASSERT_TRUE(reread.load( &error ));
+        QueuedJob *q = reread.find( id );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->warnings == m.store().find( id )->warnings);
+        ASSERT_TRUE(BatchJobStore::applyEvent( q, warningEvent( red ) ));
+        ASSERT_TRUE(BatchJobStore::applyEvent( q, warningEvent( r.second ) ));
+        ASSERT_EQ(4, q->warningCount);
+        ASSERT_TRUE(q->warnings == m.store().find( id )->warnings);
+    }
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 blocker 1): the same for the texts of a queue file. A text that is not
+// over the limit is read as it is, also one that was cut before the cut had a mark, and a second load changes nothing.
+TEST(BatchManager, TwoLongWarningsOfAQueueFileStayTwo)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QString red = longWarning( QStringLiteral("red") );
+    const QString blue = longWarning( QStringLiteral("blue") );
+    const QString cutWithoutMark = red.left( 300 ) + QStringLiteral("...") + red.right( 697 );
+    auto entry = []( const char *id, const QJsonArray &warnings ) -> QJsonObject {
+        const QJsonObject clip{ { QStringLiteral("path"), QStringLiteral("C:/c/A") },
+                                { QStringLiteral("outputName"), QString::fromLatin1( id ) } };
+        const QJsonObject job{ { QStringLiteral("id"), QString::fromLatin1( id ) }, { QStringLiteral("clips"), QJsonArray{ clip } },
+                               { QStringLiteral("output"), QStringLiteral("D:/out") }, { QStringLiteral("format"), QStringLiteral("cdng") } };
+        return QJsonObject{ { QStringLiteral("state"), QStringLiteral("done") }, { QStringLiteral("job"), job },
+                            { QStringLiteral("warnings"), warnings }, { QStringLiteral("warningCount"), 2 } };
+    };
+    const QJsonArray jobs{ entry( "pair", { red, blue } ), entry( "same", { red, red } ), entry( "old", { cutWithoutMark } ) };
+    writeQueue( store.path(), QJsonDocument( QJsonObject{ { QStringLiteral("schema"), QStringLiteral("mlvapp.batch-queue/1") },
+                                                          { QStringLiteral("jobs"), jobs } } ).toJson() );
+    QString error;
+    BatchJobStore first( store.path() );
+    ASSERT_TRUE(first.load( &error ));
+    ASSERT_EQ(3, (int)first.jobs().size());
+    struct Row { const char *id; int texts; };
+    for( const Row &r : { Row{ "pair", 2 }, Row{ "same", 1 }, Row{ "old", 1 } } )
+    {
+        const QueuedJob *q = first.find( QString::fromLatin1( r.id ) );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_EQ(r.texts, (int)q->warnings.size());
+        ASSERT_EQ(2, q->warningCount);
+        for( const QString &text : q->warnings ) ASSERT_TRUE(text.size() <= 1000);
+    }
+    ASSERT_TRUE(first.find( QStringLiteral("old") )->warnings.first() == cutWithoutMark);
+    ASSERT_TRUE(first.save( &error ));
+    BatchJobStore second( store.path() );
+    ASSERT_TRUE(second.load( &error ));
+    for( const char *id : { "pair", "same", "old" } )
+        ASSERT_TRUE(second.find( QString::fromLatin1( id ) )->warnings == first.find( QString::fromLatin1( id ) )->warnings);
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 blocker 1): generated texts, with the whole text as the oracle. All of them
+// are different, by one character at every place and by their length, so all kept texts are different and within the limit.
+TEST(BatchManager, DifferentLongWarningsAreKeptAsDifferentTexts)
+{
+    for( const int size : { 999, 1000, 1001, 1002, 1300 } )
+    {
+        QSet<QString> whole;
+        QSet<QString> kept;
+        for( int place = 0; place < size; ++place )
+        {
+            QString text( size, QLatin1Char('x') );
+            text[place] = QLatin1Char('y');
+            whole.insert( text );
+            const QString shown = keptWarning( text );
+            ASSERT_TRUE(shown.size() <= 1000);
+            ASSERT_TRUE(( size <= 1000 ) == ( shown == text ));
+            kept.insert( shown );
+        }
+        ASSERT_EQ((int)whole.size(), (int)kept.size());
+    }
+    QSet<QString> lengths;
+    for( int size = 900; size < 2500; ++size ) lengths.insert( keptWarning( QString( size, QLatin1Char('x') ) ) );
+    ASSERT_EQ(1600, (int)lengths.size());
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7: a character of two units is not cut in half. Half of one does not survive the
+// save, so the loaded text would be another one than the same warning gives again.
+TEST(BatchManager, ALongWarningIsNotCutInsideACharacter)
+{
+    const QString pair = QString( QChar( 0xD83D ) ) + QChar( 0xDE00 );
+    for( const int before : { 0, 1 } )
+    {
+        for( const int after : { 0, 1 } )
+        {
+            QTemporaryDir directory;
+            BatchJobStore store( directory.path() );
+            QString error;
+            const QString id = QStringLiteral("wide");
+            ASSERT_TRUE(store.add( cdngJob( id, QStringLiteral("C:/c/A"), id, QStringLiteral("D:/out") ), 5, &error ));
+            QJsonObject warning = event( "warning" );
+            warning.insert( QStringLiteral("message"), QString( before, QLatin1Char('x') ) + pair.repeated( 700 )
+                                                       + QString( after, QLatin1Char('x') ) );
+            ASSERT_TRUE(BatchJobStore::applyEvent( store.find( id ), warning ));
+            const QString kept = store.find( id )->warnings.first();
+            ASSERT_TRUE(kept.size() <= 1000);
+            ASSERT_TRUE(kept.isValidUtf16());
+            ASSERT_TRUE(store.save( &error ));
+            BatchJobStore reread( directory.path() );
+            ASSERT_TRUE(reread.load( &error ));
+            ASSERT_TRUE(reread.find( id ) != nullptr);
+            ASSERT_TRUE(reread.find( id )->warnings.first() == kept);
+            ASSERT_TRUE(BatchJobStore::applyEvent( reread.find( id ), warning ));
+            ASSERT_EQ(1, (int)reread.find( id )->warnings.size());
+            ASSERT_EQ(2, reread.find( id )->warningCount);
+        }
+    }
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 hardening): a warning that comes after the error of a job takes nothing
+// from the reason and is kept beside it.
+TEST(BatchManager, AWarningAfterTheErrorOfAJobLeavesTheReason)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString id = QStringLiteral("late");
+    ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 5, &error ));
+    m.store().find( id )->state = QueuedJobState::Running;
+    QJsonObject failure = event( "error" );
+    failure.insert( QStringLiteral("message"), QStringLiteral("disk full") );
+    emit m.pool().jobEvent( id, failure );
+    emit m.pool().jobEvent( id, warningEvent( kDarkFrameWarning ) );
+    emit m.pool().jobFinished( id, 4, false );
+    const QueuedJob *q = findJob( m, id );
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->state == QueuedJobState::Failed);
+    ASSERT_TRUE(q->message == QStringLiteral("exit 4: disk full"));
+    ASSERT_TRUE(BatchJobStore::rowText( *q ) == QStringLiteral("exit 4: disk full | 1 warning: ") + kDarkFrameWarning);
+    ASSERT_TRUE(savedEntryText( store.path(), id ).contains( kDarkFrameWarning ));
+}
+
 // BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a pin of the source text, because the panel needs a window: the Message cell
 // takes its text and its tooltip from the job store, and nothing else in updateRow writes that cell.
 TEST(BatchManager, ThePanelShowsTheRowTextOfTheStore)
