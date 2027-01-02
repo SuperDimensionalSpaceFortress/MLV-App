@@ -54,6 +54,7 @@ from pathlib import Path
 
 from tools.repo_hygiene.synthetic_mlv import FRAMES_30S_AT_23976, write_synthetic_mlv
 from tools.repo_hygiene.test_leg_play_seconds_within_clip import KNOWN_CLIP_SOURCE
+from tools.repo_hygiene.venue_fixture_modules import CHAIN_MODULE_READY, cap_starts_at_marker
 
 ROOT = Path(__file__).resolve().parents[2]
 DV = ROOT / "tools" / "profiling" / "dual-venue"
@@ -7286,7 +7287,7 @@ $legId = try { [string](([Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-J
 Add-Content -LiteralPath $env:DVT_LEG_LOG -Value ("LEG venue={0} leaf={1} read={2} expect={3} legId={4}" -f $Venue, (Split-Path -Leaf $LegSpec), $readSpecSha, $(if ($ExpectSpecSha256) { $ExpectSpecSha256 } else { 'none' }), $legId)
 if ($ExpectSpecSha256) {
     if ($readSpecSha -cne $ExpectSpecSha256) { Write-Output "DVE_LEG_SPEC_REFUSED planned_sha256=$ExpectSpecSha256 read_sha256=$readSpecSha" }
-    if ($readSpecSha -cne $ExpectSpecSha256 -and $env:DVT_HANG_AFTER_REFUSAL -and $Venue -eq $env:DVT_HANG_AFTER_REFUSAL) { Start-Sleep -Seconds 90 }   # outlives the supplementary cap: a TIMEOUT that printed its refusal
+    if ($readSpecSha -cne $ExpectSpecSha256 -and $env:DVT_HANG_AFTER_REFUSAL -and $Venue -eq $env:DVT_HANG_AFTER_REFUSAL) { Add-Content -LiteralPath $env:DVT_HANG_MARKER -Value $Venue; Start-Sleep -Seconds 600 }   # outlives the supplementary cap, which starts at the marker: a TIMEOUT that printed its refusal
     if ($readSpecSha -cne $ExpectSpecSha256) { throw "DVE_LEG_SPEC_CHANGED the leg spec '$LegSpec' read as sha256 $readSpecSha, not $ExpectSpecSha256; nothing is generated or submitted" }
 }
 $rdir = Join-Path $env:DVT_LEG_ROOT ('receipts\' + $Venue); New-Item -ItemType Directory -Force -Path $rdir | Out-Null
@@ -7308,13 +7309,13 @@ exit 0
             env.update({"DVT_SWAP_TO": str(target), "DVT_SWAP_FROM": str(source or target), "DVT_SWAP_MODE": mode, "DVT_SWAP_VENUE": venue})
         return {"quiet": quiet, "leg": leg, "env": env}
 
-    def run_fixture_chain(self, dv: Path, fx: dict, legs: list[str], *extra: str, sha: str | None = None) -> subprocess.CompletedProcess:
+    def run_fixture_chain(self, dv: Path, fx: dict, legs: list[str], *extra: str, sha: str | None = None, deadline_sec: int = 300, limit_sec: int = 420) -> subprocess.CompletedProcess:
         from datetime import datetime, timedelta, timezone
-        deadline = (datetime.now(timezone.utc) + timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        deadline = (datetime.now(timezone.utc) + timedelta(seconds=deadline_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.chain_run = self.tmp / "chain-run"
         return run_pwsh(["-File", str(dv / "Invoke-VenueChain.ps1"), "-Venue", "bachelor", *legs, "-RunDir", str(self.chain_run), "-SourceCommit", sha or self.sha,
                          "-BuildManifestSha256", self.build_sha, "-ClaimDir", str(self.tmp / "claims"), "-QuietScript", str(fx["quiet"]), "-LegScript", str(fx["leg"]),
-                         "-CooldownSec", "0", "-ClaimPollSec", "1", "-DeadlineUtc", deadline, *extra], env_extra=fx["env"], timeout=420)
+                         "-CooldownSec", "0", "-ClaimPollSec", "1", "-DeadlineUtc", deadline, *extra], env_extra=fx["env"], timeout=limit_sec)
 
     def fixture_legs(self) -> list[dict]:
         rows = []
@@ -7704,7 +7705,10 @@ exit 0
     SUPP_SQUAT = SUPP_RUN_ANCHOR + "        if ($env:DVT_SUPP_SQUAT) { $null = New-Item -ItemType Directory -Path $sOut -Force }   # TEST FIXTURE: the transcript path cannot be written\n"
 
     def supp_swap_run(self, *extra: str, hang: bool = False, squat: bool = False):
-        dv = self.mutated_runner([("Invoke-VenueChain.ps1", self.SUPP_RUN_ANCHOR, self.SUPP_SQUAT)] if squat else [])
+        # CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1: the hanging child's cap starts when the child has printed its refusal, never at its launch (8 s from there a busy host spent on the start)
+        marker = self.tmp / "supp-hang.marker"
+        cap = [("Invoke-VenueChain.ps1", CHAIN_MODULE_READY, CHAIN_MODULE_READY + cap_starts_at_marker(marker))] if hang else []
+        dv = self.mutated_runner(cap + ([("Invoke-VenueChain.ps1", self.SUPP_RUN_ANCHOR, self.SUPP_SQUAT)] if squat else []))
         spec = self.tmp / "supp-leg.json"
         spec.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "scaleFactor": 1, "legId": "supp-leg", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         twin = self.tmp / "supp-leg-visual-twin.json"
@@ -7715,9 +7719,12 @@ exit 0
         fx = self.chain_fixture(dv, spec, twin, venue="ultra-magnus")
         if hang:
             fx["env"]["DVT_HANG_AFTER_REFUSAL"] = "ultra-magnus"
+            fx["env"]["DVT_HANG_MARKER"] = str(marker)
         if squat:
             fx["env"]["DVT_SUPP_SQUAT"] = "1"
-        proc = self.run_fixture_chain(dv, fx, ["-LegSpec", str(spec), "-SupplementaryAgentShare", str(um_share), *extra])
+        # a hanging child's row has room for the marker clock's 60 s job-proof wait and 240 s guard before the chain's own 60 s admission floor (adversary 1e8a312c A2)
+        bounds = {"deadline_sec": 900, "limit_sec": 900} if hang else {}
+        proc = self.run_fixture_chain(dv, fx, ["-LegSpec", str(spec), "-SupplementaryAgentShare", str(um_share), *extra], **bounds)
         result = json.loads([l for l in proc.stdout.splitlines() if l.startswith("CHAIN_RESULT=")][-1][len("CHAIN_RESULT="):])
         return proc, result
 
@@ -7728,7 +7735,8 @@ exit 0
         self.assertEqual(proc.returncode, 0, "a supplementary result never moves the chain's exit\n" + proc.stdout + proc.stderr)
 
     def test_planned_hash_bind_b3_r9_a4_a_timed_out_supplementary_child_that_printed_its_refusal_keeps_it(self) -> None:
-        proc, result = self.supp_swap_run("-TestSupplementaryCapSec", "8", hang=True)
+        proc, result = self.supp_swap_run("-TestSupplementaryCapSec", "5", hang=True)
+        self.assertTrue((self.tmp / "supp-hang.marker").exists(), "the supplementary child never reached its refusal\n" + proc.stdout + proc.stderr)
         rows = [r for r in result["supplementary"] if r.get("status") in ("FAILED", "TIMEOUT", "RAN")]
         self.assertEqual([(r["status"], r.get("specRefusal")) for r in rows], [("TIMEOUT", "DVE_CHAIN_SPEC_CHANGED")], "old: a TIMEOUT was never read for its refusal\n" + proc.stdout + proc.stderr)
         self.assertTrue(any(" DVE_CHAIN_SPEC_CHANGED " in l and "role=supplementary" in l for l in proc.stdout.splitlines()), proc.stdout)

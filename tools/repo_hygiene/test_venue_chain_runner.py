@@ -28,12 +28,14 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 
 from tools.repo_hygiene.test_real_root_kill_trials import KillTrial, first_valid_trial, names_the_older_children
-from tools.repo_hygiene.venue_fixture_modules import copy_with_siblings, cross_tree_modules, sibling_modules
+from tools.repo_hygiene import venue_fixture_modules
+from tools.repo_hygiene.venue_fixture_modules import CHAIN_MODULE_READY, cap_starts_at_marker, copy_with_siblings, cross_tree_modules, edit_copy, sibling_modules
 
 ROOT = Path(__file__).resolve().parents[2]
 DV = ROOT / "tools" / "profiling" / "dual-venue"
@@ -397,6 +399,16 @@ class VenueChainRunnerTests(unittest.TestCase):
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
         return d / RUNNER.name
 
+    # CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1: a row about what happens when the deadline passes DURING a wait or a leg moves the deadline in a runner copy at that event. A deadline a few
+    # seconds after the launch also had to cover the chain's own start, so on a busy host it passed before the event (NOT_RUN reason=deadline-before-leg). EVENT_DEADLINE_SEC is
+    # the deadline such a row launches with: past run_chain's own 300 s limit, so only the event ends the wait.
+    EVENT_DEADLINE_SEC = 600
+    CLAIM_HELD_LOGGED = "; $lastHolder = $lineKey }\n"
+    DEADLINE_AFTER_CLAIM_HELD = ("; $lastHolder = $lineKey; if (-not $eventDeadlineSet) { $eventDeadlineSet = $true; $deadline = [DateTime]::UtcNow.AddSeconds(3) } }"
+                                 "   # TEST FIXTURE: the deadline is 3 s after the chain is FIRST seen waiting (a holder renewing its claim never moves it again)\n")
+    LEG_LAUNCH = "            $legCaptured = @(& $pwshExe @lArgs 2>&1)\n"
+    DEADLINE_AT_LEG_LAUNCH = "            $deadline = [DateTime]::UtcNow   # TEST FIXTURE: the deadline passes as the leg starts, so the leg ends past it\n" + LEG_LAUNCH
+
     def write_claim(self, pid: int, created_iso: str, expires: datetime, run_dir: str = "C:\\elsewhere\\lane-OTHER") -> str:
         self.claims.mkdir(parents=True, exist_ok=True)
         text = json.dumps({"schema": "mlv-app/venue-claim/v1", "venue": "bachelor", "ownerPid": pid, "ownerCreatedUtc": created_iso, "host": os.environ.get("COMPUTERNAME", ""),
@@ -468,7 +480,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         mut = self.mutated_runner("        # (b) the quiet wait, WITHOUT the claim\n",
                                   "        $hold = Request-VenueClaim -Venue $Venue -RunDir $RunDir -Purpose 'mutant' -ClaimDir $ClaimDir\n", count=1)
         rd = self.case / "lane-M"
-        self.run_chain(rd, [self.specs[0]], runner=mut, deadline_sec=8)
+        edit_copy(mut, self.CLAIM_HELD_LOGGED, self.DEADLINE_AFTER_CLAIM_HELD)   # the mutant waits on its own early claim: that wait is what the deadline ends
+        self.run_chain(rd, [self.specs[0]], runner=mut, deadline_sec=self.EVENT_DEADLINE_SEC)
         pre = [c for c in self.quiet_calls() if "maxWait=600" in c]
         self.assertTrue(pre and all("ownClaimHeld=True" in c for c in pre), pre)
 
@@ -1848,8 +1861,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         # what is left before the deadline (the lease batch's rule): none left, so it is not started and the standing is unknown, provisional, never counted. The control (a deadline far
         # off) still reads quiet.
         rd = self.case / "lane-DL"
-        env = self.env(FAKE_QUIET_MODES="QUIET,QUIET,QUIET", FAKE_LEG_PRELOADS="5.0", FAKE_LEG_HOSTLOADS="quiet", FAKE_LEG_SLEEP="14")
-        r = self.run_chain(rd, self.specs[:1], env=env, deadline_sec=10)
+        env = self.env(FAKE_QUIET_MODES="QUIET,QUIET,QUIET", FAKE_LEG_PRELOADS="5.0", FAKE_LEG_HOSTLOADS="quiet")
+        mut = self.mutated_runner(self.LEG_LAUNCH, self.DEADLINE_AT_LEG_LAUNCH, count=1)
+        r = self.run_chain(rd, self.specs[:1], env=env, runner=mut, deadline_sec=self.EVENT_DEADLINE_SEC)
         res = chain_result(r.stdout)
         ran = [l for l in res["legs"] if l.get("status") == "RAN"]
         self.assertEqual(len(ran), 1, r.stdout + r.stderr)
@@ -1988,7 +2002,7 @@ class VenueChainRunnerTests(unittest.TestCase):
     def test_live_claim_blocks_until_the_deadline_and_is_not_broken(self) -> None:
         fixture = self.write_claim(os.getpid(), process_start_iso(os.getpid()), datetime.now(timezone.utc) + timedelta(hours=3))
         rd = self.case / "lane-L"
-        r = self.run_chain(rd, [self.specs[0]], deadline_sec=8)
+        r = self.run_chain(rd, [self.specs[0]], runner=self.mutated_runner(self.CLAIM_HELD_LOGGED, self.DEADLINE_AFTER_CLAIM_HELD, count=1), deadline_sec=self.EVENT_DEADLINE_SEC)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(self.leg_calls(), [])
         log = self.chain_log(rd)
@@ -2089,16 +2103,16 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(out, "WAIT 7 5400 | RUN_NOW window-after-deadline")
 
     def test_chain_with_prefer_quiet_windows_logs_its_choice_and_never_waits_past_the_deadline(self) -> None:
+        # CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1: the quiet hour is two hours on and this hour AND the next are busy, so the window is after the deadline by the hours themselves, whatever the
+        # chain's start costs and whether or not the hour turns meanwhile (the old row had a 20 s deadline that also had to cover the start, and a skip near the top of the hour)
         now = datetime.now(timezone.utc)
-        if now.minute == 59 and now.second > 30:
-            self.skipTest("too close to the top of the hour for a deterministic window")
-        cur = now.strftime("%Y%m%dT%H")
-        nxt = (now + timedelta(hours=1)).strftime("%Y%m%dT%H")
+        busy = [(now + timedelta(hours=h)).strftime("%Y%m%dT%H") for h in (0, 1)]
+        nxt = (now + timedelta(hours=2)).strftime("%Y%m%dT%H")
         log = self.case / "w-gate.log"
-        log.write_text("".join(f"PROBE venue-quiet-probe-{cur}{i:02d}00000Z bachelor samples=40/40/40 mean=40.0% state=BUSY x\n" for i in range(4)) +
+        log.write_text("".join(f"PROBE venue-quiet-probe-{cur}{i:02d}00000Z bachelor samples=40/40/40 mean=40.0% state=BUSY x\n" for cur in busy for i in range(4)) +
                        "".join(f"PROBE venue-quiet-probe-{nxt}{i:02d}00000Z bachelor samples=5/5/5 mean=5.0% state=QUIET x\n" for i in range(4)), encoding="utf-8")
         rd = self.case / "lane-WIN"
-        r = self.run_chain(rd, [self.specs[0]], "-PreferQuietWindows", "-GateLogPath", str(log), deadline_sec=20)
+        r = self.run_chain(rd, [self.specs[0]], "-PreferQuietWindows", "-GateLogPath", str(log), deadline_sec=self.EVENT_DEADLINE_SEC)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         win = [l for l in self.chain_log(rd) if " WINDOW " in l]
         self.assertTrue(win and "action=RUN_NOW reason=window-after-deadline" in win[0], win)
@@ -2418,7 +2432,8 @@ if ($Venue -eq 'ultra-magnus' -and $env:FAKE_UM_LEG_SLEEP) { Start-Sleep -Millis
 # child kills it, and the remote job it submitted is still out there. FAKE_JOB_DONE_ON_LEG: the leg of that name finishing is what lands the remote job's result in the share.
 if ($Venue -eq 'ultra-magnus' -and $env:FAKE_UM_HANG_LEAF -and $leaf -eq $env:FAKE_UM_HANG_LEAF) {
     if ($env:FAKE_UM_JOB_ID) { "DVE_JOB_ID=$($env:FAKE_UM_JOB_ID)" }
-    Start-Sleep -Seconds 300
+    if ($env:FAKE_UM_HANG_MARKER) { Add-Content -LiteralPath $env:FAKE_UM_HANG_MARKER -Value $leaf }   # everything it says is said: the cap may start (cap_starts_at_marker)
+    Start-Sleep -Seconds 600
     exit 0
 }
 if ($Venue -eq 'bachelor' -and $env:FAKE_JOB_DONE_ON_LEG -and $leaf -eq $env:FAKE_JOB_DONE_ON_LEG) {
@@ -3015,14 +3030,246 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # ---------------------------------------------------------------- VENUE-UM-SUPP-REMOTE-IDENTITY-AND-CACHE-BOUND-1 (a): a killed client's remote job outlives it
     JOB_ID = "dve-sp-a-ultra-magnus-cpu-20261021000000"
 
+    def run_capped_chain(self, run_dir: Path, specs: list[Path], marker: Path, env: dict, leg_script: Path | None = None) -> subprocess.CompletedProcess:
+        """A chain whose supplementary cap passes when the ultra-magnus child has written `marker` (cap_starts_at_marker), never because its start was slow. Each later offer's cap waits for
+        its own new bytes, so a child that ends without writing any is never cut. The chain's deadline and this call's limit are past the fixture's hang guard."""
+        runner = self.mutated_runner(CHAIN_MODULE_READY, CHAIN_MODULE_READY + cap_starts_at_marker(marker), 1)
+        # r3 (adversary 1e8a312c A2): room for the fixture's 60 s job-proof wait, two launched offers of the 240 s guard plus the 15 s cleanup each (570 s), and the chain around them
+        args = self.chain_args(run_dir, specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "5", runner=runner, deadline_sec=1200)
+        if leg_script is not None:
+            args[args.index("-LegScript") + 1] = str(leg_script)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=900, env=env)
+        self.assertTrue(marker.exists() and marker.stat().st_size > 0, f"the ultra-magnus child never reached its marker, so the cap cut nothing this row is about:\n{r.stdout}{r.stderr}")
+        return r
+
+    def test_the_marker_clock_starts_the_cap_at_the_childs_event_and_still_ends_a_silent_child(self) -> None:
+        """CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1, the fixture itself, on the product's Invoke-VenueBoundedProcess. Plain clock: a child slower than its 1 s cap is cut before it speaks (the
+        flake). Marker clock: a slow child is cut after it spoke, with the call's clock at exactly the 5 s bound (adversary A2: no real second is in the cap); one that ends by itself
+        is never cut; one that does neither is ended by the product's own cleanup when the guard expires and the call THROWS, so a hang is never the TIMEOUT a row asks for, even if the
+        marker is written later (A3)."""
+        speaks, silent, ends = self.case / "speaks.txt", self.case / "silent.txt", self.case / "ends.txt"
+        load = f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+        call = ("$r = Invoke-VenueBoundedProcess -FilePath '" + str(PWSH) + "' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', '{body}') -TimeoutSec {cap}\n"
+                "\"{name} timedOut=$($r.timedOut) exit=$($r.exit) out=$($r.stdout.Trim())\"\n")
+        speak = f"''said''; Add-Content -LiteralPath ''{speaks}'' -Value x; Start-Sleep 600"
+        # (adversary A1: under a 5 s cap the process listing runs BEFORE the kill and may take seconds, here 4, so the plain child must stay silent for longer than any listing)
+        slow_listing = ("& (Get-Module VenueChain) { $script:realSnap = (Get-Item function:Get-AttrCudaProcessTreeSnapshot).ScriptBlock\n"
+                        "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) Start-Sleep -Seconds 4; & $script:realSnap @PSBoundParameters } }\n")
+        script = (load + slow_listing + call.format(name="plain", cap=1, body="Start-Sleep 60; " + speak)
+                  + load + cap_starts_at_marker(speaks) + call.format(name="speaks", cap=5, body="Start-Sleep 3; " + speak)
+                  + "\"clock=$(& (Get-Module VenueChain) { $script:TestCapClock.Elapsed.TotalMilliseconds })\"\n"
+                  + cap_starts_at_marker(ends) + call.format(name="ends", cap=5, body="Start-Sleep 3; ''done''; exit 3"))
+        with unittest.mock.patch.object(venue_fixture_modules, "CAP_GUARD_SEC", 2):
+            script += cap_starts_at_marker(silent) + "try {\n" + call.format(name="silent", cap=5, body="$PID; Start-Sleep 600") + "} catch { \"silent threw $($_.Exception.Message)\" }\n"
+            script += "\"silent gone=$((& (Get-Module VenueChain) { $script:TestCapClock.process }).HasExited)\"\n"   # gone when the call returns: no further wait
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[:4], ["plain timedOut=True exit= out=", "speaks timedOut=True exit= out=said", "clock=5000", "ends timedOut=False exit=3 out=done"], r.stdout + r.stderr)
+        # killConfirmed is the product's own answer: True, from the job proof the fixture has ready, so the silent child's whole tree is gone
+        self.assertRegex(lines[4], r"^silent threw TEST_CAP_GUARD the child neither wrote its marker nor ended in 2 s \(killConfirmed=True\): " + re.escape(str(silent)) + "$")
+        self.assertEqual(lines[5:], ["silent gone=True"], r.stdout + r.stderr)
+
+    def test_the_marker_clock_keeps_what_it_saw_and_never_takes_an_event_after_its_guard(self) -> None:
+        """Adversary pass 3 on e45e2e8f, the seam alone. A1: the marker seen once in the lead wait also ends the last wait, without a second look at the file. A2: a marker or an exit that is
+        first seen when the guard has expired is the guard's, never the event's. No assertion here depends on a duration; each wait on a helper has a limit, and every helper started is reaped."""
+        out = self.case / "latch-row.out.txt"
+        hung, left = self._run_latch_script(self._latch_row_script(), out, limit_sec=600)
+        text = out.read_text(encoding="utf-8", errors="replace")
+        lines = [line for line in text.splitlines() if not line.startswith("helper=")]
+        self.assertEqual((hung, left, lines), (False, [], ["ended True 0 False", "lead False 3000 False", "last False 5000 False", "late marker False 5000 True", "late exit False 5000 True"]), text)
+
+    def _latch_row_script(self) -> str:
+        """The PowerShell of the latch row. Each helper it starts says who it is, for the reap."""
+        marker = self.case / "seen.txt"
+        step = ("function Step($p, $ms) { & (Get-Module VenueChain) { param($p, $ms) $e = Wait-VenueBoundedExit -Process $p -Clock { 0.0 } -BoundMs $ms; \"$e $($script:TestCapClock.nowMs) $($script:TestCapClock.guardHit)\" } $p $ms }\n"
+                "function Child($body) { $i = [Diagnostics.ProcessStartInfo]::new('" + str(PWSH) + "'); foreach ($a in '-NoProfile', '-NonInteractive', '-Command', $body) { $i.ArgumentList.Add($a) }; $i.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($i)"
+                + self.HELPER_SAYS.replace("{0}", "p") + "; $p }\n"
+                "$helperMs = 60000; $alive = $null; $over = $null\ntry {\n$alive = Child 'Start-Sleep 600'; $over = Child 'exit 3'\n"
+                "if (-not $over.WaitForExit($helperMs)) { throw 'TEST_HELPER_STUCK the second helper did not end' }\n")
+        clock = "[void](& (Get-Module VenueChain) { New-VenueBoundedClock })\n"
+        grow = f"Add-Content -LiteralPath '{marker}' -Value x\n"
+        script = (f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + step + cap_starts_at_marker(marker)
+                  + clock + "\"ended $(Step $over 3000)\"\n"
+                  + clock + grow + f"\"lead $(Step $alive 3000)\"; Remove-Item -LiteralPath '{marker}'; \"last $(Step $alive 5000)\"\n")
+        with unittest.mock.patch.object(venue_fixture_modules, "CAP_GUARD_SEC", 0):
+            script += cap_starts_at_marker(marker) + clock + grow + "\"late marker $(Step $alive 5000)\"\n" + clock + "\"late exit $(Step $over 5000)\"\n"
+        script += ("} finally { foreach ($h in $alive, $over) { if ($h) {\n"
+                   "  try { if (-not $h.HasExited) { $h.Kill($true) } } catch { \"unkilled=$($h.Id) $($_.Exception.Message)\" }\n"
+                   "  if (-not $h.WaitForExit($helperMs)) { \"unreaped=$($h.Id)\" } } } }\n")
+        return script
+
+    def test_the_marker_clock_watches_the_path_it_was_given(self) -> None:
+        """Adversary A5: a path that holds the template's own guard token was rewritten, so the clock watched another file than the child writes. Pass 3 A5: PowerShell also ends a
+        single-quoted string at a typographic quote."""
+        odd = self.case / "@@GUARD@@" / "it's O\u2019Brien \u2018x\u201a\u201b.marker"
+        script = (f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + cap_starts_at_marker(odd)
+                  + "& (Get-Module VenueChain) { \"same=$($script:TestCapMarker -ceq $env:ODD_MARKER) guard=$($script:TestCapGuardSec)\" }\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env={**os.environ, "ODD_MARKER": str(odd)})
+        self.assertEqual(r.stdout.splitlines(), [f"same=True guard={venue_fixture_modules.CAP_GUARD_SEC}"], r.stdout + r.stderr)
+
+    def test_the_marker_clock_sweep_over_its_timing_inputs(self) -> None:
+        """r3 (sol r2 blockers 1 and 4). Every timing input of the marker clock, on a fake clock: the guard time an event is first seen at (both sides of CAP_GUARD_SEC), what is seen (marker,
+        exit, both, neither), the quiet polls before it, and the bound the product waits for. The oracle is the fixture's rule written out again here. Then the caps a caller may ask: only
+        the row's own. An unmarked child's real seconds are never in the cap (both sides of 5 s read the same): counting them is what made the old rows depend on the host."""
+        guard = venue_fixture_modules.CAP_GUARD_SEC
+        times = [0, 1, 4.999, 5, 5.001, 30, guard - 0.001, guard, guard + 0.001, 600]
+        kinds = {"marker": (1, False), "exit": (0, True), "both": (1, True), "neither": (0, False)}
+        points = [{"t": t, "len": g, "ended": e, "quiet": q, "bound": b} for t in times for g, e in kinds.values() for q in (0, 3) for b in (3000, 5000)]
+
+        def oracle(p: dict) -> str:
+            # the quiet polls are at 0 s with nothing to see, then the event's poll at t, then a poll past the guard that ends a schedule nothing was seen in
+            for at, grown, ended in [(0, 0, False)] * p["quiet"] + [(p["t"], p["len"], p["ended"]), (guard + 1, 0, False)]:
+                if at >= guard:
+                    return f"False {p['bound']} True"
+                if grown:
+                    return f"False {p['bound']} False"
+                if ended:
+                    return "True 0 False"
+            raise AssertionError(p)
+
+        load = f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + cap_starts_at_marker(self.case / "sweep.marker")
+        sweep = r"""& (Get-Module VenueChain) { param($points)
+    function script:Get-TestCapMarkerLength { if ($null -eq $script:sched) { return 0 }; $s = $script:sched[[Math]::Min($script:poll, $script:sched.Count - 1)]; $script:poll++; $script:now = $s; $script:TestCapClock.launched = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($s.t) }; $s.len }
+    $fake = [pscustomobject]@{}; Add-Member -InputObject $fake -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) [bool]$script:now.ended }
+    foreach ($q in $points) {
+        $script:sched = $null; [void](New-VenueBoundedClock)
+        $polls = @(for ($i = 0; $i -lt $q.quiet; $i++) { [pscustomobject]@{ t = 0; len = 0; ended = $false } })
+        $script:sched = @($polls) + $q + [pscustomobject]@{ t = $script:TestCapGuardSec + 1; len = 0; ended = $false }; $script:poll = 0
+        $e = Wait-VenueBoundedExit -Process $fake -Clock { 0.0 } -BoundMs $q.bound
+        "$e $($script:TestCapClock.nowMs) $($script:TestCapClock.guardHit)"
+    }
+} (ConvertFrom-Json $env:SWEEP_POINTS)
+"""
+        # (adversary 603888ac A5: $true binds to a 1 s cap; and the wrapper shadows the unqualified name only, which is how the runner calls the product)
+        self.assertNotIn("VenueChain\\Invoke-VenueBoundedProcess", RUNNER.read_text(encoding="utf-8"))
+        asks = (1, 3, 4, 5, 6, 10, 60, 600, "$true")
+        ask = (load + f"foreach ($ask in {','.join(map(str, asks))}) {{\n"
+               "  try { $r = Invoke-VenueBoundedProcess -FilePath '" + str(PWSH) + "' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -TimeoutSec $ask; \"ask=$ask ran exit=$($r.exit)\" }\n"
+               "  catch { \"ask=$ask refused $(($_.Exception.Message -split ' ')[0])\" }\n}\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", load + sweep + ask], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL,
+                           env={**os.environ, "SWEEP_POINTS": json.dumps(points)})
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[:len(points)], [oracle(p) for p in points], r.stderr)
+        self.assertEqual(lines[len(points):], [f"ask={a} ran exit=0" if a == 5 else f"ask={'True' if a == '$true' else a} refused TEST_CAP_ASKED" for a in asks], r.stderr)
+
+    def test_the_marker_clock_never_passes_a_cut_child_whose_kill_is_unconfirmed(self) -> None:
+        """r3 (sol r2 blocker 2): a row that asks for "the client was killed" may not pass on a client that may still run. The fixture has the job proof ready before any call (so a healthy
+        kill confirms in milliseconds on a loaded host too), and an unconfirmed kill of a child it cut is an error."""
+        marker = self.case / "unconfirmed.marker"
+        script = (f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + cap_starts_at_marker(marker)
+                  + "\"ready=$(& (Get-Module VenueChain) { Test-VenueBoundedJobReady })\"\n"
+                  "& (Get-Module VenueChain) { function script:Wait-VenueBoundedJobEmpty { $false }; function script:Wait-AttrCudaProcessTreeGone { [pscustomobject]@{ confirmed = $false } } }\n"
+                  "try { $r = Invoke-VenueBoundedProcess -FilePath '" + str(PWSH) + f"' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Add-Content -LiteralPath ''{marker}'' -Value x; Start-Sleep 600') -TimeoutSec 5\n"
+                  "  \"returned timedOut=$($r.timedOut) killConfirmed=$($r.killConfirmed)\" } catch { \"threw $($_.Exception.Message)\" }\n"
+                  "\"gone=$((& (Get-Module VenueChain) { $script:TestCapClock.process }).HasExited)\"\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.stdout.splitlines(), ["ready=True", f"threw TEST_CAP_KILL_UNCONFIRMED the child was cut at its marker and the product could not confirm the kill: {marker}", "gone=True"], r.stdout + r.stderr)
+
+    def test_the_marker_clock_starts_no_child_without_the_job_proof(self) -> None:
+        """r3 (adversary 1e8a312c A3): a job proof that cannot be had is named as itself before anything runs, never read later as a kill that was not confirmed."""
+        script = (f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking\n& (Get-Module VenueChain) {{ $script:VenueBoundedJobType = $false }}\n"
+                  "try {\n" + cap_starts_at_marker(self.case / "noproof.marker") + "'installed'\n} catch { \"threw $(($_.Exception.Message -split ' ')[0])\" }\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.stdout.splitlines(), ["threw TEST_CAP_NO_JOB_PROOF"], r.stdout + r.stderr)
+
+    def test_the_latch_row_reaps_its_helpers_when_the_second_launch_fails_or_stalls(self) -> None:
+        """r3 (sol r2 blocker 3): the latch row's own helpers. A second launch that throws, or a second helper that never gets to its exit, ends the row inside its own limit with every
+        helper it started gone."""
+        script = self._latch_row_script()
+        second, limit = "$over = Child 'exit 3'", "$helperMs = 60000"
+        cases = (("launch-throws", "$over = $(throw 'TEST_SECOND_LAUNCH_FAILED')", "TEST_SECOND_LAUNCH_FAILED"),
+                 ("launch-stalls", "$over = Child 'Start-Sleep 600'", "TEST_HELPER_STUCK"))
+        for name, replacement, said in cases:
+            with self.subTest(name):
+                self.assertEqual((script.count(second), script.count(limit)), (1, 1), script)
+                mutated = script.replace(second, replacement).replace(limit, "$helperMs = 3000")
+                out = self.case / f"latch-{name}.out.txt"
+                hung, left = self._run_latch_script(mutated, out)
+                text = out.read_text(encoding="utf-8", errors="replace")
+                self.assertTrue(self.HELPER_SAID.findall(text), text)
+                self.assertEqual((hung, left), (False, []), text)
+                self.assertIn(said, text)
+
+    # a helper says who it is by pid AND creation time: a pid alone can be another process by the time it is looked up
+    HELPER_SAYS = "; [Console]::Out.WriteLine(\"helper=$(${0}.Id):$(${0}.StartTime.ToUniversalTime().Ticks)\"); [Console]::Out.Flush()"
+    HELPER_SAID = re.compile(r"^helper=(\d+:\d+)\s*$", re.MULTILINE)
+
+    def _reap_helpers(self, identities: list[str]) -> list[str]:
+        """End each "pid:creationTicks" process that is still that process; returns the pids of those that were still running."""
+        if not identities:
+            return []
+        reap = ("foreach ($h in " + ",".join(f"'{i}'" for i in identities) + ") { $id, $ticks = $h -split ':'; $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if (-not $p) { continue }\n"
+                "  $null = $p.Handle; if ($p.HasExited -or $p.StartTime.ToUniversalTime().Ticks -ne [long]$ticks) { continue }\n"   # the held handle keeps the pid this process's
+                "  try { $p.Kill() } catch { }; if ($p.WaitForExit(30000)) { $id } else { \"unreaped=$id\" } }\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", reap], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        return r.stdout.split()
+
+    def _run_latch_script(self, script: str, out: Path, limit_sec: int = 150) -> tuple[bool, list[str]]:
+        """Run `script` with its output in `out` (a file, not a pipe: a helper left running must not hold the call open). Returns (hung, helpers still running). Whatever stalls or throws
+        here, every helper that said who it is gets reaped."""
+        hung, left = False, []
+        with out.open("w", encoding="utf-8") as sink:
+            proc = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            try:
+                try:
+                    proc.wait(timeout=limit_sec)
+                except subprocess.TimeoutExpired:
+                    hung = True
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=60)
+            finally:
+                try:
+                    proc.kill()   # nothing to do for a process that has ended
+                    proc.wait(timeout=60)
+                finally:
+                    left = self._reap_helpers(self.HELPER_SAID.findall(out.read_text(encoding="utf-8", errors="replace")))
+        return hung, left
+
+    def test_the_latch_rows_reaper_ends_only_the_process_it_was_told_of_and_runs_when_the_tree_kill_stalls(self) -> None:
+        """r3 (adversary 1e8a312c A1, A5): a pid that now names another process (same pid, other creation time) is left alone; and a taskkill that itself times out still ends in the reap."""
+        start = ("$i = [Diagnostics.ProcessStartInfo]::new('" + str(PWSH) + "'); foreach ($a in '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep 120') { $i.ArgumentList.Add($a) }\n"
+                 "$i.CreateNoWindow = $true; $helper = [Diagnostics.Process]::Start($i)" + self.HELPER_SAYS.replace("{0}", "helper") + "\n")
+        out = self.case / "reaper.out.txt"
+        with out.open("w", encoding="utf-8") as sink:
+            subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", start], stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=120)
+        [identity] = self.HELPER_SAID.findall(out.read_text(encoding="utf-8"))
+        pid, ticks = identity.split(":")
+        try:
+            self.assertEqual(self._reap_helpers([f"{pid}:{int(ticks) - 1}"]), [], "another process under a helper's pid was ended")
+        finally:
+            ended = self._reap_helpers([identity])
+        self.assertEqual(ended, [pid], "the helper itself was not running or was not ended")
+
+        real_run = subprocess.run
+
+        def stalling_taskkill(args, **kwargs):
+            if args[0] == "taskkill":
+                raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+            return real_run(args, **kwargs)
+
+        left_out = self.case / "reaper-stall.out.txt"
+        with unittest.mock.patch.object(subprocess, "run", stalling_taskkill), self.assertRaises(subprocess.TimeoutExpired):
+            self._run_latch_script(start + "Start-Sleep 120\n", left_out, limit_sec=30)
+        said = self.HELPER_SAID.findall(left_out.read_text(encoding="utf-8"))
+        self.assertTrue(said, "the helper never said who it is")
+        self.assertEqual(self._reap_helpers(said), [], "the stalled tree kill left the helper running")
+
+        # (adversary 603888ac A2: the kill of the row's own pwsh throwing does not skip the reap)
+        kill_out = self.case / "reaper-kill.out.txt"
+        with unittest.mock.patch.object(subprocess.Popen, "kill", side_effect=OSError("TEST_KILL_FAILED")), self.assertRaises(OSError):
+            self._run_latch_script(start, kill_out)
+        said = self.HELPER_SAID.findall(kill_out.read_text(encoding="utf-8"))
+        self.assertTrue(said, "the helper never said who it is")
+        self.assertEqual(self._reap_helpers(said), [], "a failed kill left the helper running")
+
     def hang_env(self, **extra: str) -> dict:
-        return self.env(FAKE_UM_HANG_LEAF="sp-a.json", FAKE_UM_SHARE=str(self.um_share), **extra)
+        return self.env(FAKE_UM_HANG_LEAF="sp-a.json", FAKE_UM_SHARE=str(self.um_share), FAKE_UM_HANG_MARKER=str(self.case / "um-hang.marker"), **extra)
 
     def test_a_timed_out_client_leaves_the_venue_busy_with_its_job_id_until_the_result_lands(self) -> None:
         rd = self.case / "lane-RJBUSY"
         # -SupplementaryHeldSec 0: each leg is offered on ultra-magnus BEFORE Bachelor runs it too, so two legs give three offers: sp-a (held: its client hangs and is killed),
         # sp-b (held: its remote job unproven -> busy), sp-b again after its Bachelor leg, which is what lands sp-a's remote job result in the share (-> reconciled, runs).
-        r = self.run_chain(rd, self.specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "3", env=self.hang_env(FAKE_UM_JOB_ID=self.JOB_ID, FAKE_JOB_DONE_ON_LEG="sp-b.json"))
+        r = self.run_capped_chain(rd, self.specs, self.case / "um-hang.marker", self.hang_env(FAKE_UM_JOB_ID=self.JOB_ID, FAKE_JOB_DONE_ON_LEG="sp-b.json"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # a supplementary never moves the chain exit code
         self.assertEqual([(l, v) for l, v, _ in self.starts()], [("sp-a.json", "ultra-magnus"), ("sp-a.json", "bachelor"), ("sp-b.json", "bachelor"), ("sp-b.json", "ultra-magnus")])
         res = chain_result(r.stdout)
@@ -3044,7 +3291,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def run_timeout_with_unwritable_output(self, name: str, **env_extra: str) -> tuple:
         rd = self.case / name
         (rd / "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt").mkdir(parents=True)
-        r = self.run_chain(rd, self.specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "3", env=self.hang_env(**env_extra))
+        r = self.run_capped_chain(rd, self.specs, self.case / "um-hang.marker", self.hang_env(**env_extra))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return rd, chain_result(r.stdout)["supplementary"], "\n".join(self.chain_log(rd))
 
@@ -3097,6 +3344,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def test_a_real_leg_killed_at_the_chain_timeout_leaves_its_printed_id_to_reconcile_not_unknown(self) -> None:
         # The real Invoke-VenueLeg.ps1 (offline test mode, stub generator, a stub um-run that submits and then never returns) is the ultra-magnus leg; the fake leg stays Bachelor's.
         # The chain's bounded child kills it at the cap; the id it printed before the submit must be what the chain reconciles (NOT_FINISHED: no result landed), never UNKNOWN.
+        # CI-FLAKE-VENUE-CHAIN-REAL-LEG-10S-CAP-1: the cap starts at the submit the stub logs; it was 10 s from the launch, which a busy host spent before the leg had submitted anything.
         from tools.repo_hygiene import test_dual_venue_evidence as dve
         h = dve.RunnerHarness()
         h.addCleanup = self.addCleanup
@@ -3111,7 +3359,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         um_log = h.tmp / "um-submits.log"
         um_stub = h.tmp / "um-run-hangs.ps1"
         um_stub.write_text("param([string]$ScriptPath,[string]$JobId,[string]$AgentShare,[int]$TimeoutSec,[int]$MaxQueueWaitSec,[int]$MaxClaimedWaitSec)\n"
-                           "Add-Content -LiteralPath $env:FAKE_UM_STUB_LOG -Value $JobId\nStart-Sleep -Seconds 120\n", encoding="utf-8")
+                           "Add-Content -LiteralPath $env:FAKE_UM_STUB_LOG -Value $JobId\nStart-Sleep -Seconds 600\n", encoding="utf-8")
         wrapper = h.tmp / "leg-wrapper.ps1"
         wrapper.write_text(
             "param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '')\n"
@@ -3121,9 +3369,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             f"-ReceiptRoot '{h.receipts}' -OfflineTestMode -UmRunScript '{um_stub}' -GeneratorScript '{h.gen}' -WorkDir '{h.tmp / 'work'}' -ConsentPath '{h.consent}' "
             f"-RepoRoot '{ROOT}' -Actor unit-test\nexit 0\n", encoding="utf-8")
         rd = self.case / "lane-REALLEG"
-        args = self.chain_args(rd, [spec], "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "10")
-        args[args.index("-LegScript") + 1] = str(wrapper)
-        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(DVE_STUB=str(stub_cfg), FAKE_UM_STUB_LOG=str(um_log), FAKE_UM_SHARE=str(self.um_share)))
+        r = self.run_capped_chain(rd, [spec], um_log, self.env(DVE_STUB=str(stub_cfg), FAKE_UM_STUB_LOG=str(um_log), FAKE_UM_SHARE=str(self.um_share)), leg_script=wrapper)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         sup = chain_result(r.stdout)["supplementary"]
         leg_out = next(rd.glob("leg-*-ultra-magnus-supplementary.out.txt"), None)
