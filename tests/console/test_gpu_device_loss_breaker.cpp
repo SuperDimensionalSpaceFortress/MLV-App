@@ -2114,7 +2114,7 @@ TEST(GpuDeviceLossBreaker, SuppressedSessionCpuReducedReconRestampsTheCudaReconF
     const QString source = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
     const QString reset = QStringLiteral("    llrawproc_gpu_playback_reset_last_run_state();\n");
     for (const char * entry : {"int applyLLRawProcObjectWorker_with_dims(mlvObject_t * video,",
-                               "void applyLLRawProcObjectWorker(mlvObject_t * video,"})
+                               "void applyLLRawProcObjectWorkerForFrame(mlvObject_t * video,"})
     {
         const int fn = source.indexOf(QString::fromLatin1(entry));
         ASSERT_TRUE(fn >= 0);

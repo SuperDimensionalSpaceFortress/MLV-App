@@ -550,7 +550,7 @@ TEST(PlaybackReconWarmRunWiring, TheWarmNeverPresentsNeverTouchesPlayAndWritesNo
     ASSERT_FALSE(core.contains(QStringLiteral("getMlvRawFrameUint16( ")));
     const int save = core.indexOf(QStringLiteral("void *saved = llrpGpuPlaybackReconSaveLastRunState();"));
     const int decode = core.indexOf(QStringLiteral("getMlvRawFrameUint16Uncached( video"));
-    const int apply = core.indexOf(QStringLiteral("applyLLRawProcObjectWorker( video, raw.data()"));
+    const int apply = core.indexOf(QStringLiteral("applyLLRawProcObjectWorkerForFrame( video, raw.data()"));
     const int retained = core.indexOf(QStringLiteral("llrpGpuPlaybackReconGetLastRetainedDeviceBayer16( &retained )"));
     const int restore = core.indexOf(QStringLiteral("llrpGpuPlaybackReconRestoreLastRunState( saved );"));
     ASSERT_TRUE(save >= 0);
@@ -863,7 +863,7 @@ TEST(PlaybackWarmOutputReuseWiring, TheWarmKeysTheSlotOnlyAfterItsAmazeSucceeded
         "outcome.keySetPatternCount, outcome.keyConfigureGeneration, &reuseCapture, &warmState );")));
     ASSERT_FALSE(source.contains(QStringLiteral("outcome.setPatternCountAfter, &reuseCapture")));
     const QString core = sourceFile("platform/qt/PlaybackReconWarmRun.h");
-    const int run = core.indexOf(QStringLiteral("applyLLRawProcObjectWorker( video, raw.data()"));
+    const int run = core.indexOf(QStringLiteral("applyLLRawProcObjectWorkerForFrame( video, raw.data()"));
     // an earlier run's counts are dropped before this run, then this run's are taken after it
     const int dropped = core.indexOf(QStringLiteral(
         "(void)llrpGpuPlaybackReconTakeLastRunConfigureCounts( nullptr, nullptr, nullptr, nullptr );"));
@@ -1148,7 +1148,7 @@ TEST(PlaybackWarmReconDeterminismWiring, TheRetainedCopyIsHostCompleteBeforeItsP
 TEST(PlaybackWarmReconDeterminismWiring, ThePreparedStateIsReadBeforeTheRestoreAndKeysBothSides)
 {
     const QString core = sourceFile("platform/qt/PlaybackReconWarmRun.h");
-    const int apply = core.indexOf(QStringLiteral("applyLLRawProcObjectWorker( video, raw.data()"));
+    const int apply = core.indexOf(QStringLiteral("applyLLRawProcObjectWorkerForFrame( video, raw.data()"));
     const int read = core.indexOf(QStringLiteral("llrpGpuPlaybackReconGetLastPreparedState( &prepared )"));
     const int stamped = core.indexOf(QStringLiteral("prepared.frame_id = frame;"));
     const int restore = core.indexOf(QStringLiteral("llrpGpuPlaybackReconRestoreLastRunState( saved );"));

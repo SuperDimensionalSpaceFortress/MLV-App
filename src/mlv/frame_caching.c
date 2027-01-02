@@ -67,14 +67,16 @@ static double mlv_debayer_timing_now_seconds(void)
 int mlvFrameHealthInit(mlvObject_t * video)
 {
     if (!video) return 1;
-    free(video->frame_health);
-    video->frame_health = NULL;
-    video->frame_health_frames = 0;
-    video->frame_health_bad_count = 0;
+    mlvFrameHealthFree(video);
     const uint64_t frames = video->frames;
     if (frames == 0) return 0;
     video->frame_health = (uint8_t *)calloc((size_t)frames, sizeof(uint8_t));
-    if (!video->frame_health) return 1;
+    video->frame_pan_offsets = (uint64_t *)calloc((size_t)frames, sizeof(uint64_t));
+    if (!video->frame_health || !video->frame_pan_offsets)
+    {
+        mlvFrameHealthFree(video);   /* both or neither */
+        return 1;
+    }
     video->frame_health_frames = frames;
     return 0;
 }
@@ -84,8 +86,39 @@ void mlvFrameHealthFree(mlvObject_t * video)
     if (!video) return;
     free(video->frame_health);
     video->frame_health = NULL;
+    free(video->frame_pan_offsets);
+    video->frame_pan_offsets = NULL;
     video->frame_health_frames = 0;
     video->frame_health_bad_count = 0;
+}
+
+/* LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: an entry of frame_pan_offsets is this bit, panPosX in bits 16-31 and panPosY
+ * in bits 0-15. The two functions touch the registry only; mlvFramePanOffset (video_mlv.c) reads a missing header. */
+#define MLV_FRAME_PAN_OFFSET_KNOWN (UINT64_C(1) << 32)
+
+void mlvRecordFramePanOffset(mlvObject_t * video, uint64_t frameIndex, uint16_t panX, uint16_t panY)
+{
+    if (!video || !video->frame_pan_offsets || frameIndex >= video->frame_health_frames) return;
+    const uint64_t entry = MLV_FRAME_PAN_OFFSET_KNOWN | ((uint64_t)panX << 16) | (uint64_t)panY;
+#if defined(__GNUC__)
+    __atomic_store_n(&video->frame_pan_offsets[frameIndex], entry, __ATOMIC_RELEASE);
+#else
+    video->frame_pan_offsets[frameIndex] = entry;
+#endif
+}
+
+int mlvRecordedFramePanOffset(mlvObject_t * video, uint64_t frameIndex, int * panX, int * panY)
+{
+    if (!video || !video->frame_pan_offsets || frameIndex >= video->frame_health_frames) return 0;
+#if defined(__GNUC__)
+    const uint64_t entry = __atomic_load_n(&video->frame_pan_offsets[frameIndex], __ATOMIC_ACQUIRE);
+#else
+    const uint64_t entry = video->frame_pan_offsets[frameIndex];
+#endif
+    if (!(entry & MLV_FRAME_PAN_OFFSET_KNOWN)) return 0;
+    *panX = (int)((entry >> 16) & 0xFFFFu);
+    *panY = (int)(entry & 0xFFFFu);
+    return 1;
 }
 
 int mlvFrameIsKnownBad(mlvObject_t * video, uint64_t frameIndex)

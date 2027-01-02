@@ -25,6 +25,7 @@
 
 #include "darkframe.h"
 #include "../analysis_io.h"
+#include "../video_mlv.h"
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
@@ -104,6 +105,7 @@ static void df_unload( mlvObject_t* df_mlv )
     if(df_mlv->video_index) free(df_mlv->video_index);
     if(df_mlv->audio_index) free(df_mlv->audio_index);
     if(df_mlv->vers_index) free(df_mlv->vers_index);
+    mlvFrameHealthFree(df_mlv); /* the per-frame tables of the preview open */
 
     /* Free audio buffer */
     if(df_mlv->audio_data)
@@ -297,8 +299,13 @@ static int df_load_int(mlvObject_t * video)
         return 1;
     }
     /* Load dark frame data to the allocated buffer */
+    /* under the file lock: another thread's frame or header read moves the same FILE. The order is llrawproc_mutex (held
+     * by the correction that loads this), then main_file_mutex; no holder of main_file_mutex takes llrawproc_mutex. */
+    if(video->main_file_mutex) pthread_mutex_lock(video->main_file_mutex);
     file_set_pos(video->file[0], video->dark_frame_offset, SEEK_SET);
-    if ( mlvAnalysisRead(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
+    const int dark_read = mlvAnalysisRead(df_packed_buf, df_packed_size, 1, video->file[0]) == 1;
+    if(video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+    if ( !dark_read )
     {
 #ifndef STDOUT_SILENT
         printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);

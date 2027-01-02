@@ -2888,8 +2888,8 @@ def derive_export_timer_windows(dng_text: str, llr_text: str) -> dict:
     """Re-derive, from the C sources alone, which llrawproc timer accrual sites CDNG export can reach.
 
     The root is dng.c's one llrawproc entry call (apply_llrawproc_locked, dng.c:103). Reachability is the call graph over llrawproc.c's function definitions from that
-    entry; integer literals the entry passes bind the callee's parameters, and an `if (<param>)` block whose parameter is bound to 0 is dead (dng.c -> applyLLRawProcObject ->
-    applyLLRawProcObjectWorker(..., NULL, 0), llrawproc.c:6664-6667, so the stop_before_dual_iso block at :5714-5725 never runs on export). An accrual site is a write of a timer
+    entry; integer literals the entry passes bind the callee's parameters, and an `if (<param>)` block whose parameter is bound to 0 is dead (dng.c -> applyLLRawProcObjectForFrame ->
+    applyLLRawProcObjectWorkerForFrame(..., NULL, 0, source_frame), llrawproc.c:6664-6667, so the stop_before_dual_iso block at :5714-5725 never runs on export). An accrual site is a write of a timer
     global (or of the worker's local accumulator) from `(<now or end> - <start>)`; its window is <start's last assignment line>..<the accrual line>. A write of one timer from
     another (`g_shared += g_refine`) is a CONTAINS relation. Returns the reachable live function line spans, the windows per row, the contains relations, the call lines
     per function, and any accrual write the derivation could not read (each one is a failure: a site the guard cannot see is not a site it vouches for)."""
@@ -3031,7 +3031,7 @@ def table_vs_export_problems(table: list, derived: dict) -> list:
                     problems.append(f"{name}: window {w} is not the union of the export-reachable accrual windows it holds {sorted(held)}")
                 continue
             # (a callee's lines count when every one of its live call sites is inside the row's other windows: the table's header rule)
-            owners = [f for f in derived["reachable"] if f != "applyLLRawProcObjectWorker" and any(fa <= a and z <= fz for fa, fz in derived["funcLines"].get(f, []))]
+            owners = [f for f in derived["reachable"] if f != "applyLLRawProcObjectWorkerForFrame" and any(fa <= a and z <= fz for fa, fz in derived["funcLines"].get(f, []))]
             others = [s for s in spans if s != (a, z)]
             if owners and all(derived["calls"].get(f) and all(any(oa <= c <= oz for oa, oz in others) for c in derived["calls"][f]) for f in owners):
                 continue
@@ -3431,11 +3431,11 @@ class CdngStageContainmentGateTests(unittest.TestCase):
 
     def test_guard_the_window_table_equals_what_cdng_export_reaches_in_the_c_sources(self) -> None:
         """The Guard: re-derive, from dng.c and llrawproc.c alone (no module code), the llrawproc timer accrual sites CDNG export reaches by call-site reachability from dng.c's
-        applyLLRawProcObject call, and assert the module's table equals it. It fails if a row carries a window export cannot reach (the r17 class), if a reachable accrual site
+        applyLLRawProcObjectForFrame call, and assert the module's table equals it. It fails if a row carries a window export cannot reach (the r17 class), if a reachable accrual site
         is outside its row, or if a row's window holds no reachable site; and it is proven to bite on the base's pre_dualiso_fix row."""
         derived = derive_export_timer_windows(DNG_C.read_text(encoding="utf-8", errors="replace"), LLRAWPROC_C.read_text(encoding="utf-8", errors="replace"))
-        self.assertEqual(derived["entries"], ["applyLLRawProcObject"], "dng.c must reach llrawproc only through applyLLRawProcObject")
-        self.assertIn("applyLLRawProcObjectWorker", derived["reachable"])
+        self.assertEqual(derived["entries"], ["applyLLRawProcObjectForFrame"], "dng.c must reach llrawproc only through applyLLRawProcObjectForFrame")
+        self.assertIn("applyLLRawProcObjectWorkerForFrame", derived["reachable"])
         self.assertNotIn("llrawproc_apply_with_dims_internal", derived["reachable"], "the scaled path is playback-only")
         self.assertEqual(derived["unread"], [], "an accrual write the guard cannot read")
         self.assertNotIn("llrawproc_pre_dualiso_fix", derived["windows"], "pre_dualiso_fix accrues only in the stop_before_dual_iso block export never runs")
@@ -3454,7 +3454,7 @@ class CdngStageContainmentGateTests(unittest.TestCase):
                 self.assertTrue(any(p.startswith(f"{name}: window") for p in table_vs_export_problems(mutant, derived)), name)
         # (adversary r1 A2: a timer write the derivation cannot read is reported, whatever its C spelling: a parenthesized lvalue, a backslash-newline inside the name, another operator)
         llr = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
-        anchor = "applyLLRawProcObjectWorker(video, raw_image_buff, raw_image_size, NULL, 0);"
+        anchor = "applyLLRawProcObjectWorkerForFrame(video, raw_image_buff, raw_image_size, NULL, 0, source_frame);"
         self.assertEqual(llr.count(anchor), 1)
         dng = DNG_C.read_text(encoding="utf-8", errors="replace")
         # (pass 2 A1/A2: a statement split across lines, a pointer or subscript write, a macro argument, a blank after the splice backslash, the ??/ trigraph splice)
@@ -3467,7 +3467,7 @@ class CdngStageContainmentGateTests(unittest.TestCase):
                 self.assertTrue(mutated["unread"] or "llrawproc_pre_dualiso_fix" in mutated["windows"], spelling)
         # (pass 2 A2: the worker's local accumulators too, by pointer and by a macro that names one; and an X-macro naming the timers expanded on the export path)
         local_anchor = "double chroma_smooth_ms = 0.0;"   # (its FIRST occurrence is the worker's declaration, llrawproc.c:5316; the second is the scaled path's)
-        self.assertLess(llr.index(local_anchor), llr.index("void applyLLRawProcObject(mlvObject_t"))
+        self.assertLess(llr.index(local_anchor), llr.index("void applyLLRawProcObjectForFrame(mlvObject_t"))
         for spelling in ("double *q = &dark_frame_ms; *q = 80.0;", "SET_TIMER(dual_iso_ms, 80.0);"):
             with self.subTest(local=spelling):
                 self.assertTrue(derive_export_timer_windows(dng, llr.replace(local_anchor, local_anchor + " " + spelling, 1))["unread"], spelling)

@@ -35,7 +35,32 @@ extern "C" {
 llrawprocObject_t * initLLRawProcObject();
 void freeLLRawProcObject(mlvObject_t * video);
 
-/* all low level raw processing takes place here */
+/* all low level raw processing takes place here.
+ * LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: source_frame is the frame raw_image_buff was decoded from (for a held frame the
+ * frame it holds, not the one asked for). Focus and bad pixels are sensor places, so they need that frame's crop offset.
+ * Product code calls the ...ForFrame entry points. The names without it do not say which frame they correct: they use the
+ * offset of the last header read, which is right only when nothing else read a frame since. */
+#define LLRP_SOURCE_FRAME_UNKNOWN UINT64_MAX
+void applyLLRawProcObjectForFrame(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size, uint64_t source_frame);
+void applyLLRawProcObjectWorkerForFrame(mlvObject_t * video,
+                                        uint16_t * raw_image_buff,
+                                        size_t raw_image_size,
+                                        llrawprocWorkerState_t * worker,
+                                        int stop_before_dual_iso,
+                                        uint64_t source_frame);
+void applyLLRawProcObjectWorkerIsolatedAnalysisForFrame(mlvObject_t * video,
+                                                        uint16_t * raw_image_buff,
+                                                        size_t raw_image_size,
+                                                        llrawprocWorkerState_t * worker,
+                                                        int stop_before_dual_iso,
+                                                        uint64_t source_frame);
+void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmoothForFrame(mlvObject_t * video,
+                                                                        uint16_t * raw_image_buff,
+                                                                        size_t raw_image_size,
+                                                                        llrawprocWorkerState_t * worker,
+                                                                        int stop_before_dual_iso,
+                                                                        int chroma_smooth_method,
+                                                                        uint64_t source_frame);
 void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size);
 void llrpInitWorkerState(llrawprocWorkerState_t * worker);
 void llrpFreeWorkerState(llrawprocWorkerState_t * worker);
@@ -55,7 +80,7 @@ void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * vi
                                                                 llrawprocWorkerState_t * worker,
                                                                 int stop_before_dual_iso,
                                                                 int chroma_smooth_method);
-/* While enabled on the calling thread, an ISOLATED analysis render (the two entry points above) reads the shared
+/* While enabled on the calling thread, an ISOLATED analysis render (the IsolatedAnalysis entry points above) reads the shared
  * object but never writes it: focus/bad pixel map preparation, their versions and status, the force-search reset and
  * the vertical-stripe one-shot all land in a private per-thread shadow. Off by default; only measure-only analysis
  * (the Look Assist window-lit verification) turns it on. Returns the previous value. */
@@ -606,6 +631,10 @@ void llrpGetLastGpuExportTelemetry(llrpGpuExportTelemetry_t * telemetry);
 /* Playback-only helper: apply the full-res raw coordinate/fix stages and stop
  * before Dual ISO recon. Used by the x4 quality-preserving early-reduction
  * prototype so the raw fixes can happen before the reduced path runs. */
+void applyLLRawProcObjectPreDualIsoFixesForFrame(mlvObject_t * video,
+                                                 uint16_t * raw_image_buff,
+                                                 size_t raw_image_size,
+                                                 uint64_t source_frame);
 void applyLLRawProcObjectPreDualIsoFixes(mlvObject_t * video,
                                          uint16_t * raw_image_buff,
                                          size_t raw_image_size);

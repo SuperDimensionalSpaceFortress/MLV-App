@@ -97,10 +97,10 @@ static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
 
 enum { IMG_SIZE_UNPACKED, IMG_SIZE_PACKED, IMG_SIZE_LOSLESS };
 
-static void apply_llrawproc_locked(mlvObject_t * mlv_data, uint16_t * image_buf_unpacked, uint64_t image_size_unpacked)
+static void apply_llrawproc_locked(mlvObject_t * mlv_data, uint16_t * image_buf_unpacked, uint64_t image_size_unpacked, uint32_t frame_index)
 {
     const int previous = llrpSetDngExportForCurrentThread(1); /* only a DNG export frame may use GPU AMaZE */
-    applyLLRawProcObject(mlv_data, image_buf_unpacked, image_size_unpacked);
+    applyLLRawProcObjectForFrame(mlv_data, image_buf_unpacked, image_size_unpacked, frame_index);
     (void)llrpSetDngExportForCurrentThread(previous);
 }
 
@@ -2763,7 +2763,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
 
         profile_stage_start = export_profile_stage_begin(profile_frame);
         apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked,
-                               dng_data->image_size_unpacked);
+                               dng_data->image_size_unpacked, frame_index);
         export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC,
                                  profile_stage_start);
         export_profile_note_llrawproc_breakdown(profile_frame);
@@ -2862,7 +2862,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
 
         /* apply low level raw processing to the unpacked_frame */
         profile_stage_start = export_profile_stage_begin(profile_frame);
-        apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+        apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked, frame_index);
         export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC, profile_stage_start);
         export_profile_note_llrawproc_breakdown(profile_frame);
         export_profile_note_gpu_export_telemetry(profile_frame);
@@ -2943,7 +2943,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
 
                 /* apply low level raw processing to the unpacked_frame */
                 profile_stage_start = export_profile_stage_begin(profile_frame);
-                apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+                apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked, frame_index);
                 export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC, profile_stage_start);
                 export_profile_note_llrawproc_breakdown(profile_frame);
                 export_profile_note_gpu_export_telemetry(profile_frame);
@@ -3021,7 +3021,7 @@ static int dng_get_frame(mlvObject_t * mlv_data,
 
                 /* apply low level raw processing to the unpacked_frame */
                 profile_stage_start = export_profile_stage_begin(profile_frame);
-                apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+                apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked, frame_index);
                 export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC, profile_stage_start);
                 export_profile_note_llrawproc_breakdown(profile_frame);
                 export_profile_note_gpu_export_telemetry(profile_frame);

@@ -6857,11 +6857,11 @@ void freeLLRawProcObject(mlvObject_t * video)
 }
 
 /* all low level raw processing takes place here */
-void applyLLRawProcObjectWorker(mlvObject_t * video,
-                                uint16_t * raw_image_buff,
-                                size_t raw_image_size,
-                                llrawprocWorkerState_t * supplied_worker,
-                                int stop_before_dual_iso)
+void applyLLRawProcObjectWorkerForFrame(mlvObject_t * video,
+                                        uint16_t * raw_image_buff,
+                                        size_t raw_image_size,
+                                        llrawprocWorkerState_t * supplied_worker,
+                                        int stop_before_dual_iso, uint64_t source_frame)
 {
     const double apply_start = mlv_stage_timing_now();
     llrawprocObject_t * shared = video ? video->llrawproc : NULL;
@@ -6937,8 +6937,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     const int x_res = video->RAWI.xRes;
     const int y_res = video->RAWI.yRes;
     const int camera_id = video->IDNT.cameraModel;
-    const int pan_pos_x = video->VIDF.panPosX;
-    const int pan_pos_y = video->VIDF.panPosY;
+    int pan_pos_x = 0, pan_pos_y = 0; /* the source frame's own crop offset, never the last-read header's (video->VIDF) */
+    mlvFramePanOffset(video, source_frame, &pan_pos_x, &pan_pos_y); /* before the llrawproc_mutex: it may read the file */
     const int raw_width = video->RAWI.raw_info.width;
     const int raw_height = video->RAWI.raw_info.height;
     const int crop_rec_mode = (llrpDetectFocusDotFixMode(video) == 2) ? 1 : 0;
@@ -8237,7 +8237,8 @@ static void applyLLRawProcObjectWorkerIsolatedAnalysisInternal(
     llrawprocWorkerState_t * worker,
     int stop_before_dual_iso,
     int chroma_smooth_override_enabled,
-    int chroma_smooth_method)
+    int chroma_smooth_method,
+    uint64_t source_frame)
 {
     const int previous_isolation = g_llrawproc_analysis_isolation_enabled;
     const int previous_override_enabled =
@@ -8252,11 +8253,12 @@ static void applyLLRawProcObjectWorkerIsolatedAnalysisInternal(
         chroma_smooth_override_enabled ? 1 : 0;
     g_llrawproc_analysis_chroma_smooth_override =
         llrawproc_normalize_chroma_smooth_method(chroma_smooth_method);
-    applyLLRawProcObjectWorker(video,
-                               raw_image_buff,
-                               raw_image_size,
-                               worker,
-                               stop_before_dual_iso);
+    applyLLRawProcObjectWorkerForFrame(video,
+                                       raw_image_buff,
+                                       raw_image_size,
+                                       worker,
+                                       stop_before_dual_iso,
+                                       source_frame);
     g_llrawproc_analysis_chroma_smooth_override_enabled =
         previous_override_enabled;
     g_llrawproc_analysis_chroma_smooth_override = previous_override;
@@ -8266,11 +8268,12 @@ static void applyLLRawProcObjectWorkerIsolatedAnalysisInternal(
 #endif
 }
 
-void applyLLRawProcObjectWorkerIsolatedAnalysis(mlvObject_t * video,
-                                                uint16_t * raw_image_buff,
-                                                size_t raw_image_size,
-                                                llrawprocWorkerState_t * worker,
-                                                int stop_before_dual_iso)
+void applyLLRawProcObjectWorkerIsolatedAnalysisForFrame(mlvObject_t * video,
+                                                        uint16_t * raw_image_buff,
+                                                        size_t raw_image_size,
+                                                        llrawprocWorkerState_t * worker,
+                                                        int stop_before_dual_iso,
+                                                        uint64_t source_frame)
 {
     applyLLRawProcObjectWorkerIsolatedAnalysisInternal(video,
                                                        raw_image_buff,
@@ -8278,15 +8281,17 @@ void applyLLRawProcObjectWorkerIsolatedAnalysis(mlvObject_t * video,
                                                        worker,
                                                        stop_before_dual_iso,
                                                        0,
-                                                       CS_OFF);
+                                                       CS_OFF,
+                                                       source_frame);
 }
 
-void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * video,
-                                                                uint16_t * raw_image_buff,
-                                                                size_t raw_image_size,
-                                                                llrawprocWorkerState_t * worker,
-                                                                int stop_before_dual_iso,
-                                                                int chroma_smooth_method)
+void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmoothForFrame(mlvObject_t * video,
+                                                                        uint16_t * raw_image_buff,
+                                                                        size_t raw_image_size,
+                                                                        llrawprocWorkerState_t * worker,
+                                                                        int stop_before_dual_iso,
+                                                                        int chroma_smooth_method,
+                                                                        uint64_t source_frame)
 {
     applyLLRawProcObjectWorkerIsolatedAnalysisInternal(video,
                                                        raw_image_buff,
@@ -8294,7 +8299,8 @@ void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * vi
                                                        worker,
                                                        stop_before_dual_iso,
                                                        1,
-                                                       chroma_smooth_method);
+                                                       chroma_smooth_method,
+                                                       source_frame);
 }
 
 int llrpSetDngExportForCurrentThread(int enabled)
@@ -8311,16 +8317,51 @@ int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled)
     if (previous && !enabled) { free_pixel_maps(&g_llrawproc_read_only_shadow.focus_pixel_map, &g_llrawproc_read_only_shadow.bad_pixel_map); memset(&g_llrawproc_read_only_shadow.focus_pixel_map, 0, sizeof(g_llrawproc_read_only_shadow.focus_pixel_map)); memset(&g_llrawproc_read_only_shadow.bad_pixel_map, 0, sizeof(g_llrawproc_read_only_shadow.bad_pixel_map)); }
     return previous; }
 
-void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size)
+void applyLLRawProcObjectForFrame(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size, uint64_t source_frame)
 {
-    applyLLRawProcObjectWorker(video, raw_image_buff, raw_image_size, NULL, 0);
+    applyLLRawProcObjectWorkerForFrame(video, raw_image_buff, raw_image_size, NULL, 0, source_frame);
 }
 
-void applyLLRawProcObjectPreDualIsoFixes(mlvObject_t * video,
-                                         uint16_t * raw_image_buff,
-                                         size_t raw_image_size)
+void applyLLRawProcObjectPreDualIsoFixesForFrame(mlvObject_t * video,
+                                                 uint16_t * raw_image_buff,
+                                                 size_t raw_image_size,
+                                                 uint64_t source_frame)
 {
-    applyLLRawProcObjectWorker(video, raw_image_buff, raw_image_size, NULL, 1);
+    applyLLRawProcObjectWorkerForFrame(video, raw_image_buff, raw_image_size, NULL, 1, source_frame);
+}
+
+/* The entry points without a source frame: see llrawproc.h. */
+void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size)
+{
+    applyLLRawProcObjectForFrame(video, raw_image_buff, raw_image_size, LLRP_SOURCE_FRAME_UNKNOWN);
+}
+
+void applyLLRawProcObjectWorker(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size,
+                                llrawprocWorkerState_t * worker, int stop_before_dual_iso)
+{
+    applyLLRawProcObjectWorkerForFrame(video, raw_image_buff, raw_image_size, worker, stop_before_dual_iso,
+                                       LLRP_SOURCE_FRAME_UNKNOWN);
+}
+
+void applyLLRawProcObjectWorkerIsolatedAnalysis(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size,
+                                                llrawprocWorkerState_t * worker, int stop_before_dual_iso)
+{
+    applyLLRawProcObjectWorkerIsolatedAnalysisForFrame(video, raw_image_buff, raw_image_size, worker,
+                                                       stop_before_dual_iso, LLRP_SOURCE_FRAME_UNKNOWN);
+}
+
+void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * video, uint16_t * raw_image_buff,
+                                                                size_t raw_image_size, llrawprocWorkerState_t * worker,
+                                                                int stop_before_dual_iso, int chroma_smooth_method)
+{
+    applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmoothForFrame(video, raw_image_buff, raw_image_size, worker,
+                                                                       stop_before_dual_iso, chroma_smooth_method,
+                                                                       LLRP_SOURCE_FRAME_UNKNOWN);
+}
+
+void applyLLRawProcObjectPreDualIsoFixes(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size)
+{
+    applyLLRawProcObjectPreDualIsoFixesForFrame(video, raw_image_buff, raw_image_size, LLRP_SOURCE_FRAME_UNKNOWN);
 }
 
 /* Phase 4B-v2: scaled-buffer entry point. Runs a SUBSET of the llrawproc
