@@ -1717,6 +1717,7 @@ TEST(LookAssistDynamic, ReplaceReceiptAsksForTheDigestBeforeItPastesTheDarkFrame
         "look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receiptTarget, digestBefore ); "
         "receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() ); "
         "receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() ); }")));
+    ASSERT_TRUE(window.contains(QStringLiteral("darkFrameDigestAfterPaste( *receiptTarget, *receiptSource, keysStay )")));
 }
 
 // captureReceiptControls() can write another name and digest over the old ones, and the keys are written from the active curve. This row
