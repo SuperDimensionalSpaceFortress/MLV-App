@@ -22661,7 +22661,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             m_lastLookAssistBalanceB = decision.balance.balanceB;
             m_lastLookAssistBalanceSamples = decision.balance.balanceSamples;
             m_lastLookAssistBalanceSource = decision.processed ? QStringLiteral("processed") : QStringLiteral("raw");
-            if( external ) receipt->setDarkFrameDigest( grade.darkFrameDigest() );
+            if( external )
+            {
+                receipt->setDarkFrameFileName( grade.darkFrameFileName() );
+                const QString digestBefore = receipt->darkFrameDigest();
+                receipt->setDarkFrameDigest( grade.darkFrameDigest() );
+                look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receipt, digestBefore );
+            }
             if( !m_exportInProgress && !external ) m_lookAssistAnalysisCache.insert( entry );
             applyLookAssistEntry( receipt, requestedFrame, entry );
             return;
@@ -25997,7 +26003,22 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // r3 (adversary 64a60a72 A2): after a prep-refused open the sliders can describe no receipt
     // (reset values, or an export job's settings); nothing is saved from them until setSliders runs.
     if( m_slidersDetachedFromReceipt ) return;
+    // The capture below names the external dark frame that is loaded now, if it can read it. The saved Dynamic keys go with the one before.
+    const bool savedDarkUse = look_assist_lifecycle::usesExternalDarkFrame( *receipt );
+    const QString savedDarkName = receipt->darkFrameFileName();
+    const QString savedDarkDigest = receipt->darkFrameDigest();
     captureReceiptControls( receipt );
+    look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receipt, savedDarkDigest );
+    // No invalidateGpuPreviewProcessingConfigCache() here: that cache describes m_pProcessingObject, which a curve never writes to. Its
+    // per-frame values go into clones, and nothing looks those up once the curve is gone.
+    if( receipt == m_activeDynamicLookReceipt
+     && look_assist_lifecycle::curveOfAnotherDarkFrame( *receipt, savedDarkUse, savedDarkName, savedDarkDigest ) )
+    {
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+        logInteractionEvent( QStringLiteral("look_assist.dynamic.curve_dropped"),
+                             QStringLiteral("reason=external_dark_frame_changed") );
+    }
     // The flavor APPLIED, not the one merely selected: after a safety fallback the sliders are the baseline's and the
     // receipt must not name Cinematic over them. Untouched ungraded clips with Look Assist off keep an empty flavor so
     // they continue tracking the user's global Default Look Profile until explicitly changed or graded.
@@ -26227,9 +26248,17 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxGrain->isChecked() )      receiptTarget->setGrainLumaWeight( receiptSource->grainLumaWeight() );
 
     if( paste && cdui->checkBoxRawCorrectEnable->isChecked() ) receiptTarget->setRawFixesEnabled( receiptSource->rawFixesEnabled() );
-    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() );
-    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() );
-    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameDigest( receiptSource->darkFrameDigest() );
+    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() )
+    {
+        // The digest first, while the target still has its own file name and mode. With the Enable box of RAW Correction the keys go below.
+        // The clipboard holds the digest of the clip that is copied into it.
+        const bool keysStay = receiptTarget != m_pReceiptClipboard && !cdui->checkBoxRawCorrectEnable->isChecked();
+        const QString digestBefore = receiptTarget->darkFrameDigest();
+        receiptTarget->setDarkFrameDigest( look_assist_lifecycle::darkFrameDigestAfterPaste( *receiptTarget, *receiptSource, keysStay ) );
+        look_assist_lifecycle::noteDarkFrameDigestBesideKeys( *receiptTarget, digestBefore );
+        receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() );
+        receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() );
+    }
     if( paste && cdui->checkBoxVerticalStripes->isChecked() )  receiptTarget->setVerticalStripes( receiptSource->verticalStripes() );
     if( paste && cdui->checkBoxFoxusDots->isChecked() )        receiptTarget->setFocusPixels( receiptSource->focusPixels() );
     if( paste && cdui->checkBoxFoxusDots->isChecked() )        receiptTarget->setFpiMethod( receiptSource->fpiMethod() );
@@ -28731,6 +28760,15 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 return;
             }
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
+            // Keys that were measured now bring their dark frame into the receipt; kept saved edits do not. While it still named the one
+            // before, a later setReceipt() could take these keys for the old ones. The check above has compared this digest with the clip on
+            // screen. The file name goes in too: a capture that cannot read the digest drops the saved one under another name.
+            if( requireDarkFrame && !keptSavedEdit )
+            {
+                ACTIVE_RECEIPT->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() );
+                ACTIVE_RECEIPT->setDarkFrameDigest( QString::fromLatin1( sampledDarkFrame.toHex() ) );
+                ACTIVE_RECEIPT->setDarkFrameOfKeysUnknown( false );
+            }
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;

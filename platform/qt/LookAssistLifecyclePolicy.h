@@ -950,6 +950,63 @@ inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
     return selectedFlavorName;
 }
 
+/*! Whether the receipt uses its external dark frame. With raw fixes off no dark frame is used, whatever the receipt names. */
+template<class Receipt>
+inline bool usesExternalDarkFrame( Receipt &r )
+{
+    return r.rawFixesEnabled() && r.darkFrameEnabled() == 1;
+}
+
+/*! The 64 hexadecimal digits of a digest, or nothing. fromHex() alone skips a strange character and pads an odd number of digits. */
+inline QByteArray wholeDarkFrameDigest( const QString &text )
+{
+    const QByteArray digits = text.simplified().remove( QLatin1Char( ' ' ) ).toLatin1().toLower();
+    return digits.size() == 64 && QByteArray::fromHex( digits ).toHex() == digits ? digits : QByteArray();
+}
+
+/*! Asked by setReceipt() after it has saved the controls. The Dynamic keys count as measured with the external dark frame that the receipt
+ *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and no grade has landed,
+ *  as after an open that refused it, the receipt must not name the new picture over the old keys: the next open and batch could take them
+ *  as measured with it. Once a grade has landed, the keys are not judged here. Another file name is taken as the user's own choice.
+ *  White space or capital letters in a digest are no other picture. One that is missing, could not be read or is damaged decides
+ *  nothing, nor does one in a receipt that did not use the external dark frame (savedUse). */
+template<class Receipt>
+inline bool curveOfAnotherDarkFrame( Receipt &r, bool savedUse, const QString &savedName, const QString &savedDigest )
+{
+    const QByteArray before = wholeDarkFrameDigest( savedDigest );
+    const QByteArray now = wholeDarkFrameDigest( r.darkFrameDigest() );
+    return savedUse && usesExternalDarkFrame( r ) && !r.lookAssistGradeLanded()
+        && r.darkFrameFileName() == savedName
+        && !before.isEmpty() && !now.isEmpty() && before != now;
+}
+
+/*! The digest that a paste of the dark frame leaves in the target. Asked by replaceReceipt() before it writes the file name and the mode of
+ *  the source. Dynamic keys that stay in the target were measured with the picture that its own digest names, so a digest of the source under
+ *  the same file name may not take that place: curveOfAnotherDarkFrame() would judge the keys by a picture they were not measured with.
+ *  The mode of the target is not asked: a paste can have switched the dark frame off before and left the digest of the keys. With raw fixes
+ *  off the keys were measured without a dark frame, so then, and without keys in use or a whole digest, the target takes the digest of the
+ *  source. So it does when the digest has changed beside the keys before. The digest that stays is written in the usual form, because the
+ *  checks of the open and of batch compare the text. */
+template<class Receipt>
+inline QString darkFrameDigestAfterPaste( Receipt &target, Receipt &source, bool keysStay )
+{
+    const QByteArray own = wholeDarkFrameDigest( target.darkFrameDigest() );
+    const bool keysInUse = keysStay && target.lookAssistEnabled() && target.lookAssistDynamic() && !target.lookAssistKeyframes().isEmpty();
+    const bool namesPictureOfKeys = keysInUse && target.rawFixesEnabled() && target.darkFrameFileName() == source.darkFrameFileName()
+        && !own.isEmpty() && !target.darkFrameOfKeysUnknown();
+    return namesPictureOfKeys ? QString::fromLatin1( own ) : source.darkFrameDigest();
+}
+
+/*! Asked after the digest in a receipt with keys was written anew: by a paste, a store of the controls or the grade of a manual Dual ISO clip.
+ *  Another picture, or none, beside keys that stay leaves open which one they were measured with (before is the digest until then). Newly
+ *  measured keys end that, and so does their removal. */
+template<class Receipt>
+inline void noteDarkFrameDigestBesideKeys( Receipt &r, const QString &before )
+{
+    if( !r.lookAssistKeyframes().isEmpty() && wholeDarkFrameDigest( before ) != wholeDarkFrameDigest( r.darkFrameDigest() ) )
+        r.setDarkFrameOfKeysUnknown( true );
+}
+
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
  *  - Empty flavor (ungraded clip tracking the global default) is omitted.
  *  - Graded Classic (flavor == "classic" && baselineValid == true) is omitted

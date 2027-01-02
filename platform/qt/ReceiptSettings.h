@@ -171,7 +171,9 @@ public:
     // LOOK-ASSIST-DYNAMIC-1: opt-in dynamic keyframed Look Assist (off = static clip-wide look).
     // Omitted from XML when false so static receipts remain byte-identical.
     void setLookAssistDynamic( bool on )      {m_lookAssistDynamic = on;}
-    void setLookAssistKeyframes( const QString &value ) {m_lookAssistKeyframes = value;}
+    void setLookAssistKeyframes( const QString &value ) {m_lookAssistKeyframes = value; if( value.isEmpty() ) m_darkFrameOfKeysUnknown = false;}
+    // The digest of the dark frame changed while the keys stayed, so it does not say which picture the keys were measured with. Never saved.
+    void setDarkFrameOfKeysUnknown( bool on ) {m_darkFrameOfKeysUnknown = on;}
     void setLookAssistBaselineValid( bool on ){m_lookAssistBaselineValid = on;}
     void setLookAssistBaselineExposure( int value )   {m_lookAssistBaselineExposure = value;}
     void setLookAssistBaselineContrast( int value )    {m_lookAssistBaselineContrast = value;}
@@ -363,6 +365,7 @@ public:
     QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
     bool lookAssistDynamic( void ) const {return m_lookAssistDynamic;}
     QString lookAssistKeyframes( void ) const {return m_lookAssistKeyframes;}
+    bool darkFrameOfKeysUnknown( void ) const {return m_darkFrameOfKeysUnknown;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}
     int lookAssistBaselineExposure( void ) {return m_lookAssistBaselineExposure;}
     int lookAssistBaselineContrast( void ) {return m_lookAssistBaselineContrast;}
@@ -506,6 +509,7 @@ private:
     QString m_lookAssistFlavor;
     bool m_lookAssistDynamic;
     QString m_lookAssistKeyframes;
+    bool m_darkFrameOfKeysUnknown = false;
     bool m_lookAssistBaselineValid;
     int m_lookAssistBaselineExposure;
     int m_lookAssistBaselineContrast;
