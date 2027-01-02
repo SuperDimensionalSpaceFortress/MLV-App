@@ -1085,14 +1085,14 @@ class GradedThumbnailClips
 {
 public:
     void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); m_owed.remove( clip ); }
-    // The debt is noted first: the clip is owed its icon also when there is no memory for a second try.
+    // The marks go last: without memory for the debt this throws, and everything here is as it was. Not m_owed.insert(): Qt makes a new
+    // entry there without letting an exception out, so refused memory would end the app. operator[] throws and leaves the table alone.
     void notRendered( quintptr clip, int frame )
     {
+        const auto secondTryUsed = std::make_shared<std::atomic<bool>>( false );
+        m_owed[clip] = { frame, secondTryUsed };
         m_graded.remove( clip );
         m_counted.remove( clip );
-        Debt &debt = m_owed[clip];
-        debt = { frame, nullptr };
-        debt.secondTryUsed = std::make_shared<std::atomic<bool>>( false );
     }
     void dropped( quintptr clip ) { if( m_graded.contains( clip ) ) m_counted.insert( clip ); }
     bool counts( quintptr clip ) const { return m_counted.contains( clip ); }

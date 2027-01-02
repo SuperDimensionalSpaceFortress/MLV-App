@@ -26775,7 +26775,8 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
     }
     catch( ... )
     {
-        // No memory for the debt or its job, and an exception that leaves a slot ends the app. The icon that is there stays.
+        // No memory for the debt or its job, and an exception that leaves a slot ends the app. The icon that is there stays. Without its
+        // job the debt waits for the next landing or default look; without the debt the clip keeps the marks that it had.
     }
 }
 
@@ -26792,7 +26793,6 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     }
     if( !m_sessionThumbnailLookAssistCallbackWired )
     {
-        m_sessionThumbnailLookAssistCallbackWired = true;
         m_sessionThumbnailLookAssistWorker.setCallback(
             this,
             [this]( const SessionThumbnailLookAssistWorker::Result &result )
@@ -26848,6 +26848,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
+        m_sessionThumbnailLookAssistCallbackWired = true;   // behind the call: without memory for it, the next job hands the callback over
     }
 
     SessionThumbnailLookAssistWorker::Job job;

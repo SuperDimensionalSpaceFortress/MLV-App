@@ -1321,8 +1321,8 @@ TEST(ThumbnailStaleResult, JobThatCannotBeQueuedAgainEndsNoThread)
 }
 
 // A grade lands, its icon cannot be made, and there is no memory for the debt or for the job. The first part reads source text: the branch
-// of the landing is caught as a whole, the clip is owed its icon before the second try of the debt needs memory of its own, and a result
-// that finds no memory to be kept is dropped. The second part refuses the real queue: the icon stays owed, and the next job pays it.
+// of the landing is caught as a whole, the debt and its second try are there before a mark goes, and keeping a result stands in a catch.
+// The second part refuses the real queue: the icon stays owed, and the next job pays it. No memory for the debt itself: the next row.
 TEST(ThumbnailStaleResult, LandingWithoutMemoryForItsJobKeepsTheIconOwed)
 {
     ASSERT_TRUE(codeBetween("platform/qt/MainWindow.cpp",
@@ -1333,8 +1333,8 @@ TEST(ThumbnailStaleResult, LandingWithoutMemoryForItsJobKeepsTheIconOwed)
         "enqueueSessionThumbnailLookAssist( activeClip ); } catch( ... ) { } }")));
     ASSERT_TRUE(codeBetween("platform/qt/LookAssistLifecyclePolicy.h",
         QStringLiteral("void notRendered("), QStringLiteral("void dropped(")).endsWith(QStringLiteral(
-        "m_counted.remove( clip ); Debt &debt = m_owed[clip]; debt = { frame, nullptr }; "
-        "debt.secondTryUsed = std::make_shared<std::atomic<bool>>( false ); }")));
+        "{ const auto secondTryUsed = std::make_shared<std::atomic<bool>>( false ); m_owed[clip] = { frame, secondTryUsed }; "
+        "m_graded.remove( clip ); m_counted.remove( clip ); }")));
     ASSERT_TRUE(codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
         QStringLiteral("void keepForSwitch("), QStringLiteral("void forgetKept(")).endsWith(QStringLiteral(
         "{ try { m_kept.insert(result.clipPtrKey, result); } catch (...) {} }")));
