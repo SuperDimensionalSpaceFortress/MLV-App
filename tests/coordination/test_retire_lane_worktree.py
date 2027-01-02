@@ -4502,6 +4502,12 @@ UNRESOLVED_EXECUTED_SITES = {
          "because a scriptblock cannot cross runspaces; the worker only passes it to Get-ShareRootAccess -Probe (ShareRootAccess.psm1:44), which calls "
          "it once with the share root and reads State. The parameter is a { } the caller of the nightly typed on its own command line (a test), "
          "never text read from a share or a job file"),
+        ("& ([scriptblock]::Create($body)) @bodyArgs",
+         "NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (worker clock gate, adversary A1 on 45237673): the gate script Invoke-Bounded hands its worker when the "
+         "nightly cap is set. $body is $Script.ToString() of the same [scriptblock] the else branch passes to AddScript (the row above): every caller "
+         "in this file hands Invoke-Bounded a { } literal share read, which the AST scans as code. The text is rebuilt in the worker runspace only "
+         "because a scriptblock cannot cross runspaces, after the worker has read the shared Stopwatch and refused to start past the cap; it is never "
+         "text read from a share or a job file"),
     ],
     "tools/profiling/dual-venue/Summarize-VenueBusyProbes.ps1": [
         (". ([scriptblock]::Create($fn[0].Extent.Text))",
