@@ -661,7 +661,7 @@ TEST(LookAssistFixtureScene, HeadlessBalancesDaylightFromTheRenderedPictureWhenN
         receipt.setLookAssistEnabled( true );
         receipt.setLookAssistBaselineValid( false );
         receipt.setExposure( 0 );
-        receipt.setTemperature( -1 );
+        receipt.setTemperature( 6000 );   // explicit: with -1 the solve writes the camera's balance over the stale one
         receipt.setTint( 0 );
         // The stale blue balance the processing object holds when Look Assist runs (the analysis render
         // inherits it): this is what leaves the picture with no neutral samples.
@@ -764,7 +764,10 @@ bool runHeadlessLookAssist( const char *clipFile, bool noExposureMetadata, QStri
     r.setLookAssistEnabled( true );
     r.setLookAssistBaselineValid( false );
     r.setExposure( 0 );
-    r.setTemperature( existingTemperature );
+    // With -1 the solve writes the camera's balance over the live one. A run that enters at another live balance asks for the
+    // same base, 6000 K / 0, by its value, so that its pictures are rendered at the live balance.
+    const bool liveBalanceIsSet = staleWhiteBalance || entryKelvin > 0;
+    r.setTemperature( existingTemperature == -1 && liveBalanceIsSet ? 6000 : existingTemperature );
     r.setTint( existingTint );
     if( asShotKelvin > 0 )
     {
@@ -932,6 +935,44 @@ TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheLimitedKelvinToo
     if( rawBlack != -1 ) ASSERT_EQ( rawBlack, grade.lookAssistBaselineRawBlack() );
     if( rawWhite != -1 ) ASSERT_EQ( rawWhite, grade.lookAssistBaselineRawWhite() );
     ASSERT_TRUE( grade.temperature() >= 2000 && grade.temperature() <= 10000 );
+}
+
+// The same hand-over from a caller whose live object stands at 4300 K, with the camera at 6000 K / 0. Both passes meter at the
+// camera's balance, as from an object that stands at it already, and end on the same look.
+TEST(LookAssistFixtureScene, MastersPassNeverMetersAtTheBalanceOfTheCaller)
+{
+    const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
+    SolveRecord opened, moved;
+    for( const bool isMoved : { false, true } )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+        ASSERT_TRUE( fixture.applyReceipt( &error ) );
+        mlvObject_t *video = fixture.video();
+        video->WBAL.wb_mode = 2;
+        ASSERT_FALSE( ReceiptApplier::useManualDualIsoAnchor( video ) );
+        ASSERT_TRUE( processingGetWhiteBalanceKelvin( fixture.processing() ) == 6000.0 );
+        ASSERT_TRUE( processingGetWhiteBalanceTint( fixture.processing() ) == 0.0 );
+        ReceiptSettings &grade = fixture.receipt();
+        grade.setLookAssistEnabled( true );
+        grade.setLookAssistBaselineValid( false );
+        grade.setTemperature( -1 );
+        grade.setTint( 42 );
+        if( isMoved ) processingSetWhiteBalance( fixture.processing(), 4300, 0.0 );
+        ( isMoved ? moved : opened ) = recordHeadlessSolve( grade, video, fixture.processing() );
+    }
+    std::fprintf( stderr, "AS-SHOT-PARITY handed over: opened %s live=%s | %s\nAS-SHOT-PARITY handed over: moved %s live=%s | %s\n",
+                  qPrintable( opened.receipt ), qPrintable( opened.live ), qPrintable( opened.meter ),
+                  qPrintable( moved.receipt ), qPrintable( moved.live ), qPrintable( moved.meter ) );
+    ASSERT_TRUE( opened.applied && opened.mastersPass && moved.applied && moved.mastersPass );
+    const QChar end = QLatin1Char( '\n' );
+    ASSERT_EQ( 2, static_cast<int>( opened.meter.count( end ) ) );   // one record of each pass
+    ASSERT_TRUE( moved.meter.section( end, 1, 1 ) == opened.meter.section( end, 1, 1 ) );   // master's pass
+    ASSERT_TRUE( moved.meter == opened.meter );
+    ASSERT_TRUE( moved.line == opened.line );
+    ASSERT_TRUE( moved.receipt == opened.receipt );
+    ASSERT_TRUE( moved.live == opened.live );
 }
 
 // The daylight pass gives up, and then master's pass skips (the raw width is taken away as it begins). The skip gives back what

@@ -1705,9 +1705,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // Temperature -1 on a first solve: the camera's balance goes into the processing object too, before the first analysis
     // picture is rendered, because the viewer has it there. A camera Kelvin outside 2000..10000 has two values, as on a normal
     // open in the viewer: the solve starts from the limited one, because restoring the baseline limits the receipt, but the
-    // processing object still holds the recorded one, because the slider stands at its limit already and does not move. A
-    // manual Dual ISO clip keeps its pictures at the opened balance, and 6000 K / 0 is not pushed: that is the opened balance
-    // already.
+    // processing object still holds the recorded one, because the slider stands at its limit already and does not move. It is
+    // written whatever the object holds: the caller's own balance never reaches a picture. Where it stands there already, the
+    // write changes nothing. A manual Dual ISO clip keeps its pictures at the opened balance.
     const ReceiptSettings entryReceipt = *receipt;
     const int entryReceiptTemperature = receipt->temperature();
     const int entryReceiptTint = receipt->tint();
@@ -1721,8 +1721,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     if( cameraKelvin <= 0 ) cameraKelvin = receipt->temperature();
     const double liveKelvinOnEntry = processingGetWhiteBalanceKelvin( processingObject );
     const double liveTintOnEntry = processingGetWhiteBalanceTint( processingObject );
-    if( cameraBalance && ( cameraKelvin != 6000 || receipt->tint() != 0 ) )
+    if( cameraBalance )
+    {
+        // The setter takes a tint equal to the stored one for the stored render tint and does not convert it.
+        processingObject->wb_tint = NAN;
         processingSetWhiteBalance( processingObject, cameraKelvin, receipt->tint() / 10.0 );
+    }
     // The stored tint is set first, so the setter keeps it to the last bit.
     const auto giveBackEntryBalance = [&]()
     {
@@ -1991,8 +1995,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                               ? 6000
                               : qBound( 2000, receipt->temperature(), 10000 );
     const int baseTint = qBound( -100, receipt->tint(), 100 );
-    // The balance the live processing object held on entry. This is the first write to it; a fallback to master's pass
-    // puts it back, so that pass renders its picture at the balance master renders it at, not at the receipt's.
+    // The balance the live processing object held for the pictures above: the entry balance, or the camera's when it was
+    // written at the top. A fallback to master's pass puts it back, so that pass renders its picture at the balance master
+    // renders it at, not at the receipt's.
     const double entryKelvin = processingGetWhiteBalanceKelvin( processingObject );
     const double entryRenderTint = processingGetWhiteBalanceTint( processingObject );
     processingSetWhiteBalance( processingObject, baseTemperature, baseTint / 10.0 );

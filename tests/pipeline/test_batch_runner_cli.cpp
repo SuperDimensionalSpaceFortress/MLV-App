@@ -45,6 +45,7 @@ extern "C" {
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -4615,8 +4616,9 @@ bool askForTheCameraBalance(const QString &receiptPath)
     text.replace(QStringLiteral("<tint>0<"), QStringLiteral("<tint>42<"));
     text.remove(QStringLiteral("<lookAssistEnabled>0</lookAssistEnabled>"));
     text.replace(QStringLiteral("</receipt>"), QStringLiteral("    <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>"));
+    const QByteArray bytes = text.toUtf8();
     QFile f(receiptPath);
-    return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text.toUtf8()) > 0;
+    return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(bytes) == bytes.size() && f.flush();
 }
 
 /* Every meter record of a log, in order, one per line. */
@@ -5019,6 +5021,136 @@ TEST(BatchRunnerCli, ASolveStartsInsideTheRangeInEveryOtherCase)
     for( const SolveStart &c : cases ) assertSolveStart(c);
 }
 
+/* The neutral of a custom balance, in 1024ths. A DNG sequence is fitted to it, and only there has a camera's balance a tint. */
+const int kCustomNeutral[3] = { 491, 1024, 638 };
+const int kCustomBalance = 6;
+
+struct FirstSolve
+{
+    double kelvin = -1.0, tint = 0.0; /* live, when the first picture is rendered */
+    QString meter, line, look;
+};
+
+/* One solve without a saved baseline, from a live object at this Kelvin and this stored tint. */
+FirstSolve firstSolveFrom(const CameraBalance &camera, int temperature, double liveKelvin, double liveTint)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainForLookAssist(fixture, dir, camera);
+    ReceiptSettings &receipt = fixture.receipt();
+    mlvObject_t *video = fixture.video();
+    processingObject_t *processing = fixture.processing();
+    const auto videoClass = video->MLVI.videoClass;
+    if( camera.mode == kCustomBalance )
+    {
+        video->MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_DNGSEQ;
+        video->WBAL.wbgain_r = kCustomNeutral[0];
+        video->WBAL.wbgain_g = kCustomNeutral[1];
+        video->WBAL.wbgain_b = kCustomNeutral[2];
+    }
+    if( temperature != -1 )
+    {
+        receipt.setTemperature(temperature);
+        receipt.setTint(0);
+    }
+    ASSERT_TRUE(processing->kelvin == 6000.0 && processing->wb_tint == 0.0);
+    processing->wb_tint = liveTint; /* the setter keeps the stored tint when it gets the same one */
+    processingSetWhiteBalance(processing, liveKelvin, liveTint);
+
+    FirstSolve out;
+    std::atomic<bool> asked{ false };
+    bool applied = false;
+    const QString log = solveLog(fixture, dir, &applied, nullptr, [&]() {
+        if( receipt.lookAssistBaselineValid() && !asked.exchange(true) )
+        {
+            out.kelvin = processing->kelvin;
+            out.tint = processing->wb_tint;
+            video->MLVI.videoClass = videoClass; /* the frames are read from the MLV file */
+        }
+        return false;
+    });
+    ASSERT_TRUE(applied && asked);
+    out.meter = meterLine(log);
+    out.line = appliedLine(log);
+    out.look = balanceAndLook(fixture);
+    ASSERT_FALSE(out.meter.isEmpty() || out.line.isEmpty());
+    return out;
+}
+
+/* The public solve takes any live object. With temperature -1 and no saved baseline its first picture is at the camera's balance,
+ * whatever balance the caller's object stands at, and the look is the one from an object that stands at 6000 K / 0. The last case: the
+ * object's stored tint has the number of the camera's tint, which the setter would take for a tint that is stored already. */
+TEST(BatchRunnerCli, AFirstPictureNeverKeepsTheBalanceOfTheCaller)
+{
+    const double neutral[3] = { kCustomNeutral[0] / 1024.0, kCustomNeutral[1] / 1024.0, kCustomNeutral[2] / 1024.0 };
+    int customKelvin = 0, customTint = 0;
+    ASSERT_TRUE(processingWhiteBalanceControlsForAsShotNeutral(neutral, &customKelvin, &customTint));
+    ASSERT_TRUE(customTint != 0 && customTint > -100 && customTint < 100);
+
+    struct Case { CameraBalance camera; int cameraKelvin; double liveKelvin, liveTint; };
+    const Case cases[] = { { { 2, 0 }, 6000, 4300.0, 0.0 }, { { 9, 6000 }, 6000, 5200.0, 0.0 },
+                           { { kCustomBalance, 0 }, customKelvin, 6000.0, customTint / 10.0 } };
+    int kept = 0;
+    for( const Case &c : cases )
+    {
+        const FirstSolve opened = firstSolveFrom(c.camera, -1, 6000.0, 0.0);
+        const FirstSolve moved = firstSolveFrom(c.camera, -1, c.liveKelvin, c.liveTint);
+        const bool same = moved.kelvin == opened.kelvin && moved.tint == opened.tint && moved.meter == opened.meter
+                       && moved.line == opened.line && moved.look == opened.look;
+        std::printf("[AS-SHOT] caller at %.0f/%.3f, camera mode=%d %d K: first picture %.0f/%.9f, from 6000/0 %.0f/%.9f same=%d\n"
+                    "[AS-SHOT]   moved  %s\n[AS-SHOT]   opened %s\n", c.liveKelvin, c.liveTint, c.camera.mode, c.cameraKelvin, moved.kelvin,
+                    moved.tint, opened.kelvin, opened.tint, same ? 1 : 0, moved.meter.toUtf8().constData(), opened.meter.toUtf8().constData());
+        ASSERT_EQ(static_cast<double>(c.cameraKelvin), opened.kelvin);
+        if( c.camera.mode != kCustomBalance )
+        {
+            ASSERT_TRUE(opened.tint == 0.0);
+            /* control: an explicit 6000 K / 0 keeps the caller's balance for its pictures, and the meter shows it */
+            const FirstSolve explicitly = firstSolveFrom(c.camera, 6000, c.liveKelvin, c.liveTint);
+            ASSERT_EQ(c.liveKelvin, explicitly.kelvin);
+            ASSERT_TRUE(explicitly.meter != opened.meter);
+        }
+        if( !same ) ++kept;
+    }
+    ASSERT_EQ(0, kept);
+}
+
+/* An object that stands at the camera's balance already is written once more with it. That changes no value and no picture. */
+TEST(BatchRunnerCli, WritingTheSameBalanceAgainChangesNothing)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainForLookAssist(fixture, dir, { 2, 0 });
+    processingObject_t *processing = fixture.processing();
+    const auto state = [&]() {
+        QByteArray bytes;
+        const auto add = [&bytes](const void *data, size_t size) { bytes.append(static_cast<const char *>(data), static_cast<int>(size)); };
+        add(&processing->kelvin, sizeof processing->kelvin);
+        add(&processing->wb_tint, sizeof processing->wb_tint);
+        add(processing->wb_multipliers, sizeof processing->wb_multipliers);
+        add(processing->proper_wb_matrix, sizeof processing->proper_wb_matrix);
+        add(processing->final_matrix, sizeof processing->final_matrix);
+        for( const int32_t *table : processing->pre_calc_matrix ) add(table, 65536 * sizeof *table);
+        return bytes;
+    };
+    const auto write = [&](double kelvin, double tint) {
+        processing->wb_tint = std::nan("");
+        processingSetWhiteBalance(processing, kelvin, tint);
+    };
+    ASSERT_TRUE(processing->kelvin == 6000.0 && processing->wb_tint == 0.0); /* as opened, not written by this test yet */
+    const double balances[][2] = { { 6000.0, 0.0 }, { 4300.0, 0.0 }, { 5300.0, -2.7 } };
+    for( const auto &b : balances )
+    {
+        if( b[0] != 6000.0 ) write(b[0], b[1]);
+        const QByteArray once = state();
+        const std::vector<uint16_t> frame = freshPlainFrame(fixture);
+        write(b[0], b[1]);
+        ASSERT_TRUE(state() == once);
+        ASSERT_TRUE(freshPlainFrame(fixture) == frame);
+    }
+}
+
 /* The dark clip has no picture to verify a balance on, so the solve is given up. That ends on the balance the clip was shot at. */
 TEST(BatchRunnerCli, ARejectedSolveEndsOnTheCameraBalance)
 {
@@ -5047,7 +5179,7 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
         { { 9, 4300 }, PlainPicture::Pattern, 0, "invalid raw size" },
         { { 9, 4300 }, PlainPicture::Pattern, 3, "invalid thumbnail size" },
         { { 9, 4300 }, PlainPicture::Black, kPlainWidth, "empty analysis stats" },
-        { { 2, 0 }, PlainPicture::Pattern, 0, "invalid raw size" } }; /* the camera's balance is 6000 K / 0: nothing is pushed */
+        { { 2, 0 }, PlainPicture::Pattern, 0, "invalid raw size" } }; /* the camera's balance is 6000 K / 0 */
     for( const Case &c : cases )
     {
         QTemporaryDir dir;
@@ -5078,9 +5210,9 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
         ASSERT_TRUE(std::vector<double>(processing->wb_multipliers, processing->wb_multipliers + 3) == multipliers);
         ASSERT_TRUE(freshPlainFrame(fixture) == frame);
     }
-    /* Not skipped but cut short. 6000 K / 0: the solve sets it only after its first pictures, and it lays Film's curve. Tungsten on
-     * the dark clip: the solve is given up, which makes the look Classic, clears a saved dynamic curve and limits a chroma smoothing
-     * outside 0 to 3. The receipt is static, so neither case samples a dynamic curve; the next row does. */
+    /* Not skipped but cut short. 6000 K / 0: the solve lays Film's curve. Tungsten on the dark clip: the solve is given up, which
+     * makes the look Classic, clears a saved dynamic curve and limits a chroma smoothing outside 0 to 3. The receipt is static, so
+     * neither case samples a dynamic curve; the next row does. */
     assertADeadlineGivesBackTheEntry({ 2, 0 }, PlainPicture::Pattern, 0, "");
     assertADeadlineGivesBackTheEntry({ 3, 0 }, PlainPicture::NeutralPatch, 4, "0:380:7200:10;30:370:6900:8");
 }
