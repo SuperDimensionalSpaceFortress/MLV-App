@@ -35,6 +35,12 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           ref: ${{ env.ROUTER_HEAD }}
+        # CI-CHECKOUT-STALL-BOUND-SMALL-1: git can end a silent HTTP transfer with an error, and the action then retries the
+        # fetch. Git does not catch every hang. At the step deadline the runner is told to stop the step; the job then ends red.
+        timeout-minutes: 6
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "90"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -126,6 +132,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 15
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "240"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -228,6 +238,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 15
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "240"
 
       - name: Set up Python
         if: runner.environment == 'github-hosted'
@@ -336,6 +350,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 15
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "240"
 
       - name: Set up Python
         if: runner.environment == 'github-hosted'
@@ -390,6 +408,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 15
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "240"
 
       - name: Set up Python
         if: runner.environment == 'github-hosted'
@@ -455,6 +477,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 15
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "240"
 
       - name: Set up Python
         if: runner.environment == 'github-hosted'
@@ -515,6 +541,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 15
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "240"
 
       - name: Set up Python
         if: runner.environment == 'github-hosted'
@@ -595,6 +625,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 15
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1"
+          GIT_HTTP_LOW_SPEED_TIME: "240"
 
       - name: Set up Python
         if: runner.environment == 'github-hosted'
