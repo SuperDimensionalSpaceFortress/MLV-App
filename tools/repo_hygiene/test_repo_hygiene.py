@@ -199,18 +199,30 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
     return timeouts
 
 
-# CI-MQ-SELF-HOSTED-RUNNERS-1 r3: the one runner selector in tests.yml. The repository variable is an on
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r3: the runner selectors in tests.yml. The repository variable is an on
 # switch; the self-hosted labels are a literal, so no value can name another runner.
 SELF_HOSTED_SELECTOR = (
     "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && "
     "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}"
 )
-# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: the jobs that the switch moves, each with the seconds it took on our own runners
-# in merge group run 52813042528, where all seven passed. Three runners must be able to finish all of them in 45
-# minutes, in whatever order they are started. Every other Windows job is hosted. One that is added here must have
-# passed there and brings its measured time, and the limit must still hold.
+BATCH_SELECTOR = SELF_HOSTED_SELECTOR.replace(" && matrix.part != 1", "")
+COORDINATION_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", "matrix.part == 1")
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6 and CI-MQ-RUNNER-CAPACITY-1: key each measured time by the job and
+# its matrix values. An addition must have passed on a mini and fit the same 45 minutes in any order.
+# All nine passed in merge group 52813042528, including jobs 163486910105 and 163486910150 on PC-MINI1.
 SELF_HOSTED_JOB = "windows-product-oracles-part"
-SELF_HOSTED_PART_SECONDS = {2: 732, 3: 773, 4: 681, 5: 785, 6: 720, 7: 835, 8: 706}
+COORDINATION_JOB = "repo-hygiene-python-windows-coordination-heavy"
+SELF_HOSTED_SECONDS = {
+    (SELF_HOSTED_JOB, 2): 732,
+    (SELF_HOSTED_JOB, 3): 773,
+    (SELF_HOSTED_JOB, 4): 681,
+    (SELF_HOSTED_JOB, 5): 785,
+    (SELF_HOSTED_JOB, 6): 720,
+    (SELF_HOSTED_JOB, 7): 835,
+    (SELF_HOSTED_JOB, 8): 706,
+    ("batch-compile",): 198,
+    (COORDINATION_JOB, 1): 374,
+}
 SELF_HOSTED_RUNNERS = 3
 SELF_HOSTED_LIMIT_SECONDS = 45 * 60
 SELF_HOSTED_LABELS = ["self-hosted", "Windows", "X64", "mlv-win-fast"]
@@ -225,7 +237,11 @@ WINDOWS_RUNNER_JOBS = {
     "windows-gui-pilot",
     "batch-compile",
 }
-WINDOWS_RUNS_ON = dict.fromkeys(WINDOWS_RUNNER_JOBS, "windows-latest") | {SELF_HOSTED_JOB: SELF_HOSTED_SELECTOR}
+WINDOWS_RUNS_ON = dict.fromkeys(WINDOWS_RUNNER_JOBS, "windows-latest") | {
+    SELF_HOSTED_JOB: SELF_HOSTED_SELECTOR,
+    "batch-compile": BATCH_SELECTOR,
+    COORDINATION_JOB: COORDINATION_SELECTOR,
+}
 
 
 def windows_matrix(workflow_text: str) -> list[tuple[str, dict[str, int]]]:
@@ -600,13 +616,13 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
                     with self.subTest(job=job, matrix=matrix, event=event, value=value):
                         # Both names: the row is about what a value of the workflow's own variable can do.
                         variables = {} if value is None else {"CI_MQ_SELF_HOSTED": value, "CI_RUNS_ON": value}
-                        listed = job == SELF_HOSTED_JOB and matrix["part"] in SELF_HOSTED_PART_SECONDS
+                        listed = (job, *matrix.values()) in SELF_HOSTED_SECONDS
                         want = SELF_HOSTED_LABELS if listed and switched_on and event == "merge_group" else "windows-latest"
                         got = evaluate_runs_on(runners[job][0], event, variables, matrix)
                         if got != "windows-latest":
                             moved.add((job, *matrix.values()))
                         self.assertEqual(got, want, "contract: `on` in any letter case moves the listed jobs of a merge_group run, and nothing else")
-        self.assertEqual(moved, {(SELF_HOSTED_JOB, part) for part in SELF_HOSTED_PART_SECONDS})
+        self.assertEqual(moved, set(SELF_HOSTED_SECONDS))
         # A ninth part that the list of parts does not show (review of 2c04ecf7, A4).
         parts = "        part: [1, 2, 3, 4, 5, 6, 7, 8]\n"
         self.assertEqual(self.workflow.count(parts), 1)
@@ -615,7 +631,7 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
                 windows_matrix(self.workflow.replace(parts, parts + extra))
 
     def test_the_listed_jobs_fit_on_three_runners_in_45_minutes_in_any_order(self) -> None:
-        seconds = SELF_HOSTED_PART_SECONDS.values()
+        seconds = SELF_HOSTED_SECONDS.values()
         # The last job to end starts when every runner is busy, so at the latest after a third of all the other work.
         latest_end = max((sum(seconds) - last) / SELF_HOSTED_RUNNERS + last for last in seconds)
         self.assertLessEqual(latest_end, SELF_HOSTED_LIMIT_SECONDS)
@@ -630,8 +646,9 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
     def test_every_windows_job_carries_its_pinned_runner_and_every_other_job_is_ubuntu(self) -> None:
         self.assertEqual(windows_runner_problems(self.workflow), [])
         self.assertEqual(len(WINDOWS_RUNNER_JOBS), 9)
-        self.assertEqual(self.workflow.count(f"\n    runs-on: {SELF_HOSTED_SELECTOR}\n"), 1)
-        self.assertEqual(self.workflow.count("\n    runs-on: windows-latest\n"), 8)
+        for selector in (SELF_HOSTED_SELECTOR, BATCH_SELECTOR, COORDINATION_SELECTOR):
+            self.assertEqual(self.workflow.count(f"\n    runs-on: {selector}\n"), 1)
+        self.assertEqual(self.workflow.count("\n    runs-on: windows-latest\n"), 6)
 
     def test_a_changed_or_added_windows_runner_is_refused(self) -> None:
         selector, hosted = f"    runs-on: {SELF_HOSTED_SELECTOR}\n", "    runs-on: windows-latest\n"
@@ -639,13 +656,15 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
             start = self.workflow.index(f"\n  {job}:\n")
             line = f"    runs-on: {WINDOWS_RUNS_ON[job]}\n"
             at = self.workflow.index(line, start)
+            wrong_scope = selector if job == "batch-compile" else f"    runs-on: {BATCH_SELECTOR}\n"
+            current = selector if line == hosted else line
             for label, changed in (
                 ("hosted where the selector belongs, or the other way round", selector if line == hosted else hosted),
-                ("the selector for every part", selector.replace(" && matrix.part != 1", "")),
-                ("the selector for other parts", selector.replace("!= 1", "!= 2")),
-                ("another event", selector.replace("'merge_group'", "'pull_request'")),
+                ("missing or unexpected part filter", wrong_scope),
+                ("the selector for other parts", selector.replace("!= 1", "== 2" if job == COORDINATION_JOB else "!= 2")),
+                ("another event", current.replace("'merge_group'", "'pull_request'")),
                 ("hard-coded self-hosted", "    runs-on: [self-hosted, Windows, X64, mlv-win-fast]\n"),
-                ("labels from the variable", selector.replace("fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]')", "fromJSON(vars.CI_RUNS_ON)")),
+                ("labels from the variable", current.replace("fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]')", "fromJSON(vars.CI_RUNS_ON)")),
                 ("block list", "    runs-on:\n      - self-hosted\n"),
                 ("quoted key twice", line + "    \"runs-on\": windows-latest\n"),
             ):
@@ -2585,7 +2604,7 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(required_context_skip_problems(workflow), [])
 
         # The shape r3 shipped, built from the real file: Batch Compile behind the gate, skippable.
-        runs_on = "    runs-on: windows-latest\n"
+        runs_on = f"    runs-on: {BATCH_SELECTOR}\n"
         skippable = workflow.replace(
             f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30",
             "    needs: windows-dispatch-order\n    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}\n"

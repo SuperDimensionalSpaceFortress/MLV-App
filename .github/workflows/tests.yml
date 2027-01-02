@@ -371,7 +371,8 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: windows-latest
+    # CI-MQ-RUNNER-CAPACITY-1: only part 1 fits alongside the oracle parts and Batch Compile.
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part == 1 && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
     # r5: see the shard job.
@@ -677,14 +678,15 @@ jobs:
     name: Windows Product Oracles part ${{ matrix.part }}/8
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
-    # The one runner selector of this file (CI-MQ-SELF-HOSTED-RUNNERS-1). The repository variable CI_MQ_SELF_HOSTED is a
+    # The repository variable CI_MQ_SELF_HOSTED (CI-MQ-SELF-HOSTED-RUNNERS-1) is a
     # switch, not a label list. The value `on`, in any letter case (GitHub compares strings without case, so `ON` too),
-    # sends merge_group runs of parts 2-8 to the self-hosted labels written in the line; every other value, every other
-    # event, part 1 and every other Windows job stay hosted.
+    # sends merge_group runs of parts 2-8, Batch Compile and coordination heavy 1/2 to the fixed labels.
+    # Every other value, event and Windows job stays hosted, including oracle part 1.
     # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
     # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: a job belongs here only when it passed on our own runners and all of them
     # together need at most 45 minutes on three runners. Merge group run 52813042528 measured 11.3-13.9 min for each of
-    # parts 2-8, 87.2 min together; part 1 failed there. test_repo_hygiene pins the list with its minutes.
+    # parts 2-8, 87.2 min together; part 1 failed there. Batch and coordination 1/2 passed in 198 and 374 s.
+    # test_repo_hygiene pins all nine jobs and checks every start order against the same limit.
     runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     # PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: at 3 parts, the 14 newest green merge_group runs
     # (47368969657 back to 46833990684, 2026-12-02..04, 42 part jobs) took 21.6-58.7 min a part,
@@ -1496,7 +1498,7 @@ jobs:
     # gate leaves it red, never skipped).
     needs: windows-dispatch-order
     if: ${{ always() }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     timeout-minutes: 30
 
     defaults:
