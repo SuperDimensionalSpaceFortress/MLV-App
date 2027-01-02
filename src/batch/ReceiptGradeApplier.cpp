@@ -118,10 +118,14 @@ static void applyHueVsCurve( processingObject_t *processing, const QString &conf
      * Only a text that ReceiptSettings::usableHueCurve took reaches here, so the line has two points or more, as in
      * the widget. The flat default goes without points: the same table, and the engine resets the channel (r2,
      * adversary a423ff7f A4) without an allocation that could fail and keep an earlier curve. Its points decide, not
-     * its text: "0.0;0.0;1.0;0.0;" is the flat default too. */
+     * its text: "0.0;0.0;1.0;0.0;" is the flat default too. The default text itself is not even read, because reading
+     * asks for memory. */
     std::vector<float> xs, ys;
-    const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
-    if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
+    if( config != ReceiptSettings::defaultHueCurve() )
+    {
+        const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
+        if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
+    }
     if( xs.size() == 2 && xs[0] == 0.0f && ys[0] == 0.0f && xs[1] == 1.0f && ys[1] == 0.0f )
     {
         xs.clear();

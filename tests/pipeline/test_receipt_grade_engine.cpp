@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <new>
 #include <optional>
 #include <string>
 #include <vector>
@@ -1840,6 +1841,40 @@ TEST(ReceiptGradeEngine, AnEquivalentFlatHueCurveClearsTheEarlierCurveWithoutMem
                 else if( sent < 2 || !refused || !sameHue(before, after, channel) ) wrong += at + " not tried; ";
             }
     ASSERT_EQ(std::string(), wrong);
+}
+
+/* Adversary d1dfc16d A1: reading the points of a hue text asks for memory too, so the default text itself is sent without
+ * being read. The gradation here has no points, so the first operator new of the grade would be that reading. */
+TEST(ReceiptGradeEngine, TheDefaultHueTextIsSentBeforeAnyMemoryIsAskedFor)
+{
+    using namespace curve_text_cases;
+    const std::vector<float> zeros(36000, 0.0f);
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setTransferFunction(QStringLiteral("x"));
+    f.receipt().setGradationCurve(QStringLiteral("????"));
+    NativePoints other(points(QString::fromLatin1(kOtherClipHue)));
+    for( int i = 0; i < 4; i++ )
+    {
+        setHueCurve(f.receipt(), i, QString::fromLatin1(kDefaultHue));
+        processingSetHueVsCurves(f.processing(), static_cast<int>(other.xs.size()), other.xs.data(), other.ys.data(),
+                                 static_cast<uint8_t>(i));
+    }
+    curve_engine_faults::HueCallRecorder recorder;
+    recorder.calls.reserve(16);   // the recorder itself must not take the refusal
+    {
+        curve_engine_faults::MemoryRefusal refusal(curve_engine_faults::MemoryRefusal::OperatorNew, 1);
+        try { ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing()); }
+        catch( const std::bad_alloc & ) {}   // from a later part of the grade it says nothing about the hue
+    }
+    ASSERT_EQ(4, (int)recorder.calls.size());
+    const CurveTables after = curveTables(f.processing());
+    for( int channel = 0; channel < 4; channel++ )
+    {
+        ASSERT_EQ(0, recorder.calls[channel].points);
+        ASSERT_TRUE(after.hue[channel] == zeros);
+        ASSERT_EQ(0, after.hueUsed[channel]);
+    }
 }
 #endif // _WIN32
 

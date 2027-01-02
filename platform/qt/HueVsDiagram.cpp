@@ -185,6 +185,9 @@ void HueVsDiagram::setConfiguration(QString config)
 {
     // A text without a usable curve becomes the default curve and loads like any other (see Curves::setConfiguration).
     ReceiptSettings::usableHueCurve( config );
+    // The default text is known without reading its points, so its reset (see paintLine) comes before any memory is asked for.
+    if( m_pProcessing != NULL && config == ReceiptSettings::defaultHueCurve() )
+        processingSetHueVsCurves( m_pProcessing, 0, NULL, NULL, m_diagramType );
     QVector<QPointF> *line;
     line = &m_whiteLine;
 
@@ -211,11 +214,6 @@ void HueVsDiagram::setConfiguration(QString config)
         float valueY = takeValue().toFloat();
         line->append( QPointF( valueX, valueY ) );
     }
-
-    // The default is flat. Without points the engine resets the channel and allocates nothing, so an earlier curve goes
-    // even when the load below finds no memory. The diagram types have the numbers of the engine's channels.
-    if( m_pProcessing != NULL && isFlatDefault( *line ) )
-        processingSetHueVsCurves( m_pProcessing, 0, NULL, NULL, m_diagramType );
 
     m_LoadAll = true;
     paintElement();
@@ -309,7 +307,12 @@ void HueVsDiagram::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor c
     //Set Procesing Element if available
     if( !m_drawOnly && ( active || m_LoadAll ) )
     {
-        // Without points the engine keeps its curve, as after a failed install. A default was reset before the paint.
+        // The default is flat. Without points the engine resets the channel and allocates nothing, so an earlier curve
+        // goes even when the install after it finds no memory: on a load in any spelling, on Reset, and when the last
+        // point between the ends is deleted. The diagram types have the numbers of the engine's channels.
+        if( m_pProcessing != NULL && isFlatDefault( line ) )
+            processingSetHueVsCurves( m_pProcessing, 0, NULL, NULL, m_diagramType );
+        // Without memory for the points the engine keeps what it has, as after a failed install.
         if( m_pProcessing != NULL && havePoints )
         {
             if( m_diagramType == HueVsHue )

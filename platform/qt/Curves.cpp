@@ -356,12 +356,13 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     //Build output sets
     float *pXout = (float*)malloc( sizeof(float) * SIZEW );
     float *pYout = (float*)malloc( sizeof(float) * SIZEW );
-    //Without memory for the points nothing is drawn or installed, without memory for the line only the line is missing
-    const bool havePoints = pXin != NULL && pYin != NULL;
-    const bool haveLine = havePoints && pXout != NULL && pYout != NULL;
+    //Without memory for the points nothing is drawn or installed, without memory for the line only the line is missing.
+    //A channel without points needs no memory for them (malloc may answer 0 bytes with NULL).
+    const bool havePoints = line.isEmpty() || ( pXin != NULL && pYin != NULL );
+    const bool haveLine = pXout != NULL && pYout != NULL;
 
     int numIn = line.size();
-    int numOut = SIZEW;
+    int numOut = haveLine ? SIZEW : 0;
 
     //Data into input sets
     for( int i = 0; havePoints && i < line.size(); i++ )
@@ -371,7 +372,7 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     }
 
     //Data into x of output sets
-    for( int i = 0; haveLine && i < numOut; i++ )
+    for( int i = 0; i < numOut; i++ )
     {
         pXout[i] = i / (float)SIZEW;
     }
@@ -379,17 +380,19 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     //Get the interpolated line
     // The processing engine resets zero- and one-point channels to
     // identity. A spline needs at least two points, even for display.
+    // It also moves a point whose x does not grow, so it runs without memory for the line too (numOut is 0 then): the
+    // points below must be drawn where they always are.
     int ret = 0;
-    if( !haveLine ) ret = 1;
-    else if( numIn < 2 )
+    if( numIn < 2 )
     {
         for( int i = 0; i < numOut; ++i ) pYout[i] = pXout[i];
     }
-    else ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
+    else if( havePoints ) ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
+    else ret = 1;
     //qDebug() << ret;
 
     //Draw the line
-    if( ret == 0 )
+    if( ret == 0 && haveLine )
     {
         pPainter->setPen( QPen( QBrush( color ), 2 ) );
         if( pYout[0] > 1.0 ) pYout[0] = 1.0;

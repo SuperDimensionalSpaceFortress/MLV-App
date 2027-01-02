@@ -96,7 +96,6 @@ extern "C" {
 
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -8598,12 +8597,12 @@ void GuiSmokeTest::curveText_equivalentFlatHueClearsPreviousCurveOnEngineFailure
 
                 curve_engine_recorder::outOfMemory = refused;
                 widget.setConfiguration(QString::fromLatin1(text.text));
-                // the calls the engine took: clip A, the reset of a default, and the install when it was not refused
-                const int calls = 1 + ( text.isDefault ? 1 : 0 ) + ( refused ? 0 : 1 );
+                // the calls the engine took: clip A, and the install when it was not refused. Only a default is reset too.
+                const int calls = refused ? 1 : 2;
                 const QVector<QPointF> expected = !refused ? text.points : text.isDefault ? QVector<QPointF>() : clipA;
                 const curve_engine_recorder::Channel &engine = curve_engine_recorder::hue[type];
                 // QPointF compares with a tolerance near zero, so the numbers are compared one by one
-                bool same = engine.calls == calls && engine.points.size() == expected.size();
+                bool same = ( text.isDefault ? engine.calls > calls : engine.calls == calls ) && engine.points.size() == expected.size();
                 for( int i = 0; same && i < expected.size(); ++i )
                     same = engine.points.at(i).x() == expected.at(i).x() && engine.points.at(i).y() == expected.at(i).y();
                 if( !same )
@@ -8612,6 +8611,34 @@ void GuiSmokeTest::curveText_equivalentFlatHueClearsPreviousCurveOnEngineFailure
                 if( text.isDefault && widget.configuration() != QString::fromLatin1(curve_text_cases::kDefaultHue) )
                     wrong << QStringLiteral("%1:\"%2\" shows %3").arg(type).arg(QLatin1String(text.text), widget.configuration());
             }
+
+    // the flat default without a text: the Reset button, and a double click on the last point between the ends
+    for( int type = 0; type < 4; ++type )
+        for( const bool reset : { true, false } )
+        {
+            curve_engine_recorder::clear();
+            HueVsDiagram widget(&parent);
+            widget.setDiagramType(static_cast<HueVsDiagram::DiagramType>(type));
+            widget.setProcessingObject(processing.get());
+            widget.setConfiguration(QStringLiteral("0;0;0.5;0.25;1;0;"));
+            QCOMPARE(curve_engine_recorder::hue[type].points.size(), 3);
+            curve_engine_recorder::outOfMemory = true;
+            if( reset )
+            {
+                widget.resetLine();
+                widget.paintElement();
+            }
+            else
+            {
+                const QPointF position(50, 45);
+                QMouseEvent click(QEvent::MouseButtonDblClick, position, widget.mapToGlobal(position), Qt::LeftButton,
+                                  Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(&widget, &click);
+            }
+            QCOMPARE(widget.configuration(), QString::fromLatin1(curve_text_cases::kDefaultHue));
+            if( !curve_engine_recorder::hue[type].points.isEmpty() )
+                wrong << QStringLiteral("%1:%2 keeps the curve").arg(type).arg(QLatin1String(reset ? "reset" : "delete"));
+        }
     QCOMPARE(wrong.join(QLatin1String("; ")), QString());
 }
 
@@ -8624,7 +8651,9 @@ namespace drawing_memory {
 
 constexpr const char *kChildArgument = "--curve-drawing-memory-from";
 
-enum Action { LoadDefault, LoadCurve, Resize };
+/* LoadEmpty: the white line has no points, so its point buffers have 0 bytes, and malloc may answer that with NULL.
+ * LoadFalling: an x of the white line falls back, and the spline moves that point to the right, on the picture too. */
+enum Action { LoadDefault, LoadCurve, Resize, LoadEmpty, LoadFalling };
 
 struct Case
 {
@@ -8645,13 +8674,14 @@ std::vector<Case> cases()
         all.push_back({ true, LoadCurve, 1, buffer });
         for( const int channel : { 3, 0 } ) all.push_back({ false, Resize, channel, buffer });
         all.push_back({ true, Resize, 1, buffer });
+        all.push_back({ false, buffer < 2 ? LoadEmpty : LoadFalling, 0, buffer });
     }
     return all;
 }
 
 QString nameOf(const Case &c)
 {
-    const char *actions[] = { "default load", "curve load", "resize" };
+    const char *actions[] = { "default load", "curve load", "resize", "empty line load", "falling x load" };
     const char *buffers[] = { "point x", "point y", "line x", "line y" };
     return QStringLiteral("%1 %2, channel %3, %4").arg(QLatin1String(c.isHue ? "hue" : "gradation"))
         .arg(QLatin1String(actions[c.action])).arg(c.channel).arg(QLatin1String(buffers[c.buffer]));
@@ -8686,6 +8716,25 @@ QString runRefused(const Case &c, const QVector<QVector<QPointF>> &drawn, const 
     return wrong;
 }
 
+/* The picture against the one of a widget that holds the same text and had its memory. marks: the pixels in the middle of
+ * the points of the active line, which are drawn in white and are there whenever their buffers were. */
+enum Line { LineDrawn, LineMissing, LineUnderOthers };   // under others: other lines on the same way, not compared
+
+QString lookAt(const QLabel &widget, const QLabel &healthy, Line line, const QVector<QPoint> &marks, bool marksDrawn)
+{
+    const QImage picture = widget.pixmap().toImage(), whole = healthy.pixmap().toImage();
+    QString wrong;
+    if( picture.isNull() || picture.size() != whole.size() ) return QStringLiteral(" no picture;");
+    if( line != LineUnderOthers && ( picture == whole ) != ( line == LineDrawn ) ) wrong += QStringLiteral(" the line in the picture;");
+    for( const QPoint &mark : marks )
+    {
+        if( whole.pixelColor(mark) != QColor(Qt::white) ) wrong += QStringLiteral(" the test looks beside a point;");
+        if( ( picture.pixelColor(mark) == QColor(Qt::white) ) != marksDrawn )
+            wrong += QStringLiteral(" the point at %1,%2 in the picture;").arg(mark.x()).arg(mark.y());
+    }
+    return wrong;
+}
+
 template <typename Widget> void redraw(Widget &widget)
 {
     QResizeEvent event(widget.size(), widget.size());
@@ -8696,10 +8745,16 @@ QString runGradation(const Case &c)
 {
     using namespace curve_text_cases;
     const QString before = QString::fromLatin1(kOtherClipGradation);
-    const QString curve = QStringLiteral("0;0;0.5;0.62;1;1;?0;0;1;1;?0;0.02;1;1;?0;0;1;0.95;");
-    const QString after = c.action == LoadDefault ? QString::fromLatin1(kDefaultGradation)
-                          : c.action == LoadCurve ? curve : before;
-    const auto lineOf = []( const QString &text, int channel ) { return points(text.section(QLatin1Char('?'), channel, channel)); };
+    const QString others = QStringLiteral("?0;0;1;1;?0;0.02;1;1;?0;0;1;0.95;");
+    const QString curve = c.action == LoadEmpty ? others
+                          : c.action == LoadFalling ? QStringLiteral("0;0;0.75;0.25;0.25;0.75;1;1;") + others
+                                                    : QStringLiteral("0;0;0.5;0.62;1;1;") + others;
+    const QString after = c.action == LoadDefault ? QString::fromLatin1(kDefaultGradation) : c.action == Resize ? before : curve;
+    const auto lineOf = [&c]( const QString &text, int channel ) {
+        QVector<QPointF> line = points(text.section(QLatin1Char('?'), channel, channel));
+        if( c.action == LoadFalling && line.size() == 4 ) line[2].setX(0.750001f);   // where the spline moves it to
+        return line;
+    };
     const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
     QWidget parent;
     Curves widget(&parent);
@@ -8738,6 +8793,15 @@ QString runGradation(const Case &c)
     for( int channel = 0; channel < 4; ++channel )
         if( curve_engine_recorder::gradation[channel].points != engine.at(channel) )
             wrong += QStringLiteral(" engine channel %1;").arg(channel);
+
+    Curves healthy(&parent);   // without an engine
+    healthy.setConfiguration(after);
+    QVector<QPoint> marks;
+    for( const QPointF &point : lineOf(after, 0) )
+        marks.append(QPoint(qBound(1, qRound(point.x() * 100), 98), qBound(1, qRound(100 - point.y() * 100), 98)));
+    const Line line = c.action == LoadEmpty ? LineDrawn
+                      : c.action == LoadDefault && c.channel != 0 ? LineUnderOthers : LineMissing;
+    wrong += lookAt(widget, healthy, line, marks, c.channel != 0 || c.buffer >= 2);
     return wrong;
 }
 
@@ -8755,7 +8819,8 @@ QString runHue(const Case &c)
     widget.setConfiguration(before);
 
     const bool installs = c.action != Resize && c.buffer >= 2;
-    const int calls = 1 + ( c.action == LoadDefault ? 1 : 0 ) + ( installs ? 1 : 0 );   // clip A, the reset, the install
+    // clip A, the two resets of the default (before its text is read, and before its install), the install
+    const int calls = 1 + ( c.action == LoadDefault ? 2 : 0 ) + ( installs ? 1 : 0 );
     const QVector<QPointF> engine = installs ? points(after) : c.action == LoadDefault ? QVector<QPointF>() : points(before);
 
     QString wrong = runRefused(c, { points(after) }, [&]() {
@@ -8771,12 +8836,23 @@ QString runHue(const Case &c)
         if( made.points != ( channel == c.channel ? engine : QVector<QPointF>() ) )
             wrong += QStringLiteral(" engine channel %1;").arg(channel);
     }
+
+    HueVsDiagram healthy(&parent);   // without an engine
+    healthy.setDiagramType(static_cast<HueVsDiagram::DiagramType>(c.channel));
+    healthy.setConfiguration(after);
+    QVector<QPoint> marks;
+    for( const QPointF &point : points(after) )
+        marks.append(QPoint(qBound(1, qRound(point.x() * 100), 98), qBound(1, qRound(90 - point.y() * 180), 178)));
+    wrong += lookAt(widget, healthy, LineMissing, marks, c.buffer >= 2);
     return wrong;
 }
 
-int runChild(int first)
+int runChild(const char *firstCase)
 {
     const std::vector<Case> all = cases();
+    bool isNumber = false;
+    const int first = QByteArray(firstCase).toInt(&isNumber);
+    if( !isNumber || first < 0 || first >= int(all.size()) ) return 2;
     for( int i = first; i < int(all.size()); ++i )
     {
         curve_engine_recorder::clear();
@@ -8798,7 +8874,7 @@ void GuiSmokeTest::curveText_damagedGradationSurvivesDrawingAllocationFailure()
 #ifdef Q_OS_WIN
     const std::vector<drawing_memory::Case> cases = drawing_memory::cases();
     const int count = int(cases.size());
-    QCOMPARE(count, 52);
+    QCOMPARE(count, 56);
     QStringList wrong;
     int next = 0;
     while( next < count )
@@ -8856,7 +8932,7 @@ int main(int argc, char ** argv)
 
 #ifdef Q_OS_WIN
     if ( argc == 3 && std::strcmp(argv[1], drawing_memory::kChildArgument) == 0 )
-        return drawing_memory::runChild(std::atoi(argv[2]));
+        return drawing_memory::runChild(argv[2]);
 #endif
 
     GuiSmokeTest test;

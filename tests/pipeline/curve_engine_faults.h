@@ -48,7 +48,7 @@ public:
 
 /* CURVE-DEFAULT-POST-MERGE-FAULTS-1: while it lives, each install (two points or more) into one gradation channel runs
  * under a MemoryRefusal of its own, which begins with the call of processingSetGCurve and ends with it. So no other
- * request of a whole grade can take the refusal. */
+ * request of a whole grade can take the refusal. There is one MemoryRefusal at a time, so the test makes none beside it. */
 class GradationInstallRefusal
 {
 public:
