@@ -3599,7 +3599,7 @@ if (-not $NoWorktreeSweep) {
         if (-not $commonDir -or -not (Test-Path -LiteralPath $commonDir)) { throw 'cannot resolve board root from git common dir' }
         $boardRoot = Split-Path -Parent ($commonDir -replace '/', '\')
         $worktreeSweep = Invoke-SweepMergedLaneWorktrees -RepoRoot $boardRoot -Root $WorktreeSweepRoot `
-            -Exclude @($WorkDir) -ProtectPath @($RunDir) `
+            -Exclude @($WorkDir) -ProtectPath @($RunDir) -BudgetSeconds 20 `
             -QuarantineRoot (Join-Path $boardRoot ('.claude-state\disk-hygiene\quarantine\lane-exit\' + (Get-Date).ToUniversalTime().ToString('yyyyMMdd')))
     } catch {
         $worktreeSweep = [ordered]@{ error = "cannot-determine: $($_.Exception.Message)" }
