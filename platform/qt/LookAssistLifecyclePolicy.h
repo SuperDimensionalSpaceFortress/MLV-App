@@ -18,15 +18,31 @@ template<class Body> inline bool deliver( Body &&body ) noexcept
     catch( ... ) { return false; }
 }
 
+template<class Body> inline bool deliverWithTwoTries( Body &&body ) noexcept
+{
+    return deliver( body ) || deliver( body );
+}
+
 // Putting the settings back takes memory, which can be what ran out, so there are two tries. A slider tells the clip only about a value
 // that changes: one that had moved when the first try threw is in place for the second one, which says nothing, and the clip keeps the
-// value of the failed apply. So after a try that threw, every setting is told to the clip once more.
+// value of the failed apply. So after a try that threw, every setting is told to the clip once more, with two tries for each of them
+// (MainWindow::tellBaselineSettingsAgain). Two failures in one recovery leave no setting between two values; three can.
 template<class PutBack, class TellAgain>
 inline void putBackWithTwoTries( PutBack putBack, TellAgain tellAgain ) noexcept
 {
     if( deliver( putBack ) ) return;
     deliver( putBack );
     deliver( tellAgain );
+}
+
+// The curve that a grade had replaced goes back. The stored baseline is cleared last: as long as it is there, a second try puts the curve
+// back after a first one that threw.
+template<class Receipt, class Curve, class Show>
+inline void putCurveBack( Receipt &receipt, const Curve &curve, Show show )
+{
+    receipt.setGradationCurve( curve );
+    show( curve );
+    receipt.setLookAssistBaselineGradationCurve( Curve() );
 }
 
 // What a failed measurement leaves for the window. The progress goes first: nothing that follows can keep it on the screen. The full

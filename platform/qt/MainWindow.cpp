@@ -22385,8 +22385,8 @@ void MainWindow::tellBaselineSettingsAgain()
         ui->horizontalSliderTint, ui->horizontalSliderVibrance, ui->horizontalSliderShadows, ui->horizontalSliderHighlights,
         ui->horizontalSliderRawBlack, ui->horizontalSliderRawWhite };
     for( QAbstractSlider *slider : sliders )
-        look_assist_lifecycle::deliver( [slider]() { emit slider->valueChanged( slider->value() ); } );
-    look_assist_lifecycle::deliver( [this]() { toolButtonChromaSmoothChanged(); } );
+        look_assist_lifecycle::deliverWithTwoTries( [slider]() { emit slider->valueChanged( slider->value() ); } );
+    look_assist_lifecycle::deliverWithTwoTries( [this]() { toolButtonChromaSmoothChanged(); } );
 }
 
 // An edit ended the analysis on its own thread before the thread threw. The picture is the user's then. What the apply had moved for that
