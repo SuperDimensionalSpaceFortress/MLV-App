@@ -388,7 +388,7 @@ jobs:
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     # CI-MQ-RUNNER-CAPACITY-1: part 1 took 374 s and part 2 took 861 s. Prefer the shorter job for the last wave.
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part == 1 && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part == 1 && github.run_attempt == '1' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
     # r5: see the shard job.
@@ -697,7 +697,8 @@ jobs:
     # The repository variable CI_MQ_SELF_HOSTED (CI-MQ-SELF-HOSTED-RUNNERS-1) is a
     # switch, not a label list. The value `on`, in any letter case (GitHub compares strings without case, so `ON` too),
     # sends merge_group runs of parts 2-8 to the fixed labels. Batch Compile and coordination heavy 1/2
-    # join them only when windows-dispatch-order opens the 20-minute window.
+    # join them only on attempt 1 when windows-dispatch-order opens the 20-minute window.
+    # A partial rerun can reuse the original dispatch output, so retries of those two stay hosted.
     # Every other value, event and Windows job stays hosted, including oracle part 1.
     # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
     # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6: a job belongs here only when it passed on our own runners and all of them
@@ -1515,7 +1516,7 @@ jobs:
     # gate leaves it red, never skipped).
     needs: windows-dispatch-order
     if: ${{ always() }}
-    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && github.run_attempt == '1' && needs.windows-dispatch-order.outputs.mini_window == 'open' && fromJSON('["self-hosted","Windows","X64","mlv-win-fast"]') || 'windows-latest' }}
     timeout-minutes: 30
 
     defaults:

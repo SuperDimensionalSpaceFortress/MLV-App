@@ -205,7 +205,7 @@ SELF_HOSTED_SELECTOR = (
     "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && matrix.part != 1 && "
     "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}"
 )
-WINDOW_OPEN = "needs.windows-dispatch-order.outputs.mini_window == 'open'"
+WINDOW_OPEN = "github.run_attempt == '1' && needs.windows-dispatch-order.outputs.mini_window == 'open'"
 BATCH_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", WINDOW_OPEN)
 COORDINATION_SELECTOR = SELF_HOSTED_SELECTOR.replace("matrix.part != 1", f"matrix.part == 1 && {WINDOW_OPEN}")
 # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1 r6 and CI-MQ-RUNNER-CAPACITY-1: key each measured time by the job and
@@ -297,7 +297,7 @@ def windows_runner_problems(workflow_text: str) -> list[str]:
     return problems
 
 
-def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int], window: str):
+def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: dict[str, int], window: str, attempt: str):
     """GitHub's result for a runs-on scalar: a plain label, or a ``${{ }}`` with the operators and names the selector uses.
 
     ``&&`` and ``||`` return an operand and stop early, strings compare without regard to case, an unset
@@ -331,6 +331,8 @@ def evaluate_runs_on(value: str, event: str, variables: dict[str, str], matrix: 
             return lambda: json.loads(inner())
         if token == "github.event_name":
             return lambda: event
+        if token == "github.run_attempt":
+            return lambda: attempt
         if token == "needs.windows-dispatch-order.outputs.mini_window":
             return lambda: window
         if token.startswith("vars."):
@@ -618,15 +620,17 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
         moved = set()
         for job, matrix in started:
             for event in ("merge_group", "pull_request", "workflow_dispatch"):
-                for (value, switched_on), window in itertools.product(self.SWITCH_VALUES, ("open", "", "closed")):
-                    with self.subTest(job=job, matrix=matrix, event=event, value=value, window=window):
+                # A partial rerun can inherit "open" from the first attempt long after dispatch.
+                windows = (("open", "1"), ("", "1"), ("closed", "1"), ("open", "2"), ("open", ""))
+                for (value, switched_on), (window, attempt) in itertools.product(self.SWITCH_VALUES, windows):
+                    with self.subTest(job=job, matrix=matrix, event=event, value=value, window=window, attempt=attempt):
                         # Both names: the row is about what a value of the workflow's own variable can do.
                         variables = {} if value is None else {"CI_MQ_SELF_HOSTED": value, "CI_RUNS_ON": value}
                         listed = (job, *matrix.values()) in SELF_HOSTED_SECONDS
-                        if job != SELF_HOSTED_JOB and window != "open":
+                        if job != SELF_HOSTED_JOB and (window != "open" or attempt != "1"):
                             listed = False
                         want = SELF_HOSTED_LABELS if listed and switched_on and event == "merge_group" else "windows-latest"
-                        got = evaluate_runs_on(runners[job][0], event, variables, matrix, window)
+                        got = evaluate_runs_on(runners[job][0], event, variables, matrix, window, attempt)
                         if got != "windows-latest":
                             moved.add((job, *matrix.values()))
                         self.assertEqual(got, want, "contract: `on` in any letter case moves the listed jobs of a merge_group run, and nothing else")
