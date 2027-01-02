@@ -86,6 +86,57 @@ public:
         return cutOut;
     }
 
+    /* RAWC-ASPECT-ANOMALY-WARNING-1: width / height of the picture that a clip's header describes, where one raw pixel
+     * stands for samplingX x samplingY sensor pixels. For numbers over 0. */
+    static double rawcHeaderShape( int rawWidth, int rawHeight, int samplingX, int samplingY )
+    {
+        return ( static_cast<double>( rawWidth ) * samplingX ) / ( static_cast<double>( rawHeight ) * samplingY );
+    }
+
+    /* True when the header makes a raw frame that is already portrait narrower than 1:2 (e.g. 1808x2268 that says 3x5
+     * where a 3x1 readout was meant). It is about the header only: no receipt value and no output size goes in, and
+     * nothing in the export depends on it. A 9:16 frame is 0.5625 and stays quiet. A sound crop is flagged only when it
+     * meets all three conditions: 480x600 with 3x5 does, 400x1000 with square pixels does not. */
+    static bool isSuspiciousRawcAspect( int rawWidth, int rawHeight, int samplingX, int samplingY )
+    {
+        if( rawWidth <= 0 || rawHeight <= 0 || samplingX <= 0 || samplingY <= 0 )
+            return false;
+        return static_cast<double>( samplingY ) / samplingX > 1.25
+            && rawWidth < rawHeight
+            && rawcHeaderShape( rawWidth, rawHeight, samplingX, samplingY ) < 0.5;
+    }
+
+    /* The whole log line for such a clip, with its line feed; empty for any other clip. A control character or a line
+     * separator in the name (a POSIX file name can hold a line feed) is written as \uXXXX, so the line stays one line;
+     * a backslash is written that way too, so a name that spells the escape reads differently, and so is half a
+     * surrogate pair, which the log's UTF-8 cannot hold. */
+    static QString rawcAspectAnomalyLine( const QString &clipName, int rawWidth, int rawHeight,
+                                          int samplingX, int samplingY )
+    {
+        if( !isSuspiciousRawcAspect( rawWidth, rawHeight, samplingX, samplingY ) )
+            return QString();
+        QString shownName;
+        for( int i = 0; i < clipName.size(); ++i )
+        {
+            const QChar ch = clipName.at( i );
+            const QChar::Category category = ch.category();
+            const bool halfPair = ch.isHighSurrogate()
+                ? i + 1 == clipName.size() || !clipName.at( i + 1 ).isLowSurrogate()
+                : ch.isLowSurrogate() && ( i == 0 || !clipName.at( i - 1 ).isHighSurrogate() );
+            if( category == QChar::Other_Control || category == QChar::Separator_Line
+             || category == QChar::Separator_Paragraph || ch == QLatin1Char( '\\' ) || halfPair )
+                shownName += QString::asprintf( "\\u%04x", static_cast<unsigned>( ch.unicode() ) );
+            else
+                shownName += ch;
+        }
+        return QStringLiteral( "[BATCH] RAWC_ASPECT_ANOMALY %1 %2\n" ).arg( shownName,
+            QString::asprintf( "raw=%dx%d sampling=%dx%d ratio=%.3f header_shape=%.3f"
+                               " (from the clip header; the export size can differ)",
+                               rawWidth, rawHeight, samplingX, samplingY,
+                               static_cast<double>( samplingY ) / samplingX,
+                               rawcHeaderShape( rawWidth, rawHeight, samplingX, samplingY ) ) );
+    }
+
     /* Horizontal/vertical stretch actually used for an export, given what the receipt
      * carries and what the clip's RAWC block reports.
      *

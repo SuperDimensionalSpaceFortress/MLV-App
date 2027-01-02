@@ -1,5 +1,6 @@
 #include "../common/minitest.h"
 
+#include <cstdio>
 #include <string>
 #include "../../src/batch/BatchRenderedVideoPlan.h"
 /* GUI-free: BatchRunner.h includes only QString + the batch type/plan headers, so the static stretch
@@ -370,4 +371,177 @@ TEST( RenderedVideoRunner, UnsetStretchFallsBackToTheClipAspectBands )
                                           &stretchX, &stretchY );
     ASSERT_NEAR( 2.0, stretchX, 1e-9 );
     ASSERT_NEAR( 1.75, stretchY, 1e-9 );
+}
+
+TEST( RenderedVideoRunner, FlagsSuspiciousRawcAspectAnomaly )
+{
+    /* The reported clip: portrait raw data whose header says 3x5, shape 0.478. */
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 1808, 2268, 3, 5 ) );
+    /* The same data with 3x1, square pixels in both directions, a common 3x5 mode, and a portrait crop of one (0.561). */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1808, 2268, 3, 1 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1920, 1080, 1, 1 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1080, 1920, 1, 1 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 2160, 1200, 3, 5 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 640, 684, 3, 5 ) );
+    /* Two sound crops under 1:2: only the one that meets all three conditions is flagged. */
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 480, 600, 3, 5 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 400, 1000, 1, 1 ) );
+}
+
+/* Each limit with the other two conditions met, so only the limit decides. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyLimits )
+{
+    /* Ratio over 1.25; the shape is 0.48 and 0.476. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 600, 1000, 4, 5 ) );
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 600, 1000, 100, 126 ) );
+    /* Shape under 0.5: 0.5004, 0.5 and 0.4998. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 834, 1000, 3, 5 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1000, 1200, 3, 5 ) );
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 833, 1000, 3, 5 ) );
+    /* Raw width under the raw height; the shape is 0.334, 0.333 and 0.333. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1001, 1000, 1, 3 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( 1000, 1000, 1, 3 ) );
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( 999, 1000, 1, 3 ) );
+}
+
+TEST( RenderedVideoRunner, RawcAspectAnomalyIsQuietWithoutFourPositiveNumbers )
+{
+    const int good[4] = { 1808, 2268, 3, 5 };
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect( good[0], good[1], good[2], good[3] ) );
+    for( int i = 0; i < 4; ++i )
+        for( const int bad : { 0, -1, -good[i] } )
+        {
+            int v[4] = { good[0], good[1], good[2], good[3] };
+            v[i] = bad;
+            ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect( v[0], v[1], v[2], v[3] ) );
+            ASSERT_TRUE( CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("clip"), v[0], v[1], v[2], v[3] ).isEmpty() );
+        }
+}
+
+/* The same three limits in whole numbers, which cannot round, over sizes and samplings a header can hold (16 bits, and the sum of
+ * two bytes), with extra weight on the pairs around each limit. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyMatchesAnExactOracle )
+{
+    const auto oracle = []( long long w, long long h, long long sx, long long sy ) {
+        return 4 * sy > 5 * sx && w < h && 2 * w * sx < h * sy;
+    };
+    uint32_t state = 20261231u;
+    const auto next = [&state]( int bound ) {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<int>( ( state >> 8 ) % static_cast<uint32_t>( bound ) ) + 1;
+    };
+    int flagged = 0;
+    int quiet = 0;
+    const int generated = 200000;
+    for( int i = 0; i < generated; ++i )
+    {
+        const int sx = next( i % 2 ? 510 : 8 );
+        const int sy = i % 3 == 0 ? sx * 5 / 4 + next( 3 ) - 2 : next( i % 2 ? 510 : 8 );
+        const int h = next( 65535 );
+        int w = next( 65535 );
+        if( i % 5 == 0 ) w = h + next( 3 ) - 2;
+        if( i % 5 == 1 ) w = static_cast<int>( static_cast<long long>( h ) * sy / ( 2 * sx ) ) + next( 3 ) - 2;
+        if( w <= 0 || w > 65535 || sy <= 0 || sy > 510 ) continue; /* no header can hold it */
+        const bool expected = oracle( w, h, sx, sy );
+        ASSERT_EQ( expected, CdngSequenceExport::isSuspiciousRawcAspect( w, h, sx, sy ) );
+        ++( expected ? flagged : quiet );
+    }
+    std::printf( "[RAWC-ASPECT] oracle: generated=%d compared=%d flagged=%d quiet=%d\n", generated, flagged + quiet, flagged, quiet );
+    ASSERT_TRUE( flagged > 20000 );
+    ASSERT_TRUE( quiet > 20000 );
+}
+
+TEST( RenderedVideoRunner, RawcAspectAnomalyLineSaysWhatItIsAbout )
+{
+    ASSERT_EQ( std::string("[BATCH] RAWC_ASPECT_ANOMALY plain name raw=1808x2268 sampling=3x5 ratio=1.667 header_shape=0.478"
+                           " (from the clip header; the export size can differ)\n"),
+               CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("plain name"), 1808, 2268, 3, 5 ).toStdString() );
+    ASSERT_TRUE( CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("plain name"), 640, 684, 3, 5 ).isEmpty() );
+
+    ASSERT_EQ( std::string("[BATCH] RAWC_ASPECT_ANOMALY a%2\\u000d\\u000a[BATCH] b%1 raw=1808x2268 sampling=3x5 ratio=1.667"
+                           " header_shape=0.478 (from the clip header; the export size can differ)\n"),
+               CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("a%2\r\n[BATCH] b%1"), 1808, 2268, 3, 5 ).toStdString() );
+}
+
+/* Every character a name can hold: what comes out has no control character and no line separator but the line feed at the end. The
+ * backslash is written like them, because it starts the escape, and so is half a surrogate pair, which the log's UTF-8 cannot hold. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyLineIsOneLineForEveryCharacter )
+{
+    const QString plain = CdngSequenceExport::rawcAspectAnomalyLine( QStringLiteral("ab"), 1808, 2268, 3, 5 );
+    for( int c = 0; c <= 0xffff; ++c )
+    {
+        const bool escaped = c < 0x20 || ( c >= 0x7f && c <= 0x9f ) || c == 0x2028 || c == 0x2029 || c == '\\'
+                          || ( c >= 0xd800 && c <= 0xdfff );
+        const QString shown = escaped ? QStringLiteral("\\u") + QString::number( c, 16 ).rightJustified( 4, QLatin1Char('0') )
+                                      : QString( QChar( static_cast<ushort>( c ) ) );
+        const QString line = CdngSequenceExport::rawcAspectAnomalyLine(
+            QStringLiteral("a") + QChar( static_cast<ushort>( c ) ) + QStringLiteral("b"), 1808, 2268, 3, 5 );
+        QString expected = plain;
+        expected.replace( QStringLiteral(" ab "), QStringLiteral(" a") + shown + QStringLiteral("b ") );
+        ASSERT_TRUE( line == expected );
+        ASSERT_EQ( 1, static_cast<int>( line.count( QLatin1Char('\n') ) ) );
+        ASSERT_TRUE( line.endsWith( QLatin1Char('\n') ) );
+    }
+}
+
+/* sol r4 blocker 2: a name with a line feed and a name that spells the escape with a real backslash gave the same line. Every name
+ * must be readable back from its line, so no two names can share one. */
+TEST( RenderedVideoRunner, RawcAspectAnomalyLineTellsTwoNamesApart )
+{
+    const auto lineOf = []( const QString &name ) {
+        return CdngSequenceExport::rawcAspectAnomalyLine( name, 1808, 2268, 3, 5 );
+    };
+    const QString head = QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY ");
+    const QString tail = lineOf( QString() ).mid( head.size() );
+    ASSERT_TRUE( tail.startsWith( QStringLiteral(" raw=") ) );
+
+    const QString lineFeed = QStringLiteral("take\nnext");
+    const QString spelled = QStringLiteral("take\\u000anext");
+    ASSERT_FALSE( lineOf( lineFeed ) == lineOf( spelled ) );
+    ASSERT_EQ( ( head + QStringLiteral("take\\u000anext") + tail ).toStdString(), lineOf( lineFeed ).toStdString() );
+    ASSERT_EQ( ( head + QStringLiteral("take\\u005cu000anext") + tail ).toStdString(), lineOf( spelled ).toStdString() );
+    const QString ordinary = QStringLiteral("M16-1327 take%2 \"u000a\"");
+    ASSERT_EQ( ( head + ordinary + tail ).toStdString(), lineOf( ordinary ).toStdString() );
+
+    /* Adversary c5cf3770 A3: the log is UTF-8, which turns every lone half of a surrogate pair into the same character. A whole pair
+     * prints as it is. */
+    const QChar high( 0xd83d );
+    const QChar low( 0xde00 );
+    const QString oneHalf = QStringLiteral("take") + high + QLatin1Char('x');
+    const QString otherHalf = QStringLiteral("take") + low + QLatin1Char('x');
+    ASSERT_FALSE( lineOf( oneHalf ).toUtf8() == lineOf( otherHalf ).toUtf8() );
+    const QString pair = QStringLiteral("take") + high + low + QLatin1Char('x');
+    ASSERT_TRUE( lineOf( pair ) == head + pair + tail );
+    ASSERT_TRUE( lineOf( QString( low ) + high ) == head + QStringLiteral("\\ude00\\ud83d") + tail );
+
+    /* The reader's side: a backslash is always the start of \uXXXX. Null for anything else. */
+    const auto readBack = []( const QString &shown ) {
+        QString name;
+        for( int i = 0; i < shown.size(); ++i )
+        {
+            if( shown.at( i ) != QLatin1Char('\\') ) { name += shown.at( i ); continue; }
+            const QString digits = shown.mid( i + 2, 4 );
+            const ushort code = digits.toUShort( nullptr, 16 );
+            if( shown.mid( i + 1, 1 ) != QStringLiteral("u")
+             || digits != QString::number( code, 16 ).rightJustified( 4, QLatin1Char('0') ) ) return QString();
+            name += QChar( code );
+            i += 5;
+        }
+        return name;
+    };
+    const QString alphabet = QStringLiteral("\\\\\\uu005acd%1\n\r") + QChar( 0x85 ) + QChar( 0x2028 ) + QChar( 0x2029 )
+                           + high + low;
+    uint32_t state = 20261231u;
+    const auto next = [&state]( int bound ) {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<int>( ( state >> 8 ) % static_cast<uint32_t>( bound ) );
+    };
+    for( int i = 0; i < 20000; ++i )
+    {
+        QString name;
+        for( int n = next( 12 ) + 1; n > 0; --n ) name += alphabet.at( next( static_cast<int>( alphabet.size() ) ) );
+        const QString line = QString::fromUtf8( lineOf( name ).toUtf8() ); /* as a reader of the log gets it */
+        ASSERT_TRUE( line.startsWith( head ) && line.endsWith( tail ) );
+        ASSERT_TRUE( readBack( line.mid( head.size(), line.size() - head.size() - tail.size() ) ) == name );
+    }
 }

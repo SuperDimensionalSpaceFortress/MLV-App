@@ -1100,6 +1100,24 @@ QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pi
     return QString();
 }
 
+/* Both export routes ask the user once per opened clip to look at a header that describes a very narrow picture. A log line only:
+ * the code of the export reads nothing from it. Called as soon as the clip is open, so a receipt that the export then refuses does
+ * not hide it. A clip whose receipt cannot be read is never opened and gets no line. The line is an ordinary stderr record and has
+ * the limits of every other BatchLogger::err call; an exception that leaves that call, or the making of the line, ends in here. */
+static void warnOnRawcAspectAnomaly( const mlvObject_t *mlvObject, const QString &baseName )
+{
+    try
+    {
+        if( !mlvObject->RAWC.blockType[0] ) return;
+        const QString line = CdngSequenceExport::rawcAspectAnomalyLine(
+            baseName, static_cast<int>(getMlvWidth( mlvObject )), static_cast<int>(getMlvHeight( mlvObject )),
+            mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x,
+            mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y );
+        if( !line.isEmpty() ) BatchLogger::err( line );
+    }
+    catch( ... ) {}
+}
+
 int BatchRunner::exportRenderedVideoFile(
     const QString &mlvPath,
     ReceiptSettings *receipt,
@@ -1150,6 +1168,7 @@ int BatchRunner::exportRenderedVideoFile(
      * forge an event. */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n")
         .arg( baseName, QString::number( totalFrames ) ));
+    warnOnRawcAspectAnomaly( mlvObject, baseName );
 
     /* ---- Frame range, identical rules to the CDNG runner ---------------- */
     uint32_t cutIn  = receipt->cutIn();
@@ -2772,6 +2791,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     uint32_t totalFrames = getMlvFrames( mlvObject );
     BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n").arg( baseName, QString::number( totalFrames ) )); /* A1 */
+    warnOnRawcAspectAnomaly( mlvObject, baseName );
 
     /* ---- Derive export parameters from receipt ----
      * cutIn/cutOut: use receipt values if set, else export all frames.
