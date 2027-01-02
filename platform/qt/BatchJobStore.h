@@ -131,7 +131,8 @@ public:
 
     /* Count one warning and keep its text if it is new: the first different texts stay and the last place holds the
      * newest different one (a text that comes again is counted and keeps its place). A long text is cut in its middle,
-     * because a path with its file name stands at the end. */
+     * because a path with its file name stands at the end, and a mark of the whole text stands at the cut, so two long
+     * texts are the same one only if all of them is. */
     static void addWarning( QueuedJob *job, const QString &text );
     /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the text of a job's Message cell in the panel, and its tooltip: the
      * message, then the warnings if there are any. The cell is plain text; the tooltip with warnings is rich text with

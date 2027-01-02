@@ -3,6 +3,7 @@
 #include "AtomicFileReplace.h"
 #include "../../src/batch/BatchJob.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -554,10 +555,30 @@ void BatchJobStore::settleUncommitted( QueuedJob *job )
     if( changed || !job->clipDone.isEmpty() ) refreshTotals( job );
 }
 
+namespace {
+
+/* A warning over the limit: its start, a mark and its end. The mark holds a hash of the WHOLE text, so two texts that differ
+ * only in the part that is cut out stay two texts where the kept ones are compared (sol r5 blocker 1). */
+QString cutInTheMiddle( const QString &text, int limit )
+{
+    const QByteArray units = QByteArray::fromRawData( reinterpret_cast<const char *>( text.utf16() ),
+                                                      text.size() * int( sizeof( QChar ) ) );
+    const QString mark = QStringLiteral("...[cut ")
+        + QString::fromLatin1( QCryptographicHash::hash( units, QCryptographicHash::Sha256 ).toHex().left( 16 ) )
+        + QStringLiteral("]...");
+    int head = 300;
+    int tail = int( text.size() ) - ( limit - head - int( mark.size() ) );
+    /* never through a character of two units: half of one does not survive the save */
+    if( text.at( head ).isLowSurrogate() ) --head;
+    if( text.at( tail ).isLowSurrogate() ) ++tail;
+    return text.left( head ) + mark + text.mid( tail );
+}
+
+} // namespace
+
 void BatchJobStore::addWarning( QueuedJob *job, const QString &text )
 {
-    const QString kept = text.size() <= kMaxWarningChars
-        ? text : text.left( 300 ) + QStringLiteral("...") + text.right( kMaxWarningChars - 303 );
+    const QString kept = text.size() <= kMaxWarningChars ? text : cutInTheMiddle( text, kMaxWarningChars );
     ++job->warningCount;
     if( job->warnings.contains( kept ) ) return;
     if( job->warnings.size() >= kMaxWarnings ) job->warnings.removeLast();
