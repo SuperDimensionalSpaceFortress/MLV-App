@@ -329,6 +329,16 @@ def _budget_size(text: str) -> int:
 PARKED_LEFT_OUT_LINE = "- ... and %d more parked cards left out (card-queue.json)"
 
 
+def _owner_marked(r: dict) -> bool:
+    """origin "owner" in any casing: the queue writer stores -Origin as typed. Such a row is never one the parked cut leaves out."""
+    return (r.get("origin") or "").strip().casefold() == OWNER
+
+
+def _bare_lists(r: dict) -> bool:
+    """True when the bare tier shows this owner ask as fully as the upper tiers: a product or playback row that is not an owed park."""
+    return r["kind"] in KINDS and (r["state"] != "parked" or bool(_resolution(r)))
+
+
 def _cut_parked(out: list, listed: list) -> str:
     """The file text of the lines `out`, with "Parked with reason" (its last section) cut to what fits. `listed` holds the indexes
     in `out`, ascending, of the parked rows that are not owner asks. Over budget, they are left out from the end until the file
@@ -357,10 +367,19 @@ def render(data: dict) -> str:
     (_cut_parked). Only when that is not enough do the owner lists, which start at OWNER_LIST_MAX rows, shrink one row at a time;
     product and playback table rows are never dropped (a file over budget at cap 0 is over on product alone). The collapsed tier
     drops resolved product-kind owner asks from "Parked with reason"."""
+    # the parked rows the cut may leave out; a board with none renders every tier as it did before there was a cut
+    cuttable = any(r["state"] == "parked" and r["kind"] in KINDS and not _owner_marked(r) for r in data["rows"])
+    forms = (False, True) if cuttable else (False,)   # each bare candidate as it is, then with its parked rows cut
     for cap in range(OWNER_LIST_MAX, -1, -1):
         text = _render(data, cap)
         if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
             return text
+        # Before the first owner list is shortened: the bare tier, when it shows every owner ask of this board.
+        if cap == OWNER_LIST_MAX and cuttable and all(_bare_lists(r) for r in data["rows"] if r.get("origin") == OWNER):
+            for cut in forms:
+                text = _render_base(data, cut_parked=cut)
+                if text is not None and _budget_size(text) <= ROADMAP_BUDGET_BYTES:
+                    return text
     # (r3 A1 on 6c9167ce, hub ruling: FIX) cap 0 is still over budget, yet its count lines, the "(incl. N ...)" suffix and the
     # owner rows' drain counts still cost bytes. Collapse: render the board as the base did (product/playback rows only, an owner
     # ask of another kind not counted) and replace ALL owner output with OWNER_COLLAPSED_LINE, no longer than the placeholder it
@@ -385,16 +404,14 @@ def render(data: dict) -> str:
     # therefore always fits here, with every resolved owner park either shown with its resolution or left out, never shown without it.
     owner_free = dict(data, rows=[r for r in data["rows"] if r.get("origin") != OWNER or r["state"] not in CLOSED_STATES])
     base_available = False
-    # Each candidate is tried as it is and then with its parked rows cut, before the next one shortens owner output further. A board
-    # with no parked row that may be cut has only the first form.
-    cuttable = any(r["state"] == "parked" and r["kind"] in KINDS and r.get("origin") != OWNER for r in data["rows"])
-    forms = (False, True) if cuttable else (False,)
+    # Each candidate is tried as it is and then with its parked rows cut, before the next one shortens owner output further.
     for candidate, omit_lines in ((data, False), (owner_free, False), (data, True)):
         for cut in forms:
             text = _render_base(candidate, omit_resolved_owner_lines=omit_lines, cut_parked=cut)
             if text is None:
-                break
-            base_available = True
+                continue   # only the text-read window can leave the date range; the cut form reads UTC instants
+            if not cut:   # the refusal below still means that there is no base file, whatever the cut form can render
+                base_available = True
             if _budget_size(text) <= ROADMAP_BUDGET_BYTES:
                 return text
     if not base_available:
@@ -478,7 +495,7 @@ def _render_base(data: dict, omit_resolved_owner_lines: bool = False, cut_parked
         if resolved_owner and omit_resolved_owner_lines:
             continue
         label = ", owner ask, %s" % _resolution(r) if resolved_owner else ""
-        if r.get("origin") != OWNER:
+        if not _owner_marked(r):
             listed.append(len(out))
         out.append("- %s (P%s%s): %s" % (r["card"], r["priority"], label, _note(r)))
     if not parked:   # (r13) tests the rows, not the lines written: an omitted resolved park gets no placeholder, which can be longer than its line
@@ -559,7 +576,8 @@ def _render(data: dict, cap: int, collapsed: bool = False) -> str:
                 if closed_product_seen <= cap:
                     out.append("- %s (P%s, owner ask, %s): %s" % (r["card"], r["priority"], _resolution(r), _note(r)))
             continue
-        listed.append(len(out))
+        if not _owner_marked(r):
+            listed.append(len(out))
         out.append("- %s (P%s): %s" % (r["card"], r["priority"], _note(r)))
     if closed_product_seen > cap:
         out.append("- ... and %d more owner asks closed with a resolution (card-queue.json)" % (closed_product_seen - cap))

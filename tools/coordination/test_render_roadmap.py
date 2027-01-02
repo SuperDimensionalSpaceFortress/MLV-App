@@ -1958,7 +1958,47 @@ class ParkedCutTests(unittest.TestCase):
         self.assertIn("- X (P3, owner ask, done): x\n", text)
         self.check_cut(text, 1)
 
-    def test_a1_a2_sweep_an_owner_ask_is_never_dropped_while_a_parked_row_is_listed(self) -> None:
+    # adversary pass 2 (review-adversary-ROADMAP-TRACKED-REFRESH-20270102-r2-585e7de7) A1-A3, each on its input.
+    def test_p2_a1_a_window_the_text_reading_cannot_hold_still_gets_the_cut_form(self) -> None:
+        text = render_roadmap.render(self.tight(811, *self.offset_pair(), generated="0001-01-06T23:30:00-01:00"))
+        self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+        self.assertIn("Window: the 7 UTC days ending 0001-01-07 ", text)
+
+    def owner_beside_one_park(self, scope: int) -> dict:
+        ask = row("OWNER-X", "parked", self.STAMP, origin="owner", resolution="done", notes="o" * 80)
+        return self.tight(scope, *self.parked(1), ask)
+
+    def test_p2_a2_the_owner_list_is_not_shortened_while_a_bare_form_keeps_the_ask(self) -> None:
+        for scope, parked_listed in ((740, True), (753, False)):
+            with self.subTest(scope=scope):
+                text = render_roadmap.render(self.owner_beside_one_park(scope))
+                self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+                self.assertIn("\n- OWNER-X (P3, owner ask, done): ", text)
+                self.assertEqual("\n- PARKED-000 " in text, parked_listed)
+
+    def test_p2_a2_sweep_against_the_bare_cut_form(self) -> None:
+        held = 0
+        for scope in range(600, 820, 3):
+            data = self.owner_beside_one_park(scope)
+            if self.size(render_roadmap._render_base(data, cut_parked=True)) <= ROADMAP_BUDGET_BYTES:
+                held += 1
+                with self.subTest(scope=scope):
+                    text = render_roadmap.render(data)
+                    self.assertLessEqual(self.size(text), ROADMAP_BUDGET_BYTES)
+                    self.assertIn("\n- OWNER-X (", text)
+        self.assertGreater(held, 10)
+
+    def test_p2_a3_an_owner_origin_in_any_casing_is_never_cut(self) -> None:
+        for origin in ("Owner", "OWNER", " owner "):
+            ask = row("OWNER-X", "parked", "2026-10-21T00:00:00Z", origin=origin, notes="o" * 140)
+            with self.subTest(origin=origin):
+                alone = render_roadmap.render(self.tight(740, ask))
+                self.assertIn("\n- OWNER-X (P3): ", alone)
+                beside = render_roadmap.render(self.board(*self.parked(200), ask))
+                self.assertLessEqual(self.size(beside), ROADMAP_BUDGET_BYTES)
+                self.assertIn("\n- OWNER-X (P3): ", beside)
+
+    def test_a1_a2_sweep_an_owner_ask_outlives_a_parked_row_longer_than_the_count_line(self) -> None:
         ask = row("X", "parked", self.STAMP, origin="owner", resolution="done", notes="x")
         seen = 0
         for scope in range(500, 900, 3):
