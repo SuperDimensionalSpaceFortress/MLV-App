@@ -43,7 +43,9 @@
 #include "../src/batch/LookAssistAnalysis.h"
 #include "../src/batch/RawAspectStretchPolicy.h"
 #include "../src/batch/RawLevelsValidator.h"
+#include "../src/batch/DualIsoPixelCheck.h"
 #include "../src/batch/ReceiptApplier.h"
+#include "../src/batch/ReceiptSafety.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../src/mlv/llrawproc/llrawproc.h"
 #include "../src/mlv/video_mlv.h"
@@ -70,6 +72,7 @@ public:
         int analysisFrame = 0;
         double hStretch = 1.0;
         double vStretch = 1.0;
+        ReceiptSettings initialReceipt;   // the job's, unchanged: the receiver compares it with the receipt the clip has by then
         ReceiptSettings gradedReceipt;
         QImage thumbnailImage;
     };
@@ -368,6 +371,7 @@ private:
                 continue;
             }
             if (!result.success) continue;
+            result.initialReceipt = job.initialReceipt;
 
             if (onComplete && rawReceiver && receiverAlive)
             {
@@ -415,7 +419,13 @@ private:
         processing.reset(proc);
 
         setMlvProcessing(mlv, proc);
-        rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
+        // The order of setSliders and of a batch export: the sanitizer, the RAW levels, the Dual ISO check, then the receipt.
+        receiptSanitizeClipLocalDualIsoState(&result.gradedReceipt, mlv);
+        const bool framesRead = rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy).payloadsRead;
+        if (isCancelled()) return result;
+        // AUTO-DISO-PIXEL-RESCUE-1: the icon of a clip with unmarked Dual ISO rows is graded as the clip will open, so a clip that the
+        // editor does not ask (no frame read by the step above) is not asked here either.
+        dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv, job.rawPolicy, rawlevels::FrameReader(), rawlevels::Clock(), framesRead);
         if (isCancelled()) return result;
         ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc, nullptr,
                                    ReceiptApplier::DualIsoSelection::ImportedReceipt, isCancelled);

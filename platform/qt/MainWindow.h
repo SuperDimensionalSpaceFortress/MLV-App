@@ -32,6 +32,7 @@
 #include <QToolButton>
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
+#include "../../src/batch/DualIsoPixelCheck.h"    // dualisopixels::MatchEdit (AUTO-DISO-PIXEL-RESCUE-1)
 #include "LookAssistAnalysisPump.h"
 #include "LookAssistLifecyclePolicy.h"
 #include "ModalPromptHold.h"
@@ -1050,6 +1051,8 @@ private:
     bool m_frameStillDrawing;
     int m_pendingDualIsoPattern = -1;   // the Dual ISO pattern picked while a frame was drawing; -1: none
     void applyPendingDualIsoPattern();
+    bool m_pendingDualIsoMatch = false;   // AUTO-DISO-PIXEL-RESCUE-1: the receipt of the found clip holds an edit that the decoder may not have yet
+    void applyPendingDualIsoMatch();
     bool m_fileLoaded = false;
     // PLAYER-CURSOR-AUTOHIDE-1: fullscreen cursor auto-hide (one idle clock, shared later by
     // PLAYER-FULLSCREEN-CONTROL-BAR-1; no second timer).
@@ -1421,6 +1424,7 @@ private:
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;
+    QSet<quintptr> m_dualIsoMatchEditedClips;   // AUTO-DISO-PIXEL-RESCUE-1: EV, black delta or pattern edited since the thumbnail job was queued
     QByteArray m_lastWindowedGeometry;
     lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
     const void *m_dynamicPendingTrimReceipt = nullptr;
@@ -2948,7 +2952,11 @@ private:
     void applyRawLevelsAutoFix( ReceiptSettings *graded );
     // RAW-LEVELS-AUTO-DETECT-1: thin GUI shims over src/batch/RawLevelsValidator
     rawlevels::Policy rawLevelsImportPolicy( bool forceRemeasure );
-    void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );
+    bool resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );   // true: it read the sampled frames from the file
+    void resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt, bool framesRead );   // AUTO-DISO-PIXEL-RESCUE-1
+    void markDualIsoDecidedByUser( void );
+    void noteDualIsoMatchEditedByUser( dualisopixels::MatchEdit edit, int value );
+    void captureDualIsoChoices( ReceiptSettings *receipt );
     void markActiveRawLevelsSource( int source );
     ReceiptSettings *rawLevelsActionOwner( void );
     void markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation );

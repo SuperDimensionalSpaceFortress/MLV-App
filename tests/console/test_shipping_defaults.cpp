@@ -182,7 +182,7 @@ QJsonObject actualReceiptDefaults()
     ADD_INT("m_dualIsoForced", dualIsoForced); ADD_INT("m_dualIsoOn", dualIso);
     ADD_INT("m_dualIsoAutoCorrected", dualIsoAutoCorrected);
     ADD_INT("m_dualIsoPattern", dualIsoPattern); ADD_INT("m_dualIsoEvCorrection", dualIsoEvCorrection);
-    ADD_INT("m_dualIsoBlackDelta", dualIsoBlackDelta);
+    ADD_INT("m_dualIsoBlackDelta", dualIsoBlackDelta); ADD_INT("m_dualIsoPixelCheck", dualIsoPixelCheck);
     ADD_INT("m_dualIsoInt", dualIsoInterpolation); ADD_INT("m_dualIsoAliasMap", dualIsoAliasMap);
     ADD_INT("m_dualIsoFrBlending", dualIsoFrBlending); ADD_INT("m_dualIsoWhite", dualIsoWhite);
     ADD_INT("m_dualIsoBlack", dualIsoBlack); ADD_INT("m_darkFrameSubtractionMode", darkFrameEnabled);

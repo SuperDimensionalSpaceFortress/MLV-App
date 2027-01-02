@@ -125,6 +125,9 @@ SOURCES += \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
     $$REPO_ROOT/src/batch/RawLevelsValidator.cpp \
+    $$REPO_ROOT/src/batch/DualIsoPixelCheck.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dual_iso_pixel_rows.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dual_iso_pixel_check_pipeline.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_levels_pipeline.cpp \
     $$REPO_ROOT/tests/pipeline/test_bw_level_invariants_rows.cpp \
     $$REPO_ROOT/src/batch/ReceiptGradeApplier.cpp \

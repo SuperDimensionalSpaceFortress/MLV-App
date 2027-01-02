@@ -10,6 +10,7 @@
 #include "ReceiptApplier.h"
 #include "ReceiptSafety.h"
 #include "RawLevelsValidator.h"
+#include "DualIsoPixelCheck.h"
 #include "ReceiptGradeApplier.h"
 #include "DebayerAdvisorClip.h"
 #include "WorkerThreadCount.h"
@@ -896,7 +897,7 @@ static bool expectedDngRawLevels( mlvObject_t *mlvObject,
     llrpResetBpmStatus( mlvObject );
     llrpComputeStripesOn( mlvObject );
     mlvObject->current_cached_frame_active = 0;
-    if( rawFixesEnabled || lookAssistApplied ) mlvObject->llrawproc->fix_raw = 1;
+    if( CdngSequenceExport::writesWithRawFixes( rawFixesEnabled, lookAssistApplied ) ) mlvObject->llrawproc->fix_raw = 1;
     if( !qEnvironmentVariableIsSet( "MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH" ) )
         llrpSetChromaSmoothMode( mlvObject, 0 );
     getMlvProcessedFrame16( mlvObject, 0, imgBuffer, mlvappEffectiveWorkerThreadCount() );
@@ -2347,6 +2348,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             /* RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): a default receipt never carries clip-local RAW levels
              * or another clip's provenance (the GUI's resetReceiptWithDefault drops them the same way). */
             rawlevels::clearClipLocalRawLevels( &receipt );
+            dualisopixels::clearForDefaultReceipt( &receipt );   /* AUTO-DISO-PIXEL-RESCUE-1: each clip is asked */
             BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=default path=%1\n").arg(defaultPath));
             ReceiptLoader::printCdngSettings(&receipt);
         }
@@ -2373,6 +2375,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 {
                     knowReceiptStrings( &receipt, defaultPath ); /* F5 */
                     rawlevels::clearClipLocalRawLevels( &receipt ); /* r2 A9: as the --default-receipt route above */
+                    dualisopixels::clearForDefaultReceipt( &receipt );
                     BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=auto-default path=%1\n").arg(defaultPath));
                     ReceiptLoader::printCdngSettings(&receipt);
                 }
@@ -2964,7 +2967,11 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * video_index scanning) but BEFORE the export call. */
     knowReceiptStrings( receipt, mlvPath ); /* F5: the dark-frame warnings ReceiptApplier prints */
     const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    const int pixelCheckOfTheReceipt = receipt->dualIsoPixelCheck();
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
+    /* AUTO-DISO-PIXEL-RESCUE-1: this export found the clip, so its receipt did not hold the forced mode */
+    const bool foundByThisExport = pixelCheckOfTheReceipt != dualisopixels::Found
+                                && receipt->dualIsoPixelCheck() == dualisopixels::Found;
 
     if( !ReceiptApplier::matchesDarkFrame( *receipt, mlvObject ) )
     {
@@ -3003,6 +3010,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * keeps its --resume credit, as on fork/master. A record file over 4096 bytes is never read as a prefix. */
     const QString levelsRecordPath = cdngLevelsRecordPath( clipRoot, baseName );
     bool levelsRecordCurrent = false;
+    bool finishedFramesWrittenAgain = false;
     std::string levelsRecordText;
     /* r16 (adversary dcdaa39e A6): the properties digest the record names, compared again once the export ends */
     const std::string propertiesAtPublish = dngPropertiesDigest();
@@ -3028,6 +3036,17 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         {
             levelsRecord += " dyn=" + lookassist::lookAssistDynamicCurveDigest( cdngDynamicCurve ).toStdString();
         }
+        /* AUTO-DISO-PIXEL-RESCUE-1: last, because it closes the record */
+        const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
+        const bool forcedClipIsMerged = receipt->dualIsoForced() == DISO_FORCED
+            && !CdngSequenceExport::writesRecordedFrames( cdngCodecProfile, isMcrawLoaded( mlvObject ) )
+            && CdngSequenceExport::writesWithRawFixes( receipt->rawFixesEnabled(), lookAssistApplied );
+        levelsRecord = batch_resume::recordOfMergedClip( levelsRecord, forcedClipIsMerged ? llrpGetDualIsoMode( mlvObject ) : DISO_OFF,
+            forcedMatch.evSlider, forcedMatch.blackDelta, forcedMatch.pattern,
+            !qgetenv( "MLVAPP_DISO_PER_FRAME_PHASE" ).startsWith( '0' ),   // as dualiso_phase_verify_enabled() reads it
+            llrpGetDualIsoInterpolationMethod( mlvObject ), llrpGetDualIsoAliasMapMode( mlvObject ),
+            llrpGetDualIsoFullResBlendingMode( mlvObject ),
+            qEnvironmentVariableIsSet( "MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH" ) ? llrpGetChromaSmoothMode( mlvObject ) : 0 );   // as the writer
         std::string priorRecord;
         {
             QFile prior( levelsRecordPath );
@@ -3044,7 +3063,18 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         /* r17b (adversary 9d33bd0c A1) + r18 (Codex K6): before crediting any existing DNGs under a matching record,
          * confirm every credited frame carries the expected IFD0 BlackLevel/WhiteLevel pair (catches 1-frame wrong
          * DNGs, uniformly wrong prefixes, and mixed frames). */
-        if( !priorRecord.empty() && priorRecord == levelsRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
+        const batch_resume::FinishedFrames finished = batch_resume::finishedFrames(
+            foundByThisExport, forcedClipIsMerged, forcedMatch.pattern == 0, !priorRecord.empty() && priorRecord == levelsRecord );
+        const auto levelsChanged = [&]
+        {
+            if( finished == batch_resume::FinishedFrames::RowPhaseUnknown )
+                return QStringLiteral("no reason=dual_iso_row_phase_of_finished_frames_unknown");
+            return priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs");
+        };
+        /* AUTO-DISO-PIXEL-RESCUE-1: this attempt writes what the record already names, so the record and the finished frames stay, and the writer
+         * replaces each frame in its place, as an export without --resume does: a stop, or a frame that cannot be replaced, loses no other one */
+        finishedFramesWrittenAgain = finished == batch_resume::FinishedFrames::RowPhaseUnknown && ( resumeAllPresent || effectiveCutIn > cutIn );
+        if( finished == batch_resume::FinishedFrames::Continue && ( resumeAllPresent || effectiveCutIn > cutIn ) )
         {
             if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied,
                                        &frozenExpectedBlack, &frozenExpectedWhite ) )
@@ -3071,7 +3101,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         }
         if( resumeAllPresent )
         {
-            if( !priorRecord.empty() && priorRecord == levelsRecord )
+            if( !finishedFramesWrittenAgain && !priorRecord.empty() && priorRecord == levelsRecord )
             {
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
                            .arg( baseName, QString::number( resumeComplete ),
@@ -3086,11 +3116,12 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             }
             BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=none cutIn=%2 partialsRemoved=%3 levels_changed=%4\n")
                        .arg( baseName, QString::number( cutIn ), QString::number( resumePartialsRemoved ),
-                             priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+                             levelsChanged() ));
         }
         else if( effectiveCutIn > cutIn )
         {
-            const uint32_t creditedCutIn = batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );
+            const uint32_t creditedCutIn = finishedFramesWrittenAgain
+                ? cutIn : batch_resume::resumeCutInForLevels( effectiveCutIn, cutIn, priorRecord, levelsRecord );
             if( creditedCutIn == effectiveCutIn )
             {
                 /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
@@ -3104,7 +3135,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=%2 cutIn=%3 partialsRemoved=%4 levels_changed=%5\n")
                            .arg( baseName, QString::number( resumeFirstMissing ), QString::number( cutIn ),
                                  QString::number( resumePartialsRemoved ),
-                                 priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+                                 levelsChanged() ));
                 effectiveCutIn = cutIn;
             }
         }
@@ -3150,7 +3181,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             if( framesRemoved > 0 )
                 BatchLogger::out(QStringLiteral("[BATCH] RAW_LEVELS_RECORD %1 frames_removed=%2 levels_changed=%3\n")
                            .arg( baseName, QString::number( framesRemoved ),
-                                 priorRecord.empty() ? QStringLiteral("no_record") : QStringLiteral("differs") ));
+                                 levelsChanged() ));
             if( !publishRecord )
             {
                 /* r15 (sol r14 B1 / B3): frames outside the requested range stay, and they were written under other or
@@ -3216,7 +3247,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         cutOut,               /* from receipt or totalFrames */
         stretchX,             /* from receipt or STRETCH_H_100 */
         stretchY,             /* from receipt or STRETCH_V_100 */
-        ( effectiveCutIn == cutIn ), /* audit #2: export audio only on a full (non-resume) pass.
+        batch_resume::writesAudio( effectiveCutIn == cutIn, finishedFramesWrittenAgain ),
+                                     /* audit #2: export audio only on a full (non-resume) pass.
                                       * On --resume, effectiveCutIn is advanced past already-exported
                                       * frames; writeMlvAudioToWaveCut would fopen("wb")-truncate the
                                       * already-complete <clip>.wav and rewrite it with tail-only audio

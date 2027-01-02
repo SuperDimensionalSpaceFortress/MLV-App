@@ -14,6 +14,7 @@
 #include "../../platform/qt/ExportProcess.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/dng/dng.h"
+#include "../../src/mlv/llrawproc/dualiso.h"
 extern "C" {
 #include "../../src/mlv/video_mlv.h"
 }
@@ -2707,6 +2708,483 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
                                                     QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite, 2));
     ASSERT_TRUE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite));
     freeMlvObject(mlvObj);
+}
+
+/* AUTO-DISO-PIXEL-RESCUE-1 r20: a CDNG export of a forced clip finishes both frames, the second one is deleted, and the export is resumed with
+ * other settings. No export is stopped here. r21: the first frame gets a mark before the resume, so a resume that says it kept the frame and
+ * writes it again is seen. */
+namespace {
+
+struct DisoMatch
+{
+    int mode;                  /* 0 Off, 1 On, 2 Preview */
+    bool rawFixes;
+    bool lookAssist;
+    int pattern;
+    int ev = 1;                /* automatic */
+    int black = -1;            /* automatic */
+    const char *phase = nullptr;   /* MLVAPP_DISO_PER_FRAME_PHASE, unset without a value */
+    int codec = 0;             /* 0 uncompressed, 1 lossless, 2 fast-pass: the recorded frames unchanged */
+    int interpolation = 1;     /* 0 AMaZE, 1 Mean23 */
+    int aliasMap = 0;
+    int fullRes = 0;
+    bool unasked = false;      /* a fresh receipt: Dual ISO off, and the clip is found by its pixels */
+    int chroma = 0;            /* chroma smoothing of the receipt, 1 is 2x2 */
+    const char *bake = nullptr;    /* MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH, unset without a value: the writer turns the smoothing off */
+};
+
+struct DisoBakeScope
+{
+    const bool had = qEnvironmentVariableIsSet("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    const QByteArray before = qgetenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    explicit DisoBakeScope(const char *value)
+    {
+        if( value ) qputenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH", value);
+        else qunsetenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    }
+    ~DisoBakeScope()
+    {
+        if( had ) qputenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH", before);
+        else qunsetenv("MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH");
+    }
+};
+
+struct DisoCodecScope
+{
+    const int before = BatchContext::cdngCodecOffset();
+    explicit DisoCodecScope(int codec) { BatchContext::setCdngCodecOffset(codec); }
+    ~DisoCodecScope() { BatchContext::setCdngCodecOffset(before); }
+};
+
+struct DisoPhaseScope
+{
+    const bool had = qEnvironmentVariableIsSet("MLVAPP_DISO_PER_FRAME_PHASE");
+    const QByteArray before = qgetenv("MLVAPP_DISO_PER_FRAME_PHASE");
+    explicit DisoPhaseScope(const char *value)
+    {
+        if( value ) qputenv("MLVAPP_DISO_PER_FRAME_PHASE", value);
+        else qunsetenv("MLVAPP_DISO_PER_FRAME_PHASE");
+        dualiso_debug_reset_phase_verify_env_cache();
+    }
+    ~DisoPhaseScope()
+    {
+        if( had ) qputenv("MLVAPP_DISO_PER_FRAME_PHASE", before);
+        else qunsetenv("MLVAPP_DISO_PER_FRAME_PHASE");
+        dualiso_debug_reset_phase_verify_env_cache();
+    }
+};
+
+/* The recorded clip with the Dual ISO mode of its header set to 0. */
+QString clipThatHidesItsDualIso(const QTemporaryDir &dir)
+{
+    const QString path = fixtureCopyNamed(dir, QStringLiteral("levels"));
+    QFile f(path);
+    if( path.isEmpty() || !f.open(QIODevice::ReadWrite) ) return QString();
+    const QByteArray bytes = f.readAll();
+    int hidden = 0;
+    for( qsizetype at = bytes.indexOf("DISO"); at >= 0; at = bytes.indexOf("DISO", at + 1) )
+    {
+        mlv_diso_hdr_t block;
+        if( at + static_cast<qsizetype>(sizeof block) > bytes.size() ) break;
+        std::memcpy(&block, bytes.constData() + at, sizeof block);
+        if( block.blockSize != sizeof block ) continue;
+        block.dualMode = 0;
+        if( !f.seek(at) || f.write(reinterpret_cast<const char *>(&block), sizeof block) != static_cast<qint64>(sizeof block) ) return QString();
+        ++hidden;
+    }
+    return hidden > 0 ? path : QString();
+}
+
+bool writeDisoReceipt(const QString &path, const DisoMatch &m)
+{
+    if( !writeLevelsReceipt(path, 6000) ) return false;
+    QByteArray text = readText(path).toUtf8();
+    const auto set = [&text](const char *element, int from, int to) {
+        const QByteArray open = QByteArray("<") + element + ">";
+        const QByteArray old = open + QByteArray::number(from) + "</";
+        const bool once = text.count(old) == 1;
+        text.replace(old, open + QByteArray::number(to) + "</");
+        return once;
+    };
+    if( !set("rawFixesEnabled", 1, m.rawFixes ? 1 : 0) || !set("dualIsoForced", 0, m.unasked ? 0 : 1) || !set("dualIso", 2, m.unasked ? 0 : m.mode)
+     || !set("dualIsoPattern", 0, m.pattern) || !set("dualIsoEvCorrection", 1, m.ev) || !set("dualIsoBlackDelta", -1, m.black)
+     || !set("dualIsoInterpolation", 1, m.interpolation) || !set("dualIsoAliasMap", 0, m.aliasMap)
+     || !set("dualIsoFrBlending", 0, m.fullRes) || !set("chromaSmooth", 0, m.chroma) ) return false;
+    /* 0 is a clip that was not asked yet; a receipt without the field counts as decided */
+    text.replace("</receipt>", QByteArray("    <dualIsoPixelCheck>") + (m.unasked ? "0" : "2") + "</dualIsoPixelCheck>\n    <lookAssistEnabled>"
+                                   + (m.lookAssist ? "1" : "0") + "</lookAssistEnabled>\n</receipt>");
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text) == text.size();
+}
+
+struct DisoResume
+{
+    std::string firstMatch;    /* the record of each attempt from the match on, "" without a match */
+    std::string secondMatch;
+    bool credited = false;     /* the second attempt goes on after the first frame: the marked file is still there, and the log says so */
+    bool samePicture = false;  /* both settings write the same first frame into an empty folder */
+    bool rowPhaseUnknown = false;  /* not credited although the record matches, and the log names the row phase as the reason */
+};
+
+std::string matchInRecord(const QString &out)
+{
+    const QString record = readText(QDir(out).filePath(QStringLiteral("levels/levels.rawlevels"))).trimmed();
+    ASSERT_TRUE(record.contains(QStringLiteral("raw-levels v1 ")));
+    const qsizetype at = record.indexOf(QStringLiteral("match="));
+    return at < 0 ? std::string() : record.mid(at).toStdString();
+}
+
+/* cutBefore: the record of the first attempt is cut short before this text. finished: no frame is deleted, the resume finds the whole export. */
+DisoResume resumeWithOtherMatch(const char *name, const DisoMatch &first, const DisoMatch &second, const char *cutBefore = nullptr,
+                                bool finished = false)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = clipThatHidesItsDualIso(dir);
+    ASSERT_TRUE(!clip.isEmpty());
+    const auto in = [&dir](const char *leaf) { return QDir(dir.path()).filePath(QString::fromLatin1(leaf)); };
+    ASSERT_TRUE(writeDisoReceipt(in("first.marxml"), first));
+    ASSERT_TRUE(writeDisoReceipt(in("second.marxml"), second));
+    /* one attempt: both frames are written, and Look Assist was applied exactly when the receipt asks for it */
+    const auto attempt = [&](const char *receipt, const char *out, const char *log, const DisoMatch &m, bool resume) {
+        const DisoPhaseScope phase(m.phase);
+        const DisoBakeScope bake(m.bake);
+        const DisoCodecScope codec(m.codec);
+        ASSERT_EQ(0, runLevelsAttemptWith(clip, in(out), in(receipt), in(log), resume, 3));
+        const QString text = readText(in(log));
+        ASSERT_EQ(m.lookAssist, text.contains(QStringLiteral("[BATCH] LOOK_ASSIST applied")));
+        ASSERT_EQ(m.unasked, text.contains(QStringLiteral("[BATCH] DUAL_ISO_PIXELS decision=found ")));
+        for( const char *frame : { "levels/levels_000000.dng", "levels/levels_000001.dng" } )
+            ASSERT_TRUE(QFileInfo::exists(QDir(in(out)).filePath(QString::fromLatin1(frame))));
+        return text;
+    };
+    const auto firstFrame = [&](const char *out) {
+        QFile f(QDir(in(out)).filePath(QStringLiteral("levels/levels_000000.dng")));
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        return f.readAll();
+    };
+    DisoResume r;
+    attempt("first.marxml", "out", "first.log", first, false);
+    r.firstMatch = matchInRecord(in("out"));
+    const QByteArray firstPicture = firstFrame("out");
+    attempt("second.marxml", "other", "other.log", second, false);
+    const QByteArray otherPicture = firstFrame("other");
+    r.samePicture = otherPicture == firstPicture;
+    if( !finished ) ASSERT_TRUE(QFile::remove(in("out/levels/levels_000001.dng")));
+    /* a few bytes after the end of the finished frame: its picture and its levels stay readable, and no export writes them */
+    const QByteArray mark("finished before the resume");
+    {
+        QFile finished(in("out/levels/levels_000000.dng"));
+        ASSERT_TRUE(finished.open(QIODevice::Append));
+        ASSERT_EQ(mark.size(), finished.write(mark));
+    }
+    if( cutBefore )
+    {
+        QFile record(in("out/levels/levels.rawlevels"));
+        ASSERT_TRUE(record.open(QIODevice::ReadWrite));
+        const qsizetype at = record.readAll().indexOf(cutBefore);
+        ASSERT_TRUE(at > 0);
+        ASSERT_TRUE(record.resize(at));
+    }
+    const QString log = attempt("second.marxml", "out", "second.log", second, true);
+    r.secondMatch = matchInRecord(in("out"));
+    const QByteArray after = firstFrame("out");
+    const bool kept = after == firstPicture + mark;
+    r.credited = kept && ( finished ? log.contains(QStringLiteral(" already_complete existing=2 "))
+                                    : log.contains(QStringLiteral(" advancing cutIn=2 (was 1)")) && log.contains(QStringLiteral(" credit=1")) );
+    r.rowPhaseUnknown = log.contains(finished ? QStringLiteral(" no_advance firstMissing=none ") : QStringLiteral(" no_advance firstMissing=2 "))
+        && log.contains(QStringLiteral(" levels_changed=no reason=dual_iso_row_phase_of_finished_frames_unknown"));
+    std::printf("    %s: '%s' then '%s', %s, %s, %s picture\n", name, r.firstMatch.c_str(), r.secondMatch.c_str(),
+                kept ? "the finished frame is still there" : "the first frame was written again", r.credited ? "continued" : "not continued",
+                r.samePicture ? "the same" : "another");
+    /* either the marked file is untouched and the log says so, or the frame is the one that the second settings write into an empty folder */
+    ASSERT_EQ(!r.credited && !r.rowPhaseUnknown, log.contains(QStringLiteral(" levels_changed=differs")));
+    ASSERT_FALSE(r.credited && r.rowPhaseUnknown);
+    ASSERT_TRUE(r.credited || after == otherPicture);
+    return r;
+}
+
+}
+
+/* The writer turns the raw fixes on when Look Assist was applied, so a forced clip is merged although its receipt has them off. The record of
+ * 3593a412 looked at the receipt alone: frames of pattern 1 were continued with frames of pattern 3. */
+TEST(BatchRunnerCli, DisoMatchCountsWhenOnlyLookAssistTurnsTheRawFixesOn)
+{
+    const DisoResume preview = resumeWithOtherMatch("Preview, pattern 1 and 3", { 2, false, true, 1 }, { 2, false, true, 3 });
+    const DisoResume on = resumeWithOtherMatch("On, pattern 1 and 3", { 1, false, true, 1, -400, 0 }, { 1, false, true, 3, -400, 0 });
+    ASSERT_FALSE(preview.samePicture);
+    ASSERT_FALSE(on.samePicture);
+    ASSERT_FALSE(preview.credited);
+    ASSERT_FALSE(on.credited);
+    /* in such a record the match stands after the grade of Look Assist, and nothing stands after it */
+    ASSERT_EQ(std::string("match=preview/1 end"), preview.firstMatch);
+    ASSERT_EQ(std::string("match=preview/3 end"), preview.secondMatch);
+    ASSERT_EQ(std::string("match=-400/0/1 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), on.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/3 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), on.secondMatch);
+}
+
+/* Preview keeps the pattern of its first frame whatever the diagnostic switch says. The record of 3593a412 named the switch, so a finished
+ * frame was removed and written again. */
+TEST(BatchRunnerCli, DisoMatchOfAPreviewDoesNotNameThePhaseSwitch)
+{
+    const DisoResume r = resumeWithOtherMatch("Preview, switch unset and 0", { 2, true, false, 0 }, { 2, true, false, 0, 1, -1, "0" });
+    ASSERT_TRUE(r.samePicture);
+    ASSERT_TRUE(r.credited);
+    ASSERT_EQ(std::string("match=preview/0 end"), r.firstMatch);
+    ASSERT_EQ(std::string("match=preview/0 end"), r.secondMatch);
+    /* "Auto Detect Every Frame" (5) is the same as automatic in Preview */
+    const DisoResume every = resumeWithOtherMatch("Preview, pattern 0 and 5", { 2, true, false, 0 }, { 2, true, false, 5 });
+    ASSERT_TRUE(every.samePicture);
+    ASSERT_TRUE(every.credited);
+}
+
+/* Preview reads neither the EV nor the black delta. */
+TEST(BatchRunnerCli, DisoMatchOfAPreviewDoesNotNameTheEvAndTheBlackDelta)
+{
+    const DisoResume r = resumeWithOtherMatch("Preview, -400/0 and -600/7", { 2, true, false, 2, -400, 0 }, { 2, true, false, 2, -600, 7 });
+    ASSERT_TRUE(r.samePicture);
+    ASSERT_TRUE(r.credited);
+    ASSERT_EQ(std::string("match=preview/2 end"), r.firstMatch);
+    ASSERT_EQ(std::string("match=preview/2 end"), r.secondMatch);
+}
+
+/* Preview has no reconstruction, so the settings of one change no frame. */
+TEST(BatchRunnerCli, DisoMatchOfAPreviewDoesNotNameTheReconstruction)
+{
+    DisoMatch amaze = { 2, true, false, 2 };
+    amaze.interpolation = 0;
+    amaze.aliasMap = 1;
+    amaze.fullRes = 1;
+    const DisoResume r = resumeWithOtherMatch("Preview, another reconstruction", { 2, true, false, 2 }, amaze);
+    ASSERT_TRUE(r.samePicture);
+    ASSERT_TRUE(r.credited);
+    ASSERT_EQ(std::string("match=preview/2 end"), r.firstMatch);
+    ASSERT_EQ(std::string("match=preview/2 end"), r.secondMatch);
+}
+
+/* r21: a clip that a fresh receipt finds goes through the full reconstruction, so AMaZE and Mean23, the alias map and the full-resolution
+ * blending write other pixels with the same levels. The record of d09c8185 named none of them, and the finished frame was continued. */
+TEST(BatchRunnerCli, DisoMatchNamesTheReconstructionOfOn)
+{
+    DisoMatch amaze = { 1, true, false, 0 };
+    amaze.unasked = true;
+    amaze.interpolation = 0;
+    DisoMatch mean = amaze;
+    mean.interpolation = 1;
+    const DisoResume found = resumeWithOtherMatch("found by its pixels, AMaZE and Mean23", amaze, mean);
+    ASSERT_FALSE(found.samePicture);
+    ASSERT_FALSE(found.credited);
+    ASSERT_FALSE(found.rowPhaseUnknown);   /* the record is another one, and that is the reason */
+    ASSERT_EQ(std::string("match=1/-1/0/each interpolation=0 aliasmap=0 fullres=0 chroma=0 end"), found.firstMatch);
+    ASSERT_EQ(std::string("match=1/-1/0/each interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), found.secondMatch);
+
+    DisoMatch plain = { 1, true, false, 2, -400, 0 };
+    plain.fullRes = 1;
+    DisoMatch alias = plain;
+    alias.aliasMap = 1;
+    const DisoResume map = resumeWithOtherMatch("On, alias map off and on", plain, alias);
+    ASSERT_FALSE(map.samePicture);
+    ASSERT_FALSE(map.credited);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=1 chroma=0 end"), map.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=1 fullres=1 chroma=0 end"), map.secondMatch);
+
+    DisoMatch half = plain;
+    half.fullRes = 0;
+    const DisoResume blending = resumeWithOtherMatch("On, full-resolution blending on and off", plain, half);
+    ASSERT_FALSE(blending.samePicture);
+    ASSERT_FALSE(blending.credited);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), blending.secondMatch);
+
+    /* the same settings again: the finished frame stays */
+    const DisoResume again = resumeWithOtherMatch("On, nothing changed", plain, plain);
+    ASSERT_TRUE(again.samePicture);
+    ASSERT_TRUE(again.credited);
+}
+
+/* r23 (sol key on 89dee155, blocker 1): a clip that the export itself found has an automatic row pattern, and a frame too weak to show its phase
+ * takes the one of the frame before it. A resume skips that frame, so it credits none, also of a finished export, and the log says why. These two
+ * recorded frames both show their phase, so the pictures here are equal either way; the other picture is in the row
+ * DualIsoPixelCheckPipeline.AResumeLosesThePhaseThatAFlatFrameTakesFromTheFrameBefore. */
+TEST(BatchRunnerCli, DisoMatchOfAClipThatThisExportFoundCreditsNoFrame)
+{
+    DisoMatch found = { 1, true, false, 0 };
+    found.unasked = true;
+    const DisoMatch held = { 1, true, false, 0 };   /* the same match, and the receipt holds the forced mode already */
+    for( const bool finished : { false, true } )
+    {
+        const DisoResume byThisExport = resumeWithOtherMatch(finished ? "found, finished export" : "found, one frame missing", found, found,
+                                                             nullptr, finished);
+        ASSERT_TRUE(byThisExport.samePicture);
+        ASSERT_FALSE(byThisExport.credited);
+        ASSERT_TRUE(byThisExport.rowPhaseUnknown);
+        const DisoResume byTheReceipt = resumeWithOtherMatch(finished ? "held, finished export" : "held, one frame missing", held, held,
+                                                             nullptr, finished);
+        ASSERT_TRUE(byTheReceipt.credited);
+        ASSERT_EQ(byThisExport.secondMatch, byTheReceipt.secondMatch);
+        ASSERT_EQ(std::string("match=1/-1/0/each interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), byTheReceipt.secondMatch);
+    }
+    for( const int pattern : { 2, 5 } )
+        ASSERT_TRUE(resumeWithOtherMatch(pattern == 2 ? "On, pattern 2" : "On, Auto Detect Every Frame", { 1, true, false, pattern, -400, 0 },
+                                         { 1, true, false, pattern, -400, 0 }).credited);
+    ASSERT_TRUE(resumeWithOtherMatch("Off", { 0, true, false, 0 }, { 0, true, false, 0 }).credited);
+}
+
+/* r23 (adversary ac889d8d A1, A2): the finished frames of such a clip are written again in their place. The first form of r23 removed the record
+ * and every frame of the range first: a resume of one frame left a finished export without its record, and a resume that could not replace one
+ * frame had already lost the others. */
+TEST(BatchRunnerCli, DisoMatchOfAFoundClipKeepsItsFinishedExportWhileItIsWrittenAgain)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = clipThatHidesItsDualIso(dir);
+    ASSERT_TRUE(!clip.isEmpty());
+    const auto in = [&dir](const char *leaf) { return QDir(dir.path()).filePath(QString::fromLatin1(leaf)); };
+    const auto bytesOf = [&in](const char *leaf) {
+        QFile f(in(leaf));
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        return f.readAll();
+    };
+    const char *frame0 = "out/levels/levels_000000.dng";
+    const char *frame1 = "out/levels/levels_000001.dng";
+    const char *record = "out/levels/levels.rawlevels";
+    DisoMatch found = { 1, true, false, 0 };
+    found.unasked = true;
+    ASSERT_TRUE(writeDisoReceipt(in("found.marxml"), found));
+    const DisoPhaseScope phase(nullptr);
+    const DisoBakeScope bake(nullptr);
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("first.log"), false, 3));
+    const QByteArray picture0 = bytesOf(frame0);
+    const QByteArray picture1 = bytesOf(frame1);
+    const QByteArray recorded = bytesOf(record);
+    ASSERT_TRUE(!recorded.isEmpty());
+    /* a few bytes after the end of each frame: gone exactly when the frame is written again */
+    const QByteArray mark("finished before the resume");
+    const auto markFrame = [&](const char *leaf) {
+        QFile f(in(leaf));
+        ASSERT_TRUE(f.open(QIODevice::Append));
+        ASSERT_EQ(mark.size(), f.write(mark));
+    };
+    const QString why = QStringLiteral(" no_advance firstMissing=none cutIn=1 partialsRemoved=0 "
+                                       "levels_changed=no reason=dual_iso_row_phase_of_finished_frames_unknown");
+
+    /* one frame of a finished export: that frame is written again, and the other one and the record stay */
+    markFrame(frame0);
+    markFrame(frame1);
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("one.log"), true, 1));
+    ASSERT_TRUE(readText(in("one.log")).contains(why));
+    ASSERT_TRUE(bytesOf(frame0) == picture0);
+    ASSERT_TRUE(bytesOf(frame1) == picture1 + mark);
+    ASSERT_TRUE(bytesOf(record) == recorded);
+
+#ifdef Q_OS_WIN
+    /* the second frame cannot be replaced: the export fails and says so, and both frames and the record are still there */
+    const HANDLE held = holdReadOnlyShare(in(frame1));
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    const int heldExit = runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("held.log"), true, 3);
+    CloseHandle(held);
+    std::printf("    the second frame held open: exit=%d first=%d second=%d record=%d\n", heldExit, QFileInfo::exists(in(frame0)) ? 1 : 0,
+                QFileInfo::exists(in(frame1)) ? 1 : 0, QFileInfo::exists(in(record)) ? 1 : 0);
+    ASSERT_TRUE(heldExit != 0);
+    ASSERT_TRUE(readText(in("held.log")).contains(why));
+    ASSERT_TRUE(QFileInfo::exists(in(frame0)) && QFileInfo::exists(in(frame1)) && QFileInfo::exists(in(record)));
+    ASSERT_TRUE(bytesOf(frame0) == picture0);
+    ASSERT_TRUE(bytesOf(frame1) == picture1 + mark);
+    ASSERT_TRUE(bytesOf(record) == recorded);
+#endif
+
+    /* and the next resume writes both */
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, in("out"), in("found.marxml"), in("again.log"), true, 3));
+    ASSERT_TRUE(bytesOf(frame0) == picture0);
+    ASSERT_TRUE(bytesOf(frame1) == picture1);
+    ASSERT_TRUE(bytesOf(record) == recorded);
+}
+
+/* r21 (adversary 73129fb6 A1): the same reconstruction smooths the colours when MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH is set, to any value. Without
+ * the switch the writer turns the smoothing off, so what the receipt says about it changes no frame. */
+TEST(BatchRunnerCli, DisoMatchNamesTheChromaSmoothingThatTheWriterLeavesOn)
+{
+    DisoMatch off = { 1, true, false, 2, -400, 0 };
+    off.chroma = 1;
+    DisoMatch baked = off;
+    baked.bake = "0";
+    const DisoResume r = resumeWithOtherMatch("On, chroma smoothing turned off and left on", off, baked);
+    ASSERT_FALSE(r.samePicture);
+    ASSERT_FALSE(r.credited);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), r.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=1 end"), r.secondMatch);
+    const DisoResume unused = resumeWithOtherMatch("On, another smoothing in the receipt, turned off", { 1, true, false, 2, -400, 0 }, off);
+    ASSERT_TRUE(unused.samePicture);
+    ASSERT_TRUE(unused.credited);
+}
+
+/* r21: a record that lost its end. Cut before "/held", the record of d09c8185 for a held row pattern was the record of a pattern found in each
+ * frame, and the finished frame was continued under the other policy. */
+TEST(BatchRunnerCli, DisoMatchOfARecordThatWasCutShortDoesNotCount)
+{
+    const DisoMatch each = { 1, true, false, 0, -400, 0 };
+    const DisoMatch held = { 1, true, false, 0, -400, 0, "0" };
+    const DisoResume policy = resumeWithOtherMatch("On, held, cut before /held, then found in each frame", held, each, "/held");
+    ASSERT_FALSE(policy.credited);
+    ASSERT_EQ(std::string("match=-400/0/0/held interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), policy.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/0/each interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), policy.secondMatch);
+    /* without its closing mark it does not count for the same settings either */
+    const DisoResume open = resumeWithOtherMatch("On, cut before the closing mark", each, each, " end");
+    ASSERT_TRUE(open.samePicture);
+    ASSERT_FALSE(open.credited);
+}
+
+/* The codec "fast-pass" copies the recorded frames, so nothing is merged and another match changes no frame. The lossless codec merges like the
+ * uncompressed one. Look Assist is on in every case: without it, such a fast-pass export of a clip in On or Preview fails its check of the
+ * written levels and leaves no record. */
+TEST(BatchRunnerCli, DisoMatchIsNotNamedWhenTheRecordedFramesAreCopied)
+{
+    for( const int mode : { 1, 2 } )
+    {
+        const DisoResume r = resumeWithOtherMatch(mode == 1 ? "On, fast-pass" : "Preview, fast-pass",
+            { mode, false, true, 1, -400, 0, nullptr, 2 }, { mode, false, true, 3, -600, 7, nullptr, 2 });
+        ASSERT_TRUE(r.samePicture);
+        ASSERT_TRUE(r.credited);
+        ASSERT_EQ(std::string(), r.firstMatch);
+        ASSERT_EQ(std::string(), r.secondMatch);
+    }
+    const DisoResume lossless = resumeWithOtherMatch("Preview, lossless", { 2, false, true, 1, 1, -1, nullptr, 1 },
+                                                     { 2, false, true, 3, 1, -1, nullptr, 1 });
+    ASSERT_FALSE(lossless.samePicture);
+    ASSERT_FALSE(lossless.credited);
+    ASSERT_EQ(std::string("match=preview/1 end"), lossless.firstMatch);
+    ASSERT_EQ(std::string("match=preview/3 end"), lossless.secondMatch);
+    /* a Motion Cam clip is decoded and fixed with every codec */
+    ASSERT_TRUE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG_FAST, false));
+    ASSERT_FALSE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG_FAST, true));
+    ASSERT_FALSE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG, false));
+    ASSERT_FALSE(CdngSequenceExport::writesRecordedFrames(CODEC_CDNG_LOSSLESS, false));
+}
+
+/* What 3593a412 did right already. */
+TEST(BatchRunnerCli, DisoMatchControls)
+{
+    const DisoResume phase = resumeWithOtherMatch("On, switch unset and 0", { 1, true, false, 0, -400, 0 }, { 1, true, false, 0, -400, 0, "0" });
+    ASSERT_FALSE(phase.credited);
+    ASSERT_EQ(std::string("match=-400/0/0/each interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), phase.firstMatch);
+    ASSERT_EQ(std::string("match=-400/0/0/held interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), phase.secondMatch);
+    const DisoResume values = resumeWithOtherMatch("On, -400/0 and -600/7", { 1, true, false, 2, -400, 0 }, { 1, true, false, 2, -600, 7 });
+    ASSERT_FALSE(values.credited);
+    ASSERT_EQ(std::string("match=-400/0/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), values.firstMatch);
+    ASSERT_EQ(std::string("match=-600/7/2 interpolation=1 aliasmap=0 fullres=0 chroma=0 end"), values.secondMatch);
+    const DisoResume pattern = resumeWithOtherMatch("Preview with raw fixes, pattern 1 and 3", { 2, true, false, 1 }, { 2, true, false, 3 });
+    ASSERT_FALSE(pattern.samePicture);
+    ASSERT_FALSE(pattern.credited);
+    /* nothing is merged with the mode Off, or without the raw fixes: no match in the record, and the frames count */
+    for( const bool rawFixes : { true, false } )
+    {
+        const int mode = rawFixes ? 0 : 2;
+        const DisoResume none = resumeWithOtherMatch(rawFixes ? "Off" : "Preview without raw fixes", { mode, rawFixes, false, 1, -400, 0 },
+                                                     { mode, rawFixes, false, 3, -600, 7 });
+        ASSERT_TRUE(none.samePicture);
+        ASSERT_TRUE(none.credited);
+        ASSERT_EQ(std::string(), none.firstMatch);
+        ASSERT_EQ(std::string(), none.secondMatch);
+    }
 }
 
 /* BATCH-SCALE-POOL-HOIST-1 r5 (sol r2 2, fable r2 B1): the rendered export makes a scaled clip's worker pool, vars and

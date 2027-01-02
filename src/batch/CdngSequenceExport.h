@@ -68,6 +68,20 @@ public:
         return cutIn > 0 ? cutIn - 1 : 0;
     }
 
+    /* Whether the DNGs are written with the raw fixes on: the receipt has them on, or Look Assist was applied. The writer, the levels that a
+     * DNG is checked against and the record of --resume all ask here. */
+    static bool writesWithRawFixes( bool rawFixEnabled, bool lookAssistApplied )
+    {
+        return rawFixEnabled || lookAssistApplied;
+    }
+
+    /* Whether the DNGs hold the recorded frames unchanged (codec "fast-pass", dng.c), so no raw fix and no Dual ISO merge is in them. The
+     * frames of a Motion Cam clip are decoded and fixed with every codec. */
+    static bool writesRecordedFrames( int codecProfile, bool motionCamClip )
+    {
+        return codecProfile == CODEC_CDNG_FAST && !motionCamClip;
+    }
+
     static uint32_t cutOutClampedForMaxFrames( uint32_t cutIn,
                                                uint32_t cutOut,
                                                uint32_t maxFrames )

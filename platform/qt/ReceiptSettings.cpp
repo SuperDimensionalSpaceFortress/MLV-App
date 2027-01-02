@@ -70,6 +70,7 @@ ReceiptSettings::ReceiptSettings()
     m_dualIsoPattern = 0;
     m_dualIsoEvCorrection = 0;
     m_dualIsoBlackDelta = 0;
+    m_dualIsoPixelCheck = 0;
     m_dualIsoInt = 0;
     m_dualIsoAliasMap = 0;
     m_dualIsoFrBlending = 1;

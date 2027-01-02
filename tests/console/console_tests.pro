@@ -41,6 +41,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
     $$REPO_ROOT/src/batch/RawLevelsValidator.cpp \
+    $$REPO_ROOT/src/batch/DualIsoPixelCheck.cpp \
+    $$REPO_ROOT/tests/console/test_dual_iso_pixel_check.cpp \
     $$REPO_ROOT/tests/console/test_raw_levels_validator.cpp \
     $$REPO_ROOT/tests/console/stubs/pipeline_stubs.cpp \
     $$REPO_ROOT/tests/console/test_main.cpp \

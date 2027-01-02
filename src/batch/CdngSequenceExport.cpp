@@ -135,7 +135,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
     llrpResetBpmStatus(mlvObject);
     llrpComputeStripesOn(mlvObject);
     mlvObject->current_cached_frame_active = 0;
-    if( rawFixEnabled || applyLookAssistDngDefaults )
+    if( writesWithRawFixes( rawFixEnabled, applyLookAssistDngDefaults ) )
     {
         mlvObject->llrawproc->fix_raw = 1;
     }

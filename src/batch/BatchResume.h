@@ -121,6 +121,57 @@ inline std::string rawLevelsRecord( int black, int white, int source, bool rawFi
          + " la=" + ( lookAssistApplied ? "1" : "0" );
 }
 
+/* AUTO-DISO-PIXEL-RESCUE-1: the record of a forced clip that the writer merges: the whole record of any other clip, and after it what its frames
+ * are merged with, so frames of another merge are not continued. mergedMode is the Dual ISO mode of such a clip, and 0 for every other clip,
+ * whose record stays as it is. An earlier build wrote no match, or no reconstruction, so an export of a merged forced clip starts again once.
+ * Preview (2) uses only the row pattern (diso_get_preview): 1 to 4 is used as it is, anything else is found in the first frame and then kept,
+ * whatever MLVAPP_DISO_PER_FRAME_PHASE says. On (1) uses EV, black delta and pattern (dualisopixels::forcedMatchOf) and the four settings of
+ * the reconstruction (diso_get_full20bit); chromaSmooth is the one the writer leaves on, 0 in an ordinary export. With an automatic pattern (0)
+ * the rows are found in each frame, or held from the first one (rowsFoundPerFrame false, MLVAPP_DISO_PER_FRAME_PHASE=0); both have a word of
+ * their own.
+ * A record that was cut short is no record: this one alone begins with "merged" and ends with "end", and "end" stands nowhere else in it. So a
+ * shorter piece of it is neither the record of another merge nor the record of a clip that is not merged. */
+inline std::string recordOfMergedClip( const std::string &record, int mergedMode, int evSlider, int blackDelta, int pattern,
+                                       bool rowsFoundPerFrame, int interpolation, int aliasMap, int fullResBlending,
+                                       int chromaSmooth )
+{
+    std::string match;
+    if( mergedMode == 2 ) match = "preview/" + std::to_string( pattern >= 1 && pattern <= 4 ? pattern : 0 );
+    else if( mergedMode == 1 )
+    {
+        match = std::to_string( evSlider ) + "/" + std::to_string( blackDelta ) + "/" + std::to_string( pattern );
+        if( pattern == 0 ) match += rowsFoundPerFrame ? "/each" : "/held";
+        match += " interpolation=" + std::to_string( interpolation ) + " aliasmap=" + ( aliasMap ? "1" : "0" )
+               + " fullres=" + ( fullResBlending ? "1" : "0" )
+               + " chroma=" + std::to_string( chromaSmooth >= 1 && chromaSmooth <= 3 ? chromaSmooth : 0 );
+    }
+    else return record;
+    return "merged " + record + " match=" + match + " end";
+}
+
+/* AUTO-DISO-PIXEL-RESCUE-1: whether a resume may leave the finished frames of a clip as they are. foundByThisExport: the receipt did not hold
+ * the forced mode, this export found the clip by its pixels. merged: the writer merges the frames. automaticPattern: no row pattern was picked.
+ * recordMatches: the record beside the frames names exactly what this attempt writes.
+ * With an automatic pattern a frame too weak to show its row phase takes the phase of the frame merged before it (dualiso.c). A resume skips the
+ * finished frames and the record does not hold their phase, so such a clip is written again from its first frame, also when every frame is
+ * there: a complete set can come from exports of two ranges. A picked pattern and "Auto Detect Every Frame" need no other frame. A receipt that
+ * already holds the forced mode keeps its credit, as on master. */
+enum class FinishedFrames { Continue, OtherRecord, RowPhaseUnknown };
+inline FinishedFrames finishedFrames( bool foundByThisExport, bool merged, bool automaticPattern, bool recordMatches )
+{
+    if( !recordMatches ) return FinishedFrames::OtherRecord;
+    if( foundByThisExport && merged && automaticPattern ) return FinishedFrames::RowPhaseUnknown;
+    return FinishedFrames::Continue;
+}
+
+/* AUTO-DISO-PIXEL-RESCUE-1: whether an export writes <clip>.wav. The sound is written before the first frame, so finished frames have theirs, and
+ * it is cut to the range of the attempt: a resume that writes finished frames again (RowPhaseUnknown) leaves the sound alone, as a resume that
+ * continues them does. Without this a --resume --max-frames 1 cut the sound of a finished export to one frame. */
+inline bool writesAudio( bool fromTheFirstFrame, bool finishedFramesWrittenAgain )
+{
+    return fromTheFirstFrame && !finishedFramesWrittenAgain;
+}
+
 /* r17 (adversary 25011b28 A1): whether a levels record may vouch for frames written while the DNG properties file had the
  * digest dngPropertiesAtPublish ("" when absent). The writer re-reads that file for EVERY frame (dng_fill_header), so no
  * digest taken around the export proves which levels each frame got: a change restored before the endpoint digest, or a

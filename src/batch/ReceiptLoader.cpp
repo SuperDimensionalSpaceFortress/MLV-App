@@ -3,6 +3,7 @@
 #include "LookAssistAnalysis.h"
 #include "ReceiptXmlWalk.h"
 #include "RawLevelsReceiptXml.h"
+#include "DualIsoPixelCheckXml.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
 
@@ -267,6 +268,7 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
     receipt->setDualIsoPattern( 0 );
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
+    receipt->setDualIsoPixelCheck( dualisopixels::kCheckWithoutTag );
     receipt->setVerticalStripes( 0 );
     receipt->setFocusPixels( 0 );
     receipt->setBadPixels( 0 );
@@ -707,6 +709,10 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             Rxml->readNext();
         }
         else if( readRawLevelsElement( Rxml, receipt, version ) )
+        {
+            Rxml->readNext();
+        }
+        else if( dualisopixels::readReceiptXmlElement( Rxml, receipt ) )
         {
             Rxml->readNext();
         }

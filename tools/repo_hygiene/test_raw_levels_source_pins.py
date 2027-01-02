@@ -97,7 +97,7 @@ class RawLevelsSourcePins(unittest.TestCase):
 
     def test_gui_shim_calls_the_shared_resolver_with_the_shared_policy_builder(self):
         source = _read("platform", "qt", "MainWindow.cpp")
-        self.assertIn("void MainWindow::resolveRawLevelsForReceipt(", source)
+        self.assertIn("bool MainWindow::resolveRawLevelsForReceipt(", source)
         self.assertIn("rawlevels::resolveReceiptRawLevels(", source)
         self.assertIn("rawLevelsImportPolicy(", source)
         self.assertIn('"rawLevelsValidateOnImport"', source)

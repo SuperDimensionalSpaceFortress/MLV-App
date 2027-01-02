@@ -3,6 +3,7 @@
 #include "BatchLogger.h"
 #include "LookAssistAnalysis.h"
 #include "RawLevelsValidator.h"
+#include "DualIsoPixelCheck.h"
 #include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
 extern "C" {
@@ -605,6 +606,15 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
  * ORDERING matches setSliders() exactly.
  * ----------------------------------------------------------------------- */
 
+/* AUTO-DISO-PIXEL-RESCUE-1: the match of a forced clip, as dualisopixels::forcedMatchOf reads it from the receipt, into the decoder. */
+static void setForcedMatch( llrawprocObject_t *raw, const dualisopixels::ForcedMatch &match )
+{
+    raw->diso_pattern = match.pattern;
+    raw->diso_auto_correction = -2;
+    raw->diso_ev_correction = match.ev();
+    raw->diso_black_delta = match.blackDelta;
+}
+
 bool ReceiptApplier::hasLiveDualIsoCalibration(ReceiptSettings &receipt)
 {
     // Fast previews set autoCorrected without populating the HQ sliders.
@@ -718,6 +728,13 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         const auto resolution = rawlevels::resolveReceiptRawLevels( receipt, mlvObject, *rawLevels, reader );
         if( expired && expired() ) return;
         BatchLogger::out( QStringLiteral( "[BATCH] RAW_LEVELS %1\n" ).arg( rawlevels::formatRawLevelsFields( resolution ) ) );
+
+        /* AUTO-DISO-PIXEL-RESCUE-1: a clip with Dual ISO rows and no Dual ISO header gets the forced mode (setSliders asks
+         * at the same place). */
+        const auto pixelCheck = dualisopixels::resolveReceiptDualIso( receipt, mlvObject, *rawLevels, reader );
+        if( expired && expired() ) return;
+        if( pixelCheck.asked || pixelCheck.validationOff )
+            BatchLogger::out( QStringLiteral( "[BATCH] DUAL_ISO_PIXELS %1\n" ).arg( dualisopixels::formatFields( pixelCheck ) ) );
     }
 
     /* Step 1: Resolve dualIsoForced (-1 = uninitialized) */
@@ -751,6 +768,7 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
 
     /* Step 4: Handle auto-corrected vs non-auto-corrected dual ISO */
     const int requestedDualIsoMode = receipt->dualIso();
+    const dualisopixels::ForcedMatch forcedMatch = dualisopixels::forcedMatchOf( *receipt );
     if( !receipt->dualIsoAutoCorrected() )
     {
         if( requestedDualIsoMode != 2 && receipt->dualIsoForced() == DISO_VALID )
@@ -788,25 +806,13 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         }
 
         /* Forced overrides — after the above branches */
-        if( receipt->dualIsoForced() == DISO_FORCED )
-        {
-            mlvObject->llrawproc->diso_pattern = 0;
-            mlvObject->llrawproc->diso_auto_correction = -2;
-            const int evSliderVal = receipt->dualIsoEvCorrection();
-            const int bdSliderVal = receipt->dualIsoBlackDelta();
-            if( requestedDualIsoMode == DISO_20BIT
-             && ( evSliderVal == 1 || ( evSliderVal <= -100 && evSliderVal >= -1200 ) )
-             && bdSliderVal >= -1 && bdSliderVal <= 100 )
-            {
-                mlvObject->llrawproc->diso_ev_correction = evSliderVal == 1 ? 1.0 : evSliderVal / 200.0;
-                mlvObject->llrawproc->diso_black_delta = bdSliderVal;
-            }
-            else
-            {
-                mlvObject->llrawproc->diso_ev_correction = 1;
-                mlvObject->llrawproc->diso_black_delta = -1;
-            }
-        }
+        if( receipt->dualIsoForced() == DISO_FORCED ) setForcedMatch( mlvObject->llrawproc, forcedMatch );
+    }
+    else if( receipt->dualIsoForced() == DISO_FORCED )
+    {
+        /* AUTO-DISO-PIXEL-RESCUE-1: a forced clip is always matched by histogram, because its two ISO values are the same. The method has
+         * no effect while EV and black delta are both explicit. */
+        setForcedMatch( mlvObject->llrawproc, forcedMatch );
     }
     else
     {
@@ -866,6 +872,13 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         raw->diso_auto_correction = receipt->dualIsoForced() == DISO_FORCED ? -2 : -1;
         raw->analysis_calibration = { raw->diso_pattern, raw->diso_auto_correction,
                                       raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
+    }
+    else if( selection == DualIsoSelection::ImportedReceipt && receipt->dualIsoForced() == DISO_FORCED && receipt->dualIso() == DISO_20BIT )
+    {
+        /* AUTO-DISO-PIXEL-RESCUE-1: an isolated read starts from this seed and not from the fields above, so without it Look Assist
+         * measured a forced clip with an automatic match while the frames are merged with the match of the receipt. Also with an EV that no
+         * merge works with: the isolated read is refused then, as the frames are. */
+        mlvObject->llrawproc->analysis_calibration = { forcedMatch.pattern, -2, forcedMatch.ev(), forcedMatch.blackDelta, 0, 0, 0 };
     }
     processingSetBlackAndWhiteLevel( mlvObject->processing,
                                      getMlvBlackLevel( mlvObject ),
