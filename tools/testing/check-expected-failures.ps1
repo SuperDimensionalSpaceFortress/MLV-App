@@ -1,8 +1,9 @@
 # Machine-checked TESTS gate: compares a pipeline-suite output (the raw text
 # captured from run-windows-test.ps1) against tests/pipeline/expected-failures.txt.
 # Exit 0 = observed failures are a subset of the manifest (newly-passing names
-# are listed for pruning). Exit 1 = NEW failure names (regression). Exit 2 =
-# usage/input error.
+# are listed for pruning). Exit 1 = NEW failure names (regression), or, on a
+# self-hosted runner only, an AVX2 capability skip, a skipped or unclear route,
+# or a nonempty MLVAPP_DISABLE_AVX2_* switch. Exit 2 = usage/input error.
 param(
     [Parameter(Mandatory = $true)][string]$SuiteOutput,
     [string]$Manifest = ""
@@ -40,22 +41,58 @@ if ($new.Count -gt 0) {
     exit 1
 }
 
-# CI-MQ-SELF-HOSTED-RUNNERS-1 r17: on self-hosted runners, fail closed if ANY AVX2
-# capability/parity oracle skips (HQ, alias-map, debayer, rowscale, processed8, AMaZE,
-# or future siblings), matching after ANSI-stripping so escape codes cannot evade it.
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r17: on self-hosted runners, fail closed on a [SKIP] row whose reason names AVX2
+# (capability/parity oracles: HQ, alias-map, debayer, rowscale, processed8, AMaZE, or future siblings),
+# matched after stripping ESC-prefixed SGR colour codes; a code written in another form is not stripped.
+#
+# CI-MQ-SELF-HOSTED-AVX2-ROUTE-SKIP-1: two ways an AVX2 half goes unrun while every test passes.
+# A test can report one route of a parity pair as skipped (route<N>=SKIPPED), and a per-kernel
+# MLVAPP_DISABLE_AVX2_* switch can turn an AVX2 path off and print nothing. This script runs in
+# the step's own process, so it sees the environment the suite inherited. The plain
+# MLVAPP_DISABLE_AVX2 is not listed here: the workflow steps clear it.
+#
+# This scan runs after the check for unexpected failures above, so an unexpected [FAIL] ends the script first.
+# A line that begins with a route tag must match the full grammar, $allRoutesRan: AVX2 on and every route exactly RUN.
+# A tag further inside a line is read by the looser $skippedRoute, because the workflow joins stdout and stderr and a
+# record can follow text without a line end. A printed path can fail either rule. That is on purpose: a false alarm is
+# loud, a missed skip is not. The report names each distinct line.
+# Known limit: a record that is cut off can pass, for example one with avx2=1 that ends after route1=RUN.
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+    $routeTag = '^\s*\[[\w.-]+-routes\]'
+    $allRoutesRan = $routeTag + '\s+test=\S+\s+avx2=0*[1-9]\d*(?:\s+route\d+=(?-i:RUN))+\s*$'
+    $avx2Off = '0+(?:(?:\s+r(?:o(?:u(?:te?)?)?)?)?\s*$|\s(?:[^\\/]*\s)?route\d+(?:\s*$|=(?![\\/])))'
+    $routeNotRun = '\d+\s(?:[^\\/]*\s)?route\d+(?:\s*$|=(?![\\/]|(?-i:RUN)(?:\s|$)))'
+    $skippedRoute = '\[[\w.-]+-routes\]\s+test=\S+\s+avx2=(?:' + $avx2Off + '|' + $routeNotRun + ')'
     $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
+    $routeSkips = @()
     foreach ($line in $rawLines) {
-        $clean = $line -replace '\x1b\[[0-9;]*m', ''
+        $clean = $line -replace '\x1b\[[0-9;:]*m', ''
         if ($clean -match '\[SKIP\]\s+(\S+)\s+-.*AVX2') {
             $avxSkips += $Matches[1]
         }
+        if (($clean -match $routeTag -and $clean -notmatch $allRoutesRan) -or $clean -match $skippedRoute) {
+            $routeSkips += $clean.Trim()
+        }
     }
     $avxSkips = @($avxSkips | Select-Object -Unique)
+    $routeSkips = @($routeSkips | Select-Object -Unique)
+    $avxSwitches = @(Get-ChildItem Env: |
+        Where-Object { $_.Name -like 'MLVAPP_DISABLE_AVX2_*' -and -not [string]::IsNullOrEmpty($_.Value) } |
+        ForEach-Object { $_.Name } | Sort-Object)
     if ($avxSkips.Count -gt 0) {
         Write-Host "  FORBIDDEN AVX2 CAPABILITY SKIPS (self-hosted runner lacks AVX2/FMA or env override set):"
         $avxSkips | ForEach-Object { Write-Host "    ! $_" }
+    }
+    if ($routeSkips.Count -gt 0) {
+        Write-Host "  FORBIDDEN SKIPPED ROUTES (a self-hosted runner must run every route; an unclear record counts as skipped):"
+        $routeSkips | ForEach-Object { Write-Host "    ! $_" }
+    }
+    if ($avxSwitches.Count -gt 0) {
+        Write-Host "  FORBIDDEN AVX2 KILL SWITCHES (set in this environment; unset them on the runner):"
+        $avxSwitches | ForEach-Object { Write-Host "    ! $_" }
+    }
+    if (($avxSkips.Count + $routeSkips.Count + $avxSwitches.Count) -gt 0) {
         exit 1
     }
 }
