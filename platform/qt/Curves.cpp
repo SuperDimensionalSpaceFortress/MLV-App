@@ -59,9 +59,10 @@ void Curves::paintElement()
     //If diagram is invisible, width is set to 0 what leads to crashes. So set some width...
     if( m_width < 100 ) m_width = 100;
 
-    //Resize
+    //Resize. The new picture comes before the old one goes: without memory for it, the widget still holds the old one.
+    QImage *pImage = new QImage( SIZEW, SIZEH, QImage::Format_RGBA8888 );
     delete m_pImage;
-    m_pImage = new QImage( SIZEW, SIZEH, QImage::Format_RGBA8888 );
+    m_pImage = pImage;
 
     m_pImage->fill( QColor( 0, 0, 0, 255 ) );
     QPainter painterTc( m_pImage );
@@ -170,15 +171,10 @@ void Curves::setConfiguration(QString config)
     // A text without a usable curve becomes the default curve here and loads
     // like any other: a return kept the curve of the clip before.
     ReceiptSettings::usableGradation( config );
-    for( int i = 0; i < 4; i++ )
+    // The four lines change together, after the last step that can find no memory: lines of two curves would read as an edit of the user.
+    QVector<QPointF> lines[4];
+    for( QVector<QPointF> &line : lines )
     {
-        QVector<QPointF> *line;
-        if( i == 0 ) line = &m_whiteLine;
-        else if( i == 1 ) line = &m_redLine;
-        else if( i == 2 ) line = &m_greenLine;
-        else line = &m_blueLine;
-
-        line->clear();
         //IN-APP-BATCH-PROCESSING-1 (fable key3 B4): a value without a following ';' takes the rest up to the next
         //'?' (or the end), so "0;0;1;1" parses instead of looping forever. Same rule as
         //ReceiptGradeApplier::parseCurveConfiguration.
@@ -200,10 +196,14 @@ void Curves::setConfiguration(QString config)
         {
             float valueX = takeValue().toFloat();
             float valueY = takeValue().toFloat();
-            line->append( QPointF( valueX, valueY ) );
+            line.append( QPointF( valueX, valueY ) );
         }
         config.remove( 0, 1 ); //remove "?"
     }
+    m_whiteLine.swap( lines[0] );
+    m_redLine.swap( lines[1] );
+    m_greenLine.swap( lines[2] );
+    m_blueLine.swap( lines[3] );
     m_LoadAll = true;
     m_loadDefault = linesAreDefault();   // see paintLine
     paintElement();

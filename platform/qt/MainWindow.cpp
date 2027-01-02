@@ -21444,9 +21444,7 @@ void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *recei
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
     const QString curve = lookAssistGradationCurveAfterFilmRestore( ui->labelCurves->configuration(),
                                                                     receipt->lookAssistBaselineGradationCurve() );
-    receipt->setGradationCurve( curve );
-    receipt->setLookAssistBaselineGradationCurve( QString() );
-    ui->labelCurves->setConfiguration( curve );
+    look_assist_lifecycle::putCurveBack( *receipt, curve, [this]( const QString &shown ) { ui->labelCurves->setConfiguration( shown ); } );
 }
 
 // Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over the finished balance, on the receipt and on the curve widget
