@@ -19,10 +19,11 @@ class BadPixelFileHandler
 public:
     BadPixelFileHandler();
     //File OPs
-    static void addPixel( mlvObject_t *pMlvObject, uint32_t x, uint32_t y );
-    static void removePixel( mlvObject_t *pMlvObject, uint32_t x, uint32_t y );
+    static bool addPixel( mlvObject_t *pMlvObject, uint32_t x, uint32_t y );
+    static bool removePixel( mlvObject_t *pMlvObject, uint32_t x, uint32_t y );
     static int deleteCurrentMap( mlvObject_t *pMlvObject );
-    static bool isPixelIncluded( mlvObject_t *pMlvObject, uint32_t x, uint32_t y );
+    static QString mapFilePath( mlvObject_t *pMlvObject );
+    static bool isPixelIncluded( mlvObject_t *pMlvObject, uint32_t x, uint32_t y, bool *readable );
     //Graphics Scene OPs
     static void crossesPrepareAll(mlvObject_t *pMlvObject, QVector<CrossElement *> *pCrossVector, GraphicsPickerScene *pScene);
     static void crossesShowAll( QVector<CrossElement*> *pCrossVector );
