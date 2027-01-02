@@ -70,7 +70,8 @@ suite. The `perf_tests` workflow specifically is documented separately in
   the end. The next run removes the key of a killed run. Exit code 88 means
   that code of the run opened the user's settings, whatever else failed; 87
   that the run got no store and did not start; 89 that the run passed but
-  could not remove its store.
+  could not remove its store. A wrong test selection (see below) is refused
+  before the store is made.
 - `console_tests` also includes a local AVX parity check that builds
   `tests/console/avx_parity_helper.pro` twice (default + `MLVAPP_ENABLE_AVX=1`)
   and asserts both builds render identical frame hashes on the checked-in
@@ -81,6 +82,50 @@ suite. The `perf_tests` workflow specifically is documented separately in
   cached and resolved pattern with its probe flags, and a row-banding metric
   plus a hash of the processed frame. `--synthetic` drives the resolver with a
   phase-rotating 1920x804 scene at a chosen signal level.
+
+### Selecting tests (`console_tests` and `pipeline_tests`)
+
+- `--gtest_filter=<filter>` means the same in both programs: names or prefixes
+  with one trailing `*`, joined with `:`, then optionally `-` and a list to
+  leave out. A comma does not separate names. A filter that starts with one `-`
+  (not `--`) and names something to leave out selects every other test.
+- A filter that selects no test of the program ends the run with exit 7 and the
+  line `[ERROR] filter selected no test: <filter>`. So does a filter that names
+  nothing: no value, an empty value, a value that starts with `--` (the next
+  option, taken for a missing filter), `:`, `-`, `:-Suite.Name`.
+- Exit 6 belongs to `pipeline_tests` children that a test started and narrowed
+  to a set of tests: there no test is left to run, because none is both in that
+  set and selected by the child's filter.
+- When more than one of these applies, the first in this order wins: a wrong
+  `<n>` (exit 8, see below), a filter that selects no test of the program (7), a
+  narrowed child with no test left (6), another number of selected tests than
+  `<n>` (8).
+- Of several filters the last one counts, and each has to select a test.
+- A name that does not exist adds nothing beside one that does.
+  `--expect-selected` notices a count that differs from `<n>`. It does not notice
+  a misspelled name when another selector covers the same test.
+- `--expect-selected=<n>` ends the run with exit 8 when another number of tests
+  is selected, or when `<n>` is not a whole number above 0 written with at most
+  nine digits. The form without `=` is refused with exit 8 too. A selected test
+  that skips still counts as selected. Use the option for a RED run and for a
+  narrow GREEN run.
+- Both options are read after the Qt application took its own options out of the
+  command line.
+- A child mode that the tests start, chosen by the first argument (the helpers of
+  `console_tests`, the Look Assist sampler children of `pipeline_tests`), runs no
+  registered test and reads neither option.
+- Where such an error line repeats a filter or a wrong `<n>`, it shows a space in
+  place of every byte outside printable ASCII (0x20 to 0x7E), so the line stays
+  one line for a reader that splits like Python `str.splitlines()`. The
+  `[RECEIVED-FILTER]` and `[NARROWED]` lines of `pipeline_tests` do the same.
+- Both checks end the run before any test starts, so there is no `[SUMMARY]` line.
+- In the `[SUMMARY]` line, `tests=` is the size of the registry after filtering.
+  A filter that names something to leave out, or holds two names or more before
+  the dash, keeps in the registry the tests it selects. These can be all of them,
+  so `tests=` can stay the same. A filter of one name or prefix with nothing named
+  behind a dash, also with a stray colon or dash, leaves the registry as it is.
+  `selected=` is the number of tests the filter selected, and `executed=` leaves
+  the skipped ones out.
 
 ### `pipeline_tests`
 

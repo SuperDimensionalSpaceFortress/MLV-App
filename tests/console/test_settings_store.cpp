@@ -10,6 +10,7 @@
 #include "../common/settings_store.h"
 
 #include <QFile>
+#include <QRegularExpression>
 #include <QString>
 
 #include <algorithm>
@@ -29,31 +30,55 @@ QString readMain()
     return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
 }
 
-// True when the first statement of main() takes the store and each other way through main() is the one call behind it.
-bool mainTakesTheStoreFirst(const QString & source)
+// main() without its comments, in one line.
+QString mainText(const QString & source)
 {
-    const QString text = source.simplified();
-    return text.contains(QStringLiteral("int main(int argc, char ** argv) { std::string error; "
-                                        "if (!settings_store::take_own_store(&error)) {"))
-        && text.contains(QStringLiteral("return settings_store::kRefusedExitCode; } "
-                                        "return settings_store::finish(run_console_tests(argc, argv)); }"))
-        && text.count(QStringLiteral("run_console_tests(argc, argv)")) == 1;
+    QString text = source.mid(std::max<qsizetype>(0, source.indexOf(QStringLiteral("int main("))));
+    return text.remove(QRegularExpression(QStringLiteral("//[^\\n]*"))).simplified();
+}
+
+// True when nothing but the lines of `front` stands before main() takes the store, and a helper mode or the tests run right behind it.
+bool mainTakesTheStoreFirst(const QString & source, const QString & front)
+{
+    const QString text = mainText(source);
+    return text.startsWith(front + QStringLiteral(" std::string error; if (!settings_store::take_own_store(&error)) {"))
+        && text.endsWith(QStringLiteral("return settings_store::kRefusedExitCode; } code = helper ? helper() : run_suite(options); } "
+                                        "return settings_store::finish(code); }"))
+        && text.count(QStringLiteral("helper()")) == 1 && text.count(QStringLiteral("run_suite(")) == 1;
 }
 
 } // namespace
 
-TEST(SettingsStore, MainTakesTheStoreOfTheRunBeforeAnythingElse)
+// What stands before the store is written out here, because the guard does not see it: a line added there has to be added here, by
+// somebody who knows that it opens no settings. WrongTestSelection.IsRefusedBeforeTheSettingsStoreIsTaken runs both orders.
+TEST(SettingsStore, MainTakesTheStoreBeforeATestOrAHelperRuns)
 {
-    const QString take = QStringLiteral("int main(int argc, char ** argv)\n{\n    std::string error;\n"
-                                        "    if (!settings_store::take_own_store(&error)) {\n        say();\n"
-                                        "        return settings_store::kRefusedExitCode;\n    }\n");
-    const QString rest = QStringLiteral("    return settings_store::finish(run_console_tests(argc, argv));\n}\n");
-    ASSERT_TRUE(mainTakesTheStoreFirst(take + rest));
-    ASSERT_FALSE(mainTakesTheStoreFirst(QStringLiteral("int main(int argc, char ** argv) { QSettings s; }") + rest));
-    ASSERT_FALSE(mainTakesTheStoreFirst(take + QStringLiteral("    QSettings s;\n") + rest));
-    ASSERT_FALSE(mainTakesTheStoreFirst(take + QStringLiteral("    return run_console_tests(argc, argv);\n}\n")));
+    const QString start = QStringLiteral("int main(int argc, char ** argv) {");
+    const QString take = QStringLiteral(" std::string error;\n if (!settings_store::take_own_store(&error)) { // why\n  say();\n"
+                                        "  return settings_store::kRefusedExitCode;\n }\n");
+    const QString run = QStringLiteral(" code = helper ? helper() : run_suite(options);\n }\n");
+    const QString rest = QStringLiteral(" return settings_store::finish(code);\n}\n");
+    ASSERT_TRUE(mainTakesTheStoreFirst(start + take + run + rest, start));
+    ASSERT_FALSE(mainTakesTheStoreFirst(start + QStringLiteral(" QSettings s;") + take + run + rest, start));
+    ASSERT_FALSE(mainTakesTheStoreFirst(start + take + QStringLiteral(" QSettings s;\n") + run + rest, start));
+    ASSERT_FALSE(mainTakesTheStoreFirst(start + run + take + rest, start));
+    ASSERT_FALSE(mainTakesTheStoreFirst(start + take + run + QStringLiteral(" return code;\n}\n"), start));
 
-    ASSERT_TRUE(mainTakesTheStoreFirst(readMain()));
+    ASSERT_TRUE(mainTakesTheStoreFirst(readMain(), start + QStringLiteral(
+        " int code = 0; {"
+        " const std::string mode = console_helper_mode(argc, argv);"
+        " const bool has_value = argc > 2;"
+        " const std::string value = has_value ? argv[2] : \"\";"
+        " test_runtime::force_single_threaded_pipeline();"
+        " QCoreApplication app(argc, argv);"
+        " const std::function<int()> helper = find_helper(mode, has_value, value);"
+        " SuiteOptions options;"
+        " if (!helper) {"
+        " options = read_suite_options(argc, argv);"
+        " minitest::apply_filter(options.selection.filter());"
+        " const int selection_exit = minitest::check_selection(options.selection);"
+        " if (selection_exit != 0) { return selection_exit; }"
+        " }")));
 }
 
 namespace {
@@ -205,7 +230,6 @@ TEST(SettingsStore, EachBoundedWaitEndsExactlyAtItsBound)
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QRegularExpression>
 #include <QSettings>
 #include <QStringList>
 

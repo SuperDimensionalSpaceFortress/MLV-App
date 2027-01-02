@@ -15,6 +15,7 @@
 #include <QProcess>
 #include <QStringList>
 
+#include <functional>
 #include <iostream>
 #include <map>
 #include <string>
@@ -205,96 +206,122 @@ std::string console_helper_mode(int argc, char ** argv)
     return argc > 1 ? argv[1] : "";
 }
 
-static int run_console_tests(int argc, char ** argv);
-
-// The tests empty and write the app's settings. Each run, a helper mode too, does that in a store of its own, so the saved
-// settings of the user are never opened (tests/common/settings_store.h).
-int main(int argc, char ** argv)
+// The helper that a mode names, or none: then this is a run of the tests.
+static std::function<int()> find_helper(const std::string & mode, bool has_value, const std::string & value)
 {
-    std::string error;
-    if (!settings_store::take_own_store(&error)) {
-        std::cerr << "[ERROR] SETTINGS_STORE REFUSED: " << error << std::endl;
-        return settings_store::kRefusedExitCode;
+    if (mode == "--pipeline-noisy-helper") {
+        return run_noisy_pipeline_helper;
     }
-    return settings_store::finish(run_console_tests(argc, argv));
+    if (mode == "--pipeline-match-helper") {
+        return run_pipeline_match_helper;
+    }
+    if (mode == "--batch-pool-holder" && has_value) {
+        return [value] { return run_batch_pool_holder(QString::fromLocal8Bit(value.c_str())); };
+    }
+    if (mode == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
+        return run_batch_sleeper;
+    }
+    if (mode == "--rgb16to8-child") {
+        return [value] {
+            const int code = run_playback_rgb16_to_rgb8_child(value);
+            std::cout << "RGB16TO8_CHILD mode=" << value << " exit=" << code
+                      << " real_store_opens=" << settings_store::real_store_opens() << std::endl;
+            return code;
+        };
+    }
+    if (mode == "--settings-store-child") {
+        return [value] { return run_settings_store_child(value); };
+    }
+    return nullptr;
 }
 
-static int run_console_tests(int argc, char ** argv)
+struct SuiteOptions
 {
-    // Read before QCoreApplication: it removes its own options (-qmljsdebugger=...) from argv, which moves a later argument to the front.
-    const std::string helper = console_helper_mode(argc, argv);
-    const bool helper_has_value = argc > 2;
-    const std::string helper_value = helper_has_value ? argv[2] : "";
-
-    test_runtime::force_single_threaded_pipeline();
-    QCoreApplication app(argc, argv);
-
-    if (helper == "--pipeline-noisy-helper") {
-        return run_noisy_pipeline_helper();
-    }
-    if (helper == "--pipeline-match-helper") {
-        return run_pipeline_match_helper();
-    }
-    if (helper == "--batch-pool-holder" && helper_has_value) {
-        return run_batch_pool_holder(QString::fromLocal8Bit(helper_value.c_str()));
-    }
-    if (helper == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
-        return run_batch_sleeper();
-    }
-    if (helper == "--rgb16to8-child") {
-        const int code = run_playback_rgb16_to_rgb8_child(helper_value);
-        std::cout << "RGB16TO8_CHILD mode=" << helper_value << " exit=" << code
-                  << " real_store_opens=" << settings_store::real_store_opens() << std::endl;
-        return code;
-    }
-    if (helper == "--settings-store-child") {
-        return run_settings_store_child(helper_value);
-    }
-
+    minitest::SelectionOptions selection;
     std::string hash_output_path;
-    std::string test_filter;
     QString golden_input_path;
+};
+
+static SuiteOptions read_suite_options(int argc, char ** argv)
+{
+    SuiteOptions options;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        if (minitest::take_selection_option(argc, argv, &index, &options.selection)) {
+            continue;
+        }
         if (argument == "--hash-output" && (index + 1) < argc) {
-            hash_output_path = argv[++index];
+            options.hash_output_path = argv[++index];
         } else if (argument == "--check-golden") {
             if ((index + 1) < argc && std::string(argv[index + 1]).rfind("--", 0) != 0) {
-                golden_input_path = QString::fromLocal8Bit(argv[++index]);
+                options.golden_input_path = QString::fromLocal8Bit(argv[++index]);
             } else {
-                golden_input_path = repo_file_path(QStringLiteral("tests/fixtures/golden/hashes.json"));
+                options.golden_input_path = repo_file_path(QStringLiteral("tests/fixtures/golden/hashes.json"));
             }
-        } else if (argument == "--gtest_filter" && (index + 1) < argc) {
-            test_filter = argv[++index];
-        } else if (argument.rfind("--gtest_filter=", 0) == 0) {
-            test_filter = argument.substr(std::string("--gtest_filter=").size());
         }
     }
+    return options;
+}
 
-    if (!test_filter.empty()) {
-        minitest::set_filter(test_filter);
-    }
-
+static int run_suite(const SuiteOptions & options)
+{
     const int failed = minitest::run_all();
     const std::string store_complaint = settings_store::guard_complaint();
     std::cout << "[SETTINGS_STORE] real_store_opens=" << settings_store::real_store_opens()
               << " guard=" << (store_complaint.empty() ? "ok" : store_complaint) << "\n";
 
-    if (!hash_output_path.empty()) {
+    if (!options.hash_output_path.empty()) {
         std::string error_message;
-        if (!test_artifacts::write_json(hash_output_path, &error_message)) {
+        if (!test_artifacts::write_json(options.hash_output_path, &error_message)) {
             std::cerr << "[ERROR] " << error_message << "\n";
             return 2;
         }
     }
 
-    if (!golden_input_path.isEmpty()) {
+    if (!options.golden_input_path.isEmpty()) {
         std::string error_message;
-        if (!compare_against_golden(golden_input_path, &error_message)) {
+        if (!compare_against_golden(options.golden_input_path, &error_message)) {
             std::cerr << "[ERROR] " << error_message << "\n";
             return 3;
         }
     }
 
     return failed == 0 ? 0 : 1;
+}
+
+// The tests empty and write the app's settings. Each run, a helper mode too, does that in a store of its own, so the saved
+// settings of the user are never opened (tests/common/settings_store.h). Only what opens no settings stands in front of that
+// store: a wrong test selection is refused there, so a refused run makes no store.
+int main(int argc, char ** argv)
+{
+    int code = 0;
+    {
+        // Read before QCoreApplication: it removes its own options (-qmljsdebugger=...) from argv, which moves a later argument to the front.
+        const std::string mode = console_helper_mode(argc, argv);
+        const bool has_value = argc > 2;
+        const std::string value = has_value ? argv[2] : "";
+
+        test_runtime::force_single_threaded_pipeline();
+        QCoreApplication app(argc, argv);
+
+        const std::function<int()> helper = find_helper(mode, has_value, value);
+        SuiteOptions options;
+        if (!helper) {
+            options = read_suite_options(argc, argv);
+            minitest::apply_filter(options.selection.filter());
+            const int selection_exit = minitest::check_selection(options.selection);
+            if (selection_exit != 0) {
+                return selection_exit;
+            }
+        }
+
+        std::string error;
+        if (!settings_store::take_own_store(&error)) {
+            std::cerr << "[ERROR] SETTINGS_STORE REFUSED: " << error << std::endl;
+            return settings_store::kRefusedExitCode;
+        }
+        code = helper ? helper() : run_suite(options);
+        // The Qt application ends here, before the store: it waits for the threads of its pool, which may still use the settings.
+    }
+    return settings_store::finish(code);
 }

@@ -14,9 +14,10 @@
 //
 // The guard (Windows) counts each request to open the user's own MLVApp settings, for reading or writing and whether the
 // key exists or not, and finish() fails the run for one. It sees every registry call that goes through kernelbase or
-// advapi32, from any module of this process, after take_own_store(). It does not see: code that runs before main(), a
-// direct call of ntdll, another program that this one starts, a server process (COM, WMI) that opens the key for it, and
-// the machine-wide settings (HKEY_LOCAL_MACHINE), where QSettings looks for a value that the user's store does not have.
+// advapi32, from any module of this process, after take_own_store(). It does not see: code that runs before that call (static
+// objects, and what main() does in front of it), a direct call of ntdll, another program that this one starts, a server
+// process (COM, WMI) that opens the key for it, and the machine-wide settings (HKEY_LOCAL_MACHINE), where QSettings looks for
+// a value that the user's store does not have.
 
 #include <string>
 
@@ -26,7 +27,8 @@ constexpr int kRefusedExitCode = 87;    // the run got no store of its own and d
 constexpr int kReachedExitCode = 88;    // the guard complained; it replaces the exit code of the run
 constexpr int kStoreLeftExitCode = 89;  // the run passed, but its store could not be removed
 
-// First statement of main(), before any QSettings object. False with a message: do not run.
+// Called by main() before any QSettings object, test or helper mode. Only code that opens no settings may run in front of it.
+// False with a message: do not run.
 bool take_own_store(std::string * error);
 
 // Last statement of main(). Removes the store and returns the exit code of the run. A run that ends in std::exit() skips
