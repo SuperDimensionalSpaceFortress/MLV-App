@@ -12,8 +12,10 @@ else in a tool names a project.
 | `cos-open-ask-scan.ps1` | Reads the Chief-of-Staff feedback files on the bus ref and reports every open ACK ask (exit 0 none, 10 unanswered, 20 blind). |
 | `Test-CosOpenAskScan.ps1` + `cos-scan-fixtures-bus/` | Its fixture-driven suite (`TESTS passed=<n> failed=0`). |
 | `hub-profile.json`, `HubProfile.psm1` | The profile and its loader (`Get-HubProfile`). |
+| `advisor_receiver.py` | Discovery only: finds adviser comments that ask for an answer in the repository's comment feed and records them in its own SQLite file (exit 0 complete, 20 unknown, 3 refused). Posts nothing. Takes its values as arguments, not from the profile. Not deployed. |
 
-CI runs `tests/coordination/test_hub_cos_open_ask_scan.py`, which runs the suite and the profile rows.
+CI runs `tests/coordination/test_hub_cos_open_ask_scan.py`, which runs the suite and the profile rows, and
+`tests/coordination/test_hub_advisor_receiver.py`.
 
 **Not wired into the live board until the hub applies the cutover.** The live scanner path stays
 a full copy until the hub swaps it for a forwarder to this tracked copy; nothing here is called by
