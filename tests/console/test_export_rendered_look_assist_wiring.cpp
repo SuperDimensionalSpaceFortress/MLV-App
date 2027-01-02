@@ -17,7 +17,10 @@
 #include <QFile>
 #include <QRegularExpression>
 #include <QString>
+#include <QStringList>
 #include <QTextStream>
+
+#include <cstdio>
 
 namespace
 {
@@ -45,10 +48,14 @@ int countOccurrences(const QString & haystack, const QString & needle)
     return count;
 }
 
+// The white space the C++ standard allows inside a directive and the compiler drops between a backslash and its line end: space, tab,
+// vertical tab, form feed. Not `\v`, which PCRE reads as any line break as well.
+const QString kLineSpaces = QStringLiteral("[ \\t\\x0B\\x0C]*");
+
 // Backslash-continued lines are spliced first, as the preprocessor does, so a "// ... \" comment swallows its next line.
 QString stripComments(QString text)
 {
-    text.remove(QRegularExpression(QStringLiteral("\\\\[ \\t]*\\n")));
+    text.remove(QRegularExpression(QStringLiteral("\\\\") + kLineSpaces + QStringLiteral("\\n")));
     text.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/"), QRegularExpression::DotMatchesEverythingOption));
     text.remove(QRegularExpression(QStringLiteral("//[^\\n]*")));
     return text;
@@ -134,7 +141,7 @@ TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachP
     ASSERT_TRUE(body.contains(QStringLiteral("submitted=as-master")));
     ASSERT_FALSE(body.contains(QStringLiteral("written=as-master")));
     ASSERT_TRUE(body.contains(QStringLiteral("constintframeBad=mlvFrameIsKnownBad(mlvObject,frameIndex);")));
-    ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);")) > cancel);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){boolkept=false;constQStringremoved=removeRenderedPartial(partialPath,false,&kept);")) > cancel);
     ASSERT_FALSE(cdngBody().contains(QStringLiteral("receiptPrepareForcedHqRender(")));
 }
 
@@ -440,11 +447,13 @@ QString batchRunnerFunction(const QString & signature)
 }
 
 // r3 (r2 adversary A8 on 40efaff7): the failure exit samples the flag before its line and again after it, and only then
-// returns the failure code; both samples run unconditionally.
+// returns the failure code; both samples run unconditionally. The line is a step that can be lost
+// (BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1 r6, sol r5 1).
+const QString kFailureLineStep = QStringLiteral("failedExitStep( [&]() { BatchLogger::err( failureLine ); } );");
 bool preEncodeExitSamplesAroundTheLine(const QString & helper)
 {
     const int first = helper.indexOf(kCancelCheck);
-    const int line = helper.indexOf(QStringLiteral("BatchLogger::err( failureLine );"));
+    const int line = helper.indexOf(kFailureLineStep);
     const int second = helper.indexOf(kCancelCheck, line);
     const int failure = helper.indexOf(QStringLiteral("return failureCode;"));
     return first >= 0 && line > first && second > line && failure > second
@@ -454,6 +463,63 @@ bool preEncodeExitSamplesAroundTheLine(const QString & helper)
         && helper.indexOf(QStringLiteral("return renderedCancelledBeforeEncode("), first) < line
         && helper.indexOf(QStringLiteral("return renderedCancelledBeforeEncode("), second) < failure
         && helper.indexOf(QStringLiteral("return renderedCancelledBeforeEncode("), second) > second;
+}
+
+// BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1 r2 (sol r1 4): the four failed exits that remove the partial, by the text their `if` starts
+// with, in the order of the source.
+const QStringList kFailedExits = { QStringLiteral("if( writeFailed || !encoded )"), QStringLiteral("if( framesWritten != framesToExport )"),
+                                   QStringLiteral("if( !failures.isEmpty() )"),
+                                   QStringLiteral("if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )") };
+
+// The exit's `if` and the end of its block, in the whole source (comments stripped); -1 and -1 unless the source has it once.
+void findExit(const QString & source, const QString & exit, int * from, int * to)
+{
+    *from = *to = -1;
+    const int at = source.indexOf(exit);
+    if (countOccurrences(source, exit) != 1) return;
+    int depth = 0;
+    for (int i = source.indexOf(QLatin1Char('{'), at); i >= 0 && i < source.length(); ++i) {
+        if (source.at(i) == QLatin1Char('{')) ++depth;
+        else if (source.at(i) == QLatin1Char('}') && --depth == 0) { *from = at; *to = i + 1; return; }
+    }
+}
+
+// No #if stands open where the exit starts and none starts inside it, and it is a statement of the function's own level that no
+// unconditional return stands before. This reads text: a macro that changes the exit's condition, or a conditional return in front of it,
+// is not seen (r4, sol r3 2).
+bool exitIsAlwaysCompiled(const QString & source, const QString & exit)
+{
+    int from = 0, to = 0;
+    findExit(source, exit, &from, &to);
+    const int function = source.indexOf(QStringLiteral("int BatchRunner::exportRenderedVideoFile("));
+    if (from < 0 || function < 0 || from < function) return false;
+    static const QRegularExpression conditional(QStringLiteral("^") + kLineSpaces + QStringLiteral("(?:#|%:)") + kLineSpaces
+                                                + QStringLiteral("(if|ifdef|ifndef|endif)\\b"), QRegularExpression::MultilineOption);
+    int open = 0;
+    QRegularExpressionMatchIterator it = conditional.globalMatch(source.left(to));
+    while (it.hasNext()) {
+        const QRegularExpressionMatch match = it.next();
+        if (match.capturedStart() >= from) return false;
+        open += match.captured(1) == QStringLiteral("endif") ? -1 : 1;
+    }
+    const QString body = source.mid(function, to - function);
+    return open == 0 && atTopLevelStatement(body, from - function) && noUnconditionalExitBefore(body, from - function);
+}
+
+// The removal asks for the time before each look and each try but the first, and looks nowhere else (sol r1 3, adversary A4 on
+// 4f75bca8: a look whose answer nobody uses changes nothing that a row can see). The text is the whole function, the lambda that reads the
+// clock with it (r3, sol r2 4). It does not read the functions that this one calls: a look put into warnPartialKept is not seen (r4, sol r3 3).
+bool removalIsAsPinned(const QString & source)
+{
+    const QString signature = QStringLiteral("QString removeRenderedPartial(");
+    return collapseSpaces(functionBody(source, signature, QStringLiteral("\n}")) + QStringLiteral("\n}")) == QStringLiteral(
+        "QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved=false,bool*kept=nullptr){"
+        "if(partialPath.isEmpty())returnQString();try{constqint64start=s_partialRemovalClock->nowMs();"
+        "constautotimeLeft=[start](){returnkPartialRemovalBoundMs-(s_partialRemovalClock->nowMs()-start);};"
+        "for(;;){if(QFile::remove(partialPath))returnpartialPath;if(timeLeft()<=0)break;"
+        "if(!QFileInfo::exists(partialPath))returnstalePartialRemoved?partialPath:QString();constqint64left=timeLeft();if(left<=0)break;"
+        "s_partialRemovalClock->sleepMs(static_cast<int>(qBound(qint64(1),left-1,kPartialRemovalStepMs)));if(timeLeft()<=0)break;}}catch(...){}"
+        "if(kept)*kept=true;elsewarnPartialKept(partialPath);returnQString();}");
 }
 
 } // namespace
@@ -564,12 +630,12 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     ASSERT_EQ(7, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
     // The predicate catches the r2 shape (one sample, before the line) and a dead second sample.
     QString oneSample = helper;
-    oneSample.replace(QStringLiteral("BatchLogger::err( failureLine );"), QStringLiteral("BatchLogger::err( failureLine ); return failureCode;"));
+    oneSample.replace(kFailureLineStep, kFailureLineStep + QStringLiteral(" return failureCode;"));
     const int tail = oneSample.indexOf(QStringLiteral("return failureCode;")) + QStringLiteral("return failureCode;").size();
     oneSample = oneSample.left(tail) + QStringLiteral("\n}");
     ASSERT_FALSE(preEncodeExitSamplesAroundTheLine(oneSample));
     QString deadSecond = helper;
-    const int line = deadSecond.indexOf(QStringLiteral("BatchLogger::err( failureLine );"));
+    const int line = deadSecond.indexOf(kFailureLineStep);
     const int secondIf = deadSecond.indexOf(QStringLiteral("if("), line);
     ASSERT_TRUE(secondIf > line);
     deadSecond.insert(secondIf, QStringLiteral("if (false) "));
@@ -577,8 +643,7 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     // r6 (sibling of the early-return guard): an unconditional exit before the line leaves the line and the second
     // sample dead, though both still sit at the helper's top level.
     QString earlyReturn = helper;
-    earlyReturn.replace(QStringLiteral("BatchLogger::err( failureLine );"),
-                        QStringLiteral("return 0; BatchLogger::err( failureLine );"));
+    earlyReturn.replace(kFailureLineStep, QStringLiteral("return 0; ") + kFailureLineStep);
     ASSERT_FALSE(preEncodeExitSamplesAroundTheLine(earlyReturn));
 }
 
@@ -650,27 +715,87 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     // No exit helper receives a removal result (8ce2e6ee). Both post-encoder exits that name a removal must
     // sample it immediately before their own receipt line, never before a potentially blocking failure line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
-    // BATCH-SCALE-POOL-HOIST-1 r7: the third call is the exit of a scale pool that cannot start. It names no removal: its
-    // answer is dropped, and a file that stays is named by the helper's own warning. r11: the removal and the exit's line run as
-    // steps of a failed exit, so a line that cannot be made does not keep the clip from exit 4.
-    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    // BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1: six calls and no plain removal. The cancel and the reconstruction exit name the
+    // answer in their line. The exits of a failed encode (a scale pool that cannot start is one), of too few frames, of a failed
+    // verification and of a failed publish drop it: a file that stays is named by the helper's own warning.
+    // BATCH-SCALE-POOL-HOIST-1 r11: the encode exit's removal and line run as steps of a failed exit, so a line that cannot be
+    // made does not keep the clip from exit 4. Adversary A1 on a01f1a70: so does the removal of the other three, whose kept-file
+    // line is new there. r2 (sol r1 1): the four leave that line to a last step after their own error. No run reaches the exit of too
+    // few frames, so its whole text is pinned (A3). All counts are printed first.
+    const QString removal = QStringLiteral("boolkept=false;failedExitStep([&](){removeRenderedPartial(partialPath,false,&kept);});");
+    const QString warning = QStringLiteral("if(kept)failedExitStep([&](){warnPartialKept(partialPath);});return4;}");
+    const int helperCalls = countOccurrences(collapsed, QStringLiteral("removeRenderedPartial("));
+    const int plainCalls = countOccurrences(collapsed, QStringLiteral("QFile::remove(partialPath)"));
+    const int stepCalls = countOccurrences(collapsed, removal);
+    const int lastSteps = countOccurrences(collapsed, warning);
+    const int framesExit = countOccurrences(collapsed, QStringLiteral("if(framesWritten!=framesToExport){") + removal + QStringLiteral(
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videowrote%1of%2frames.clip=%3\\n\")"
+        ".arg(QString::number(framesWritten),QString::number(framesToExport),baseName));});") + warning);
+    const int encodeExit = countOccurrences(collapsed, removal + QStringLiteral(
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed."));
+    // r6 (sol r5 1): the exit's own line is a step at all four, and the three exits before the frame loop that own a partial make their line
+    // in a step. No run reaches the reservation's and the buffers' exit, and no row loses a line while it is made outside BatchLogger::err.
+    const int lineSteps = countOccurrences(collapsed, removal + QStringLiteral("failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:"));
+    const int madeInAStep = countOccurrences(collapsed, QStringLiteral("QStringfailureLine;failedExitStep([&](){failureLine=QStringLiteral(\"[BATCH]ERROR:"));
+    const int handedOver = countOccurrences(collapsed, QStringLiteral(",failureLine,baseName,framesToExport,partialPath,false,ownFile);"));
+    std::printf("[FAILED-EXIT-PINS] helper_calls=%d plain_calls=%d step_calls=%d last_steps=%d encode_exit=%d frames_exit=%d line_steps=%d "
+                "made_in_a_step=%d handed_over=%d\n", helperCalls, plainCalls, stepCalls, lastSteps, encodeExit, framesExit, lineSteps, madeInAStep,
+                handedOver);
+    // sol r1 4: this reads text, so an exit that the preprocessor drops counted like a live one. Each exit is refused in such a region,
+    // around it or inside it, and under a condition that is never true.
+    const QString source = batchRunnerSource();
+    int compiled = 0, refused = 0;
+    for (const QString & exit : kFailedExits) {
+        if (exitIsAlwaysCompiled(source, exit)) ++compiled;
+        int from = 0, to = 0;
+        findExit(source, exit, &from, &to);
+        if (from < 0) continue;
+        const int inside = source.indexOf(QLatin1Char('{'), from) + 1;
+        const QString end = QStringLiteral("\n#endif\n");
+        struct Dead { int at; QString before; QString after; };
+        for (const Dead & dead : { Dead{ from, QStringLiteral("\n#if 0\n"), end }, Dead{ inside, QStringLiteral("\n#if 0\n"), end },
+                                   Dead{ from, QStringLiteral("\n  # ifdef MLVAPP_NO_BUILD_SETS_THIS\n"), end },
+                                   Dead{ from, QStringLiteral("\n%:if 0\n;"), QStringLiteral("\n%:endif\n") }, // `%:` is another spelling of `#`
+                                   Dead{ from, QStringLiteral("\n#if 1\n#else\n"), end }, Dead{ from, QStringLiteral("if( false ) "), QString() },
+                                   Dead{ from, QStringLiteral("if( false ) { "), QStringLiteral(" }") } }) {
+            QString changed = source;
+            changed.insert(dead.at == inside ? to - 1 : to, dead.after).insert(dead.at, dead.before);
+            if (!exitIsAlwaysCompiled(changed, exit)) ++refused;
+        }
+    }
+    std::printf("[FAILED-EXIT-PINS] always_compiled=%d dead_variants_refused=%d\n", compiled, refused);
+    ASSERT_EQ(6, helperCalls);
+    ASSERT_EQ(0, plainCalls);
+    ASSERT_EQ(4, stepCalls);
+    ASSERT_EQ(4, lastSteps);
+    ASSERT_EQ(1, encodeExit);
+    ASSERT_EQ(1, framesExit);
+    ASSERT_EQ(4, lineSteps);
+    ASSERT_EQ(3, madeInAStep);
+    ASSERT_EQ(3, handedOver);
+    ASSERT_EQ(4, compiled);
+    ASSERT_EQ(4 * 7, refused);
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "if(scalePoolFailed)failedExitStep([&](){removeRenderedPartial(partialPath);});elseQFile::remove(partialPath);"
-        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed.")));
+        "if(reconstructionFailed){boolkept=false;constQStringremoved=removeRenderedPartial(partialPath,false,&kept);"
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("removed.isEmpty()?QStringLiteral(\"none\"):removed));});if(kept)warnPartialKept(partialPath);return4;}")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
-        "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
+        "boolkept=false;constQStringpartialRemoved=removeRenderedPartial(partialPath,false,&kept);"
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "constQStringpartialRemoved=removeRenderedPartial(partialPath);"
-        "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
-    // The cancelled exit removes first, then writes its line.
+        "partialRemoved.isEmpty()?QStringLiteral(\"none\"):partialRemoved));});if(kept)warnPartialKept(partialPath);return4;};")));
+    // The cancelled exit removes first, then writes its line, and then the kept-file warning (adversary A2 on 4f75bca8). The line is a step
+    // of its own in these three, so the warning is tried without it too (r6, sol r5 1).
     const QString cancelled = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedCancelledBeforeEncode(")));
     ASSERT_TRUE(cancelled.startsWith(QStringLiteral(
         "intrenderedCancelledBeforeEncode(constQString&baseName,uint32_tframesToExport,"
         "constQString&partialPath,boolstalePartialRemoved=false,boolencoderRan=false){"
-        "constQStringpartialRemoved=encoderRan?removeRenderedPartial(partialPath,stalePartialRemoved)"
+        "boolkept=false;constQStringpartialRemoved=encoderRan?removeRenderedPartial(partialPath,stalePartialRemoved,&kept)"
         ":checkRenderedPartial(partialPath,stalePartialRemoved);"
-        "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
+    ASSERT_TRUE(cancelled.endsWith(QStringLiteral(
+        "partialRemoved.isEmpty()?QStringLiteral(\"none\"):partialRemoved));});if(kept)warnPartialKept(partialPath);return4;}")));
+    ASSERT_TRUE(removalIsAsPinned(source));
     // The failure exit hands the path and flag to both cancelled samples, and removes after its own line on a failure,
     // only when its encoder ran (r15, adversary A1 on 828afe38).
     const QString preEncode = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit(")));
@@ -679,11 +804,88 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     ASSERT_FALSE(preEncode.contains(QStringLiteral("partialRemoved")));
     ASSERT_EQ(2, countOccurrences(preEncode, QStringLiteral(
         "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialPath,stalePartialRemoved,encoderRan);")));
-    const int line = preEncode.indexOf(QStringLiteral("BatchLogger::err(failureLine);"));
+    const int line = preEncode.indexOf(collapseSpaces(kFailureLineStep));
     const int cleanup = preEncode.indexOf(QStringLiteral(
         "if(encoderRan)removeRenderedPartial(partialPath,stalePartialRemoved);returnfailureCode;"));
     ASSERT_TRUE(line >= 0 && cleanup > line);
     ASSERT_EQ(1, countOccurrences(preEncode, QStringLiteral("removeRenderedPartial(")));
+}
+
+// BATCH-PARTIAL-REMOVE-RETRY-OTHER-EXITS-1 r3 (sol r2 3): the preprocessor takes a directive with any of the standard's white space before
+// and after its `#`. A form feed there hid an `#if 0` around the exit of too few frames, which has no row that runs it. One spelling per
+// white space, per side of the hash and per form of the hash, with sol's semicolons after both directives; and one per white space that
+// stands between a backslash and its line end inside the directive, which the compiler takes as a continued line. All are printed first.
+TEST(ExportRenderedLookAssistWiring, NoSpellingOfADirectiveHidesASwitchedOffExit)
+{
+    const QString source = batchRunnerSource();
+    ASSERT_TRUE(stripComments(source) == source); // so a changed source can be stripped again
+    struct Space { const char * name; QChar c; };
+    struct Spelling { QString name; QString before; }; // before: all of the directive that stands before its word
+    QList<Spelling> spellings;
+    for (const Space & space : { Space{ "space", QLatin1Char(' ') }, Space{ "tab", QLatin1Char('\t') }, Space{ "vertical tab", QLatin1Char('\v') },
+                                 Space{ "form feed", QLatin1Char('\f') } }) {
+        const QString name = QString::fromLatin1(space.name);
+        for (const QString & hash : { QStringLiteral("#"), QStringLiteral("%:") }) {
+            spellings << Spelling{ name + QStringLiteral(" before ") + hash, space.c + hash }
+                      << Spelling{ name + QStringLiteral(" after ") + hash, hash + space.c };
+        }
+        spellings << Spelling{ name + QStringLiteral(" in a continued line"), QStringLiteral("#\\") + space.c + QLatin1Char('\n') };
+    }
+    int compiled = 0, hidden = 0, balanced = 0;
+    for (const QString & exit : kFailedExits) {
+        if (exitIsAlwaysCompiled(source, exit)) ++compiled;
+        int from = 0, to = 0;
+        findExit(source, exit, &from, &to);
+        ASSERT_TRUE(from >= 0);
+        for (const Spelling & spelling : spellings) {
+            const QString open = spelling.before + QStringLiteral("if 0\n;\n");
+            const QString close = QStringLiteral("\n") + spelling.before + QStringLiteral("endif\n;\n");
+            QString changed = source;
+            changed.insert(to, close).insert(from, open);
+            const bool refused = !exitIsAlwaysCompiled(stripComments(changed), exit);
+            if (!refused) ++hidden;
+            if (!refused || exit == kFailedExits.at(1))
+                std::printf("[FAILED-EXIT-PINS] #if 0 around %s, %s: refused=%d\n", exit.toUtf8().constData(), spelling.name.toUtf8().constData(),
+                            refused ? 1 : 0);
+            // a region that ends before the exit leaves it compiled, in every spelling
+            QString ahead = source;
+            ahead.insert(from, open + close);
+            if (exitIsAlwaysCompiled(stripComments(ahead), exit)) ++balanced;
+        }
+    }
+    std::printf("[FAILED-EXIT-PINS] spellings=%d exits_compiled=%d hidden=%d closed_ahead_accepted=%d\n", static_cast<int>(spellings.size()),
+                compiled, hidden, balanced);
+    ASSERT_EQ(20, static_cast<int>(spellings.size()));
+    ASSERT_EQ(4, compiled);
+    ASSERT_EQ(4 * 20, balanced);
+    ASSERT_EQ(0, hidden);
+}
+
+// r3 (sol r2 4): a look whose answer nobody uses, outside the loop of the removal. The first is sol's input, in the lambda that reads the
+// clock; no row sees it, because the faked clock and the result stay the same.
+TEST(ExportRenderedLookAssistWiring, AnUnusedLookAnywhereInTheRemovalIsSeen)
+{
+    const QString source = batchRunnerSource();
+    const QString lambda = QStringLiteral("[start]() { return kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start ); };");
+    const QString look = QStringLiteral("(void)QFileInfo::exists( partialPath );");
+    ASSERT_EQ(1, countOccurrences(source, lambda));
+    struct Change { const char * name; QString from; QString to; };
+    int seen = 0;
+    for (const Change & change : {
+             Change{ "in the clock lambda", lambda, QStringLiteral("[start, &partialPath]() { const qint64 left = kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start ); if( left <= 0 ) ")
+                                                        + look + QStringLiteral(" return left; };") },
+             Change{ "after the clock lambda", lambda, lambda + QLatin1Char(' ') + look },
+             Change{ "before the first reading", QStringLiteral("const qint64 start = s_partialRemovalClock->nowMs();"),
+                     look + QStringLiteral(" const qint64 start = s_partialRemovalClock->nowMs();") } }) {
+        ASSERT_EQ(1, countOccurrences(source, change.from));
+        QString changed = source;
+        changed.replace(change.from, change.to);
+        const bool refused = !removalIsAsPinned(changed);
+        std::printf("[FAILED-EXIT-PINS] an unused look %s: refused=%d\n", change.name, refused ? 1 : 0);
+        if (refused) ++seen;
+    }
+    ASSERT_TRUE(removalIsAsPinned(source));
+    ASSERT_EQ(3, seen);
 }
 
 // r3 (r2 adversary A9 on 40efaff7): a RENDER_CANCELLED receipt names the partial as removed only when QFile::remove
@@ -697,7 +899,7 @@ TEST(ExportRenderedLookAssistWiring, PartialRemovedReflectsTheRemoval)
     const QString body = renderedBody();
     // The loop's own cancel names only what its removal answered. r15: the three earlier exits after the stale-partial
     // removal pass the path to the exit helpers, which remove it there (NoExitNamesThePartialFromTheEarlierRemovalAlone).
-    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath );")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath, false, &kept );")));
     ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderedCancelledBeforeEncode( baseName, framesToExport, partialPath )")));
     ASSERT_EQ(0, countOccurrences(collapseSpaces(body), QStringLiteral(".arg(framesToExport).arg(partialPath)")));
 }
@@ -710,7 +912,7 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovedByThisRunIsNamedOnEve
     const QString helper = batchRunnerFunction(QStringLiteral("QString removeRenderedPartial("));
     ASSERT_FALSE(helper.isEmpty());
     const QString collapsedHelper = collapseSpaces(helper);
-    ASSERT_TRUE(collapsedHelper.startsWith(QStringLiteral("QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved=false)")));
+    ASSERT_TRUE(collapsedHelper.startsWith(QStringLiteral("QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved=false,bool*kept=nullptr)")));
     ASSERT_TRUE(collapsedHelper.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
     const QString body = renderedBody();
     const QString collapsed = collapseSpaces(body);
