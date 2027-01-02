@@ -9,6 +9,8 @@ TARGET = gui_tests
 # GpuDisplayWindow.cpp's swap telemetry calls mlv_stage_timing_now(), whose non-QPC fallback is omp_get_wtime();
 # the app links libgomp in MLVApp.pro, gui_tests must too (hosted Windows GUI Pilot link failure on #159/#161).
 win32: LIBS += -llibgomp-1 -lole32
+# tests/pipeline/curve_engine_faults.cpp defines these, so the paint code of the curve widgets can run out of memory.
+win32: QMAKE_LFLAGS += -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=_Znwy -Wl,--wrap=processingSetGCurve -Wl,--wrap=processingSetHueVsCurves
 
 SOURCES += \
     $$REPO_ROOT/src/processing/cube_lut.c \
@@ -36,6 +38,7 @@ SOURCES += \
     $$REPO_ROOT/tests/gui/raw_processing_gpu_preview_stubs.cpp \
     $$REPO_ROOT/tests/gui/gpu_field_telemetry_stub.cpp \
     $$REPO_ROOT/tests/gui/curve_engine_recorder.cpp \
+    $$REPO_ROOT/tests/pipeline/curve_engine_faults.cpp \
     $$REPO_ROOT/tests/gui/test_gui_smoke.cpp \
     $$REPO_ROOT/platform/qt/FullscreenControlBar.cpp \
     $$REPO_ROOT/platform/qt/GraphicsZoomView.cpp \
@@ -50,6 +53,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ReceiptSettings.h \
     $$REPO_ROOT/tests/common/curve_text_cases.h \
     $$REPO_ROOT/tests/gui/curve_engine_recorder.h \
+    $$REPO_ROOT/tests/pipeline/curve_engine_faults.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
     $$REPO_ROOT/platform/qt/GpuDebayer.h \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.h \

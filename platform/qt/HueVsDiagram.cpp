@@ -172,13 +172,20 @@ void HueVsDiagram::resetLineDefaultPoints()
     line->insert( 5, QPointF( 1.0/6*5, 0.0 ) );
 }
 
+//Is the line the flat default? The points decide, not the text: "0.0;0.0;1.0;0.0;" is the default too. They are
+//compared in float, as the engine gets them.
+static bool isFlatDefault( const QVector<QPointF> &line )
+{
+    return line.size() == 2 && float( line.at( 0 ).x() ) == 0.0f && float( line.at( 0 ).y() ) == 0.0f
+        && float( line.at( 1 ).x() ) == 1.0f && float( line.at( 1 ).y() ) == 0.0f;
+}
+
 //Load configuration string to settings
 void HueVsDiagram::setConfiguration(QString config)
 {
     // A text without a usable curve becomes the default curve and loads like any other (see Curves::setConfiguration).
     ReceiptSettings::usableHueCurve( config );
-    // The default is flat. Without points the engine resets the channel and allocates nothing, so an earlier curve goes
-    // even when the load below finds no memory. The diagram types have the numbers of the engine's channels.
+    // The default text is known without reading its points, so its reset (see paintLine) comes before any memory is asked for.
     if( m_pProcessing != NULL && config == ReceiptSettings::defaultHueCurve() )
         processingSetHueVsCurves( m_pProcessing, 0, NULL, NULL, m_diagramType );
     QVector<QPointF> *line;
@@ -245,27 +252,31 @@ void HueVsDiagram::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor c
     //Build input sets
     float *pXin = (float*)malloc( sizeof(float) * line.size() );
     float *pYin = (float*)malloc( sizeof(float) * line.size() );
-    //Data into input sets
-    for( int i = 0; i < line.size(); i++ )
-    {
-        pXin[i] = line.at(i).x();
-        pYin[i] = line.at(i).y();
-    }
     //Build output sets
     float *pXout = (float*)malloc( sizeof(float) * SIZEW );
     float *pYout = (float*)malloc( sizeof(float) * SIZEW );
+    //Without memory for the points nothing is drawn or installed, without memory for the line only the line is missing
+    const bool havePoints = pXin != NULL && pYin != NULL;
+    const bool haveLine = havePoints && pXout != NULL && pYout != NULL;
 
     int numIn = line.size();
     int numOut = SIZEW;
 
+    //Data into input sets
+    for( int i = 0; havePoints && i < line.size(); i++ )
+    {
+        pXin[i] = line.at(i).x();
+        pYin[i] = line.at(i).y();
+    }
+
     //Data into x of output sets
-    for( int i = 0; i < numOut; i++ )
+    for( int i = 0; haveLine && i < numOut; i++ )
     {
         pXout[i] = i / (float)SIZEW;
     }
 
     //Get the interpolated line
-    int ret = cosine_interpolate( pXin , pYin , &numIn, pXout, pYout, &numOut );
+    int ret = haveLine ? cosine_interpolate( pXin , pYin , &numIn, pXout, pYout, &numOut ) : 1;
     //qDebug() << ret;
 
     //Draw the line
@@ -283,7 +294,7 @@ void HueVsDiagram::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor c
     }
 
     //Draw Points
-    if( active )
+    if( active && havePoints )
     {
         pPainter->setPen( QPen( QBrush( color ), 1 ) );
         pPainter->setBrush( color );
@@ -296,7 +307,13 @@ void HueVsDiagram::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor c
     //Set Procesing Element if available
     if( !m_drawOnly && ( active || m_LoadAll ) )
     {
-        if( m_pProcessing != NULL )
+        // The default is flat. Without points the engine resets the channel and allocates nothing, so an earlier curve
+        // goes even when the install after it finds no memory: on a load in any spelling, on Reset, and when the last
+        // point between the ends is deleted. The diagram types have the numbers of the engine's channels.
+        if( m_pProcessing != NULL && isFlatDefault( line ) )
+            processingSetHueVsCurves( m_pProcessing, 0, NULL, NULL, m_diagramType );
+        // Without memory for the points the engine keeps what it has, as after a failed install.
+        if( m_pProcessing != NULL && havePoints )
         {
             if( m_diagramType == HueVsHue )
             {

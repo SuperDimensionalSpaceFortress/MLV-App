@@ -353,18 +353,23 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     //Build input sets
     float *pXin = (float*)malloc( sizeof(float) * line.size() );
     float *pYin = (float*)malloc( sizeof(float) * line.size() );
+    //Build output sets
+    float *pXout = (float*)malloc( sizeof(float) * SIZEW );
+    float *pYout = (float*)malloc( sizeof(float) * SIZEW );
+    //Without memory for the points nothing is drawn or installed, without memory for the line only the line is missing.
+    //A channel without points needs no memory for them (malloc may answer 0 bytes with NULL).
+    const bool havePoints = line.isEmpty() || ( pXin != NULL && pYin != NULL );
+    const bool haveLine = pXout != NULL && pYout != NULL;
+
+    int numIn = line.size();
+    int numOut = haveLine ? SIZEW : 0;
+
     //Data into input sets
-    for( int i = 0; i < line.size(); i++ )
+    for( int i = 0; havePoints && i < line.size(); i++ )
     {
         pXin[i] = line.at(i).x();
         pYin[i] = line.at(i).y();
     }
-    //Build output sets
-    float *pXout = (float*)malloc( sizeof(float) * SIZEW );
-    float *pYout = (float*)malloc( sizeof(float) * SIZEW );
-
-    int numIn = line.size();
-    int numOut = SIZEW;
 
     //Data into x of output sets
     for( int i = 0; i < numOut; i++ )
@@ -375,16 +380,19 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     //Get the interpolated line
     // The processing engine resets zero- and one-point channels to
     // identity. A spline needs at least two points, even for display.
+    // It also moves a point whose x does not grow, so it runs without memory for the line too (numOut is 0 then): the
+    // points below must be drawn where they always are.
     int ret = 0;
     if( numIn < 2 )
     {
         for( int i = 0; i < numOut; ++i ) pYout[i] = pXout[i];
     }
-    else ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
+    else if( havePoints ) ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
+    else ret = 1;
     //qDebug() << ret;
 
     //Draw the line
-    if( ret == 0 )
+    if( ret == 0 && haveLine )
     {
         pPainter->setPen( QPen( QBrush( color ), 2 ) );
         if( pYout[0] > 1.0 ) pYout[0] = 1.0;
@@ -398,7 +406,7 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     }
 
     //Draw Points
-    if( active )
+    if( active && havePoints )
     {
         pPainter->setPen( QPen( QBrush( color ), 1 ) );
         pPainter->setBrush( color );
@@ -413,9 +421,13 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     {
         // The engine keeps its table when an install fails. A default that fails must not leave the curve of the clip
         // before, so that channel then goes to the straight line, which needs no memory. Never before the install: a
-        // render that runs at the same time would read it.
-        if( m_pProcessing != NULL && processingSetGCurve( m_pProcessing, numIn, pXin, pYin, channel ) != 0 && m_loadDefault )
-            processingSetGCurve( m_pProcessing, 0, NULL, NULL, channel );
+        // render that runs at the same time would read it. Without memory for the points there is no install to try. A
+        // line with fewer than two points is the straight line by itself and needs none.
+        if( m_pProcessing != NULL )
+        {
+            const bool installed = havePoints && processingSetGCurve( m_pProcessing, numIn, pXin, pYin, channel ) == 0;
+            if( !installed && ( m_loadDefault || numIn < 2 ) ) processingSetGCurve( m_pProcessing, 0, NULL, NULL, channel );
+        }
         if( m_pFrameChanged != NULL ) *m_pFrameChanged = true;
     }
 
