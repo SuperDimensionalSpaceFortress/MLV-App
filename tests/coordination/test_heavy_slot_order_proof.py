@@ -45,9 +45,37 @@ def _admit(enq: datetime, at: datetime, suffix: str, klass: str, label: str = SH
     return ticket, json.dumps(line, separators=(",", ":"))
 
 
+def _enq(ticket: str, at: str = "2026-11-28T11:00:00.0000000Z") -> str:
+    # HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1: the root `enqueue` event the helper reads. heavy-slot does not write it yet (successor
+    # HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1); its `at` is never read by the helper, so every fixture may give the same one.
+    return json.dumps({"at": at, "event": "enqueue", "ticket": ticket, "label": SHARED}, separators=(",", ":"))
+
+
+def _with_enqueues(lines: list) -> list:
+    # Fixture convention for rows written before the enqueue event existed: when a row supplies NO enqueue line of its own, one enqueue
+    # line per admitted ticket is written at the head of the ledger, in id-stamp order (the order those rows' ids were chosen to mean).
+    # The helper never reads an id stamp; a row that needs another enqueue order writes its own enqueue lines (or passes enqueue=False).
+    tickets = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(r, dict):
+            continue
+        if isinstance(r.get("event"), str) and r["event"].lower() == "enqueue":
+            return list(lines)
+        t = r.get("ticket")
+        if r.get("event") == "admit" and isinstance(t, str) and t not in tickets:
+            tickets.append(t)
+    return [_enq(t) for t in sorted(tickets)] + list(lines)
+
+
 def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: dict = None, receipts: bool = True,
-         receipt_text: dict = None, strict: bool = False) -> tuple:
+         receipt_text: dict = None, strict: bool = False, enqueue: bool = True) -> tuple:
     path = ledger or tmp_path / "ledger.jsonl"
+    if ledger is None and enqueue:
+        lines = _with_enqueues(lines)
     if ledger is None:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         if receipts:  # heavy-slot's own receipt beside the ledger names the slot set each ticket competed for (pass 11 A3)
@@ -59,7 +87,7 @@ def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: 
                     continue
                 if not isinstance(t, str):  # r13: a line whose ticket is a JSON array has no receipt file of its own
                     continue
-                body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
+                body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1), "hostId": "HOST-A"}
                 text = (receipt_text or {}).get(t)  # r12: a test may replace a receipt's text (wrong ticket, no ticket, array root)
                 (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body) if text is None else text, encoding="utf-8")
     if strict:  # r19 (pass 22 A1): a caller that ran Set-StrictMode -Version Latest before the call; the script inherits it
@@ -88,13 +116,13 @@ def test_ahead_when_an_older_young_shared_ticket_was_still_queued_at_the_stage_a
 
 
 @needs_pwsh
-def test_an_older_young_shared_ticket_admitted_first_is_unknown_since_the_ledger_cannot_show_it_was_queued(tmp_path) -> None:
-    # `not-ahead` is retired (pass 11 A1): nothing in the admit line bounds the shared ticket's acquire from below, so "it was still queued when
-    # the stage enqueued" cannot be shown; the case is as much a failure as not-ahead was, with its true reason.
+def test_an_older_young_shared_ticket_admitted_first_was_not_passed_so_the_order_is_unobserved(tmp_path) -> None:
+    # ENQUEUE-BOUNDS-1: in a one-slot domain an admit line appended before the stage's is a ticket that acquired first, so the stage did not
+    # pass it. That is ORDER_UNOBSERVED (never a success), no longer unknown: the event order settles what the clock bounds could not.
     stage, stage_line = _stage(0, 3)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
     verdict, code, fields = _run(tmp_path, [older_line, stage_line], stage)
-    assert (verdict, code) == ("unknown", 4) and "queue-state-unprovable" in fields["reason"]
+    assert (verdict, code, fields["older_shared_queued"]) == ("ORDER_UNOBSERVED", 3, "0"), fields
 
 
 @needs_pwsh
@@ -107,7 +135,10 @@ def test_order_unobserved_when_nothing_older_was_queued_and_it_is_never_a_succes
 @needs_pwsh
 @pytest.mark.parametrize("name, enq_min, admit_min, klass", [
     ("older-shared-admitted-before-the-stage-enqueued", -10, -1, "shared"),
-    ("older-shared-already-60-min-old-at-the-stage-admit", -60, 5, "shared"),
+    # ENQUEUE-BOUNDS-1: this row's base input (-60, 5) is a ticket the stage passed, so it now reads ahead and lives in
+    # test_enqueue_bounds_age_is_a_clock_so_a_60_min_old_shared_ticket_passed_by_the_stage_is_still_ahead; the 60-min-old ticket that
+    # does not prove an order under both contracts is the one admitted before the stage.
+    ("older-shared-already-60-min-old-at-the-stage-admit", -60, -1, "shared"),
     ("younger-shared-admitted-after-the-stage", 0.5, 6, "shared"),
     ("older-exclusive-short-is-not-a-shared-ticket", -10, 5, "exclusive-short"),
 ])
@@ -116,6 +147,16 @@ def test_tickets_that_do_not_prove_an_order_stay_order_unobserved(tmp_path, name
     _, other = _admit(T0 + timedelta(minutes=enq_min), T0 + timedelta(minutes=admit_min), "200", klass)
     lines = [stage_line, other] if admit_min > 1 else [other, stage_line]  # physical order = admit order
     assert _run(tmp_path, lines, stage)[:2] == ("ORDER_UNOBSERVED", 3), name
+
+
+@needs_pwsh
+def test_enqueue_bounds_age_is_a_clock_so_a_60_min_old_shared_ticket_passed_by_the_stage_is_still_ahead(tmp_path) -> None:
+    # ENQUEUE-BOUNDS-1: the age filter read id stamps against `at`. A shared ticket enqueued before the stage and admitted after it was passed,
+    # whatever its age, so it is a witness (it used to be ORDER_UNOBSERVED as "not a competitor").
+    stage, stage_line = _stage(0, 1)
+    _, other = _admit(T0 - timedelta(minutes=60), T0 + timedelta(minutes=5), "200", "shared")
+    verdict, code, fields = _run(tmp_path, [stage_line, other], stage)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
 
 
 def _strict_ledgers() -> dict:
@@ -175,7 +216,12 @@ def test_unknown_when_the_ledger_contradicts_itself(tmp_path) -> None:
     _, queued = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     _, first = _admit(T0 - timedelta(minutes=9), T0 + timedelta(minutes=1), "300", "shared")
     verdict, code, fields = _run(tmp_path, [first, stage_line, queued], stage)  # one admitted first AND one queued behind it
-    assert (verdict, code, fields["reason"]) == ("unknown", 4, "older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable")
+    # ENQUEUE-BOUNDS-1: the events order both: `first` acquired before the stage (no pass), `queued` enqueued before it and acquired after.
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+    # The same ledger whose `queued` enqueue line follows its own admit line cannot have happened: unknown, never ahead.
+    lines = [_enq(_tid(T0 - timedelta(minutes=9), "300")), _enq(stage), first, stage_line, queued, _enq(_tid(T0 - timedelta(minutes=10), "200"))]
+    verdict, code, fields = _run(tmp_path, lines, stage)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "competitor-enqueue-after-admit"), fields
 
 
 @needs_pwsh
@@ -207,7 +253,7 @@ def _raw(at: str, ticket: str, klass: str, **extra) -> str:
 def test_pass9_a1_a_young_id_is_not_an_enqueue_so_ahead_is_never_read_from_it(tmp_path) -> None:
     # The pass 9 A1 input: the shared id is stamped 11:50 but it may have enqueued at 12:02, after the stage, so "older" is not proved.
     lines = [_raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short"), _raw("2026-11-28T12:05:00.0000000Z", P9_SHARED_ID, "shared")]
-    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID, enqueue=False)  # the ledger as heavy-slot writes it: no enqueue event
     assert (verdict, code) == ("unknown", 4)
 
 
@@ -218,7 +264,7 @@ def test_pass9_a1_a_shared_ticket_that_enqueued_after_the_stage_is_not_an_older_
     timed = {"waitedMs": 180000, "settleMs": 0, "samples": 1}
     lines = [_raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
              _raw("2026-11-28T12:05:00.0000000Z", P9_SHARED_ID, "shared", **timed)]
-    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID, enqueue=False)  # no enqueue event: unknown (with the schedule's events: the new rows)
     assert (verdict, code) == ("unknown", 4)
 
 
@@ -227,7 +273,7 @@ def test_pass9_a2_a_stage_that_waited_for_an_existing_holder_is_not_not_ahead(tm
     # The pass 9 A2 input, verbatim: no field says the shared ticket was queued when the stage enqueued at 12:00.
     lines = [_raw("2026-11-28T12:00:30.0000000Z", P9_SHARED_ID, "shared"), _raw("2026-11-28T12:03:00.0000000Z", P9_STAGE_ID, "exclusive-short")]
     verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the holder's admit line comes first, so it was not passed
 
 
 @needs_pwsh
@@ -268,7 +314,7 @@ def test_pass10_a1_a_younger_rival_does_not_prove_ahead_when_the_stage_sampled_f
     lines = [_raw("2026-11-28T12:02:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
              _raw("2026-11-28T12:03:01.0000000Z", "20261128T120020000Z-200-aabbcc", "shared", waitedMs=160000, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, P10_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -277,7 +323,7 @@ def test_pass10_a1_sibling_a_holder_that_sampled_for_40_seconds_is_not_not_ahead
     lines = [_raw("2026-11-28T12:00:30.0000000Z", P9_SHARED_ID, "shared", waitedMs=590000, settleMs=0, samples=1),
              _raw("2026-11-28T12:03:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=179000, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, P10_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -311,7 +357,7 @@ def test_pass10_sibling_bounds_that_hold_still_prove_the_ordinary_cases_both_way
     stage, stage_line = _stage(0, 3)
     _, older = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
     assert (lambda r: (r[0], r[1], r[2]["reason"]))(_run(tmp_path, [older, stage_line], stage)) == (
-        "unknown", 4, "older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable")  # r9 fix 2 retired `not-ahead`
+        "ORDER_UNOBSERVED", 3, "no-shared-ticket-enqueued-before-the-stage-was-admitted-after-it")  # ENQUEUE-BOUNDS-1: admitted first, not passed
     stage, stage_line = _stage(0, 1)
     _, later = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     assert _run(tmp_path, [stage_line, later], stage)[:2] == ("ahead", 0)
@@ -329,7 +375,7 @@ def test_pass11_a1_a_holder_whose_waited_ms_ran_past_its_acquire_is_not_not_ahea
     lines = [_raw("2026-11-28T12:00:05.0000000Z", P9_SHARED_ID, "shared", waitedMs=604000, settleMs=0, samples=1),
              _raw("2026-11-28T12:03:00.0000000Z", S11_STAGE_ID, "exclusive-short", waitedMs=179000, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, S11_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -337,7 +383,7 @@ def test_pass11_a2_a_subsecond_crossing_of_the_bounds_cannot_prove_ahead(tmp_pat
     lines = [_raw("2026-11-28T12:00:01.0000000Z", S11_STAGE_ID, "exclusive-short", waitedMs=500, settleMs=0, samples=1),
              _raw("2026-11-28T12:00:02.0000000Z", "20261128T120000200Z-200-aabbcc", "shared", waitedMs=2500, settleMs=0, samples=1)]
     verdict, code, _ = _run(tmp_path, lines, S11_STAGE_ID)
-    assert (verdict, code) == ("unknown", 4)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: the events show no shared ticket enqueued before the stage and admitted after it
 
 
 @needs_pwsh
@@ -392,7 +438,7 @@ def test_sibling_a_stage_without_timing_fields_never_proves_not_ahead(tmp_path) 
     stage = _tid(T0, "100")
     stage_line = _raw("2026-11-28T12:03:00.0000000Z", stage, "exclusive-short")
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
-    assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("unknown", 4)
+    assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("ORDER_UNOBSERVED", 3)  # ENQUEUE-BOUNDS-1: admitted first, not passed
 
 
 # ---- r12: pass 13 A1-A3 = sol r11 blockers B1-B3 (DEFECT_CLASS: JSON evidence read as text; identity not bound to the requested ticket) ----
@@ -402,7 +448,7 @@ R12_S = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"20261128
 R12_R = '{"at":"2026-11-28T12:05:00.0000000Z","event":"admit","ticket":"20261128T115000000Z-200-aabbcc","class":"shared","waitedMs":900000,"settleMs":0}'
 R12_S_ID = "20261128T120000000Z-100-aabbcc"
 R12_R_ID = "20261128T115000000Z-200-aabbcc"
-R12_BODY = '"slotName":"Global\\\\HeavySlot","slotCount":1'  # the JSON text Global\\HeavySlot, as sol wrote it
+R12_BODY = '"slotName":"Global\\\\HeavySlot","slotCount":1,"hostId":"HOST-A"'  # the JSON text Global\\HeavySlot, as sol wrote it (+ r4 hostId)
 
 
 def _both_receipts(text_for) -> dict:
@@ -487,7 +533,7 @@ def test_r12_inv3_sibling_receipts_naming_their_own_tickets_still_prove_ahead(tm
 @needs_pwsh
 @pytest.mark.parametrize("bad", ["{broken", "[1]", "5", "null", '"str"'])
 def test_r12_inv1_a_non_empty_ledger_line_that_is_not_a_json_object_is_unknown_and_names_its_line(tmp_path, bad) -> None:
-    verdict, code, fields = _run(tmp_path, [R12_S, bad, R12_R], R12_S_ID)
+    verdict, code, fields = _run(tmp_path, [R12_S, bad, R12_R], R12_S_ID, enqueue=False)
     assert (verdict, code) == ("unknown", 4) and re.search(r"line-2\b", fields["reason"]), (bad, fields)
 
 
@@ -682,7 +728,7 @@ A1_VALID_RIVAL = R12_R
 @needs_pwsh
 def test_r15_pass16_a1_the_adversary_ledger_with_a_null_class_admit_is_unknown_never_ahead(tmp_path) -> None:
     # The adversary's literal input: the stage, a root admit whose class is JSON null, then the valid shared rival.
-    verdict, code, fields = _run(tmp_path, [A1_STAGE, A1_NULL_CLASS, A1_VALID_RIVAL], R12_S_ID)
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, A1_NULL_CLASS, A1_VALID_RIVAL], R12_S_ID, enqueue=False)
     assert (verdict, code) == ("unknown", 4), fields
     assert fields["reason"] == "admit-line-2-class-missing", fields
 
@@ -695,7 +741,7 @@ def test_r15_pass16_a1_the_adversary_ledger_with_a_null_class_admit_is_unknown_n
 def test_r15_pass16_a1_a_root_admit_with_a_null_or_non_string_ticket_or_class_is_unknown(tmp_path, field, value, reason) -> None:
     bad = json.loads(A1_NULL_CLASS)
     bad[field] = value
-    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID)
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID, enqueue=False)
     assert (verdict, code) == ("unknown", 4), fields
     assert fields["reason"] == "admit-line-2-" + reason, fields
 
@@ -705,7 +751,7 @@ def test_r15_pass16_a1_a_root_admit_with_a_null_or_non_string_ticket_or_class_is
 def test_r15_pass16_a1_sibling_an_admit_with_the_field_absent_is_unknown(tmp_path, field) -> None:
     bad = json.loads(A1_NULL_CLASS)
     del bad[field]
-    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID)
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID, enqueue=False)
     assert (verdict, code) == ("unknown", 4), fields
     assert fields["reason"] == "admit-line-2-%s-missing" % field, fields
 
@@ -720,7 +766,7 @@ def test_r15_pass17_a1_a_blank_ticket_or_class_on_a_root_admit_is_unknown_never_
     bad[field] = value
     if field == "ticket":
         bad["class"] = "shared"  # the adversary's sibling: blank ticket with class shared
-    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID)
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID, enqueue=False)
     assert (verdict, code) == ("unknown", 4), fields
     assert fields["reason"] == "admit-line-2-%s-blank" % field, fields
 
@@ -878,19 +924,34 @@ def _three_receipts(tmp_path: Path) -> None:
 def test_r16_f2_the_opus_repro_a_shared_ticket_logged_in_another_case_is_a_competitor(tmp_path, klass) -> None:
     # Opus's three lines: an older young `Shared` ticket admitted before the stage, the stage, then the ordinary shared rival. As `shared` it is
     # unordered (unknown/4); r15 dropped `Shared` from the competitor set and printed ahead/0.
+    # ENQUEUE-BOUNDS-1: a shared admission appended BEFORE the stage's admit acquired first and is no competitor under the event contract, so
+    # the row now appends the `Shared` line AFTER the stage (at 12:05, as its control does) with no enqueue event of its own: counted as a
+    # competitor it reads unknown competitor-enqueue-event-missing; dropped (r15's defect) the rival R12_R would witness ahead/0.
+    _three_receipts(tmp_path)
+    later = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"%s"' % klass).replace("12:00:30.0000000Z", "12:05:00.0000000Z")
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, later], R12_S_ID, receipts=False)
+    assert (verdict, code) == ("unknown", 4), fields
+    assert fields["reason"] == "competitor-enqueue-event-missing", fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("klass", ["shared", "Shared", "SHARED", "sHaReD"])
+def test_r16_f2_the_literal_opus_lines_read_the_same_in_every_case_under_the_event_contract(tmp_path, klass) -> None:
+    # ENQUEUE-BOUNDS-1 contract change: Opus's literal three lines (with enqueue events in id order). The first shared ticket's admit precedes
+    # the stage's, so it acquired first and was not passed; the rival R12_R, enqueued before the stage and admitted after it, is the witness.
+    # The verdict must not depend on the letter case the first line's class was logged in.
     _three_receipts(tmp_path)
     first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"%s"' % klass)
     verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
-    assert (verdict, code) == ("unknown", 4), fields
-    assert "unprovable" in fields["reason"], fields
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
 
 
 @needs_pwsh
 def test_r16_f2_control_the_same_ticket_logged_as_shared_reads_the_same(tmp_path) -> None:
     _three_receipts(tmp_path)
-    first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"')
-    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
-    assert (verdict, code) == ("unknown", 4) and "unprovable" in fields["reason"], fields
+    later = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"').replace("12:00:30.0000000Z", "12:05:00.0000000Z")
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, later], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "competitor-enqueue-event-missing"), fields
 
 
 @needs_pwsh
@@ -907,7 +968,7 @@ def test_r16_f2_a_line_that_is_not_the_stage_with_no_heavy_slot_class_is_unknown
     # is an admission nobody can classify. r15 dropped it (not 'shared' ordinally) and the ordinary rival after it printed ahead/0.
     _three_receipts(tmp_path)
     first = _tamper_raw(R16_SHARED_FIRST, **{"class": klass})
-    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
+    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False, enqueue=False)
     assert (verdict, code, fields["reason"]) == ("unknown", 4, "admit-line-1-class-unrecognised"), fields
 
 
@@ -926,7 +987,7 @@ def test_r16_f2_sweep_an_admit_event_in_another_case_is_unknown_never_skipped(tm
     # admitted first (which makes the verdict unknown when read) vanished and the rival printed ahead/0.
     _three_receipts(tmp_path)
     first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"').replace('"event":"admit"', '"event":"%s"' % event)
-    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
+    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False, enqueue=False)
     assert (verdict, code, fields["reason"]) == ("unknown", 4, "ledger-line-1-event-not-exact"), fields
 
 
@@ -1041,7 +1102,7 @@ def test_r17_f1_a_clock_step_on_an_in_span_line_that_is_not_read_is_unknown_neve
 def test_r17_f1_an_in_span_admit_line_with_an_unusable_at_is_unknown(tmp_path, middle) -> None:
     # A line inside the span whose `at` cannot be read cannot be shown to be in order (a young one was unusable-stamp already, r12 pass 14 A1).
     _r17_receipts(tmp_path)
-    verdict, code, fields = _run(tmp_path, [R12_S, middle, R12_R], R12_S_ID, receipts=False)
+    verdict, code, fields = _run(tmp_path, [R12_S, middle, R12_R], R12_S_ID, receipts=False, enqueue=False)
     assert (verdict, code, fields["reason"]) == ("unknown", 4, "admit-line-2-unusable-stamp"), fields
 
 
@@ -1070,14 +1131,18 @@ def test_r17_f1_property_the_verdict_matches_an_exact_span_oracle_for_every_plac
     lines = [R12_S, R12_R]
     lines.insert(pos, x)
     stamps = {"S": "12:01:00", "X": at, "R": "12:05:00"}
-    span = ["S", "X", "R"] if pos == 1 else ["S", "R"]
+    # ENQUEUE-BOUNDS-1 r2 (adversary A1): the span also covers every candidate the event verdict reads, so an old shared X appended after R
+    # (pos 2) is walked as well.
+    span = ["S", "X", "R"] if pos == 1 else (["S", "R", "X"] if klass == "old-shared" and pos == 2 else ["S", "R"])
     reversed_in_span = any(stamps[a] > stamps[b] for a, b in zip(span, span[1:]))
     _r17_receipts(tmp_path)
     verdict, code, fields = _run(tmp_path, lines, R12_S_ID, receipts=False)
+    # ENQUEUE-BOUNDS-1: an old shared X appended after S (pos 1 or 2) enqueued first (fixture id order) and acquired after S: a second witness.
+    witnesses = "2" if klass == "old-shared" and pos >= 1 else "1"
     if reversed_in_span:
         assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology"), (lines, fields)
     else:
-        assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), (lines, fields)
+        assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, witnesses), (lines, fields)
 
 
 def _write_empty(tmp_path: Path) -> Path:
@@ -1119,3 +1184,377 @@ def test_the_admit_line_is_named_the_ask_and_the_wait_never_the_proof_of_order(s
     assert not re.search(r"admit line[^.]{0,80}(stays the proof|is the proof|proves the order)", text), site
     assert "ORDER_UNOBSERVED" in text and "heavy-slot-order-proof.ps1" in text, site
     assert re.search(r"waitedMs", text) and re.search(r"not (the )?order", text), site
+
+
+# ---- HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1: precedence from the ledger's enqueue/admit EVENTS in append order, never from a clock ----
+# Inputs: #931 adversary pass 9 A1-A3 (lane-VENUE-STAGE-...-r8-20261128T1825Z/adversary-c914a560.json) and pass 12 A1
+# (lane-VENUE-STAGE-...-r10-20261128T2040Z/adversary-9ee63617.json). Each `_literal` row feeds the adversary's ledger verbatim (no enqueue line,
+# as heavy-slot writes it today); each `_schedule` row adds the enqueue events the adversary's stated schedule implies, in that order.
+
+EB_S = "20261128T120000000Z-100-aabbcc"
+EB_R = "20261128T115000000Z-200-aabbcc"
+P12_S = '{"at":"2026-11-28T12:00:01.0000000Z","event":"admit","ticket":"20261128T120000000Z-100-aabbcc","class":"exclusive-short","waitedMs":1000,"settleMs":0,"samples":1}'
+P12_R_ID = "20261128T115950000Z-200-aabbcc"
+P12_R = '{"at":"2026-11-28T12:00:04.0000000Z","event":"admit","ticket":"20261128T115950000Z-200-aabbcc","class":"shared","waitedMs":6000,"settleMs":0,"samples":1}'
+P9A1_S = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"20261128T120000000Z-100-aabbcc","class":"exclusive-short"}'
+P9A1_R = '{"at":"2026-11-28T12:05:00.0000000Z","event":"admit","ticket":"20261128T115000000Z-200-aabbcc","class":"shared"}'
+P9A2_R = '{"at":"2026-11-28T12:00:30.0000000Z","event":"admit","ticket":"20261128T115000000Z-200-aabbcc","class":"shared"}'
+P9A2_S = '{"at":"2026-11-28T12:03:00.0000000Z","event":"admit","ticket":"20261128T120000000Z-100-aabbcc","class":"exclusive-short"}'
+P9A3_R = '{"at":"2026-11-28T12:02:00.0000000Z","event":"admit","ticket":"20261128T115000000Z-200-aabbcc","class":"shared"}'
+P9A3_S = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"20261128T120000000Z-100-aabbcc","class":"exclusive-short"}'
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass9_a1_literal_an_id_stamp_is_no_enqueue_event_so_the_verdict_is_unknown(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [P9A1_S, P9A1_R], EB_S, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "stage-enqueue-event-missing"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass9_a1_schedule_a_rival_enqueued_after_the_stage_admit_is_not_jumped(tmp_path) -> None:
+    # Schedule: the stage enqueues 12:00 and admits 12:01; the shared ticket (id minted 11:50) enqueues 12:02 and admits 12:05.
+    lines = [_enq(EB_S, "2026-11-28T12:00:00.0000000Z"), P9A1_S, _enq(EB_R, "2026-11-28T12:02:00.0000000Z"), P9A1_R]
+    verdict, code, fields = _run(tmp_path, lines, EB_S)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ORDER_UNOBSERVED", 3, "0"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass9_a1_schedule_the_same_admits_after_an_earlier_rival_enqueue_are_ahead(tmp_path) -> None:
+    # The same two admit lines with no timing field: the events alone order them, so the old "unordered" unknown becomes the exact ahead.
+    lines = [_enq(EB_R), _enq(EB_S), P9A1_S, P9A1_R]
+    verdict, code, fields = _run(tmp_path, lines, EB_S)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass9_a2_literal_a_holder_admitted_before_the_stage_is_no_jump(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [P9A2_R, P9A2_S], EB_S, enqueue=False)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ORDER_UNOBSERVED", 3, "0"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass9_a2_schedule_the_stage_enqueued_while_the_holder_settled(tmp_path) -> None:
+    # Schedule: shared enqueued, acquired 11:59:50, settled to 12:00:30; the stage enqueued at 12:00 (before the holder's admit line).
+    lines = [_enq(EB_R), _enq(EB_S, "2026-11-28T12:00:00.0000000Z"), P9A2_R, P9A2_S]
+    verdict, code, fields = _run(tmp_path, lines, EB_S)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ORDER_UNOBSERVED", 3, "0"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("lines, reason", [
+    ([R12_S, _enq(R12_S_ID), _enq(R12_R_ID), R12_R], "stage-enqueue-after-admit"),
+    ([_enq(R12_S_ID), R12_S, R12_R, _enq(R12_R_ID)], "competitor-enqueue-after-admit"),
+], ids=["stage-enqueue-after-its-admit", "rival-enqueue-after-its-admit"])
+def test_enqueue_bounds_pass9_a3_contradictory_event_chronology_is_unknown_never_ahead(tmp_path, lines, reason) -> None:
+    # A3's class on the event clock: clocks that would read ahead (R12_S/R12_R) do not outvote an event order that cannot have happened.
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass9_a3_control_the_literal_clock_step_stays_unknown(tmp_path) -> None:
+    # Control (also unknown at the base): the pass 9 A3 ledger, with or without enqueue events, never reads ahead.
+    for lines in ([P9A3_R, P9A3_S], [_enq(EB_R), _enq(EB_S), P9A3_R, P9A3_S]):
+        verdict, code, fields = _run(tmp_path, lines, EB_S, enqueue=False)
+        assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass12_a1_literal_the_bounds_false_ahead_is_unknown(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [P12_S, P12_R], EB_S, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "stage-enqueue-event-missing"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_pass12_a1_schedule_a_rival_enqueued_after_the_stage_admit_is_never_ahead(tmp_path) -> None:
+    # Schedule: stage enqueues 12:00:00, admits 12:00:01; shared (id minted 11:59:50) enqueues 12:00:02; the wall clock steps back 4 s before
+    # its admit line (12:00:04). Its waitedMs bounds said "older"; the events say it enqueued after the stage was admitted.
+    lines = [_enq(EB_S, "2026-11-28T12:00:00.0000000Z"), P12_S, _enq(P12_R_ID, "2026-11-28T12:00:02.0000000Z"), P12_R]
+    verdict, code, fields = _run(tmp_path, lines, EB_S)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ORDER_UNOBSERVED", 3, "0"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_control_the_pass12_admits_after_an_earlier_rival_enqueue_are_ahead(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [_enq(P12_R_ID), _enq(EB_S), P12_S, P12_R], EB_S)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+def test_enqueue_bounds_an_id_stamp_never_decides_the_order(tmp_path) -> None:
+    # The rival's id (12:00:30) is YOUNGER than the stage's, but its enqueue event is first: ahead. The base read the id and said not older.
+    young_r = "20261128T120030000Z-200-aabbcc"
+    r_line = '{"at":"2026-11-28T12:05:00.0000000Z","event":"admit","ticket":"%s","class":"shared","waitedMs":1000,"settleMs":0}' % young_r
+    verdict, code, fields = _run(tmp_path, [_enq(young_r), _enq(R12_S_ID), R12_S, r_line], R12_S_ID)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("lines, reason", [
+    ([_enq(R12_S_ID), R12_S, R12_R], "competitor-enqueue-event-missing"),
+    ([R12_S, R12_R], "stage-enqueue-event-missing"),
+    ([_enq(R12_R_ID), _enq(R12_S_ID), _enq(R12_S_ID), R12_S, R12_R], "duplicate-enqueue-line-for-ticket"),
+    ([_enq(R12_R_ID), _enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R], "duplicate-enqueue-line-for-competitor"),
+], ids=["rival-enqueue-missing", "stage-enqueue-missing", "stage-enqueue-twice", "rival-enqueue-twice"])
+def test_enqueue_bounds_missing_or_duplicate_enqueue_events_are_unknown_never_ahead(tmp_path, lines, reason) -> None:
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("bad, reason", [
+    (_enq(R12_R_ID).replace('"event":"enqueue"', '"event":"Enqueue"'), "ledger-line-1-event-not-exact"),
+    (_enq(R12_R_ID).replace('"ticket":"%s"' % R12_R_ID, '"ticket":["%s"]' % R12_R_ID), "enqueue-line-1-ticket-not-a-string"),
+    (_enq(R12_R_ID).replace('"ticket":"%s"' % R12_R_ID, '"ticket":" "'), "enqueue-line-1-ticket-blank"),
+    (_enq(R12_R_ID).replace('"ticket":"%s",' % R12_R_ID, ''), "enqueue-line-1-ticket-missing"),
+], ids=["event-case", "ticket-array", "ticket-blank", "ticket-absent"])
+def test_enqueue_bounds_an_enqueue_line_nobody_can_attribute_is_unknown(tmp_path, bad, reason) -> None:
+    verdict, code, fields = _run(tmp_path, [bad, _enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+# ---- r2 adversary pass on c24c1ba0 (review-adversary-HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1-r2-c24c1ba0): A1-A4 introduced, A6 advisory ----
+EB2_OLD_R = "20261128T105500000Z-200-aabbcc"   # 66 min before the stage's admit: the age filter keeps it out of the rivals
+
+
+@needs_pwsh
+@pytest.mark.parametrize("rival, reason", [
+    ('{"at":"2026-11-28T12:00:59.0000000Z","event":"admit","ticket":"%s","class":"shared","waitedMs":0,"settleMs":0}' % EB2_OLD_R,
+     "contradictory-chronology"),
+    ('{"event":"admit","ticket":"%s","class":"shared","waitedMs":0,"settleMs":0}' % EB2_OLD_R, "admit-line-4-unusable-stamp"),
+], ids=["clock-step-back", "at-absent"])
+def test_r2_a1_the_chronology_walk_covers_a_candidate_the_age_filter_skips(tmp_path, rival, reason) -> None:
+    # A1: the event verdict reads a candidate of any age, so the clock-step veto must read it too (c24c1ba0 printed ahead/0).
+    lines = [_enq(EB2_OLD_R), _enq(R12_S_ID), R12_S, rival]
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+@needs_pwsh
+def test_r2_a1_control_the_same_old_candidate_in_clock_order_is_still_ahead(tmp_path) -> None:
+    rival = '{"at":"2026-11-28T12:01:05.0000000Z","event":"admit","ticket":"%s","class":"shared","waitedMs":0,"settleMs":0}' % EB2_OLD_R
+    verdict, code, fields = _run(tmp_path, [_enq(EB2_OLD_R), _enq(R12_S_ID), R12_S, rival], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+EB2_Q = "20261128T120040000Z-100-aabbcc"
+
+
+@needs_pwsh
+def test_r2_a2_a_witness_reaped_from_the_queue_before_its_admit_is_unknown_never_ahead(tmp_path) -> None:
+    # A2, literal: R's queue file was reaped before the stage Q was admitted; its heartbeat restored it later, so its enqueue line no longer
+    # shows it was queued when Q was admitted (c24c1ba0 printed ahead/0).
+    lines = [_enq(EB2_OLD_R, "2026-11-28T11:59:55.0000000Z"), _enq(EB2_Q, "2026-11-28T12:00:40.0000000Z"),
+             '{"at":"2026-11-28T12:00:40.0000000Z","event":"reaped","kind":"queue","ticket":"%s","pid":200}' % EB2_OLD_R,
+             '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"%s","class":"exclusive-short","waitedMs":200,"settleMs":0}' % EB2_Q,
+             '{"at":"2026-11-28T12:01:05.0000000Z","event":"admit","ticket":"%s","class":"shared","waitedMs":68000,"settleMs":0}' % EB2_OLD_R]
+    verdict, code, fields = _run(tmp_path, lines, EB2_Q, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "competitor-queue-event-between-enqueue-and-admit"), fields
+
+
+@needs_pwsh
+def test_r2_a2_sibling_a_stage_reaped_between_its_enqueue_and_admit_is_unknown(tmp_path) -> None:
+    reaped = '{"at":"2026-11-28T12:00:30.0000000Z","event":"reaped","kind":"queue","ticket":"%s","pid":100}' % R12_S_ID
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), reaped, R12_S, R12_R], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "stage-queue-event-between-enqueue-and-admit"), fields
+
+
+@needs_pwsh
+def test_r2_a2_control_an_event_after_the_witness_admit_leaves_ahead(tmp_path) -> None:
+    exit_line = '{"at":"2026-11-28T12:06:00.0000000Z","event":"exit","ticket":"%s","code":0}' % R12_R_ID
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, exit_line], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+def _domain_receipts(name: str) -> dict:
+    return {t: json.dumps({"ticket": t, "slotName": name, "slotCount": 1, "slots": [0], "hostId": "HOST-A"}) for t in (R12_S_ID, R12_R_ID)}
+
+
+EB2_A3_LINES = [_enq(R12_R_ID), _enq(R12_S_ID),
+                '{"at":"2026-11-28T12:00:01.0000000Z","event":"admit","ticket":"%s","class":"exclusive-short","waitedMs":100,"settleMs":0}' % R12_S_ID,
+                '{"at":"2026-11-28T12:00:02.0000000Z","event":"admit","ticket":"%s","class":"shared","waitedMs":50,"settleMs":0}' % R12_R_ID]
+
+
+@needs_pwsh
+@pytest.mark.parametrize("name", ["Local\\Proof", "Proof", "global\\Proof"], ids=["local", "unprefixed", "lowercase-global"])
+def test_r2_a3_a_slot_name_that_is_not_one_machine_wide_mutex_is_unknown(tmp_path, name) -> None:
+    # A3: two sessions with HEAVY_SLOT_NAME=Local\Proof hold two mutexes with equal receipt text (c24c1ba0 printed ahead/0).
+    verdict, code, fields = _run(tmp_path, EB2_A3_LINES, R12_S_ID, enqueue=False, receipt_text=_domain_receipts(name))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-not-global"), fields
+
+
+@needs_pwsh
+def test_r2_a3_control_the_same_ledger_in_a_global_domain_is_ahead(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, EB2_A3_LINES, R12_S_ID, enqueue=False, receipt_text=_domain_receipts("Global\\Proof"))
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+def test_r2_a4_a_ledger_line_that_names_a_root_member_twice_is_unknown(tmp_path) -> None:
+    # A4, literal: ConvertFrom-Json kept the last "event" and read an exit line as R's enqueue (c24c1ba0 printed ahead/0).
+    first = '{"event":"exit","event":"enqueue","ticket":"%s"}' % R12_R_ID
+    rival = R12_R.replace(',"waitedMs":900000,"settleMs":0', '')
+    verdict, code, fields = _run(tmp_path, [first, _enq(R12_S_ID), R12_S, rival], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "ledger-line-1-duplicate-key"), fields
+
+
+@needs_pwsh
+def test_r2_a4_sibling_a_receipt_that_names_a_member_twice_is_unknown(tmp_path) -> None:
+    text = {R12_R_ID: '{"ticket":"%s","slotName":"Local\\\\X","slotName":"Global\\\\MLV-HeavySlot","slotCount":1}' % R12_R_ID}
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R], R12_S_ID, enqueue=False, receipt_text=text)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-duplicate-key"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("first, reason", [
+    ('{"event":"exit","event":"enqueue","ticket":"%s",}' % R12_R_ID, "ledger-line-1-not-strict-json"),
+    ('{"event":"enqueue","ticket":"%s","x":%s1%s}' % (R12_R_ID, "[" * 65, "]" * 65), "ledger-line-1-not-strict-json"),
+], ids=["trailing-comma-duplicate", "nested-65"])
+def test_r2_pass2_a1_a_line_only_the_lenient_parser_accepts_is_unknown(tmp_path, first, reason) -> None:
+    # Pass 2 A1 (908df685): ConvertFrom-Json accepts a trailing comma and deep nesting; the strict parser refused them, the duplicate guard read
+    # that as "no duplicate", and the last `event` supplied a witness (ahead/0).
+    rival = R12_R.replace(',"waitedMs":900000,"settleMs":0', '')
+    verdict, code, fields = _run(tmp_path, [first, _enq(R12_S_ID), R12_S, rival], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+@needs_pwsh
+def test_r2_pass2_a1_sibling_a_receipt_only_the_lenient_parser_accepts_is_unknown(tmp_path) -> None:
+    text = {R12_R_ID: '{"ticket":"%s","slotName":"Local\\\\X","slotName":"Global\\\\MLV-HeavySlot","slotCount":1,}' % R12_R_ID}
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R], R12_S_ID, enqueue=False, receipt_text=text)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-not-strict-json"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("who, reason", [(R12_R_ID, "competitor-reaped-after-enqueue"), (R12_S_ID, "stage-reaped-after-enqueue")],
+                         ids=["witness", "stage"])
+def test_r2_pass2_a2_a_reap_logged_after_the_admit_is_still_a_reap(tmp_path, who, reason) -> None:
+    # Pass 2 A2 (908df685): the reap of R's queue file is logged at 12:05:01, after R's admit, so the between-check never saw it (ahead/0).
+    late = '{"at":"2026-11-28T12:05:01.0000000Z","event":"reaped","kind":"queue","ticket":"%s","pid":200}' % who
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, late], R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, reason), fields
+
+
+@needs_pwsh
+def test_r2_a6_a_receipt_that_does_not_parse_is_unknown_even_with_a_held_record(tmp_path) -> None:
+    # A6 (advisory, in scope): the broken receipt was skipped and the held record supplied the domain (ahead/0 on base and c24c1ba0).
+    (tmp_path / "held").mkdir()
+    (tmp_path / "held" / f"{R12_R_ID}.json").write_text(json.dumps({"ticket": R12_R_ID, "slotName": "Global\\MLV-HeavySlot", "slotCount": 1}),
+                                                       encoding="utf-8")
+    text = {R12_R_ID: "{broken"}
+    verdict, code, fields = _run(tmp_path, [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R], R12_S_ID, enqueue=False, receipt_text=text)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-not-one-object"), fields
+
+
+# ---- r3/r4: pass 2 A3 (introduced blocker on 908df685) ----
+# DEFECT_CLASS: contract gap -- two receipts with equal slotName/slotCount text were read as one mutex; no machine identity was in the evidence.
+# Two hosts that share one state directory can both genuinely report Global\HeavySlot x1 while holding two different mutexes, so equal receipt
+# text proves nothing about acquire order. The receipt (or held record) must name a stable `hostId` (a non-blank string; the producer card
+# HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1 writes it, for example the MachineGuid), and the stage's and every witness's must be ordinal-equal.
+
+A3_ABSENT = object()  # the receipt has no hostId member at all
+A3_LINES = [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R]
+
+
+def _host_receipts(host_s, host_r) -> dict:
+    out = {}
+    for t, h in ((R12_S_ID, host_s), (R12_R_ID, host_r)):
+        body = {"ticket": t, "slotName": "Global\\HeavySlot", "slotCount": 1, "slots": [0]}
+        if h is not A3_ABSENT:
+            body["hostId"] = h
+        out[t] = json.dumps(body)
+    return out
+
+
+@needs_pwsh
+def test_r4_a3_literal_two_hosts_with_equal_receipt_text_are_unknown(tmp_path) -> None:
+    # The adversary's input: both receipts genuinely say Global\HeavySlot x1 but come from two machines (R acquired on B first, S on A).
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts("HOST-A", "HOST-B"))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-mismatch"), fields
+
+
+@needs_pwsh
+def test_r4_a3_control_the_same_host_on_both_receipts_is_ahead(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts("HOST-A", "HOST-A"))
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("bad", [A3_ABSENT, None, 7, True, "", " ", "\t\n", ["HOST-A"], {"id": "HOST-A"}],
+                         ids=["absent", "null", "number", "bool", "empty", "space", "tab-newline", "array", "object"])
+@pytest.mark.parametrize("where", ["stage", "witness"])
+def test_r4_a3_a_missing_or_unusable_host_id_on_the_stage_or_a_witness_is_unknown(tmp_path, bad, where) -> None:
+    hosts = ("HOST-A", "HOST-A")
+    hosts = (bad, hosts[1]) if where == "stage" else (hosts[0], bad)
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts(*hosts))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-missing"), fields
+
+
+@needs_pwsh
+def test_r4_a3_a_held_only_witness_record_on_another_host_is_unknown(tmp_path) -> None:
+    # The witness is still running: its held record (no receipt yet) is the evidence, and it names another host.
+    (tmp_path / "receipts").mkdir()
+    (tmp_path / "held").mkdir()
+    (tmp_path / "receipts" / f"{R12_S_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_S_ID], encoding="utf-8")
+    (tmp_path / "held" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", "HOST-B")[R12_R_ID], encoding="utf-8")
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-mismatch"), fields
+
+
+@needs_pwsh
+def test_r4_a3_control_a_held_only_witness_record_on_the_same_host_is_ahead(tmp_path) -> None:
+    (tmp_path / "receipts").mkdir()
+    (tmp_path / "held").mkdir()
+    (tmp_path / "receipts" / f"{R12_S_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_S_ID], encoding="utf-8")
+    (tmp_path / "held" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_R_ID], encoding="utf-8")
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipts=False)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+def test_r4_a3_the_host_id_comes_from_the_same_record_that_names_the_domain(tmp_path) -> None:
+    # A receipt that names the domain but no host is not completed from the held record beside it.
+    (tmp_path / "receipts").mkdir()
+    (tmp_path / "held").mkdir()
+    (tmp_path / "receipts" / f"{R12_S_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_S_ID], encoding="utf-8")
+    (tmp_path / "receipts" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", A3_ABSENT)[R12_R_ID], encoding="utf-8")
+    (tmp_path / "held" / f"{R12_R_ID}.json").write_text(_host_receipts("HOST-A", "HOST-A")[R12_R_ID], encoding="utf-8")
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-host-missing"), fields
+
+
+A3_HOST_POOL = ["HOST-A", "host-a", "HOST-A ", "HOST­A", "HOST-B", "", "  ", "Hé", "Hé"]
+
+
+@needs_pwsh
+@pytest.mark.parametrize("hs, hr", [(a, b) for a in A3_HOST_POOL for b in A3_HOST_POOL if (A3_HOST_POOL.index(a) + 2 * A3_HOST_POOL.index(b)) % 3 == 0])
+def test_r4_a3_oracle_ahead_iff_both_host_ids_are_non_blank_and_ordinal_equal(tmp_path, hs, hr) -> None:
+    # Oracle: a pair is a proof only when both are non-blank strings that are the same code units (case, trailing space, U+00AD and a
+    # decomposed accent all differ). A blank on either side is `missing` (the stage is read first); otherwise unequal is `mismatch`.
+    verdict, code, fields = _run(tmp_path, A3_LINES, R12_S_ID, enqueue=False, receipt_text=_host_receipts(hs, hr))
+    if not hs.strip() or not hr.strip():
+        want = ("unknown", 4, "slot-domain-host-missing")
+    elif hs != hr:
+        want = ("unknown", 4, "slot-domain-host-mismatch")
+    else:
+        want = ("ahead", 0, "admitted-before-a-shared-ticket-whose-enqueue-event-precedes-the-stage-enqueue")
+    assert (verdict, code, fields["reason"]) == want, (hs, hr, fields)
+
+
+# ---- r3/r4: pass 2 A2, the part no reader can see (DISTINGUISH A2) ----
+# DEFECT_CLASS: contract gap -- a queue-state change the ledger never logs is invisible to a reader that reads only the ledger.
+# A reap whose ledger append failed AND whose restore wrote no enqueue line cannot be told from a ticket that sat in the queue throughout; only
+# producer contract item 2 (HEAVY-SLOT-LEDGER-ENQUEUE-EVENT-1) closes it. What the reader DOES see is a restored queue file: the producer writes a
+# new enqueue line for it, and two enqueue lines for one competitor read unknown wherever they sit. These rows pin that (controls: they pass
+# on a76e8c74 and must keep passing).
+
+
+@needs_pwsh
+@pytest.mark.parametrize("lines", [
+    [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, _enq(R12_R_ID), R12_R],
+    [_enq(R12_R_ID), _enq(R12_S_ID), _enq(R12_R_ID), R12_S, R12_R],
+    [_enq(R12_R_ID), _enq(R12_S_ID), R12_S, R12_R, _enq(R12_R_ID)],
+], ids=["restored-after-stage-admit", "restored-before-stage-admit", "restored-after-witness-admit"])
+def test_r4_a2_control_a_restored_queue_file_logs_a_second_enqueue_line_and_is_unknown(tmp_path, lines) -> None:
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID, enqueue=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "duplicate-enqueue-line-for-competitor"), fields
