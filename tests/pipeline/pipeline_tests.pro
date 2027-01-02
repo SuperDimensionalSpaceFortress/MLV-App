@@ -177,6 +177,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_thread_identity.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_sampler_process.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_ring.cpp \
+    $$REPO_ROOT/tests/pipeline/test_mlv_open_info_text.cpp \
     $$REPO_ROOT/tests/pipeline/test_corrupt_frame_playback.cpp \
     $$REPO_ROOT/tests/pipeline/test_cache_thread_detach.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_parallel.cpp \
