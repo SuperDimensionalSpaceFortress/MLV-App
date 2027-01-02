@@ -26245,9 +26245,15 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxGrain->isChecked() )      receiptTarget->setGrainLumaWeight( receiptSource->grainLumaWeight() );
 
     if( paste && cdui->checkBoxRawCorrectEnable->isChecked() ) receiptTarget->setRawFixesEnabled( receiptSource->rawFixesEnabled() );
-    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() );
-    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() );
-    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameDigest( receiptSource->darkFrameDigest() );
+    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() )
+    {
+        // The digest first, while the target still has its own file name and mode. With the Enable box of RAW Correction the keys go below.
+        // The clipboard holds the digest of the clip that is copied into it.
+        const bool keysStay = receiptTarget != m_pReceiptClipboard && !cdui->checkBoxRawCorrectEnable->isChecked();
+        receiptTarget->setDarkFrameDigest( look_assist_lifecycle::darkFrameDigestAfterPaste( *receiptTarget, *receiptSource, keysStay ) );
+        receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() );
+        receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() );
+    }
     if( paste && cdui->checkBoxVerticalStripes->isChecked() )  receiptTarget->setVerticalStripes( receiptSource->verticalStripes() );
     if( paste && cdui->checkBoxFoxusDots->isChecked() )        receiptTarget->setFocusPixels( receiptSource->focusPixels() );
     if( paste && cdui->checkBoxFoxusDots->isChecked() )        receiptTarget->setFpiMethod( receiptSource->fpiMethod() );

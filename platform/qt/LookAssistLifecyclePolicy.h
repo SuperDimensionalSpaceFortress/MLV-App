@@ -957,6 +957,13 @@ inline bool usesExternalDarkFrame( Receipt &r )
     return r.rawFixesEnabled() && r.darkFrameEnabled() == 1;
 }
 
+/*! The 64 hexadecimal digits of a digest, or nothing. fromHex() alone skips a strange character and pads an odd number of digits. */
+inline QByteArray wholeDarkFrameDigest( const QString &text )
+{
+    const QByteArray digits = text.simplified().remove( QLatin1Char( ' ' ) ).toLatin1().toLower();
+    return digits.size() == 64 && QByteArray::fromHex( digits ).toHex() == digits ? digits : QByteArray();
+}
+
 /*! Asked by setReceipt() after it has saved the controls. The Dynamic keys count as measured with the external dark frame that the receipt
  *  named by digest until then (savedName, savedDigest). When another picture has replaced that file under its name, and no grade has landed,
  *  as after an open that refused it, the receipt must not name the new picture over the old keys: the next open and batch could take them
@@ -966,25 +973,24 @@ inline bool usesExternalDarkFrame( Receipt &r )
 template<class Receipt>
 inline bool curveOfAnotherDarkFrame( Receipt &r, bool savedUse, const QString &savedName, const QString &savedDigest )
 {
-    // The 64 hexadecimal digits, or nothing. fromHex() alone skips a strange character and pads an odd number of digits.
-    const auto wholeDigest = []( const QString &text ) {
-        const QByteArray digits = text.simplified().remove( QLatin1Char( ' ' ) ).toLatin1().toLower();
-        return digits.size() == 64 && QByteArray::fromHex( digits ).toHex() == digits ? digits : QByteArray();
-    };
-    const QByteArray before = wholeDigest( savedDigest );
-    const QByteArray now = wholeDigest( r.darkFrameDigest() );
+    const QByteArray before = wholeDarkFrameDigest( savedDigest );
+    const QByteArray now = wholeDarkFrameDigest( r.darkFrameDigest() );
     return savedUse && usesExternalDarkFrame( r ) && !r.lookAssistGradeLanded()
         && r.darkFrameFileName() == savedName
         && !before.isEmpty() && !now.isEmpty() && before != now;
 }
 
-/*! The digest that a paste of the dark frame leaves in the target. replaceReceipt() does not ask it yet: this is what it writes now. */
+/*! The digest that a paste of the dark frame leaves in the target. Asked by replaceReceipt() before it writes the file name and the mode of
+ *  the source. Dynamic keys that stay in the target were measured with the picture that its own digest names, so a digest of the source under
+ *  the same file name may not take that place: curveOfAnotherDarkFrame() would judge the keys by a picture they were not measured with.
+ *  Without such keys, or without a whole digest of a dark frame in use, the target takes the digest of the source. */
 template<class Receipt>
 inline QString darkFrameDigestAfterPaste( Receipt &target, Receipt &source, bool keysStay )
 {
-    Q_UNUSED( target );
-    Q_UNUSED( keysStay );
-    return source.darkFrameDigest();
+    const bool namesPictureOfKeys = keysStay && !target.lookAssistKeyframes().isEmpty()
+        && usesExternalDarkFrame( target ) && target.darkFrameFileName() == source.darkFrameFileName()
+        && !wholeDarkFrameDigest( target.darkFrameDigest() ).isEmpty();
+    return namesPictureOfKeys ? target.darkFrameDigest() : source.darkFrameDigest();
 }
 
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:

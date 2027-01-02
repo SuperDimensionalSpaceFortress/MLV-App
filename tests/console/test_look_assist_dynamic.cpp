@@ -1418,13 +1418,13 @@ QString keysAfterSave(ReceiptSettings receipt, const QString &loadedDigest, int 
         true, true, active, active ? receipt.lookAssistKeyframes() : QString());
 }
 
-// A model of replaceReceipt() with Dark Frame Subtraction checked. Raw Corrections, when checked too, takes the keys away.
-ReceiptSettings afterPaste(ReceiptSettings target, ReceiptSettings source, bool rawCorrections = false)
+// A model of replaceReceipt() with Dark Frame Subtraction checked. The Enable box of RAW Correction, when checked too, takes the keys away.
+ReceiptSettings afterPaste(ReceiptSettings target, ReceiptSettings source, bool rawEnable = false)
 {
-    target.setDarkFrameDigest(look_assist_lifecycle::darkFrameDigestAfterPaste(target, source, !rawCorrections));
+    target.setDarkFrameDigest(look_assist_lifecycle::darkFrameDigestAfterPaste(target, source, !rawEnable));
     target.setDarkFrameFileName(source.darkFrameFileName());
     target.setDarkFrameEnabled(source.darkFrameEnabled());
-    if (rawCorrections) target.setLookAssistKeyframes(QString());
+    if (rawEnable) target.setLookAssistKeyframes(QString());
     return target;
 }
 
@@ -1600,8 +1600,8 @@ TEST(LookAssistDynamic, EveryOtherPastedDarkFrameBringsItsOwnDigest)
     ReceiptSettings target = refusedReceipt();
     target.setDarkFrameDigest(kDigestB);
     ReceiptSettings source = refusedReceipt();
-    const auto digestAfter = [&source](const ReceiptSettings &receipt, bool rawCorrections = false) {
-        return afterPaste(receipt, source, rawCorrections).darkFrameDigest().toStdString();
+    const auto digestAfter = [&source](const ReceiptSettings &receipt, bool rawEnable = false) {
+        return afterPaste(receipt, source, rawEnable).darkFrameDigest().toStdString();
     };
     const std::string pasted = kDigestA.toStdString();
 
@@ -1612,7 +1612,7 @@ TEST(LookAssistDynamic, EveryOtherPastedDarkFrameBringsItsOwnDigest)
     ReceiptSettings noKeys = target;
     noKeys.setLookAssistKeyframes(QString());
     ASSERT_EQ(pasted, digestAfter(noKeys));
-    ASSERT_EQ(pasted, digestAfter(target, true));   // Raw Corrections is pasted too, so no key stays
+    ASSERT_EQ(pasted, digestAfter(target, true));   // the Enable box too, so no key stays
 
     // The target names no picture that its keys were measured with.
     for (const QString &digest : {QString(), QStringLiteral("  "), kDigestB.left(63)})
