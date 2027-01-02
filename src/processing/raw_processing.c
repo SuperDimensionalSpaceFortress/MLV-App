@@ -2361,13 +2361,20 @@ void applyProcessingObject( processingObject_t * processing,
 
         pthread_t * threadid = alloca(threads * sizeof(pthread_t));
 
-        /* Do threads */
-        for (int t = 0; t < threads; ++t)
+        /* Do threads, up to the first refused start */
+        int started = 0;
+        while (started < threads
+            && pthread_create(&threadid[started], NULL, (void *)&processing_object_thread, (void *)(params + started)) == 0)
         {
-            pthread_create(&threadid[t], NULL, (void *)&processing_object_thread, (void *)(params + t));
+            ++started;
         }
-        /* let all threads finish */
-        for (int t = 0; t < threads; ++t)
+        /* A refused start: this thread runs the slices that got no worker */
+        for (int t = started; t < threads; ++t)
+        {
+            processing_object_thread(params + t);
+        }
+        /* let all started threads finish */
+        for (int t = 0; t < started; ++t)
         {
             pthread_join(threadid[t], NULL);
         }

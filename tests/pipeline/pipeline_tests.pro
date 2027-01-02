@@ -179,6 +179,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_ring.cpp \
     $$REPO_ROOT/tests/pipeline/test_corrupt_frame_playback.cpp \
     $$REPO_ROOT/tests/pipeline/test_cache_thread_detach.cpp \
+    $$REPO_ROOT/tests/pipeline/test_slice_thread_start.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_parallel.cpp \
     $$REPO_ROOT/tests/pipeline/test_cpu_dualiso_preview_scale.cpp \
     $$REPO_ROOT/tests/pipeline/test_gpu_dualiso_preview_scale.cpp \

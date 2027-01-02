@@ -1356,7 +1356,6 @@ void debayerEasy(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
         pthread_t thread_id[threads];
         easydebayerinfo_t none_arguments[threads];
 
-        /* Create pthreads */
         for (int thread = 0; thread < threads; ++thread)
         {
             /* Amaze arguments */
@@ -1367,14 +1366,26 @@ void debayerEasy(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
                 width,
                 endchunk_y[thread],
                 startchunk_y[thread] };
-
-            /* Create pthread! */
-            if( type == 2 ) pthread_create( &thread_id[thread], NULL, (void *)&debayerNoneThread, (void *)&none_arguments[thread] );
-            else pthread_create( &thread_id[thread], NULL, (void *)&debayerSimpleThread, (void *)&none_arguments[thread] );
         }
 
-        /* let all threads finish */
-        for (int thread = 0; thread < threads; ++thread)
+        void (*body)(easydebayerinfo_t *) = ( type == 2 ) ? debayerNoneThread : debayerSimpleThread;
+
+        /* Create pthreads, up to the first refused start */
+        int started = 0;
+        while (started < threads
+            && pthread_create( &thread_id[started], NULL, (void *)body, (void *)&none_arguments[started] ) == 0)
+        {
+            ++started;
+        }
+
+        /* A refused start: this thread runs the slices that got no worker */
+        for (int thread = started; thread < threads; ++thread)
+        {
+            body( &none_arguments[thread] );
+        }
+
+        /* let all started threads finish */
+        for (int thread = 0; thread < started; ++thread)
         {
             pthread_join( thread_id[thread], NULL );
         }

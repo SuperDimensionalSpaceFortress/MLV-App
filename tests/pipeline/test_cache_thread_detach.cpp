@@ -48,6 +48,7 @@
 extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void * (*)(void *), void *);
 extern "C" int __real_pthread_attr_init(pthread_attr_t *);
 extern "C" int __real_pthread_attr_setdetachstate(pthread_attr_t *, int);
+bool sliceThreadStartIsRefused(pthread_t * thread);   // test_slice_thread_start.cpp
 
 namespace
 {
@@ -654,6 +655,7 @@ DWORD WINAPI tellWhenPaused(void *)
 
 extern "C" int __wrap_pthread_create(pthread_t * thread, const pthread_attr_t * attr, void * (*body)(void *), void * argument)
 {
+    if (sliceThreadStartIsRefused(thread)) return EAGAIN;
     if (refuses(Create)) return EAGAIN;
     if (t_failing_call != NoCall) ++t_started;
     LeavingThread * leaving = g_hold_next.exchange(nullptr);
