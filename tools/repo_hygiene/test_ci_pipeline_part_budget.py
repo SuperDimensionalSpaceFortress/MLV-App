@@ -1417,7 +1417,8 @@ PWSH = shutil.which("pwsh")
 # re-measure the seeds when it adds work, then re-pin.
 # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: re-pinned for the split Python setup, and in r6 for a runs-on that keeps part 1
 # hosted; a hosted part does the same work as before.
-PART_JOB_SHA256 = "194400483d9862d31cb447ff7129433e677e7efe50834a43188c7c7a136d2763"
+# CI-CHECKOUT-STALL-BOUND-1: re-pinned for the time limit and the two git settings of the part job's checkout step.
+PART_JOB_SHA256 = "89ad7a18d974e90630b641cdfff76b7b2ab20b61b6e54b87b13aadb57fe3b72b"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
