@@ -1910,7 +1910,9 @@ function Get-DvFrameHandoffsEvidence {
     column or a value it does not write, or a batch or summary line that is neither this Play's nor wholly another's. The adversary pass on cc9063ab: a value is one
     its own column can hold (A1), and a line that lost its tail, or whose cut location names a field, or a batch that is not whole, is not wholly another's (A2).
     r45 (the adversary pass on 6e1af572): nor is a batch that starts where the app starts none (A1), a line that ends the log (A2), one whose cut text is not exactly
-    one location (A3; a path that itself holds ` (` reads like a lost tail, so it blocks too), or one of a Play with a number the app cannot give (A5).
+    one location (A3; a path that itself holds ` (` reads like a lost tail, so it blocks too), or one of a Play with a number the app cannot give (A5). The pass on
+    5d710d89: another Play's batch is passed over only as the next one of its own record, after its one header and with the rows that header has left (A1), the marker
+    and the summary spell the measured Play as the header does (A2), and a location's line number is a C++ int (A3).
     A leg that was not asked never blocks. Pure and shared: the runner gates on it, and Test-DvReceiptValid re-derives a receipt's frameHandoffs block from it.
     #>
     param([Parameter(Mandatory)][bool]$Requested, [AllowNull()][AllowEmptyString()][string]$LogText)
@@ -1929,13 +1931,14 @@ function Get-DvFrameHandoffsEvidence {
         $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)   # index for index with the bodies
         $last = $bodies.Count - 1
         while ($last -ge 0 -and [string]::IsNullOrWhiteSpace($bodies[$last])) { $last-- }
-        # a line is whole when something follows it, and when what was cut from it is nothing or exactly one source location
-        $uncut = { param([int]$at) $at -lt $last -and (Get-DvLogRecordDiscardedText -Line $rawLines[$at]) -cmatch ('\A\z|' + $script:DvExactLocation) }
+        # a line is whole when something follows it, and when what was cut from it is nothing or exactly one source location, whose line number is a C++ int from 1
+        $location = '\A(?: \((?:(?! \()[^=])+:(?!0\))' + (Get-DvCountPattern -Max '2147483647') + '\))?\z'
+        $uncut = { param([int]$at) $at -lt $last -and (Get-DvLogRecordDiscardedText -Line $rawLines[$at]) -cmatch $location }
         # how many records name the measured Play, and how many sum it up (in any case, as the session readers find theirs), and the line of each, and of the header.
         # A summary or a batch of another Play is passed over only when the whole line is one: its one session is another, written as the app writes it.
         $invariant = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
         $play = '(?!0(?![0-9]))' + (Get-DvCountPattern -Max '18446744073709551615')   # the app counts its Plays in 64 bits, from 1
-        $another = ' session=(?!' + $session + ' )' + $play + ' '
+        $another = ' session=(?!' + $session + ' )(?<play>' + $play + ') '
         $otherSummary = [regex]::new($script:DvRecordStart + 'playback_smoke\.summary' + $another + '(?!.*(?<!' + $script:DvNameChar + ')[sS][eE][sS][sS][iI][oO][nN](?!' + $script:DvNameChar + '))', $invariant)
         $header = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoffs session=' + $session + ' ', $invariant)
         $marks = 0
@@ -1951,16 +1954,18 @@ function Get-DvFrameHandoffsEvidence {
             if ($m.Groups['mark'].Success) { $marks++; $markAt = $i }
             elseif (-not ($otherSummary.IsMatch($body) -and (& $uncut $i))) { $summaries++; $summaryAt = $i }
         }
-        $shown = (Get-DvSmokeSummaryFields -LogText $LogText).fields['presented_frames']
+        $measured = Get-DvSmokeSummaryFields -LogText $LogText
+        $shown = $measured.fields['presented_frames']
         if ($read.unreadable) { $reason = "the measured session's playback_smoke.handoffs record is unreadable ($($read.count) records)" }
         elseif (-not $read.found) { $reason = 'the run log has no playback_smoke.handoffs line for the measured session, so this build wrote no frame hand-off record' }
-        elseif ([string]$read.fields['session'] -cnotmatch ('\A' + $play + '\z')) { $reason = "playback_smoke.handoffs says session=$($read.fields['session']), and the app gives no Play that number" }
+        # the header's reader takes 03 for 3, so the number that the marker and the summary give is held against it as text
+        elseif ([string]$read.fields['session'] -cnotmatch ('\A' + $play + '\z') -or -not [string]::Equals([string]$measured.session, [string]$read.fields['session'], [StringComparison]::Ordinal)) { $reason = "the run log calls the measured Play $($measured.session) and playback_smoke.handoffs says session=$($read.fields['session']), which is not one number as the app writes it" }
         elseif ($marks -ne 1 -or $summaries -ne 1) { $reason = "the run log has $marks playback_smoke.measured_session lines and $summaries playback_smoke.summary lines of that session, not one of each, so it does not say which Play the record is of" }
         elseif (-not ($markAt -lt $summaryAt -and $summaryAt -lt $headerAt)) { $reason = 'the run log does not hold playback_smoke.measured_session, playback_smoke.summary and playback_smoke.handoffs in the order in which the app writes them' }
         elseif ($null -eq $rows -or $rows -lt 1) { $reason = "playback_smoke.handoffs says rows=$($read.fields['rows']), so the record holds no frame" }
         elseif ($rows -gt $script:DvHandoffRowLimit) { $reason = "playback_smoke.handoffs says rows=$rows, and the app keeps no more than $($script:DvHandoffRowLimit)" }
         elseif ([string]$read.fields['seen'] -cne [string]$rows) { $reason = "playback_smoke.handoffs says seen=$($read.fields['seen']) rows=$rows, so the record does not hold every frame" }
-        elseif ([string]$shown -cne [string]$rows) { $reason = "playback_smoke.summary says presented_frames=$shown and playback_smoke.handoffs says rows=$rows, so the record is not the one of these frames" }
+        elseif (-not [string]::Equals([string]$shown, [string]$rows, [StringComparison]::Ordinal)) { $reason = "playback_smoke.summary says presented_frames=$shown and playback_smoke.handoffs says rows=$rows, so the record is not the one of these frames" }
         elseif ($columns.Count -lt 12 -or $columns.Count -gt $known.Count -or ($columns -join ',') -cne ($known[0..($columns.Count - 1)] -join ',')) { $reason = "playback_smoke.handoffs names columns this reader does not know (cols=$($columns -join ','))" }
         else {
             # the batches in the app's order: after the header, each starts at the count of the rows before it and holds eight rows, or the rest
@@ -1971,14 +1976,28 @@ function Get-DvFrameHandoffsEvidence {
             $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + $session + ' ' + $data, $invariant)
             $otherBatch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch' + $another + $data, $invariant)
             $batch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch(?!' + $script:DvNameChar + ')', $script:DvCi)
+            # another Play's batch is passed over only as the next one of its own record: its number -> the rows its one header names, and those passed over so far
+            $otherHeader = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoffs' + $another + 'seen=(?<seen>[0-9]{1,20}) rows=(?<rows>[0-9]{1,20}) ', $invariant)
+            $others = @{}
             [int64]$held = 0
             $broken = $null
             for ($i = 0; $i -le $last -and $null -eq $broken; $i++) {
                 $body = $bodies[$i]
                 if ($body.IndexOf('playback_smoke.hand', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                $o = $otherHeader.Match($body)
+                if ($o.Success) {
+                    # the app keeps every row it has seen, up to its limit; a second header, or other counts, is no record of the app, and none of its batches is passed over
+                    $of = $o.Groups['play'].Value
+                    $named = [decimal]$o.Groups['rows'].Value
+                    $others[$of] = $(if (-not $others.ContainsKey($of) -and $named -eq [Math]::Min([decimal]$o.Groups['seen'].Value, [decimal]$script:DvHandoffRowLimit)) { @{ rows = [int64]$named; held = [int64]0 } } else { $null })
+                }
                 if (-not $batch.IsMatch($body)) { continue }
                 $o = $otherBatch.Match($body)
-                if ($o.Success -and [int64]$o.Groups['first'].Value % 8 -eq 0 -and (& $uncut $i)) { continue }   # the app steps by eight
+                $record = $(if ($o.Success) { $others[$o.Groups['play'].Value] } else { $null })
+                if ($null -ne $record -and [int64]$o.Groups['first'].Value -eq $record.held -and $o.Groups['data'].Value.Split(';').Count -eq [Math]::Min([int64]8, $record.rows - $record.held) -and (& $uncut $i)) {
+                    $record.held += $o.Groups['data'].Value.Split(';').Count
+                    continue
+                }
                 $m = $rowLine.Match($body)
                 if ($i -eq $last) { $broken = 'the log ends at the next one, which may be cut short' }
                 elseif ($i -lt $headerAt) { $broken = 'one stands before the header' }
