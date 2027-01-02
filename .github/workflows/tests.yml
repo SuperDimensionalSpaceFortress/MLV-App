@@ -25,7 +25,6 @@ jobs:
       head: ${{ steps.route.outputs.head }}
       tree: ${{ steps.route.outputs.tree }}
       diff_sha256: ${{ steps.route.outputs.diff_sha256 }}
-      route_epoch: ${{ steps.clock.outputs.epoch }}
     env:
       ROUTER_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || '')) }}
       ROUTER_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -70,11 +69,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Mark the earliest release of the mini PC jobs
-        if: github.event_name == 'merge_group'
-        id: clock
-        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
-
   windows-dispatch-order:
     # CI-TESTS-WALL-TIME-1. Hosted Windows runners are one pool shared by every pull_request and
     # merge_group run in flight, and queued jobs are dispatched roughly first in, first out. The
@@ -105,40 +99,57 @@ jobs:
         id: dispatch
         env:
           ROUTE_RESULT: ${{ needs.protected-check-route.result }}
-          ROUTE_EPOCH: ${{ needs.protected-check-route.outputs.route_epoch }}
           PROBE_MINIS: ${{ github.event_name == 'merge_group' && github.run_attempt == '1' }}
         run: |
           echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
-          # Confirm three distinct minis actually running this group's oracles. One bounded
-          # public read, no token or checkout. Unavailable or incomplete evidence keeps the
-          # pair hosted. This observes current supply and cannot reserve future capacity.
+          # Give the parallel oracles six seconds to report progress, then make one bounded
+          # public read. A lingering assignment alone is insufficient. This is evidence of
+          # recent work, not a reservation. No token, checkout or persistent state is needed.
           set -o pipefail
           three_minis_active() {
             curl --disable --fail --silent --show-error --max-time 6 --max-filesize 1048576 \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100" |
             python3 -I -c '
           import json, os, sys
+          from datetime import datetime
           data = json.load(sys.stdin)
           jobs = data["jobs"]
+          def stamp(value):
+              return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+
+          def same_run(j):
+              return (type(j["run_id"]) is int and j["run_id"] == int(os.environ["GITHUB_RUN_ID"])
+                      and type(j["run_attempt"]) is int and j["run_attempt"] == 1
+                      and j["head_sha"] == os.environ["GITHUB_SHA"])
+
+          # Use the job timestamps from GitHub. Reserve the entire five-minute dispatch
+          # timeout within the twenty-minute budget, independent of the runner clocks.
+          gate, = [j for j in jobs if j["name"] == "Windows Dispatch Order" and same_run(j)]
+          start = stamp(gate["started_at"])
+          wait = (start - stamp(gate["created_at"])).total_seconds()
+          def progressed(j):
+              return any(s["status"] == "completed" and s["conclusion"] == "success"
+                         and 0 < (stamp(s["completed_at"]) - start).total_seconds() <= 300 for s in j["steps"])
+
           names = {f"Windows Product Oracles part {n}/8" for n in range(2, 9)}
           pool = {"PC-MINI1-mlvapp", "PC-MINI2-mlvapp", "PC-MINI4-mlvapp"}
           labels = {"self-hosted", "Windows", "X64", "mlv-win-fast"}
           active = [j for j in jobs if j["name"] in names and j["status"] == "in_progress"
-                    and j["conclusion"] is None and j["run_id"] == int(os.environ["GITHUB_RUN_ID"])
-                    and j["run_attempt"] == 1 and j["head_sha"] == os.environ["GITHUB_SHA"]
-                    and set(j["labels"]) == labels and type(j["runner_id"]) is int and j["runner_id"] > 0]
-          ready = (len(jobs) == data["total_count"] and len(active) == 3
+                    and j["conclusion"] is None and same_run(j) and progressed(j)
+                    and type(j["labels"]) is list and len(j["labels"]) == 4 and set(j["labels"]) == labels
+                    and type(j["runner_id"]) is int and j["runner_id"] > 0]
+          ready = (gate["status"] == "in_progress" and 0 <= wait <= 900
+                   and type(data["total_count"]) is int and len(jobs) == data["total_count"] and len(active) == 3
                    and {j["runner_name"] for j in active} == pool
                    and len({j["runner_id"] for j in active}) == len({j["name"] for j in active}) == 3)
-          print("Three active mini PCs on this merge group:", ready)
+          print("Dispatch wait (s):", wait, "Three minis with recent progress:", ready)
           sys.exit(0 if ready else 1)
           '
           }
-          # Sample the age after the probe. An old or missing route stamp keeps both jobs hosted.
-          if [[ "$PROBE_MINIS" == true && "$ROUTE_RESULT" == success && "$ROUTE_EPOCH" =~ ^[1-9][0-9]{9}$ ]] &&
-             three_minis_active &&
-             now=$(date +%s) && (( now >= ROUTE_EPOCH && now - ROUTE_EPOCH <= 1200 )); then
-            echo "mini_window=open" >> "$GITHUB_OUTPUT"
+          if [[ "$PROBE_MINIS" == true && "$ROUTE_RESULT" == success ]] &&
+             sleep 6 && three_minis_active &&
+             echo "mini_window=open" >> "$GITHUB_OUTPUT"; then
+            echo "Mini PC placement available for the two short jobs"
           else
             echo "Batch Compile and coordination part 1 stay on GitHub-hosted runners"
           fi
@@ -725,8 +736,8 @@ jobs:
     # The repository variable CI_MQ_SELF_HOSTED (CI-MQ-SELF-HOSTED-RUNNERS-1) is a
     # switch, not a label list. The value `on`, in any letter case (GitHub compares strings without case, so `ON` too),
     # sends merge_group runs of parts 2-8 to the fixed labels. Batch Compile and coordination heavy 1/2
-    # join them only on attempt 1 when dispatch observes all three minis active on this run
-    # and a route age of at most 1,200 whole seconds.
+    # join them only on attempt 1 when dispatch waited at most 900 s and GitHub reports a
+    # successful step on each of the three minis in this run since dispatch started.
     # A partial rerun can reuse the original dispatch output, so retries of those two stay hosted.
     # Every other value, event and Windows job stays hosted, including oracle part 1.
     # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
