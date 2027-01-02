@@ -78,7 +78,7 @@ def run_ps(body: str, scripted_steps: int = 0, **extra_env: str) -> dict:
                             stdout, stderr = proc.communicate(timeout=60)
                             if proc.returncode == 0:
                                 break
-                            raise subprocess.TimeoutExpired("pwsh", 180)
+                            raise subprocess.TimeoutExpired("pwsh", 180, stdout, stderr)
             except BaseException:
                 proc.kill()
                 raise
@@ -89,17 +89,18 @@ def run_ps(body: str, scripted_steps: int = 0, **extra_env: str) -> dict:
 
 
 # The one bound every fixture wait on a probe takes. $Poll is true once what it waits for is there. The wait gives up only on a poll that began
-# AFTER 30 s had passed, found nothing and took under 1 s: one the caller was held through for longer says nothing about what is there now, so it
-# is made again. No wait requested here or by $Poll is longer than 50 ms (the module's probe wait is set to that by each user), so a caller that
-# is released late does not sit out a long wait chosen before the hold.
+# AFTER 30 s had passed and found nothing. So what was there by 30 s is never refused, however long and wherever the host held the caller; what
+# arrives later may be refused (that is the bound), even if it arrives while the caller is held after that last look. No wait requested here or
+# by $Poll is longer than 50 ms (the module's probe wait is set to that by each user), so a caller released late does not sit out a long wait
+# chosen before the hold.
 _BOUNDED_FIXTURE_WAIT = r"""
 function Get-StepClockMs { [double][Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
 function Wait-ForFixture([scriptblock]$Poll, [string]$Failure) {
     $giveUpAt = (Get-StepClockMs) + 30000
     while ($true) {
-        $polledAt = Get-StepClockMs
+        $late = (Get-StepClockMs) -ge $giveUpAt
         if (& $Poll) { return }
-        if ($polledAt -ge $giveUpAt -and (Get-StepClockMs) - $polledAt -lt 1000) { throw $Failure }
+        if ($late) { throw $Failure }
         Start-Sleep -Milliseconds 50
     }
 }
@@ -739,7 +740,8 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $global:Waits = [System.Collections.Generic.List[int]]::new()
 function Note-Wait([int]$Ms) { $global:Waits.Add($Ms); $Ms }
 $noted = [regex]::Replace($env:GS_WAIT, '\$process\.WaitForExit\((\$\w+)\)', '$$process.WaitForExit((Note-Wait $1))')
-$unnotedSites = [regex]::Matches($noted, '\.WaitForExit\((?!\(Note-Wait )').Count
+$code = ($noted -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"   # every other mention of the method is a call the note missed
+$unnotedSites = [regex]::Matches($code, 'WaitForExit').Count - [regex]::Matches($code, 'WaitForExit\(\(Note-Wait ').Count
 . ([scriptblock]::Create($noted))
 $waitedMs = [int]$sw.ElapsedMilliseconds
 $alive = -not $process.HasExited
@@ -753,8 +755,9 @@ if ($alive) { $process.Kill($true) }
 """
 
 _NEVER_EXITS_NO_LOG = _UNTIL_CALLER_EXITS
-# the caller is looked up once and then held as a process, so a pid taken over after it ended is not mistaken for it
-_NEVER_EXITS_GROWING_LOG = ("$caller = Get-Process -Id $env:GS_CALLER_PID; "
+# the caller is looked up once and its handle taken: on Windows a process object without one finds its process by pid again at every wait, and
+# a pid taken over after the caller ended would be mistaken for it
+_NEVER_EXITS_GROWING_LOG = ("$caller = Get-Process -Id $env:GS_CALLER_PID; $null = $caller.SafeHandle; "
                             "do { Add-Content -LiteralPath $env:GS_LOG -Value 'tick' } while (-not $caller.WaitForExit(500))")
 
 
@@ -831,15 +834,29 @@ class LegDerivedHardDeadline(unittest.TestCase):
         self.assertTrue(out["samples"] >= 1 or out["lastAliveMs"] < out["lastSampleMs"] + 500, "no sample was taken at a due tick: " + repr(out))
 
     def test_the_log_writing_stand_in_ends_with_its_caller_even_when_the_pid_is_taken_over(self) -> None:
-        # the stand-in's lookup of its caller answers the caller once and another live process from then on, as after the pid has been reused: it
-        # must still end when the caller does, so it may look the pid up only once
+        # the pid has been reused, as the stand-in can meet it: a second lookup answers another live process, and so does a wait on a process
+        # object whose handle was never taken (.NET on Windows opens one by pid at each such wait). It must still end when its caller does.
         out = run_ps(r"""
 $env:GS_LOG = Join-Path $env:GS_TMP 'writer.log'
 $caller = New-Stub 'Wait-Process -Id $env:GS_CALLER_PID'
 $other = New-Stub 'Wait-Process -Id $env:GS_CALLER_PID'
 $env:GS_CALLER_PID = [string]$caller.p.Id
-$shim = '$script:n = 0; function Get-Process { param($Id) $pick = if ($script:n++ -eq 0) { $Id } else { ' + $other.p.Id + ' }; Microsoft.PowerShell.Management\Get-Process -Id $pick -ErrorAction SilentlyContinue }; '
-$writer = New-Stub ($shim + $env:GS_STUB)
+$env:GS_OTHER_PID = [string]$other.p.Id
+$shim = @'
+$script:n = 0
+function Get-Process { param($Id)
+    if ($script:n++ -gt 0) { $Id = [int]$env:GS_OTHER_PID }
+    $real = Microsoft.PowerShell.Management\Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if (-not $real) { return }
+    $seen = [pscustomobject]@{ Real = $real; Taken = $false }
+    $seen | Add-Member -MemberType ScriptProperty -Name SafeHandle -Value { $this.Taken = $true; $this.Real.SafeHandle }
+    $seen | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms)
+        if ($this.Taken) { return $this.Real.WaitForExit($ms) }
+        [void](Microsoft.PowerShell.Management\Get-Process -Id ([int]$env:GS_OTHER_PID)).WaitForExit($ms); $false }
+    $seen
+}
+'@
+$writer = New-Stub ($shim + "`n" + $env:GS_STUB)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 while (-not (Test-Path -LiteralPath $env:GS_LOG) -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 50 }
 $wrote = Test-Path -LiteralPath $env:GS_LOG
@@ -1922,9 +1939,9 @@ $rows = foreach ($delay in %s) {
 
     def test_a_scripted_step_gives_up_only_on_a_probe_still_unfinished_after_30_s(self) -> None:
         # the bound every fixture wait takes (Wait-ForFixture, driven through Step-Watch), on a fake clock (no sleeps): probe durations on both
-        # sides of 30 s, and the caller held (not at all; on both sides of the 1 s that voids a late look; almost the whole bound; past it) at
-        # each kind of place it can be held -- a clock read, before the poll, after the poll has looked, in the sleep -- first reached early,
-        # just before the bound and at it. Times are ms from the step start.
+        # sides of 30 s, and the caller held (not at all; about 1 s; almost the whole bound; past it) at each kind of place it can be held -- a
+        # clock read, before the poll, after the poll has looked, in the sleep -- first reached early, just before the bound and at it. Times are
+        # ms from the step start.
         durations = (0, 150, 2000, 29900, 29999, 30000, 30200, 35000, 60000, 90000)
         places = [(h, seam, t) for h in (900, 1100, 29900, 35000) for seam in ("clock", "poll", "looked", "sleep") for t in (0, 29900, 30000)]
         cases = [(w, d, 0, "none", 0) for w in (50, 5000) for d in durations] + [(5000, d, *place) for d in durations for place in places]
@@ -1968,12 +1985,9 @@ $rows = foreach ($case in ($env:GS_CASES | ConvertFrom-Json)) {
             with self.subTest(module_wait_ms=wait, probe_ms=duration, held_ms=hold, held_at=seam, held_from_ms=start):
                 released = max(0, row["released"])
                 if row["gaveUp"]:
-                    # never on a result that was there: the probe was unfinished at a look made 30 s or more after the start
+                    # never on a result that was there by the bound: the probe was unfinished at a look made 30 s or more after the start
                     self.assertGreaterEqual(row["looked"], 30000)
                     self.assertGreater(duration, row["looked"])
-                    # a hold of 1 s or more after that look voids it, so a result that arrived during such a hold is taken
-                    if hold >= 1000:
-                        self.assertGreater(duration, released)
                 else:
                     self.assertGreaterEqual(row["elapsed"], duration)
                 # and it does give up: a probe still unfinished 100 ms past both the bound and the hold is not waited for
