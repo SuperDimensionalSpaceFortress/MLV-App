@@ -557,6 +557,7 @@ TEST(LookAssistAnalysisPump, TheCurveOfAFailedGradeGoesBackAfterOneThrow)
         }
     };
     const QString base = ReceiptSettings().gradationCurve();
+    using namespace lookassist;
     const QString film = lookAssistFilmGradationCurve( LookAssistScene::Night );
     const QStringList baseLines = base.split( QLatin1Char( '?' ) ).mid( 0, 4 );
     const QStringList filmLines = film.split( QLatin1Char( '?' ) ).mid( 0, 4 );
