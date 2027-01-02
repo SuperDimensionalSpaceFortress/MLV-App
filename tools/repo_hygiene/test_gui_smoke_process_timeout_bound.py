@@ -29,10 +29,11 @@ _UNTIL_CALLER_EXITS = "& ([scriptblock]::Create($env:GS_WAIT_CALLER))"
 # A process found by the caller's pid that did not start before the stand-in is not its caller: the pid has been taken over. An equal start time
 # counts as that too: Linux gives start times in 10 ms ticks, so a process started just after the stand-in can read the same one. The caller is a
 # script that ran for longer than a tick before it started the stand-in; one that had not is not waited for, and the stand-in then ends at once.
+# Both are compared in UTC: a start time is a local time, and local times go back by an hour when daylight saving ends.
 # The caller is looked up once and its handle taken before the start time is read: on Windows a process object without one finds its process by
 # pid again at every wait, and a pid taken over after the caller ended would be mistaken for it.
-_FIND_CALLER = ("$caller = Get-Process -Id $env:GS_CALLER_PID -ErrorAction SilentlyContinue; if (-not $caller) { return }; "
-                "$null = $caller.SafeHandle; if ($caller.StartTime -ge [Diagnostics.Process]::GetCurrentProcess().StartTime) { return }; ")
+_FIND_CALLER = ("$caller = Get-Process -Id $env:GS_CALLER_PID -ErrorAction SilentlyContinue; if (-not $caller) { return }; $null = $caller.SafeHandle; "
+                "if ($caller.StartTime.ToUniversalTime() -ge [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()) { return }; ")
 _WAIT_CALLER = _FIND_CALLER + "[void]$caller.WaitForExit(-1)"
 
 _PRELUDE = r"""
@@ -934,23 +935,43 @@ $trace = "caller $($caller.p.Id), other $($other.p.Id): " + ((Get-Content -Liter
 
     def test_a_stand_in_waits_only_for_a_process_that_started_before_it(self) -> None:
         # the start time of the process found, from 1 s before to 1 s after the stand-in's own, in 100 ns (100000 is one Linux tick). A caller always
-        # started before its stand-in; a process that took the pid over started after it, and a coarse clock can give that one an equal time.
-        offsets = (-10_000_000, -100_000, -1, 0, 1, 100_000, 10_000_000)
-        for name, stub in (("writer", _NEVER_EXITS_GROWING_LOG), ("waiter", _UNTIL_CALLER_EXITS)):
+        # started before its stand-in; a process that took the pid over started after it, and a coarse clock can give that one an equal time. The
+        # stand-in's own start is now, and 100 ms before, at and after each clock change of 2026 in the local zone (adversary A1: start times are
+        # local times). TZ sets that zone off Windows; on Windows it is the host's, and a host without a clock change checks "now" only.
+        offsets = (-10_000_000, -2_000_000, -100_000, -1, 0, 1, 100_000, 2_000_000, 10_000_000)
+        own_start = "[Diagnostics.Process]::GetCurrentProcess().StartTime"
+        for name, stub in (("writer", _NEVER_EXITS_GROWING_LOG), ("waiter", _WAIT_CALLER)):
+            self.assertEqual(1, stub.count(own_start))
             with self.subTest(stand_in=name):
                 out = run_ps(r"""
 $env:GS_LOG = Join-Path $env:GS_TMP 'writer.log'
 function Get-Process { $global:Found }
-$waitedFor = foreach ($offset in $env:GS_OFFSETS -split ',') {
-    $global:Waited = $false
-    $global:Found = [pscustomobject]@{ StartTime = [Diagnostics.Process]::GetCurrentProcess().StartTime.AddTicks([long]$offset); SafeHandle = 0 }
-    $global:Found | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $global:Waited = $true; $true }
-    & ([scriptblock]::Create($env:GS_STUB))
-    if ($global:Waited) { [long]$offset }
+$owns = @([Diagnostics.Process]::GetCurrentProcess().StartTime)
+$t = [datetime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+while ($t.Year -eq 2026) {
+    $n = $t.AddHours(1)
+    if ([TimeZoneInfo]::Local.GetUtcOffset($t) -ne [TimeZoneInfo]::Local.GetUtcOffset($n)) {
+        foreach ($ms in -100, 0, 100) { $owns += $n.AddMilliseconds($ms).ToLocalTime() }
+    }
+    $t = $n
 }
-[pscustomobject]@{ waitedFor = @($waitedFor) } | ConvertTo-Json -Compress
-""", GS_STUB=stub, GS_OFFSETS=",".join(map(str, offsets)))
-                self.assertEqual([offset for offset in offsets if offset < 0], out["waitedFor"])
+$rows = foreach ($own in $owns) {
+    $global:Own = $own
+    $waitedFor = foreach ($offset in $env:GS_OFFSETS -split ',') {
+        $global:Waited = $false
+        $global:Found = [pscustomobject]@{ StartTime = $own.ToUniversalTime().AddTicks([long]$offset).ToLocalTime(); SafeHandle = 0 }
+        $global:Found | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $global:Waited = $true; $true }
+        & ([scriptblock]::Create($env:GS_STUB))
+        if ($global:Waited) { [long]$offset }
+    }
+    [pscustomobject]@{ own = $own.ToString('o'); waitedFor = @($waitedFor) }
+}
+[pscustomobject]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4
+""", GS_STUB=stub.replace(own_start, "$global:Own"), GS_OFFSETS=",".join(map(str, offsets)), TZ="America/Chicago")
+                if os.name != "nt":
+                    self.assertEqual(7, len(out["rows"]), "now, and three starts around each of the two clock changes")
+                for row in out["rows"]:
+                    self.assertEqual([offset for offset in offsets if offset < 0], row["waitedFor"], "stand-in started " + row["own"])
 
     def test_a_region_that_never_records_a_sample_fails_the_growing_log_row(self) -> None:
         # r5 (adversary A2): the row read "no sample was due" from the times alone, which a budget spent before the wait region gives too
