@@ -110,6 +110,22 @@ TEST(LookAssistSamplerProcessWiring, StartGetsAChildSamplerWithNoSmokeCondition)
     ASSERT_FALSE(body.contains(QStringLiteral("childSampler.reset")));
 }
 
+// LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: the child gives way to the Play that this window has. One flag, stored at every toggle of
+// Play and nowhere else, and read by the child sampler. What the child then does is driven in test_look_assist_sampler_process.cpp.
+TEST(LookAssistSamplerProcessWiring, TheChildSamplerReadsTheFlagThatThePlayToggleStores)
+{
+    const QString source = samplerWiringSource(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString toggled = samplerWiringBody(source, QStringLiteral("void MainWindow::on_actionPlay_toggled(")).simplified();
+    ASSERT_TRUE(toggled.contains(QStringLiteral(
+        "m_sessionThumbnailLookAssistWorker.setPaused( checked ); m_playingForLookAssistSampler->store( checked );")));
+    ASSERT_TRUE(startSamplingBody().simplified().contains(QStringLiteral(
+        "childSampler = DynamicLookAssistProcess::childSampler( m_pMlvObject, job.expectedSourceStamp, "
+        "&MainWindow::lookAssistSamplerReceiptXml, DynamicLookAssistProcess::yieldingTo( m_playingForLookAssistSampler ) );")));
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("m_playingForLookAssistSampler"))));
+    ASSERT_TRUE(samplerWiringSource(QStringLiteral("platform/qt/MainWindow.h")).contains(QStringLiteral(
+        "std::shared_ptr<std::atomic<bool>> m_playingForLookAssistSampler = std::make_shared<std::atomic<bool>>( false );")));
+}
+
 // The record names the mode of every delivered result, failures included, before any early return of the completion.
 TEST(LookAssistSamplerProcessWiring, TheSamplerRecordIsLoggedAtTheTopOfTheCompletion)
 {
