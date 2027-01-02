@@ -218,6 +218,44 @@ TEST(BatchManager, TwoQueuedJobsWithOneOutputRefuseTheLaterAtLaunch)
     ASSERT_EQ(0, m.pool().runningCount());
 }
 
+/* INAPP-BATCH-GUI-HARDENING-1 r2 (sol r1 B3): an entry the strict reader keeps verbatim (here a running owner whose
+ * message is null, and one whose gpuExport is a string) is not listed, but its job still names its output. Both
+ * collision checks see it: adding a job with the same CinemaDNG output name and destination is refused, and so is
+ * launching one read from queue.json, even though the clip folder is empty. */
+TEST(BatchManager, AKeptEntryStillOwnsItsOutputAtAddAndAtLaunch)
+{
+    for( const char *badField : { "\"message\":null", "\"gpuExport\":\"false\"" } )
+    {
+        IsolatedSettings settings;
+        QTemporaryDir store;
+        QTemporaryDir out;
+        const QByteArray dest = QDir::fromNativeSeparators( out.path() ).toUtf8();
+        writeQueue( store.path(), QByteArray(
+            "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+            "{\"state\":\"running\",\"outputClaimed\":true," ) + badField + QByteArray(
+            ",\"job\":{\"id\":\"owner\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"same\"}],\"output\":\"" ) + dest
+            + QByteArray( "\",\"format\":\"cdng\"}},"
+            "{\"state\":\"queued\",\"job\":{\"id\":\"late\",\"clips\":[{\"path\":\"C:/c/B\",\"outputName\":\"same\"}],\"output\":\"" )
+            + dest + QByteArray( "\",\"format\":\"cdng\"}}]}" ) );
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        ASSERT_EQ(1, m.store().jobs().size()); /* the owner is kept verbatim, not listed */
+        ASSERT_TRUE(m.store().idInUse( QStringLiteral("owner") ));
+        error.clear();
+        ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("newcomer"), QStringLiteral("C:/c/N"), QStringLiteral("same"),
+                                        QDir::fromNativeSeparators( out.path() ) ), 0, &error ));
+        ASSERT_TRUE(error.contains( QStringLiteral("same") ));
+        m.startQueue();
+        const QueuedJob *late = findJob( m, QStringLiteral("late") );
+        ASSERT_TRUE(late != nullptr);
+        ASSERT_TRUE(late->state == QueuedJobState::Failed);
+        ASSERT_TRUE(late->message.contains( QStringLiteral("also the output") ));
+        ASSERT_EQ(0, m.pool().runningCount());
+    }
+}
+
 TEST(BatchManager, ARemovalThatCannotBeSavedKeepsTheJobAndItsReceipt)
 {
     IsolatedSettings settings;

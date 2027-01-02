@@ -795,6 +795,21 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
             }
         }
     }
+    /* INAPP-BATCH-GUI-HARDENING-1 r2 (sol B3): an entry the reader keeps verbatim (a field it cannot read, such as a null
+     * message beside outputClaimed=true) is not listed, but its job may have launched and written its output. Its state
+     * and claim are exactly what cannot be read, so it counts as an owner at add and at launch alike. */
+    for( const BatchJob &kept : m_store.keptJobs() )
+    {
+        for( int i = 0; i < kept.clips.size(); ++i )
+        {
+            const QString name = batch_job::outputNameFor( kept, i, nullptr );
+            const QString key = name.isEmpty() ? QString() : batch_job::windowsFolderKey( name );
+            if( name.isEmpty() || !names.contains( key ) ) continue;
+            if( !writesHere( kept.outputPath, names.value( key ), name ) ) continue;
+            if( otherJobName ) *otherJobName = kept.name.isEmpty() ? kept.id : kept.name;
+            return name;
+        }
+    }
     return QString();
 }
 
