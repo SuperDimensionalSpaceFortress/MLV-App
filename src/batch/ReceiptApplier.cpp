@@ -1161,7 +1161,7 @@ bool ReceiptApplier::recoverLookAssistFloor(
         } );
     if( recovered <= grade.exposure() ) return false;
     grade.setExposure( recovered );
-    if( mixedLight && recovered == 400 && shown.median < 40.0
+    if( mixedLight && recovered == 400 && shown.median < 40.0 && shown.p05 < 32.0
      && grade.shadows() == 0 && grade.highlights() == 0 )
     {
         tryRecoveryBalance( [&]()
@@ -2411,6 +2411,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         }
         else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )
         {
+            const int preFallbackExposure = preset.exposure;
             headlessSafetyFallback = true;
             autoWhiteBalanceValid = false;
             autoWhiteBalanceSource = QStringLiteral("rejected-safety-fallback");
@@ -2442,11 +2443,48 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                 finalTemperature = receipt->temperature() == -1 ? baseTemperature : receipt->temperature();
                 finalTint = receipt->tint();
             }
+            // Rescue dark clips whose safety_fallback was triggered by green-artifact / unstable-floor-lifted
+            // warnings: probe safe exposure at baseline WB instead of collapsing all the way to exposure=0.
+            // Also anchor an already-lifted black floor (p05 >= 45) with negative shadows instead of washing out.
+            if( displayStatsValid && preset.exposure == baselineExposure && preFallbackExposure > baselineExposure
+             && ( safetyOutcome.finalWarning == QStringLiteral("localized-green-artifact")
+               || safetyOutcome.finalWarning == QStringLiteral("rejected-unstable-floor-lifted")
+               || safetyOutcome.finalWarning == QStringLiteral("global-green-cast")
+               || safetyOutcome.finalWarning == QStringLiteral("processed-floor-lifted-awb-risk") ) )
+            {
+                const int capExp = qMin( preFallbackExposure, 400 );
+                const int candidates[] = { capExp, 300, 250, 200, 150, 100 };
+                int keptExp = baselineExposure;
+                LookAssistStats keptStats;
+                for( const int exp : candidates )
+                {
+                    if( exp <= baselineExposure || exp > capExp ) continue;
+                    LookAssistStats probeStats;
+                    if( !renderHeadlessPost( exp, finalTemperature, finalTint, &probeStats ) ) continue;
+                    if( probeStats.median >= 18.0 && probeStats.aboveVideoWhite <= 0.08 )
+                    {
+                        keptExp = exp;
+                        keptStats = probeStats;
+                        break;
+                    }
+                }
+                if( keptExp > baselineExposure )
+                {
+                    preset.exposure = keptExp;
+                    receipt->setExposure( keptExp );
+                    if( keptStats.p05 >= 45.0 && receipt->shadows() == 0 )
+                    {
+                        receipt->setShadows( -32 );
+                    }
+                    autoWhiteBalanceDecision = QStringLiteral("fallback-exposure-kept");
+                }
+            }
             BatchLogger::out( QStringLiteral(
-                "[BATCH] LOOK_ASSIST safety_fallback frame=%1 warning=%2 decision=%3\n" )
+                "[BATCH] LOOK_ASSIST safety_fallback frame=%1 warning=%2 decision=%3 exposure_kept=%4\n" )
                 .arg( frameIndex )
                 .arg( safetyOutcome.finalWarning )
-                .arg( autoWhiteBalanceDecision ) );
+                .arg( autoWhiteBalanceDecision )
+                .arg( preset.exposure ) );
         }
     }
     // Dynamic sampling clones the processing state. Finish metering before
@@ -2455,17 +2493,22 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
     // in it.
     QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
-    if( headlessSafetyFallback )
+    const bool keepExposureFallback = headlessSafetyFallback && ( preset.exposure != baselineExposure );
+    if( headlessSafetyFallback && !keepExposureFallback )
     {
         filmGradeLogTail.clear();
         receipt->setLookAssistKeyframes( QString() );
+    }
+    else if( headlessSafetyFallback )
+    {
+        filmGradeLogTail.clear();
     }
 
     processingSetWhiteBalance( processingObject, finalTemperature, finalTint / 10.0 );
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );
 
-    if( !headlessSafetyFallback && receipt->lookAssistDynamic() )
+    if( ( !headlessSafetyFallback || keepExposureFallback ) && receipt->lookAssistDynamic() )
     {
         LookAssistKeyframeCurve existingCurve;
         if( LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )

@@ -5884,6 +5884,39 @@ bool lookAssistTryBaselineWhiteBalance(
         return false;
     if( !preset.dynamicStep() ) return false;   // before the render: without Dynamic there is none
 
+    // Try a 60%-damped WB candidate toward baseline before falling all the way back to baseline WB.
+    {
+        const int dampedTemp = input.baseTemperature
+            + qRound( 0.6 * ( input.finalTemperature - input.baseTemperature ) );
+        const int dampedTint = input.baseTint
+            + qRound( 0.6 * ( input.finalTint - input.baseTint ) );
+        if( ( dampedTemp != input.finalTemperature || dampedTint != input.finalTint )
+         && ( dampedTemp != input.baseTemperature || dampedTint != input.baseTint ) )
+        {
+            LookAssistPostSafetyInput damped = input;
+            damped.finalTemperature = dampedTemp;
+            damped.finalTint = dampedTint;
+            damped.postStats = LookAssistStats();
+            if( render( damped.finalTemperature, damped.finalTint, &damped.postStats )
+             && lookAssistRetreatMeasurementHasVisibleCoverage( true, damped.postStats, minSamples )
+             && damped.postStats.balanceSamples >= qMax( 32, minSamples )
+             && lookAssistHasNeutralBalanceSamples( damped.postStats ) )
+            {
+                damped.postStatsValid = true;
+                damped.allowGreenCastEscalation = true;
+                damped.autoWhiteBalanceDecision = QStringLiteral("accepted-damped-wb");
+                const auto checkedDamped = evaluateLookAssistPostSafety( damped, appliedExposure, baselineExposure );
+                if( checkedDamped.action == LookAssistSafetyAction::Keep
+                 && checkedDamped.warning == QStringLiteral("none")
+                 && lookAssistPostAppliedBalanceIsVerifiedNeutral( true, damped.postStats, checkedDamped.visibleGreenAxis ) )
+                {
+                    input = damped;
+                    return true;
+                }
+            }
+        }
+    }
+
     LookAssistPostSafetyInput retry = input;
     retry.finalTemperature = input.baseTemperature;
     retry.finalTint = input.baseTint;

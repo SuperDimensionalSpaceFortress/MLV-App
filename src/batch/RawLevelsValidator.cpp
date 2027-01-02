@@ -677,8 +677,23 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
             }
             else if( headerWhite64 < static_cast<int64_t>( p ) - tolW )
             {
-                verdict.white = Decision::Abstain;
-                verdict.whiteReason = QStringLiteral( "header_below_clip" );
+                /* LOW_RW rescue: when pre-llrawproc pixels themselves prove a valid higher clipping edge p
+                 * (already validated across >= 2 sites and >= 2 frames) well above a bogus low header white
+                 * (e.g. 6000 on a full-range 14-bit clip), raise whiteToApply instead of clamping early. */
+                const int64_t fullRangeMax = ( input.bpp > 0 && input.bpp < 31 )
+                    ? ( ( int64_t(1) << input.bpp ) - 1 )
+                    : 16383;
+                if( p <= fullRangeMax && ( !input.isLj92 || static_cast<int64_t>( p ) * s >= 12000 ) )
+                {
+                    verdict.white = Decision::Corrected;
+                    verdict.whiteReason = QStringLiteral( "header_below_clip_raised" );
+                    verdict.whiteToApply = p;
+                }
+                else
+                {
+                    verdict.white = Decision::Abstain;
+                    verdict.whiteReason = QStringLiteral( "header_below_clip" );
+                }
             }
             /* adversary A5 (e490bb98): llrawproc decides restricted lossless on the 14-bit-equivalent white, so the guard
              * compares headerWhite * s (10 / 12-bit headers scale to 14-bit) with 15000.
@@ -689,6 +704,13 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
                  * full-range clip with a low edge (fractional ISO): only a restricted-range edge is corrected. */
                 verdict.white = Decision::Abstain;
                 verdict.whiteReason = QStringLiteral( "ambiguous_restricted_or_fractional_iso" );
+            }
+            else if( input.isLj92 && headerWhite64 * s < 15000 && p < headerWhite64 )
+            {
+                /* Do not shrink an already restricted-range LJ92 header (e.g. 6000 -> 5529): shrinking narrows
+                 * signal_span in scale_restricted_range and compresses Proc_White even further. */
+                verdict.white = Decision::Abstain;
+                verdict.whiteReason = QStringLiteral( "restricted_header_preserved" );
             }
             else
             {
