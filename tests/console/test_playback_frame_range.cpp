@@ -6726,19 +6726,97 @@ TEST( ShortOpenSavedCut, EveryCutOfAGridFollowsTheRule )
     ASSERT_EQ( 16 * 16 * 18, checked );
 }
 
-// Row 7a.
-TEST( ShortOpenSavedCut, PinInitCutInOutStartsFromTheSavedCut )
+// Row 7a: the boxes start from the saved cut of the receipt that owns the opened file, and from the whole clip without one. The two
+// names are fixtures of this repository; they are compared as text and no file is opened.
+TEST( ShortOpenSavedCut, InitialRangeIsTheSavedCutOfTheReceiptThatOwnsTheFile )
+{
+    const QString opened = QStringLiteral( "tests/fixtures/clips/large_dual_iso.mlv" );
+    const QString other = QStringLiteral( "tests/fixtures/clips/tiny_dual_iso.mlv" );
+    const CutPair saved = { 100, 900 };
+    const CutPair whole = { 1, 1000 };
+    const struct { QString receiptName; QString clipPath; QString openedName; CutPair expected; } rows[] = {
+        { opened, other, opened, saved },           // by the file name of the receipt
+        { other, opened, opened, saved },           // by the path of the clip
+        { opened, opened, opened, saved },
+        { other, other, opened, whole },            // an export job opens another file under the active row
+        { QString(), QString(), opened, whole },
+        { QString(), other, opened, whole },
+        { other, other, QString(), saved },         // no name to compare
+    };
+    for( const auto &row : rows )
+    {
+        ReceiptSettings r = receiptWithCut( saved.in, saved.out );
+        r.setFileName( row.receiptName );
+        ASSERT_TRUE( r.wasNeverLoaded() );          // a receipt that was not loaded yet has no say, owner or not
+        const auto first = receipt_cut::initialRange( &r, row.clipPath, row.openedName, 1000, false );
+        ASSERT_EQ( whole, ( CutPair{ static_cast<uint32_t>( first.normalized.cutIn ), static_cast<uint32_t>( first.normalized.cutOut ) } ) );
+        r.setLoaded();
+        receipt_cut::openFor( r, 700, false );      // and an earlier short open does not count: 100..700 is shown
+        ASSERT_EQ( 700u, r.cutOut() );
+        for( const bool repairDisabled : { false, true } )
+        {
+            const auto plan = receipt_cut::initialRange( &r, row.clipPath, row.openedName, 1000, repairDisabled );
+            ASSERT_TRUE( plan.applyRange );
+            ASSERT_EQ( row.expected, ( CutPair{ static_cast<uint32_t>( plan.normalized.cutIn ), static_cast<uint32_t>( plan.normalized.cutOut ) } ) );
+        }
+    }
+    const auto none = receipt_cut::initialRange( nullptr, opened, opened, 1000, false );
+    ASSERT_TRUE( none.applyRange );
+    ASSERT_EQ( whole, ( CutPair{ static_cast<uint32_t>( none.normalized.cutIn ), static_cast<uint32_t>( none.normalized.cutOut ) } ) );
+}
+
+// Row 7a, the call: nothing stands between the range and its use.
+TEST( ShortOpenSavedCut, PinInitCutInOutTakesTheInitialRange )
 {
     const QString body = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
         QStringLiteral( "bool MainWindow::initCutInOut(int frames, const QString &loadedFileName)\n{" ) );
     ASSERT_TRUE( body.contains( QStringLiteral(
-        "hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->savedCutIn() ) : 1, "
-        "hasActiveReceipt ? static_cast<int>( ACTIVE_RECEIPT->savedCutOut() ) : frames, repairDisabled );" ) ) );
-    ASSERT_FALSE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->cut" ) ) );
+        "const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment(); "
+        "const bool hasActiveRow = ( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 "
+        "&& SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT && ACTIVE_RECEIPT != nullptr ); "
+        "const playback_frame_range::InitialCutRangePlan plan = receipt_cut::initialRange( "
+        "hasActiveRow ? ACTIVE_RECEIPT : nullptr, "
+        "hasActiveRow && ACTIVE_CLIP != nullptr ? ACTIVE_CLIP->getPath() : QString(), "
+        "loadedFileName, frames, repairDisabled ); if( plan.logRepairDisabled )" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "ui->spinBoxCutIn->setValue( plan.normalized.cutIn ); ui->spinBoxCutOut->setValue( plan.normalized.cutOut );" ) ) );
+    ASSERT_FALSE( body.contains( QStringLiteral( "ACTIVE_RECEIPT->" ) ) );
 }
 
-// Row 7b.
-TEST( ShortOpenSavedCut, PinSetSlidersRestoresThenTakesTheCutOfTheClip )
+// Row 7b: what one open does to the receipt, with and without the repair. {in, out, frames, repair off} and what comes out.
+TEST( ShortOpenSavedCut, OpenForClampsTheSavedCutToTheOpenedClip )
+{
+    const struct { CutPair cut; int frames; bool repairDisabled; CutPair shown; CutPair saved; bool repaired, repairSkipped, setsBoxes; } rows[] = {
+        { { 100, 650 }, 700, false, { 100, 650 }, { 100, 650 }, false, false, true },   // fits
+        { { 100, 650 }, 700, true, { 100, 650 }, { 100, 650 }, false, false, true },
+        { { 100, 900 }, 700, false, { 100, 700 }, { 100, 900 }, true, false, true },    // ends past the clip
+        { { 100, 900 }, 700, true, { 100, 900 }, { 100, 900 }, false, true, false },
+        { { 800, 900 }, 700, false, { 700, 700 }, { 800, 900 }, true, false, true },    // starts past it
+        { { 0, 0 }, 700, false, { 1, 700 }, { 1, 700 }, true, false, true },            // no cut
+        { { 0, 0 }, 700, true, { 0, 0 }, { 0, 0 }, false, true, false },
+        { { 100, 900 }, 0, false, { 0, 0 }, { 100, 900 }, false, false, false },        // no frames
+        { { 100, 900 }, 0, true, { 0, 0 }, { 100, 900 }, false, false, false },
+    };
+    for( const auto &row : rows )
+        for( const bool openedShortBefore : { false, true } )
+        {
+            // Without the repair a cut that an earlier open shortened cannot exist, and a cut of 0..0 is repaired by that open.
+            if( openedShortBefore && ( row.repairDisabled || row.cut.in == 0 ) ) continue;
+            ReceiptSettings r = receiptWithCut( row.cut.in, row.cut.out );
+            if( openedShortBefore ) receipt_cut::openFor( r, 400, false );
+            const receipt_cut::OpenedCut opened = receipt_cut::openFor( r, row.frames, row.repairDisabled );
+            ASSERT_EQ( row.cut, ( CutPair{ static_cast<uint32_t>( opened.beforeIn ), static_cast<uint32_t>( opened.beforeOut ) } ) );
+            ASSERT_EQ( row.shown, ( CutPair{ r.cutIn(), r.cutOut() } ) );
+            ASSERT_EQ( row.saved, savedCut( r ) );
+            ASSERT_EQ( row.repaired, opened.repaired );
+            ASSERT_EQ( row.repairSkipped, opened.repairSkipped );
+            ASSERT_EQ( row.setsBoxes, opened.setsBoxes );
+            ASSERT_EQ( row.frames > 0, opened.normalized.valid );
+        }
+}
+
+// Row 7b, the call.
+TEST( ShortOpenSavedCut, PinSetSlidersTakesTheCutFromOpenFor )
 {
     const QString body = functionText( QStringLiteral( "platform/qt/MainWindow.cpp" ),
         QStringLiteral( "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)\n{" ) );
@@ -6750,8 +6828,11 @@ TEST( ShortOpenSavedCut, PinSetSlidersRestoresThenTakesTheCutOfTheClip )
     ASSERT_TRUE( block.contains( QStringLiteral(
         "const int totalFrames = m_pMlvObject ? getMlvFrames( m_pMlvObject ) : 0; "
         "const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment(); "
-        "const receipt_cut::OpenedCut opened = receipt_cut::openFor( *receipt, totalFrames, repairDisabled );" ) ) );
+        "const receipt_cut::OpenedCut opened = receipt_cut::openFor( *receipt, totalFrames, repairDisabled ); "
+        "if( opened.repairSkipped || opened.repaired ) {" ) ) );
     ASSERT_TRUE( block.contains( QStringLiteral( "} if( opened.setsBoxes ) {" ) ) );
+    ASSERT_TRUE( block.contains( QStringLiteral(
+        "ui->spinBoxCutIn->setValue( receipt->cutIn() ); ui->spinBoxCutOut->setValue( receipt->cutOut() );" ) ) );
     ASSERT_FALSE( block.contains( QStringLiteral( "receipt->setCut" ) ) );
 }
 
