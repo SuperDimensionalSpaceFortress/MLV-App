@@ -1178,7 +1178,11 @@ class HelperBehaviourTests(unittest.TestCase):
         "      $exited = $null -ne $global:ffxRoot -and $global:ffxRoot.HasExited\n"
         "      $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld\n"
         "      if ($exited -and (Test-FixtureSettled $table)) { $global:ffxReplay = $table; $global:ffxStrays = [System.Collections.Generic.HashSet[int]]::new([int[]]@(Get-FixtureStrays $table | ForEach-Object { [int]$_.id })) } }\n"
-        "    if ($global:killTrialJob) { Save-KillTrialJob }; $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
+        # adversary ec4ef379-A15: the read of the root's job is the harness's own work. The stop's clock stands still for it, so it takes no time off
+        # the budget; a listing outside a stop has no clock
+        "    if ($global:killTrialJob) { $watch = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($watch) { $watch.Stop() }\n"
+        "      try { Save-KillTrialJob } finally { if ($watch) { $watch.Start() } } }\n"
+        "    $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
         # adversary 2cf6302e-A2: the possible orphans of the kept listing, which may exit. By the module's own rule over the stop's listings;
         # the injected rows never go and are none of them. A busy host has long-lived ones, so they must not stop the listing being kept.
         "  function script:Get-FixtureStrays($Table) {\n"
@@ -1461,6 +1465,48 @@ class HelperBehaviourTests(unittest.TestCase):
                 if case.startswith("orphan"):
                     self.assertNotIn(900301, got["last"], got)
                     self.assertEqual(got["self"] in got["last"], case == "orphan-runs", got)
+
+    def test_a_read_of_the_roots_job_is_no_time_of_the_stop(self) -> None:
+        # adversary ec4ef379-A15: the kept listing reads the job inside the stop's budget. Swept over the listing's return on the stop's clock, on both
+        # sides of the budget, and the time the read takes; in one half the read throws. Fake clocks, no sleeps. Then the module's real stop over a fake
+        # root: its own stopwatch stands still for each read.
+        module = str(HELPER_MODULE).replace("'", "''")
+        script = (
+            f"$m = Import-Module '{module}' -Force -PassThru\n"
+            "$global:queries = 0; $at = [datetime]::UtcNow.AddSeconds(-5)\n"
+            "$global:rootRow = [pscustomobject]@{ id = 900201; parentId = 4; startUtc = $at }\n"
+            # the second query after the reset is the listing before the kill; the baseline and every poll are empty
+            "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) if ((++$global:queries) -eq 2) { $global:rootRow } } }\n"
+            + self._KEEP_LISTING
+            # a stopwatch as far as the fixture uses it: time passes for it only while it runs
+            + "function global:New-FakeWatch($At) { $c = [pscustomobject]@{ at = [double]$At; IsRunning = $true }\n"
+            "    $c | Add-Member ScriptProperty Elapsed { [pscustomobject]@{ TotalMilliseconds = $this.at } }\n"
+            "    $c | Add-Member ScriptMethod Stop { $this.IsRunning = $false }; $c | Add-Member ScriptMethod Start { $this.IsRunning = $true } -PassThru }\n"
+            "$global:killTrialJob = $true\n"
+            "function global:Save-KillTrialJob { if ($global:fake.IsRunning) { $global:fake.at += $global:cost }; if ($global:throws) { throw 'the read failed' } }\n"
+            "$sweep = @(foreach ($seen in 0, 2990, 3990, 3998, 4000, 4001) { foreach ($cost in 0, 1, 2, 11, 800, 2000, 4001) { foreach ($throws in $false, $true) {\n"
+            "    $global:fake = New-FakeWatch $seen; $global:cost = $cost; $global:throws = $throws; $global:ffxSeenMs = $null\n"
+            "    try { & $m { param($clock) $null = Get-PinnedPayloadProcessTable } $global:fake } catch { }\n"
+            "    [ordered]@{ seen = $seen; cost = $cost; throws = $throws; at = $global:fake.at; seenMs = $global:ffxSeenMs; running = $global:fake.IsRunning } } } })\n"
+            "$global:reads = @(); $global:queries = 0\n"
+            # in the module's scope, or it cannot see the stop's clock
+            "& $m { function script:Save-KillTrialJob { $watch = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($watch -is [System.Diagnostics.Stopwatch]) { $global:reads += $watch.IsRunning } } }\n"
+            "$b = Get-PinnedPayloadBaseline\n"
+            "$p = [pscustomobject]@{ Id = 900201; StartTime = $at; HasExited = $false }\n"
+            "$p | Add-Member ScriptMethod Kill { param($Tree) $this.HasExited = $true }\n"
+            "$p | Add-Member ScriptMethod WaitForExit { param($Ms) $this.HasExited }\n"
+            f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
+            "[ordered]@{ sweep = $sweep; reads = @($global:reads); confirmed = $r.confirmed; killError = $r.killError } | ConvertTo-Json -Compress -Depth 4\n"
+        )
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertEqual(len(got["sweep"]), 84)
+        for row in got["sweep"]:
+            with self.subTest(**{name: row[name] for name in ("seen", "cost", "throws")}):
+                self.assertEqual((row["at"], row["seenMs"], row["running"]), (row["seen"], None if row["throws"] else row["seen"], True), row)
+        self.assertEqual((got["confirmed"], got["killError"]), (True, ""), got)
+        self.assertEqual(got["reads"], [False, False], "one read with the listing before the kill, one with the poll, each with the stop's clock stopped")
 
     def test_the_child_the_harness_watches_is_never_an_older_process_that_names_the_roots_id(self) -> None:
         # adversary fe29eacb-A3: rows are the query's answer, the older one first
