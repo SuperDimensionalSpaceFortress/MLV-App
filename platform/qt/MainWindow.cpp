@@ -34,6 +34,7 @@
 #include "BatchPanel.h"
 #include "ReceiptParityPaths.h"
 #include "../../src/batch/ReceiptXmlWalk.h"
+#include "DisplayPreviewCachePolicy.h"
 #include "DualIsoLevelSyncPolicy.h"
 #include "PlaybackFpsMeterPolicy.h"
 #include "PlaybackScaleLabel.h"
@@ -8315,7 +8316,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     QPixmap cachedPixmap;
     bool cachedPixmapAvailable = false;
 
-    if( displayPreviewCachingAllowed && !framePresentedByViewport )
+    const bool displayCacheTakesFrame = displayPreviewCacheTakesFrame( displayPreviewCachingAllowed,
+                                                                       framePresentedByViewport,
+                                                                       task.readyFrame.rawFixEditedDuringRender );
+    if( displayCacheTakesFrame )
     {
         for( DisplayPreviewCacheEntry & entry : m_displayPreviewCache )
         {
@@ -8742,7 +8746,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             QStringLiteral("playback_timeline_present_begin_stage_time"),
             present_start );
     }
-    if( displayPreviewCachingAllowed && !framePresentedByViewport )
+    if( displayCacheTakesFrame )
     {
         DisplayPreviewCacheEntry & cacheEntry =
             m_displayPreviewCache[m_displayPreviewCacheNextSlot % (sizeof(m_displayPreviewCache) / sizeof(m_displayPreviewCache[0]))];

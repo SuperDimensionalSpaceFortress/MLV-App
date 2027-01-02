@@ -98,6 +98,8 @@ typedef struct
     int bpm_status;       // bad pixel map status: 0 = not loaded, 1 = loaded, 2 = not exist, 3 = no bad pixels found
     int chroma_smooth;    // chroma smooth, 2 = cs2x2, 3 cs3x3, 5 = cs5x5
     int pattern_noise;    // fix pattern noise (0, 1)
+    uint64_t fix_flag_changes; // how often vertical_stripes, focus_pixels, bad_pixels or pattern_noise changed; raised
+                               // under llrawproc_mutex, read atomically, never part of a cache key or a saved file
     int deflicker_target; // deflicker value
     chroma_smooth_scratch_t chroma_smooth_scratch;
     pattern_noise_scratch_t pattern_noise_scratch;

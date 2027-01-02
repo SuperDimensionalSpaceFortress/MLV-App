@@ -169,6 +169,11 @@ typedef struct {
     processingObject_t * processing;
     llrawprocObject_t * llrawproc;
     pthread_mutex_t llrawproc_mutex;
+    /* Guards llrawproc's focus_pixels, bad_pixels, vertical_stripes, pattern_noise and fix_flag_changes, and nothing else.
+     * Always the innermost lock: while it is held, take no other lock, and do not wait, allocate or touch a file. A setter
+     * holds llrawproc_mutex too, so a reader needs one of the two. The dark-frame loader's private clip has no llrawproc,
+     * so it has no flags and leaves this one alone. */
+    pthread_mutex_t fix_flags_mutex;
     pthread_mutex_t llrawproc_worker_mutex;
     llrawprocWorkerState_t * llrawproc_workers;
     uint32_t llrawproc_worker_capacity;
@@ -220,6 +225,7 @@ typedef struct {
     /* A single cached frame, speeds up when asking for the same (non-cached) frame over and over again */
     int current_cached_frame_active;
     uint64_t current_cached_frame; int times_requested;
+    uint64_t current_cached_frame_fix_flag_changes; /* llrawproc's fix_flag_changes when that frame was made */
     uint16_t * rgb_raw_current_frame;
     uint64_t rgb_raw_current_frame_words;
 
@@ -228,6 +234,7 @@ typedef struct {
     uint64_t raw_debayer_temp_frame_pixels;
     uint16_t * rgb_processed_temp_frame;
     uint64_t rgb_processed_temp_frame_words;
+    int rgb_processed_temp_frame_taken; /* atomic: 1 while a render has that buffer, and only that render may touch it */
 
     /* A single processed frame cache for the exact frame + thread-count path */
     int current_processed_frame_active;
@@ -294,6 +301,7 @@ typedef struct {
     int processed8_prefetch_worker_busy;
     uint64_t processed8_prefetch_request_frame;
     int processed8_prefetch_request_threads;
+    uint64_t processed8_prefetch_request_fix_flag_changes; /* llrawproc's fix_flag_changes when that request was made */
     uint64_t processed8_prefetch_last_request_frame;
     int processed8_prefetch_last_request_threads;
     uint64_t processed8_prefetch_last_state_signature;
