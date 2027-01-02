@@ -20,6 +20,7 @@ SOURCES += \
     $$REPO_ROOT/tests/common/frame_compare.cpp \
     $$REPO_ROOT/tests/common/hash_helpers.cpp \
     $$REPO_ROOT/tests/common/repo_paths.cpp \
+    $$REPO_ROOT/tests/common/run_receipt.cpp \
     $$REPO_ROOT/platform/qt/ReceiptSettings.cpp \
     $$REPO_ROOT/platform/qt/DownloadManager.cpp \
     $$REPO_ROOT/platform/qt/Updater/Updater.cpp \
@@ -189,6 +190,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_main_window_gpu_preview_policy.cpp \
     $$REPO_ROOT/tests/console/test_cpu_gl_upload_and_lut.cpp \
     $$REPO_ROOT/tests/console/test_wrong_test_selection.cpp \
+    $$REPO_ROOT/tests/console/test_run_receipt.cpp \
     $$REPO_ROOT/src/processing/cube_lut.c
 
 HEADERS += \
@@ -207,6 +209,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/BatchManager.h \
     $$REPO_ROOT/tests/common/minitest.h \
     $$REPO_ROOT/tests/common/selection_rows.h \
+    $$REPO_ROOT/tests/common/run_receipt.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \
     $$REPO_ROOT/tests/common/frame_compare.h \

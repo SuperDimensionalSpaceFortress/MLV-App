@@ -118,6 +118,36 @@ suite. The `perf_tests` workflow specifically is documented separately in
   `selected=` is the number of tests the filter selected, and `executed=` leaves
   the skipped ones out.
 
+### How a `console_tests` run ended (`CONSOLE-RUN`)
+
+The CI step `Run console_tests --check-golden` keeps a receipt beside the output,
+because the output can stop in the middle of a line.
+
+- With `MLVAPP_TEST_RUN_RECEIPT=<file>` and `MLVAPP_TEST_RUN_RECEIPT_ID=<id>` set,
+  the program flushes its output and notes each test before it runs it, and notes
+  how it ended after the settings are restored and Qt is down. It takes both
+  variables out of its environment first, so no child of a test can write the
+  file. Without them nothing changes. A helper mode writes no receipt.
+- The reasons are `success`, `failed_tests` (exit 1), `hash_output_error` (2),
+  `golden_mismatch` (3, also an unreadable golden), `selection_refused` (7 or 8),
+  `exit_called` (`std::exit` below `main()`, such as the refused repository root)
+  and `unexpected_exception`.
+- `tools/testing/console-run-receipt.ps1` reads the native exit code right behind
+  the program and prints one `CONSOLE-RUN` line: a verdict, the code in decimal
+  and hex, the reason, the phase, and the test entered last.
+- A process that is killed cannot say so. Then the verdict is
+  `completion_missing`, with the code and the last test but no cause. If the step
+  itself is gone too, there is no verdict at all, and the run stays unexplained.
+- Exit 0 passes only with a receipt of the same run that says `success` with a
+  golden that matched. Otherwise the step ends with 70. It ends with 71 when the
+  program did not start, and with the program's own code in every other case.
+- The job's shell turns `exit <n>` of a step into 1. The step therefore sets the
+  code through `$host.SetShouldExit`. In older logs, "exit code 1" says only that
+  the program did not end with 0.
+- Receipt and result are two files of at most 2 KB each in the artifact
+  `windows-product-oracles-pipeline-crash-forensics-part-1`, kept as long as the
+  repository keeps artifacts (90 days on 2027-01-01).
+
 ### `pipeline_tests`
 
 - Run the complete pipeline suite without `--check-golden`. It emits diagnostic

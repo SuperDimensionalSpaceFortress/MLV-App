@@ -752,6 +752,9 @@ private slots:
     void viewerCursorAutohide_ownHideSameSpotMoveDoesNotReshow();
     void viewerCursorAutohide_periodicFullHistoryExcursionRestoresAndQuietStaysHidden();
     void viewerCursorAutohide_queuedSynthesizedSamePositionMoveStaysHidden();
+    void viewerCursorAutohide_scriptedRowsDoNotNeedACursorPositionFromTheSystem();
+    void viewerCursorAutohide_scriptedSourcesAreGoneAfterAnEarlyReturn();
+    void viewerCursorAutohide_unavailableCursorPositionClearsTheMarkUntilItIsBack();
     void viewerCursorAutohide_fullscreenLeftWithoutTheActionStopsTheIdleMachinery();
     void viewerCursorAutohide_nativeFullscreenReentryRestartsTheIdleMachinery();
 #endif
@@ -2876,7 +2879,7 @@ private:
             {
                 if( viewer_idle::win_hook::lookAtQueue() ) in.pointerMoved = true;   // as MainWindow (r7, key B1)
             }
-            else if( HIWORD( GetQueueStatus( QS_MOUSE ) ) & QS_MOUSE ) in.pointerMoved = true;   // the r5 tick
+            else if( HIWORD( viewer_idle::win_hook::queueStatusReader()( QS_MOUSE ) ) & QS_MOUSE ) in.pointerMoved = true;   // the r5 tick
             in.witnessMissing = !viewer_idle::win_hook::installed();   // as MainWindow (r6, pass 9 A1)
         }
         else if( HIWORD( GetQueueStatus( QS_MOUSEMOVE ) ) & QS_MOUSEMOVE ) in.pointerMoved = true;   // the r1 tick
@@ -3177,8 +3180,10 @@ namespace
 // r6 (key B1): a scripted system move history, newest first, so a test controls what GetMouseMovePointsEx says.
 viewer_idle::HistoryPoint g_viewerIdleScript[viewer_idle::MoveHistoryMark::kMaxPoints];
 int g_viewerIdleScriptCount = 0;
+int g_viewerIdleScriptReads = 0;
 int viewerIdleScriptedHistory( const QPoint &, viewer_idle::HistoryPoint *out, int max )
 {
+    ++g_viewerIdleScriptReads;
     if( g_viewerIdleScriptCount <= 0 ) return -1;
     const int n = qMin( max, g_viewerIdleScriptCount );
     for( int i = 0; i < n; ++i ) out[i] = g_viewerIdleScript[i];
@@ -3204,6 +3209,65 @@ viewer_idle::HistoryPoint viewerIdlePoint( int x, int y, quint32 time )
     p.time = time;
     return p;
 }
+// r7 (key B1): a scripted cursor position and queue status, so a test controls what GetCursorPos and
+// GetQueueStatus say without moving the real pointer or queuing real input.
+QPoint g_viewerIdleCursor( 500, 500 );
+DWORD g_viewerIdleQueueStatus = 0;
+// The control's pointer keeps moving (one pixel per read), so its shown state lasts instead of re-hiding one idle
+// period after the show.
+bool g_viewerIdleCursorWalks = false;
+bool viewerIdleScriptedCursor( QPoint *at )
+{
+    if( g_viewerIdleCursorWalks ) g_viewerIdleCursor.rx() += 1;
+    *at = g_viewerIdleCursor;
+    return true;
+}
+DWORD viewerIdleScriptedQueueStatus( UINT flags )
+{
+    return g_viewerIdleQueueStatus & ( ( DWORD( flags ) << 16 ) | flags );
+}
+
+// CI-SELF-HOSTED-CONSOLE-AND-CURSOR-ROWS-1: all four sources of a scripted phase, from one script: the cursor rests at (500,500), the
+// queue is empty, and no input arrives unless the row says so. What was there before comes back at the end of the scope, or at
+// restore(). Declare it before the harness and its cleanup, so that the hook is removed while the script still stands.
+class ViewerIdleScript
+{
+public:
+    ViewerIdleScript()
+    {
+        reset();
+        viewer_idle::win_hook::historyReader() = viewerIdleScriptedHistory;
+        viewer_idle::win_hook::cursorReader() = viewerIdleScriptedCursor;
+        viewer_idle::win_hook::queueStatusReader() = viewerIdleScriptedQueueStatus;
+        viewer_idle::win_hook::lastInputReader() = viewerIdleScriptedLastInput;
+    }
+    ~ViewerIdleScript() { restore(); }
+    ViewerIdleScript( const ViewerIdleScript & ) = delete;
+    ViewerIdleScript &operator=( const ViewerIdleScript & ) = delete;
+    void restore()
+    {
+        viewer_idle::win_hook::historyReader() = m_history;
+        viewer_idle::win_hook::cursorReader() = m_cursor;
+        viewer_idle::win_hook::queueStatusReader() = m_queue;
+        viewer_idle::win_hook::lastInputReader() = m_input;
+        reset();
+    }
+
+private:
+    static void reset()
+    {
+        g_viewerIdleScriptCount = 0;
+        g_viewerIdleScriptReads = 0;
+        g_viewerIdleLastInput = 0;
+        g_viewerIdleCursor = QPoint( 500, 500 );
+        g_viewerIdleCursorWalks = false;
+        g_viewerIdleQueueStatus = 0;
+    }
+    const viewer_idle::win_hook::HistoryReader m_history = viewer_idle::win_hook::historyReader();
+    const viewer_idle::win_hook::CursorReader m_cursor = viewer_idle::win_hook::cursorReader();
+    const viewer_idle::win_hook::QueueStatusReader m_queue = viewer_idle::win_hook::queueStatusReader();
+    const viewer_idle::win_hook::LastInputReader m_input = viewer_idle::win_hook::lastInputReader();
+};
 } // namespace
 
 // G10 (r6, key B1, the sol catalogue row): hidden fullscreen; the pointer goes away and back before the GUI thread
@@ -3222,15 +3286,13 @@ void GuiSmokeTest::viewerCursorAutohide_coalescedAwayAndBackRestoresOnBothSurfac
     surfaces.viewport = &viewport;
     surfaces.glWindow = &gl;
 
-    viewer_idle::win_hook::HistoryReader saved = viewer_idle::win_hook::historyReader();
-    viewer_idle::win_hook::historyReader() = viewerIdleScriptedHistory;
+    ViewerIdleScript script;
     ViewerIdleHarness harness( surfaces, 40 );
     harness.pollMs = 10;
     qApp->installEventFilter( &harness );
-    auto cleanup = qScopeGuard( [&harness, saved]() {
+    auto cleanup = qScopeGuard( [&harness]() {
         qApp->removeEventFilter( &harness );
         viewer_idle::win_hook::remove();
-        viewer_idle::win_hook::historyReader() = saved;
     } );
     const QPoint start( 500, 500 );
     const QPoint away( 510, 500 );
@@ -3294,15 +3356,13 @@ void GuiSmokeTest::viewerCursorAutohide_ownHideSameSpotMoveDoesNotReshow()
     surfaces.viewport = &viewport;
     surfaces.glWindow = &gl;
 
-    viewer_idle::win_hook::HistoryReader saved = viewer_idle::win_hook::historyReader();
-    viewer_idle::win_hook::historyReader() = viewerIdleScriptedHistory;
+    ViewerIdleScript script;
     ViewerIdleHarness harness( surfaces, 40 );
     harness.pollMs = 10;
     qApp->installEventFilter( &harness );
-    auto cleanup = qScopeGuard( [&harness, saved]() {
+    auto cleanup = qScopeGuard( [&harness]() {
         qApp->removeEventFilter( &harness );
         viewer_idle::win_hook::remove();
-        viewer_idle::win_hook::historyReader() = saved;
     } );
     const QPoint start( 500, 500 );
     MOUSEHOOKSTRUCT same = {};
@@ -3330,7 +3390,9 @@ void GuiSmokeTest::viewerCursorAutohide_ownHideSameSpotMoveDoesNotReshow()
     harness.leaveFullscreen();
 
     // The real history and hook: the hide's own cursor change does not re-show it.
-    viewer_idle::win_hook::historyReader() = saved;
+    script.restore();
+    QPoint real;
+    qInfo( "ownHide, real sources: cursor position readable=%d", int( viewer_idle::win_hook::cursorReader()( &real ) ) );
     harness.enterFullscreen();
     QVERIFY( harness.hookInstalled );
     QTRY_COMPARE( viewport.cursor().shape(), Qt::BlankCursor );
@@ -3357,21 +3419,16 @@ void GuiSmokeTest::viewerCursorAutohide_periodicFullHistoryExcursionRestoresAndQ
     surfaces.viewport = &viewport;
     surfaces.glWindow = &gl;
 
-    viewer_idle::win_hook::HistoryReader saved = viewer_idle::win_hook::historyReader();
-    viewer_idle::win_hook::historyReader() = viewerIdleScriptedHistory;
+    ViewerIdleScript script;
     // r12 (adversary pass 18 A1): a scripted last-input time, so the test controls whether input came after the mark.
-    viewer_idle::win_hook::LastInputReader savedInput = viewer_idle::win_hook::lastInputReader();
-    viewer_idle::win_hook::lastInputReader() = viewerIdleScriptedLastInput;
     g_viewerIdleLastInput = 5000;
     ViewerIdleHarness harness( surfaces, 40 );
     harness.pollMs = 10;
     harness.markHistory = true;
     qApp->installEventFilter( &harness );
-    auto cleanup = qScopeGuard( [&harness, saved, savedInput]() {
+    auto cleanup = qScopeGuard( [&harness]() {
         qApp->removeEventFilter( &harness );
         viewer_idle::win_hook::remove();
-        viewer_idle::win_hook::historyReader() = saved;
-        viewer_idle::win_hook::lastInputReader() = savedInput;
     } );
     const QPoint start( 500, 500 );
     MOUSEHOOKSTRUCT back = {};
@@ -3409,27 +3466,6 @@ void GuiSmokeTest::viewerCursorAutohide_periodicFullHistoryExcursionRestoresAndQ
     harness.leaveFullscreen();
     QVERIFY( !viewer_idle::win_hook::installed() );
 }
-
-namespace
-{
-// r7 (key B1): a scripted cursor position and queue status, so a test controls what GetCursorPos and
-// GetQueueStatus say without moving the real pointer or queuing real input.
-QPoint g_viewerIdleCursor( 500, 500 );
-DWORD g_viewerIdleQueueStatus = 0;
-// The control's pointer keeps moving (one pixel per read), so its shown state lasts instead of re-hiding one idle
-// period after the show.
-bool g_viewerIdleCursorWalks = false;
-bool viewerIdleScriptedCursor( QPoint *at )
-{
-    if( g_viewerIdleCursorWalks ) g_viewerIdleCursor.rx() += 1;
-    *at = g_viewerIdleCursor;
-    return true;
-}
-DWORD viewerIdleScriptedQueueStatus( UINT flags )
-{
-    return g_viewerIdleQueueStatus & ( ( DWORD( flags ) << 16 ) | flags );
-}
-} // namespace
 
 // G12 (r7, key B1, the sol r6 catalogue row): hidden fullscreen, the pointer stationary at (500,500) with an unchanged
 // move history and an empty witness. A nonactivating window shown under the cursor makes Windows synthesize a move at
@@ -3512,6 +3548,122 @@ void GuiSmokeTest::viewerCursorAutohide_queuedSynthesizedSamePositionMoveStaysHi
         harness.leaveFullscreen();
         QVERIFY( !viewer_idle::win_hook::installed() );
     }
+}
+
+namespace
+{
+// CI-SELF-HOSTED-CONSOLE-AND-CURSOR-ROWS-1: a service session has no desktop that takes input, and GetCursorPos can fail there.
+// The three rows that script the history run again with a position source that fails, twice each. A row that takes its position from
+// outside its script clears the mark, never reads the scripted history, and fails.
+bool viewerIdleNoCursor( QPoint * ) { return false; }
+} // namespace
+
+void GuiSmokeTest::viewerCursorAutohide_scriptedRowsDoNotNeedACursorPositionFromTheSystem()
+{
+    viewer_idle::win_hook::CursorReader savedCursor = viewer_idle::win_hook::cursorReader();
+    auto restore = qScopeGuard( [savedCursor]() { viewer_idle::win_hook::cursorReader() = savedCursor; } );
+    viewer_idle::win_hook::cursorReader() = viewerIdleNoCursor;
+    const viewer_idle::win_hook::HistoryReader history = viewer_idle::win_hook::historyReader();
+    const viewer_idle::win_hook::QueueStatusReader queue = viewer_idle::win_hook::queueStatusReader();
+    const viewer_idle::win_hook::LastInputReader input = viewer_idle::win_hook::lastInputReader();
+    using Row = void ( GuiSmokeTest::* )();
+    const Row rows[] = { &GuiSmokeTest::viewerCursorAutohide_coalescedAwayAndBackRestoresOnBothSurfaces,
+                         &GuiSmokeTest::viewerCursorAutohide_ownHideSameSpotMoveDoesNotReshow,
+                         &GuiSmokeTest::viewerCursorAutohide_periodicFullHistoryExcursionRestoresAndQuietStaysHidden };
+    for( int run = 0; run < 2; ++run )
+    {
+        for( const Row row : rows )
+        {
+            ( this->*row )();   // a failed check in it fails this test too
+            QVERIFY( viewer_idle::win_hook::cursorReader() == viewerIdleNoCursor );
+            QVERIFY( viewer_idle::win_hook::historyReader() == history );
+            QVERIFY( viewer_idle::win_hook::queueStatusReader() == queue );
+            QVERIFY( viewer_idle::win_hook::lastInputReader() == input );
+            QVERIFY( !viewer_idle::win_hook::installed() );
+        }
+    }
+}
+
+// The same sources come back when a row returns early, as a failed check does, with the hook installed and the script changed.
+void GuiSmokeTest::viewerCursorAutohide_scriptedSourcesAreGoneAfterAnEarlyReturn()
+{
+    const viewer_idle::win_hook::HistoryReader history = viewer_idle::win_hook::historyReader();
+    const viewer_idle::win_hook::CursorReader cursor = viewer_idle::win_hook::cursorReader();
+    const viewer_idle::win_hook::QueueStatusReader queue = viewer_idle::win_hook::queueStatusReader();
+    const viewer_idle::win_hook::LastInputReader input = viewer_idle::win_hook::lastInputReader();
+    bool scripted = false;
+    const auto leavesEarly = [&scripted]( bool early ) {
+        ViewerIdleScript script;
+        auto cleanup = qScopeGuard( []() { viewer_idle::win_hook::remove(); } );
+        g_viewerIdleCursor = QPoint( 7, 7 );
+        g_viewerIdleCursorWalks = true;
+        g_viewerIdleQueueStatus = 0x00020002;
+        g_viewerIdleLastInput = 9;
+        viewerIdleSetScript( { viewerIdlePoint( 8, 7, 1 ) } );
+        scripted = viewer_idle::win_hook::install() && viewer_idle::win_hook::historyMark().marked();
+        if( early ) return;
+        script.restore();
+    };
+    for( const bool early : { true, false, true } )
+    {
+        scripted = false;
+        leavesEarly( early );
+        QVERIFY( scripted );
+        QVERIFY( viewer_idle::win_hook::historyReader() == history );
+        QVERIFY( viewer_idle::win_hook::cursorReader() == cursor );
+        QVERIFY( viewer_idle::win_hook::queueStatusReader() == queue );
+        QVERIFY( viewer_idle::win_hook::lastInputReader() == input );
+        QVERIFY( !viewer_idle::win_hook::installed() );
+        QVERIFY( !viewer_idle::win_hook::historyMark().marked() );
+        QCOMPARE( g_viewerIdleCursor, QPoint( 500, 500 ) );
+        QVERIFY( !g_viewerIdleCursorWalks );
+        QCOMPARE( g_viewerIdleQueueStatus, DWORD( 0 ) );
+        QCOMPARE( g_viewerIdleLastInput, quint32( 0 ) );
+        QCOMPARE( g_viewerIdleScriptCount, 0 );
+    }
+}
+
+// What the code does when the position cannot be read: the mark, the last look and the marked input are dropped and the history is not
+// read. When the position is back, the first look marks afresh, and an excursion after that mark counts.
+void GuiSmokeTest::viewerCursorAutohide_unavailableCursorPositionClearsTheMarkUntilItIsBack()
+{
+    ViewerIdleScript script;
+    auto cleanup = qScopeGuard( []() { viewer_idle::win_hook::remove(); } );
+    g_viewerIdleLastInput = 5000;
+    viewerIdleSetScript( { viewerIdlePoint( 500, 500, 1000 ), viewerIdlePoint( 490, 500, 990 ) } );
+    viewer_idle::win_hook::markHistory();
+    QVERIFY( viewer_idle::win_hook::historyMark().marked() );
+    QVERIFY( viewer_idle::win_hook::lastLook().have );
+    QVERIFY( viewer_idle::win_hook::markedInput().have );
+    QCOMPARE( g_viewerIdleScriptReads, 1 );
+
+    // An excursion is in the history, but the position is not there.
+    viewerIdleSetScript( { viewerIdlePoint( 500, 500, 1200 ), viewerIdlePoint( 510, 500, 1100 ), viewerIdlePoint( 500, 500, 1000 ) } );
+    viewer_idle::win_hook::cursorReader() = viewerIdleNoCursor;
+    QPoint at( 7, 7 );
+    bool left = true;
+    QVERIFY( !viewer_idle::win_hook::markHistoryAt( &at, &left ) );
+    QVERIFY( !left );
+    QCOMPARE( at, QPoint( 7, 7 ) );
+    QVERIFY( !viewer_idle::win_hook::historyMark().marked() );
+    QVERIFY( !viewer_idle::win_hook::lastLook().have );
+    QVERIFY( !viewer_idle::win_hook::markedInput().have );
+    QCOMPARE( g_viewerIdleScriptReads, 1 );
+
+    viewer_idle::win_hook::cursorReader() = viewerIdleScriptedCursor;
+    g_viewerIdleLastInput = 6000;
+    QVERIFY( viewer_idle::win_hook::markHistoryAt( &at, &left ) );
+    QVERIFY( !left );   // nothing to compare with: this look is the mark
+    QCOMPARE( at, QPoint( 500, 500 ) );
+    QVERIFY( viewer_idle::win_hook::historyMark().marked() );
+    QCOMPARE( viewer_idle::win_hook::lastLook().pos, QPoint( 500, 500 ) );
+    QCOMPARE( viewer_idle::win_hook::markedInput().tick, quint32( 6000 ) );
+    QCOMPARE( g_viewerIdleScriptReads, 2 );
+
+    viewerIdleSetScript( { viewerIdlePoint( 500, 500, 1400 ), viewerIdlePoint( 510, 500, 1300 ), viewerIdlePoint( 500, 500, 1200 ),
+                           viewerIdlePoint( 510, 500, 1100 ), viewerIdlePoint( 500, 500, 1000 ) } );
+    QVERIFY( viewer_idle::win_hook::markHistoryAt( &at, &left ) );
+    QVERIFY( left );
 }
 
 // G13 (r7, adversary pass 11 A1): enter fullscreen, hidden after one idle period; then the window manager restores

@@ -1,5 +1,6 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "../common/run_receipt.h"
 #include "../common/test_artifacts.h"
 #include "../common/test_runtime.h"
 #include "../../platform/qt/PlaybackQualityPolicy.h"
@@ -165,6 +166,8 @@ static int run_batch_pool_holder(const QString & dir)
 
 // test_playback_rgb16_to_rgb8.cpp
 int run_playback_rgb16_to_rgb8_child(const std::string & mode);
+// test_run_receipt.cpp
+int run_receipt_child(const std::string & mode, run_receipt::Writer & receipt);
 
 static bool compare_against_golden(const QString & golden_path, std::string * error_message)
 {
@@ -241,6 +244,32 @@ private:
     QMap<QString, QVariant> m_values;
 };
 
+// What main() does behind the tests, and the exit code: a hash file that cannot be written before a golden that differs, and that
+// before a failed test.
+int end_of_suite(int failed, const std::string & hash_output_path, const QString & golden_input_path, run_receipt::Writer & receipt)
+{
+    if (!hash_output_path.empty()) {
+        receipt.phase("hash_output");
+        std::string error_message;
+        if (!test_artifacts::write_json(hash_output_path, &error_message)) {
+            std::cerr << "[ERROR] " << error_message << "\n";
+            return receipt.ends("hash_output_error", 2, error_message);
+        }
+    }
+
+    if (!golden_input_path.isEmpty()) {
+        receipt.phase("golden");
+        std::string error_message;
+        if (!compare_against_golden(golden_input_path, &error_message)) {
+            std::cerr << "[ERROR] " << error_message << "\n";
+            return receipt.ends("golden_mismatch", 3, error_message);
+        }
+        receipt.golden_matched();
+    }
+
+    return failed == 0 ? receipt.ends("success", 0) : receipt.ends("failed_tests", 1);
+}
+
 // A helper mode is always the first argument. Anywhere else the same text is the value of a suite option (--hash-output <file>).
 std::string console_helper_mode(int argc, char ** argv)
 {
@@ -249,6 +278,9 @@ std::string console_helper_mode(int argc, char ** argv)
 
 int main(int argc, char ** argv)
 {
+    // The first object, so that its destructor says how the run ended after the settings are restored and Qt is gone.
+    run_receipt::Writer receipt;
+
     // Read before QCoreApplication: it removes its own options (-qmljsdebugger=...) from argv, which moves a later argument to the front.
     const std::string helper = console_helper_mode(argc, argv);
     const bool helper_has_value = argc > 2;
@@ -276,6 +308,12 @@ int main(int argc, char ** argv)
         return code;
     }
 
+    // Behind the helper modes, which write no receipt, and before any test can start a child.
+    receipt.start_from_environment();
+    if (helper == "--run-receipt-child") {
+        return run_receipt_child(helper_value, receipt);
+    }
+
     std::string hash_output_path;
     minitest::SelectionOptions selection;
     QString golden_input_path;
@@ -298,6 +336,7 @@ int main(int argc, char ** argv)
     minitest::apply_filter(selection.filter());
     const int selection_exit = minitest::check_selection(selection);
     if (selection_exit != 0) {
+        receipt.ends("selection_refused", selection_exit);
         return selection_exit;
     }
 
@@ -305,22 +344,5 @@ int main(int argc, char ** argv)
     PlaybackSettingsSnapshot playback_settings_snapshot;
 
     const int failed = minitest::run_all();
-
-    if (!hash_output_path.empty()) {
-        std::string error_message;
-        if (!test_artifacts::write_json(hash_output_path, &error_message)) {
-            std::cerr << "[ERROR] " << error_message << "\n";
-            return 2;
-        }
-    }
-
-    if (!golden_input_path.isEmpty()) {
-        std::string error_message;
-        if (!compare_against_golden(golden_input_path, &error_message)) {
-            std::cerr << "[ERROR] " << error_message << "\n";
-            return 3;
-        }
-    }
-
-    return failed == 0 ? 0 : 1;
+    return end_of_suite(failed, hash_output_path, golden_input_path, receipt);
 }

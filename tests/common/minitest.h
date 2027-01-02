@@ -326,6 +326,20 @@ inline int check_selection(const SelectionOptions & options)
     return 0;
 }
 
+// Told by run_all() which test it enters, before the test runs, and which one failed. None is set unless a program sets one.
+class RunObserver {
+public:
+    virtual ~RunObserver() = default;
+    virtual void entered(const TestCase & test) = 0;
+    virtual void failed(const TestCase & test) = 0;
+};
+
+inline RunObserver *& run_observer()
+{
+    static RunObserver * observer = nullptr;
+    return observer;
+}
+
 // Tools read this line: new fields go at the end. tests= is the size of the registry, not the number of tests that ran.
 inline void print_summary(int selected, int failed)
 {
@@ -346,6 +360,10 @@ inline int run_all()
             continue;
         }
         selected += 1;
+        const int failed_before = failed;
+        if (run_observer() != nullptr) {
+            run_observer()->entered(test);
+        }
         try {
             test.fn();
             std::cout << "[PASS] " << test.suite << "." << test.name << "\n";
@@ -365,6 +383,9 @@ inline int run_all()
             failed += 1;
             std::cerr << "[FAIL] " << test.suite << "." << test.name
                       << " - unknown exception\n";
+        }
+        if (failed != failed_before && run_observer() != nullptr) {
+            run_observer()->failed(test);
         }
     }
 

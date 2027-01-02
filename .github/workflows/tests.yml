@@ -848,12 +848,32 @@ jobs:
           & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
 
+      # How the run ended is in its CONSOLE-RUN line (docs/13-testing-infrastructure.md). On pull_request this step comes from the merge
+      # ref and the checkout is the PR head, so a head older than the receipt tool runs without it; no other event may. The job's shell
+      # makes 1 of every `exit <n>`, so the step sets its code through $host.
       - name: Run console_tests --check-golden
         if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 1
         run: |
           Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:MINGW_ROOT\bin;$env:PATH"
+          $consoleRun = $null
+          if (Test-Path -LiteralPath 'tools/testing/console-run-receipt.ps1') {
+            . 'tools/testing/console-run-receipt.ps1'
+            $consoleRun = Start-ConsoleRunReceipt -Directory (Join-Path $env:RUNNER_TEMP "console-run")
+          } elseif ('${{ github.event_name }}' -ne 'pull_request') {
+            throw "tools/testing/console-run-receipt.ps1 is missing from the checkout"
+          }
+          $global:LASTEXITCODE = $null
           & "tests\build-ci-console\release\console_tests.exe" --check-golden
+          $consoleExit = $LASTEXITCODE
+          if ($null -eq $consoleRun) {
+            Write-Output "CONSOLE-RUN verdict=head_without_receipt nativeExit=$consoleExit"
+            $stepExit = if ($null -eq $consoleExit) { 71 } else { $consoleExit }
+          } else {
+            $stepExit = Complete-ConsoleRunReceipt -Run $consoleRun -NativeExit $consoleExit
+          }
+          $host.SetShouldExit($stepExit)
+          exit $stepExit
 
       - name: Build pipeline_tests
         if: needs.protected-check-route.outputs.product == 'true'
@@ -1307,6 +1327,7 @@ jobs:
             ${{ runner.temp }}\pipeline-tests-output.txt
             ${{ runner.temp }}\pipeline-tests-*.txt
             ${{ runner.temp }}\pipeline-golden-actual.json
+            ${{ runner.temp }}\console-run\**
 
   windows-product-oracles:
     # Keeps the required status-check name `Windows Product Oracles` that branch protection
