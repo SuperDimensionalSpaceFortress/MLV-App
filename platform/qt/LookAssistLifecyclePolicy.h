@@ -983,12 +983,13 @@ inline bool curveOfAnotherDarkFrame( Receipt &r, bool savedUse, const QString &s
 /*! The digest that a paste of the dark frame leaves in the target. Asked by replaceReceipt() before it writes the file name and the mode of
  *  the source. Dynamic keys that stay in the target were measured with the picture that its own digest names, so a digest of the source under
  *  the same file name may not take that place: curveOfAnotherDarkFrame() would judge the keys by a picture they were not measured with.
- *  Without such keys, or without a whole digest of a dark frame in use, the target takes the digest of the source. */
+ *  The mode of the target is not asked: a paste can have switched the dark frame off before and left the digest of the keys. With raw fixes
+ *  off the keys were measured without a dark frame, so then, and without keys or a whole digest, the target takes the digest of the source. */
 template<class Receipt>
 inline QString darkFrameDigestAfterPaste( Receipt &target, Receipt &source, bool keysStay )
 {
     const bool namesPictureOfKeys = keysStay && !target.lookAssistKeyframes().isEmpty()
-        && usesExternalDarkFrame( target ) && target.darkFrameFileName() == source.darkFrameFileName()
+        && target.rawFixesEnabled() && target.darkFrameFileName() == source.darkFrameFileName()
         && !wholeDarkFrameDigest( target.darkFrameDigest() ).isEmpty();
     return namesPictureOfKeys ? target.darkFrameDigest() : source.darkFrameDigest();
 }

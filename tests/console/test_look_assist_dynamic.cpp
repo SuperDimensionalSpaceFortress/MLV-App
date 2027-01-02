@@ -1585,13 +1585,17 @@ TEST(LookAssistDynamic, APastedDarkFrameLeavesTheDigestOfTheKeysThatStay)
         ASSERT_TRUE(keysAfterSave(receipt, kDigestA).isEmpty());
     }
 
-    // The external dark frame is pasted away. The digest is not in use then, and it still names the picture of the keys.
+    // The external dark frame is pasted away, and a later paste brings it back with A. The digest still names the picture of the keys.
     ReceiptSettings unused = refusedReceipt();
     unused.setDarkFrameEnabled(0);
     unused.setDarkFrameDigest(QString());
     ReceiptSettings receipt = afterPaste(target, unused);
     ASSERT_EQ(0, receipt.darkFrameEnabled());
     ASSERT_EQ(kDigestB.toStdString(), receipt.darkFrameDigest().toStdString());
+    receipt = afterPaste(receipt, refusedReceipt());
+    ASSERT_EQ(1, receipt.darkFrameEnabled());
+    ASSERT_EQ(kDynamicKeys.toStdString(), keysAfterSave(receipt, kDigestB).toStdString());
+    ASSERT_TRUE(keysAfterSave(receipt, kDigestA).isEmpty());
 }
 
 // Every other paste brings the digest of its source, as it always did.
@@ -1620,12 +1624,6 @@ TEST(LookAssistDynamic, EveryOtherPastedDarkFrameBringsItsOwnDigest)
         ReceiptSettings unnamed = target;
         unnamed.setDarkFrameDigest(digest);
         ASSERT_EQ(pasted, digestAfter(unnamed));
-    }
-    for (int mode : {-1, 0, 2, 3})
-    {
-        ReceiptSettings unused = target;
-        unused.setDarkFrameEnabled(mode);
-        ASSERT_EQ(pasted, digestAfter(unused));
     }
     ReceiptSettings fixesOff = target;
     fixesOff.setRawFixesEnabled(false);
