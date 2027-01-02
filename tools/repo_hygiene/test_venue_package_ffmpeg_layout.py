@@ -32,11 +32,13 @@ if str(ROOT) not in sys.path:  # run as a script, only this folder is on the pat
     sys.path.insert(0, str(ROOT))
 
 from tools.repo_hygiene.test_real_root_kill_trials import (  # noqa: E402
+    KILL_TRIAL_JOB_PS,
     KILL_TRIAL_ROWS_PS,
     OLDER_CHILD_PIDS,
     KillTrial,
     first_valid_trial,
     names_the_older_children,
+    ran_outside_the_roots_job,
     survivors_from,
 )
 
@@ -1134,7 +1136,8 @@ class HelperBehaviourTests(unittest.TestCase):
         self.assertIn("5151 still running", counted["killError"])
 
     # A real root started from PowerShell with every standard stream redirected; FFX_ARGS holds its arguments, one per line. Every
-    # process here is a system binary that expires by itself (ping -n 12 is about 11 s); nothing is ever stopped by a pid from a listing.
+    # process here expires by itself (ping -n 12 is about 11 s); nothing is ever stopped by a pid from a listing. Where the harness waits for a state
+    # before the stop, the root and the process it waits for live longer than the longest wait and the stop together (adversary 38a3f043-A3).
     _REAL_ROOT = (
         "$psi = [System.Diagnostics.ProcessStartInfo]::new($env:FFX_EXE)\n"
         "foreach ($a in ($env:FFX_ARGS -split \"`n\")) { [void]$psi.ArgumentList.Add($a) }\n"
@@ -1150,7 +1153,7 @@ class HelperBehaviourTests(unittest.TestCase):
     # root-only kill of a root with a child (ffxChildLives) leaves them listed and still running. A possible orphan in it leaves once it is gone.
     _KEEP_LISTING = KILL_TRIAL_ROWS_PS + (
         "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new(); $global:ffxSeenMs = $null\n"
-        "$global:ffxRoot = $null; $global:ffxBase = @(); $global:ffxChildLives = $false; $global:ffxReplay = $null\n"
+        "$global:ffxRoot = $null; $global:ffxBase = @(); $global:ffxChildLives = $false; $global:ffxReplay = $null; $global:killTrialJob = $false\n"
         # shown gone: no process on the pid, or one whose readable creation time is another's. An unreadable time shows nothing.
         "function global:Test-ListedProcessGone($Id, $Ticks) {\n"
         "    $p = Get-Process -Id ([int]$Id) -ErrorAction SilentlyContinue\n"
@@ -1175,6 +1178,10 @@ class HelperBehaviourTests(unittest.TestCase):
         "      $exited = $null -ne $global:ffxRoot -and $global:ffxRoot.HasExited\n"
         "      $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld\n"
         "      if ($exited -and (Test-FixtureSettled $table)) { $global:ffxReplay = $table; $global:ffxStrays = [System.Collections.Generic.HashSet[int]]::new([int[]]@(Get-FixtureStrays $table | ForEach-Object { [int]$_.id })) } }\n"
+        # adversary ec4ef379-A15: the read of the root's job is the harness's own work. The stop's clock stands still for it, so it takes no time off
+        # the budget; a listing outside a stop has no clock
+        "    if ($global:killTrialJob) { $watch = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($watch) { $watch.Stop() }\n"
+        "      try { Save-KillTrialJob } finally { if ($watch) { $watch.Start() } } }\n"
         "    $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
         # adversary 2cf6302e-A2: the possible orphans of the kept listing, which may exit. By the module's own rule over the stop's listings;
         # the injected rows never go and are none of them. A busy host has long-lived ones, so they must not stop the listing being kept.
@@ -1191,38 +1198,83 @@ class HelperBehaviourTests(unittest.TestCase):
     _STOP_MS = "$stopMs = if ($null -ne $global:ffxSeenMs) { $global:ffxSeenMs } else { [int]::MaxValue }\n"
     # The root's child: the first row of the query that was not listed before the root (an older process can name the root's id too).
     _CHILD_OF_ROOT = (
+        # the probe's first answer within $Ms, or nothing: no answer from past the cutoff is taken (adversary 4b02cfee-A6)
+        "function global:Wait-FixtureState([int]$Ms, [scriptblock]$Probe) {\n"
+        "    $waited = [System.Diagnostics.Stopwatch]::StartNew()\n"
+        "    while ($true) { [System.Threading.Thread]::Sleep(100); if ($waited.Elapsed.TotalMilliseconds -ge $Ms) { return }\n"
+        "        $got = & $Probe; if ($got) { if ($waited.Elapsed.TotalMilliseconds -le $Ms) { $got }; return } }\n"
+        "}\n"
         "function global:Select-FixtureChild($Rows, $Baseline) {\n"
         "    $old = @($Baseline | Where-Object { $null -ne $_ -and $null -ne $_.startUtc } | ForEach-Object { \"$($_.id)/$($_.parentId)/$($_.startUtc.Ticks)\" })\n"
         "    @($Rows | Where-Object { $null -ne $_ -and $null -ne $_.CreationDate } | Where-Object { $t = $_.CreationDate.ToUniversalTime().Ticks; $old -notcontains \"$($_.ProcessId)/$($_.ParentProcessId)/$($t - $t % 10)\" })[0]\n"
         "}\n"
     )
+    # Turns on the keeping of the settled listing (_KEEP_LISTING) for a seam whose rows hold the stop to the end of its budget.
+    _KEEP_SETTLED = "$global:ffxRoot = $p; $global:ffxBase = $b; $global:ffxChildLives = [bool]$env:FFX_CHILD\n"
     # Seam, run once the root's id is known: four processes a day older than the root, in the listing taken before it and in every later one,
     # that name the root's id as their parent (the number their own dead parent had).
     _OLDER_CHILDREN = (
         "$global:ffxOld = @(" + ", ".join(map(str, OLDER_CHILD_PIDS)) + " | ForEach-Object { [pscustomobject]@{ id = $_; parentId = [int]$p.Id; startUtc = [datetime]::UtcNow.Date.AddDays(-1) } })\n"
         "$b = @($b) + $global:ffxOld\n"
-        "$global:ffxRoot = $p; $global:ffxBase = $b; $global:ffxChildLives = [bool]$env:FFX_CHILD\n"
+        + _KEEP_SETTLED
     )
 
-    # Seam: a process that is in no listing before the root and whose parent is gone, so it may be the root's orphaned descendant.
-    _LATE_ORPHAN = "$global:ffxOld += [pscustomobject]@{ id = 900021; parentId = 900019; startUtc = [datetime]::UtcNow }\n"
+    # Seam: a process that is in no listing before the root and whose parent is gone, so it may be the root's orphaned descendant. Such a parent was
+    # in the root's job, which counted it, and nobody saw it there.
+    _LATE_ORPHAN = "$global:ffxOld += [pscustomobject]@{ id = 900021; parentId = 900019; startUtc = [datetime]::UtcNow }; $global:ffxUnseen = 1\n"
 
-    def _real_stop(self, exe: str, args: list[str], child_name: str | None, *, older_children: bool = False, late_orphan: bool = False) -> dict:
+    # Seam (CI-FLAKE-REAL-ROOT-FOREIGN-NEW-ORPHAN-1): the same row for a process of the host, which the root's job never counted.
+    _FOREIGN_NEW = "$global:ffxOld += [pscustomobject]@{ id = 900022; parentId = 900023; startUtc = [datetime]::UtcNow }\n" + _KEEP_SETTLED
+
+    # The real thing: a helper that runs before the baseline and outside the job starts PING.EXE once the root runs, leaves its id in a file and exits.
+    _HOST_STARTS_A_PROCESS = (
+        "[System.IO.File]::WriteAllText($env:FFX_GO, 'go')\n"
+        "$null = Wait-FixtureState 20000 { (Test-Path -LiteralPath \"$($env:FFX_GO).pid\") -and -not (Get-Process -Id ([int]$env:FFX_HELPER) -ErrorAction SilentlyContinue) }\n"
+        + _KEEP_SETTLED
+    )
+    _HOST_HELPER = (
+        "import os, subprocess, sys, time\n"
+        "go, ping = sys.argv[1:]\n"
+        "end = time.monotonic() + 60\n"
+        "while not os.path.exists(go):\n"
+        "    if time.monotonic() > end: sys.exit(3)\n"
+        "    time.sleep(0.05)\n"
+        "null = subprocess.DEVNULL\n"
+        "child = subprocess.Popen([ping, '-n', '40', '127.0.0.1'], stdin=null, stdout=null, stderr=null, creationflags=subprocess.CREATE_NO_WINDOW)\n"
+        "with open(go + '.part', 'w') as out: out.write(str(child.pid))\n"
+        "os.replace(go + '.part', go + '.pid')\n"
+    )
+
+    # A root with a lost grandchild: the process in between has exited before the stop's first listing. PING.EXE has a console of its own, or it would
+    # keep the root's conhost.exe alive and the stop would name that one, a plain survivor. _WAIT_FOR_THE_LOST_CHILD waits for that state.
+    _LOST_CHILD_ARGS = ["-c", "import subprocess, sys, time; subprocess.run([sys.executable, '-c', sys.argv[1], sys.argv[2]]); time.sleep(60)",
+                        "import subprocess, sys; null = subprocess.DEVNULL; subprocess.Popen([sys.argv[1], '-n', '40', '127.0.0.1'], stdin=null, stdout=null, "
+                        "stderr=null, creationflags=subprocess.CREATE_NO_WINDOW)"]
+    _WAIT_FOR_THE_LOST_CHILD = (
+        "$lost = Wait-FixtureState 10000 { $held = [KillTrialJob]::Ids()\n"
+        "     @(Get-CimInstance -ClassName Win32_Process -Filter \"Name = 'PING.EXE'\" -OperationTimeoutSec 5 -ErrorAction SilentlyContinue | Where-Object { $held -contains [long]$_.ProcessId -and $held -notcontains [long]$_.ParentProcessId })[0] }\n"
+        + _KEEP_SETTLED
+    )
+
+    def _real_stop(self, exe: str, args: list[str], child_name: str | None, *, older_children: bool = False, late_orphan: bool = False,
+                   foreign_new: bool = False, lost_child: bool = False, host_go: str = "", host_helper: int = 0) -> dict:
         module = str(HELPER_MODULE).replace("'", "''")
         script = (
             f"$m = Import-Module '{module}' -Force -PassThru\n"
             + self._KEEP_LISTING
             + self._CHILD_OF_ROOT
             + self._REAL_ROOT
-            + "$b = Get-PinnedPayloadBaseline\n"
+            + KILL_TRIAL_JOB_PS
+            + "$global:ffxUnseen = 0; $lost = $null; $b = Get-PinnedPayloadBaseline\n"
             "$p = [System.Diagnostics.Process]::Start($psi)\n"
             + (self._OLDER_CHILDREN if older_children else "")
             + (self._LATE_ORPHAN if late_orphan else "")
+            + (self._WAIT_FOR_THE_LOST_CHILD if lost_child else "")
+            + (self._HOST_STARTS_A_PROCESS if host_go else "")
+            + (self._FOREIGN_NEW if foreign_new else "")
             + "$kid = $null\n"
             "if ($env:FFX_CHILD) {\n"
-            "  $deadline = [System.Diagnostics.Stopwatch]::StartNew()\n"
-            "  do { [System.Threading.Thread]::Sleep(100); $kid = Select-FixtureChild @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId = $($p.Id) AND Name = '$($env:FFX_CHILD)'\") $b } "
-            "while (-not $kid -and $deadline.ElapsedMilliseconds -lt 10000)\n"
+            "  $kid = Wait-FixtureState 10000 { Select-FixtureChild @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId = $($p.Id) AND Name = '$($env:FFX_CHILD)'\" -OperationTimeoutSec 2 -ErrorAction SilentlyContinue) $b }\n"
             "}\n"
             # The child's own handle, opened while it is known to be the root's child, proves it alive afterwards by identity (not by pid).
             "$kidHandle = if ($kid) { [System.Diagnostics.Process]::GetProcessById([int]$kid.ProcessId) } else { $null }\n"
@@ -1243,10 +1295,12 @@ class HelperBehaviourTests(unittest.TestCase):
             "    for ($n = 0; $n -lt $Listings.Count; $n++) { foreach ($row in $Listings[$n]) { $key = Get-PinnedPayloadIdentityKey $row; if ($null -ne $key -and -not $first.ContainsKey($key)) { $first[$key] = $n } } }\n"
             "    Get-PinnedPayloadPossibleOrphans -Table $Listings[$Listings.Count - 1] -FirstSeen $first -Counted ([System.Collections.Generic.HashSet[int]]::new([int[]]$Left)) } $listings $named })\n"
             "$orphanRows = @(Get-KillTrialRows @($orphans | ForEach-Object { $_.id }) $last $earlier)\n"
+            # read after the stop: every row of its listings was created before this count
+            "$job = Read-KillTrialJob $p.Id; if ($null -ne $job.started) { $job.started += $global:ffxUnseen }\n"
             "[ordered]@{ rootExited = $p.HasExited; kid = $(if ($kid) { [int]$kid.ProcessId } else { $null }); kidAlive = $kidAlive;"
-            " confirmed = $r.confirmed; exited = $r.exited; killError = $r.killError; named = $rows; orphans = $orphanRows; stopMs = $stopMs } | ConvertTo-Json -Compress -Depth 4\n"
+            " confirmed = $r.confirmed; exited = $r.exited; killError = $r.killError; named = $rows; orphans = $orphanRows; stopMs = $stopMs; job = $job; lost = $(if ($lost) { [int]$lost.ProcessId } else { $null }) } | ConvertTo-Json -Compress -Depth 4\n"
         )
-        env = dict(os.environ, FFX_EXE=exe, FFX_ARGS="\n".join(args), FFX_CHILD=child_name or "")
+        env = dict(os.environ, FFX_EXE=exe, FFX_ARGS="\n".join(args), FFX_CHILD=child_name or "", FFX_GO=host_go, FFX_HELPER=str(host_helper))
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
                               timeout=120, env=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1255,17 +1309,28 @@ class HelperBehaviourTests(unittest.TestCase):
     _CONFIRM_MS = 4000
     _STILL_RUNNING = re.compile(r"pid\(s\) [0-9, ]+ still running after the root-only kill \(a member, [^;]*\)")
 
+    _ORPHANS_ALONE = re.compile(r"orphan-possible: pid\(s\) (\d+(?:, \d+)*) not in the pre-start baseline and with [^;]*; the tree is not confirmed")
+    _JOB_LIVES = "processes of the root's job are still alive: "
+
     def _stop_trial(self, result: dict) -> KillTrial:
-        """The stop's survivors, for first_valid_trial. Possible orphans are not survivors. Alone they are the caller's to judge, as before; beside
-        survivors they are a fault wherever the caller would fail on them (CI)."""
+        """The stop's survivors, for first_valid_trial. Possible orphans are not survivors. Where the caller would fail on them (CI), each one is either
+        shown to be foreign to the root (ran_outside_the_roots_job) or a fault, alone or beside survivors."""
         error = result["killError"]
-        faults = [] if self._STILL_RUNNING.fullmatch(error) else [f"killError is more than its survivors: {error}"]
+        lone = self._ORPHANS_ALONE.fullmatch(error)
+        alone = lone is not None and sorted(map(int, lone[1].split(","))) == sorted(row["pid"] for row in result["named"])
+        faults = [] if alone or self._STILL_RUNNING.fullmatch(error) else [f"killError is more than its survivors: {error}"]
         faults += [name for name, bad in (("the root did not exit", not (result["rootExited"] and result["exited"])),
                                           ("the root's own child is alive", bool(result["kidAlive"])),
                                           (f"the stop took {result['stopMs']} ms of its {self._CONFIRM_MS} ms", result["stopMs"] > self._CONFIRM_MS)) if bad]
-        if result["orphans"] and os.environ.get("CI"):
-            faults.append("possible orphans in the same listing: " + ", ".join(map(str, survivors_from(result["orphans"]))))
-        return KillTrial(survivors_from(result["named"]) if "still running" in error else (), "; ".join(faults), result)
+        # adversary 4b02cfee-A1: under a kept listing a descendant can start that no row shows; the job holds it
+        living = (result.get("job") or {}).get("alive")
+        if living:
+            faults.append(self._JOB_LIVES + ", ".join(f"pid={pid}" for pid in living))
+        orphans = survivors_from(result["named"] if alone else result["orphans"]) if os.environ.get("CI") else ()
+        foreign = tuple(row for row in orphans if ran_outside_the_roots_job(row, result.get("job")))
+        if len(foreign) < len(orphans):
+            faults.append("possible orphans in the same listing: " + ", ".join(str(row) for row in orphans if row not in foreign))
+        return KillTrial(survivors_from(result["named"]) if "still running" in error else (), "; ".join(faults), result, foreign)
 
     def test_a_real_root_only_kill_leaves_a_live_child_and_the_stop_unconfirmed(self) -> None:
         # PR 862 r10 (sol r9 B1 / 8d24187c-A1, the split; replaces test_a_real_tree_is_killed_and_confirmed_through_the_real_listing):
@@ -1273,7 +1338,7 @@ class HelperBehaviourTests(unittest.TestCase):
         # root-only, so the child is STILL alive after the stop and the stop is unconfirmed, naming the child's pid. On 8d24187c the
         # recursive kill ended the child and the stop confirmed.
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "12", "127.0.0.1"], "PING.EXE")
+        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "20", "127.0.0.1"], "PING.EXE")
         self.assertIsNotNone(result["kid"], result)
         self.assertTrue(result["rootExited"], result)
         self.assertTrue(result["kidAlive"], f"the root-only kill must never end a descendant: {result}")
@@ -1293,7 +1358,7 @@ class HelperBehaviourTests(unittest.TestCase):
     def test_older_rows_on_the_roots_id_never_hide_the_roots_real_child(self) -> None:
         # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: four older processes name the root's id AND its real child outlives it.
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "12", "127.0.0.1"], "PING.EXE", older_children=True)
+        result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "20", "127.0.0.1"], "PING.EXE", older_children=True)
         self.assertTrue(result["kidAlive"], result)
         self._assert_fails_on_the_first_trial(result)
         self.assertTrue(names_the_older_children(self._stop_trial(result)), result)
@@ -1401,6 +1466,48 @@ class HelperBehaviourTests(unittest.TestCase):
                     self.assertNotIn(900301, got["last"], got)
                     self.assertEqual(got["self"] in got["last"], case == "orphan-runs", got)
 
+    def test_a_read_of_the_roots_job_is_no_time_of_the_stop(self) -> None:
+        # adversary ec4ef379-A15: the kept listing reads the job inside the stop's budget. Swept over the listing's return on the stop's clock, on both
+        # sides of the budget, and the time the read takes; in one half the read throws. Fake clocks, no sleeps. Then the module's real stop over a fake
+        # root: its own stopwatch stands still for each read.
+        module = str(HELPER_MODULE).replace("'", "''")
+        script = (
+            f"$m = Import-Module '{module}' -Force -PassThru\n"
+            "$global:queries = 0; $at = [datetime]::UtcNow.AddSeconds(-5)\n"
+            "$global:rootRow = [pscustomobject]@{ id = 900201; parentId = 4; startUtc = $at }\n"
+            # the second query after the reset is the listing before the kill; the baseline and every poll are empty
+            "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) if ((++$global:queries) -eq 2) { $global:rootRow } } }\n"
+            + self._KEEP_LISTING
+            # a stopwatch as far as the fixture uses it: time passes for it only while it runs
+            + "function global:New-FakeWatch($At) { $c = [pscustomobject]@{ at = [double]$At; IsRunning = $true }\n"
+            "    $c | Add-Member ScriptProperty Elapsed { [pscustomobject]@{ TotalMilliseconds = $this.at } }\n"
+            "    $c | Add-Member ScriptMethod Stop { $this.IsRunning = $false }; $c | Add-Member ScriptMethod Start { $this.IsRunning = $true } -PassThru }\n"
+            "$global:killTrialJob = $true\n"
+            "function global:Save-KillTrialJob { if ($global:fake.IsRunning) { $global:fake.at += $global:cost }; if ($global:throws) { throw 'the read failed' } }\n"
+            "$sweep = @(foreach ($seen in 0, 2990, 3990, 3998, 4000, 4001) { foreach ($cost in 0, 1, 2, 11, 800, 2000, 4001) { foreach ($throws in $false, $true) {\n"
+            "    $global:fake = New-FakeWatch $seen; $global:cost = $cost; $global:throws = $throws; $global:ffxSeenMs = $null\n"
+            "    try { & $m { param($clock) $null = Get-PinnedPayloadProcessTable } $global:fake } catch { }\n"
+            "    [ordered]@{ seen = $seen; cost = $cost; throws = $throws; at = $global:fake.at; seenMs = $global:ffxSeenMs; running = $global:fake.IsRunning } } } })\n"
+            "$global:reads = @(); $global:queries = 0\n"
+            # in the module's scope, or it cannot see the stop's clock
+            "& $m { function script:Save-KillTrialJob { $watch = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($watch -is [System.Diagnostics.Stopwatch]) { $global:reads += $watch.IsRunning } } }\n"
+            "$b = Get-PinnedPayloadBaseline\n"
+            "$p = [pscustomobject]@{ Id = 900201; StartTime = $at; HasExited = $false }\n"
+            "$p | Add-Member ScriptMethod Kill { param($Tree) $this.HasExited = $true }\n"
+            "$p | Add-Member ScriptMethod WaitForExit { param($Ms) $this.HasExited }\n"
+            f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
+            "[ordered]@{ sweep = $sweep; reads = @($global:reads); confirmed = $r.confirmed; killError = $r.killError } | ConvertTo-Json -Compress -Depth 4\n"
+        )
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertEqual(len(got["sweep"]), 84)
+        for row in got["sweep"]:
+            with self.subTest(**{name: row[name] for name in ("seen", "cost", "throws")}):
+                self.assertEqual((row["at"], row["seenMs"], row["running"]), (row["seen"], None if row["throws"] else row["seen"], True), row)
+        self.assertEqual((got["confirmed"], got["killError"]), (True, ""), got)
+        self.assertEqual(got["reads"], [False, False], "one read with the listing before the kill, one with the poll, each with the stop's clock stopped")
+
     def test_the_child_the_harness_watches_is_never_an_older_process_that_names_the_roots_id(self) -> None:
         # adversary fe29eacb-A3: rows are the query's answer, the older one first
         module = str(HELPER_MODULE).replace("'", "''")
@@ -1443,6 +1550,129 @@ class HelperBehaviourTests(unittest.TestCase):
             os.environ.pop("CI", None)
             self.assertTrue(self._stop_trial(result).is_void, result)
 
+    @staticmethod
+    def _unplaced(result: dict) -> list[int]:
+        """The possible orphans of the stop: the ones it named, or, beside survivors (a root on a reused number has real older ones), those of the same listing."""
+        return [row["pid"] for row in result["named" if result["killError"].startswith("orphan-possible: ") else "orphans"]]
+
+    def _judge_first(self, result: dict) -> tuple[list[int], str]:
+        """This stop as the first trial of the no-descendant row on hosted CI: (the trials that ran, the failure text or ""). A second trial is a real one and
+        is judged as on this host (a busy host has foreign new processes in every trial)."""
+        ran: list[int] = []
+        with mock.patch.dict(os.environ, CI="1"):
+            first = self._stop_trial(result)
+            if not first.is_void:
+                try:
+                    self._assert_a_root_with_no_descendant_is_gone(first_valid_trial(lambda number: ran.append(number) or first))
+                except AssertionError as failure:
+                    return ran, str(failure)
+                return ran, ""
+        self._assert_a_root_with_no_descendant_is_gone(
+            first_valid_trial(lambda number: ran.append(number) or (first if number == 1 else self._no_descendant_trial())))
+        return ran, ""
+
+    def test_a_trial_whose_only_unconfirmed_rows_are_foreign_new_processes_is_run_again_with_a_new_root(self) -> None:
+        # CI-FLAKE-REAL-ROOT-FOREIGN-NEW-ORPHAN-1 (run 53158407866): the state that failed the rows above and below on 5ab66322, alone and beside older rows
+        # (the first trial of the older-rows case asserts that it is void). The module still refuses to confirm: its fail-closed rule is unchanged.
+        ping = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE")
+        for older in (False, True):
+            with self.subTest(older=older):
+                result = self._real_stop(ping, ["-n", "12", "127.0.0.1"], None, older_children=older, foreign_new=True)
+                self.assertFalse(result["confirmed"], result)
+                self.assertIn(900022, self._unplaced(result), result)
+                ran, failure = self._judge_first(result)
+                self.assertEqual(failure, "")
+                self.assertGreaterEqual(len(ran), 2, "the first trial is void")
+
+    def test_a_real_process_of_the_host_that_starts_during_the_trial_is_shown_to_be_foreign(self) -> None:
+        # the same with nothing injected: PING.EXE (and its conhost.exe) started after the baseline by a process outside the root's job that has exited
+        ping = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE")
+        with tempfile.TemporaryDirectory() as folder:
+            go = str(Path(folder) / "go")
+            helper = subprocess.Popen([sys.executable, "-c", self._HOST_HELPER, go, ping])
+            self.addCleanup(lambda: (helper.kill(), helper.wait()))
+            result = self._real_stop(ping, ["-n", "60", "127.0.0.1"], None, host_go=go, host_helper=helper.pid)
+            self.assertTrue(Path(go + ".pid").exists(), f"the fixture's helper left no process id in time, so the stop is not judged: {result}")
+            started = int(Path(go + ".pid").read_text())
+        self.assertIn(started, self._unplaced(result), result)
+        with mock.patch.dict(os.environ, CI="1"):
+            trial = self._stop_trial(result)
+        self.assertIn(started, [row.pid for row in trial.foreign], trial)
+        self.assertTrue(trial.is_void, trial)
+
+    def test_a_real_lost_child_of_the_root_fails_on_the_first_trial_alone_and_beside_a_foreign_process(self) -> None:
+        # the same listing row as a foreign process (new, its parent gone), but it descends from the root: the job counted its dead parent and holds it
+        ping = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE")
+        root = getattr(sys, "_base_executable", None) or sys.executable  # a venv's python.exe is a launcher with a child of its own
+        for foreign in (False, True):
+            with self.subTest(foreign=foreign):
+                result = self._real_stop(root, [*self._LOST_CHILD_ARGS, ping], None, lost_child=True, foreign_new=foreign)
+                self.assertIsNotNone(result["lost"], result)
+                self.assertIn(result["lost"], self._unplaced(result), result)
+                self.assertEqual(900022 in self._unplaced(result), foreign, result)
+                self.assertIn(result["lost"], result["job"]["alive"], "the job shows it even where no listing does")
+                with mock.patch.dict(os.environ, CI="1"):
+                    self.assertNotIn(result["lost"], [row.pid for row in self._stop_trial(result).foreign], result)
+                ran, failure = self._judge_first(result)
+                self.assertEqual(ran, [1], "no second trial")
+                self.assertRegex(failure, rf"pid={result['lost']} name=[^\n]*? parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
+
+    def test_a_foreign_process_never_hides_the_roots_real_child(self) -> None:
+        cmd = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe")
+        result = self._real_stop(cmd, ["/d", "/c", "ping", "-n", "20", "127.0.0.1"], "PING.EXE", foreign_new=True)
+        self.assertTrue(result["kidAlive"], result)
+        self.assertIn(900022, self._unplaced(result), result)
+        with mock.patch.dict(os.environ, CI="1"):
+            self._assert_fails_on_the_first_trial(result)
+
+    def test_an_orphan_that_no_fact_places_or_a_stop_with_another_fault_is_no_void_trial(self) -> None:
+        row = {"pid": 5580, "name": "AM_Delta_Patch.exe", "parent": 1408, "created": 639000000900000000, "earlier": None, "earlier_parent": None}
+        lone = ("orphan-possible: pid(s) 5580 not in the pre-start baseline and with no live parent shown outside the tree that was listed before them, so each "
+                "may be a descendant whose parent exited; the tree is not confirmed")
+        job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9004], "alive": []}
+        result = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "confirmed": False, "named": [row], "orphans": [], "stopMs": 3200,
+                  "killError": lone, "job": job}
+        with mock.patch.dict(os.environ, CI="1"):
+            self.assertTrue(self._stop_trial(result).is_void)
+            for change in ({"job": None}, {"job": {**job, "started": 3}}, {"job": {**job, "started": None}}, {"job": {**job, "started": 3, "pids": [9000, 9004, 5580]}},
+                           {"job": {"root": 9000, "started": 3, "pids": [4096, 9000, 1408]}}, {"job": {**job, "started": 3, "pids": [4096, 9000, 1408]}},
+                           {"job": {**job, "started": 4, "pids": [9000, 9004, 9008, 9012], "alive": [9012]}}, {"named": [{**row, "created": None, "earlier_parent": 1408}]},
+                           {"stopMs": 4100}, {"exited": False}, {"killError": f"Access is denied; {lone}"}, {"killError": lone.replace("5580", "55800")}, {"killError": lone.replace("5580", "5580, ")},
+                           {"killError": lone.replace("baseline and", "baseline (none was taken) and")}):
+                with self.subTest(**change):
+                    ran, failure = self._judge_first({**result, **change})
+                    self.assertEqual(ran, [1], "no second trial")
+                    self.assertIn("5580", failure)
+            # adversary 38a3f043-A2: the same row beside a real older survivor of a root on a reused number
+            older = {"pid": 7860, "name": None, "parent": 9000, "created": 639000000000000010, "earlier": 639000000000000010, "earlier_parent": 9000}
+            beside = {**result, "named": [older], "orphans": [row], "killError": "pid(s) 7860 still running after the root-only kill (a member, or a row)"}
+            self.assertEqual((self._unplaced(result), self._unplaced(beside)), ([5580], [5580]))
+            self.assertTrue(self._stop_trial(beside).is_void)
+            self.assertEqual(self._judge_first({**beside, "job": {**job, "started": 3}})[0], [1], "no second trial")
+
+    def test_a_confirmed_stop_fails_when_the_roots_job_still_holds_a_live_process(self) -> None:
+        # adversary 1d6dcdc6-A1. A job that was not read, or a stop past its budget, fails no confirmed stop here (as before this rule)
+        job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9012], "alive": []}
+        clean = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "confirmed": True, "named": [], "orphans": [], "stopMs": 3200, "killError": "", "job": job}
+        for change, pids in (({}, ""), ({"stopMs": 4100}, ""), ({"job": {**job, "started": None, "alive": None}}, ""), ({"job": {**job, "alive": [9012]}}, "pid=9012"),
+                             ({"job": {**job, "started": None, "alive": [9012]}}, "pid=9012"), ({"job": {**job, "started": 3, "alive": [9012, 9016]}, "stopMs": 4100}, "pid=9012, pid=9016")):
+            with self.subTest(**change):
+                ran, failure = self._judge_first({**clean, **change})
+                self.assertEqual(ran, [1])
+                if pids:
+                    self.assertIn(self._JOB_LIVES + pids, failure)
+                else:
+                    self.assertEqual(failure, "")
+
+    def test_a_wait_for_a_state_takes_no_answer_from_past_its_cutoff(self) -> None:
+        script = self._CHILD_OF_ROOT + (
+            "$sleep = { param($Ms) [System.Threading.Thread]::Sleep($Ms) }; $global:probes = 0\n"
+            "[ordered]@{ found = Wait-FixtureState 60000 { 'x' }; late = Wait-FixtureState 300 { & $sleep 400; 'x' }; never = Wait-FixtureState 300 { $null }\n"
+            "            spent = Wait-FixtureState 50 { $global:probes++; 'x' }; probes = $global:probes } | ConvertTo-Json -Compress\n")
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"found": "x", "late": None, "never": None, "spent": None, "probes": 0})
+
     def _no_descendant_trial(self, *, older_children: bool = False) -> KillTrial:
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
         return self._stop_trial(self._real_stop(str(system32 / "PING.EXE"), ["-n", "12", "127.0.0.1"], None, older_children=older_children))
@@ -1454,12 +1684,16 @@ class HelperBehaviourTests(unittest.TestCase):
         # read orphan-possible by the r8 fail-closed rule, so the stop can be unconfirmed for them alone. What must hold on any host: the
         # root is proven (no "not in the listing", no unreadable creation time), nothing of the tree is still running, the only possible
         # error is orphan-possible, and on a quiet host (hosted CI) the stop confirms. A trial whose every survivor ran before the root
-        # (it got a number they still name as their parent) says nothing about the root and is run again: test_real_root_kill_trials.
+        # (it got a number they still name as their parent) says nothing about the root and is run again: test_real_root_kill_trials. So is one
+        # whose possible orphans are all shown to be foreign (CI only, where they would fail this row).
         self._assert_a_root_with_no_descendant_is_gone(first_valid_trial(lambda number: self._no_descendant_trial()))
 
     def _assert_a_root_with_no_descendant_is_gone(self, trial: KillTrial) -> None:
         result = trial.result
         said = "\n".join([str(result), *map(str, survivors_from(result["named"]))])
+        # adversary 1d6dcdc6-A1: a confirmed stop names no row, and the job can still hold a process of the root. Of the trial's faults only this one is read
+        # here: a stop past its budget on a slow host is none of the product
+        self.assertNotIn(self._JOB_LIVES, trial.fault, said)
         self.assertTrue(result["rootExited"], said)
         self.assertTrue(result["exited"], said)
         error = result["killError"]
