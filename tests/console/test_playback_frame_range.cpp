@@ -6818,7 +6818,7 @@ TEST( ShortOpenSavedCut, PinInitCutInOutTakesTheInitialRange )
         "m_newPosDropMode = 0.0; return false; }" ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral(
         "const bool repairDisabled = f3CutRangeRepairDisabledByEnvironment(); "
-        "const bool hasActiveRow =( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 "
+        "const bool hasActiveRow = ( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 "
         "&& SESSION_ACTIVE_CLIP_ROW < SESSION_CLIP_COUNT && ACTIVE_RECEIPT != nullptr ); "
         "const playback_frame_range::InitialCutRangePlan plan = receipt_cut::initialRange( "
         "hasActiveRow ? ACTIVE_RECEIPT : nullptr, "
