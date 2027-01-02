@@ -4412,6 +4412,15 @@ UNRESOLVED_EXECUTED_SITES = {
          "the -Command build fragment its caller hands build-guard (mingw32-make / qmake lines), run in-process and waited on under the host "
          "memory guard; a tracked caller passes it as a literal, which rule S scans in the caller's own file"),
     ],
+    "tools/coordination/hub/Post-CosReply.ps1": [
+        (". ([scriptblock]::Create($fnAst.Extent.Text))",
+         "COS-READERS-ALL-ADVISORS-1 r4: dot-sources the text of the first FunctionDefinitionAst named HasAskText (-eq) parsed from -ScanPath, "
+         "which defaults to the tracked cos-open-ask-scan.ps1 beside it (:30); that function launches nothing and is scanned in its own file. "
+         "Dot-sourcing a definition only defines the function, which is then called in-process at :76 and :90. A caller can point -ScanPath at "
+         "another file (the two tracked PowerShell suites pass it): what limits it is that it comes only from the caller's own command line (no "
+         "comment, body file or other GitHub text reaches it), that a file that does not parse or has no such function is refused (exit 3), and "
+         "that the same -ScanPath is run whole by :102 with pwsh -File, so it names a script the caller chose to run"),
+    ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
         ("& $command[0] -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '$ready'",
          "MLV-VM-HEAVY-SLOT-ADOPT-1 r3b: the stub's readyorphan mode stands in for a holder child that writes its ready file and "
@@ -4654,6 +4663,18 @@ def test_launcher_census_the_lease_batch_probe_seams_are_classified_per_site_and
     third = text + "\n$extra = [scriptblock]::Create([IO.File]::ReadAllText($LegScript))\n& $extra\n"
     problems = _census_problems({path: third}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
     assert len(problems) == 1 and "unclassified launch site" in problems[0] and "($LegScript)" in problems[0], problems
+
+
+def test_launcher_census_post_cos_reply_function_is_one_site_and_a_second_executed_string_still_fails():
+    """COS-READERS-ALL-ADVISORS-1 r4: the HasAskText dot-source is classified as one site, not the file: one more executed string in it fails."""
+    path = "tools/coordination/hub/Post-CosReply.ps1"
+    text = (REPO / path).read_text(encoding="utf-8")
+    inventory = {path: UNRESOLVED_EXECUTED_SITES[path]}
+    assert len(inventory[path]) == 1
+    assert not _census_problems({path: text}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
+    second = text + "\n. ([scriptblock]::Create([IO.File]::ReadAllText($BodyFile)))\n"
+    problems = _census_problems({path: second}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
+    assert len(problems) == 1 and "unclassified launch site" in problems[0] and "($BodyFile)" in problems[0], problems
 
 
 def test_launcher_census_invoke_lane_ties_its_encoded_host_child_to_the_run_dir():
