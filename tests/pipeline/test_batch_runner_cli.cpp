@@ -4571,10 +4571,80 @@ TEST(BatchRunnerCli, RenderFailureAfterAnAppliedForcedHqMerge)
 /* ---- RAWC-ASPECT-ANOMALY-WARNING-1: the RAWC_ASPECT_ANOMALY line in the log of a whole export, on both routes ------------------- */
 namespace {
 
+/* Until the end of the scope, what this process writes to stdout and to stderr goes into two files. The log file gets every record, so
+ * it cannot tell on which of the two a record went out (sol r8 blocker 4). */
+class StreamsToFiles
+{
+public:
+    explicit StreamsToFiles(const QString &folder)
+        : m_ownOut(redirect(stdout, outPath(folder))), m_ownErr(redirect(stderr, errPath(folder))) {}
+    ~StreamsToFiles()
+    {
+        restore(stdout, m_ownOut);
+        restore(stderr, m_ownErr);
+    }
+    StreamsToFiles(const StreamsToFiles &) = delete;
+    StreamsToFiles &operator=(const StreamsToFiles &) = delete;
+    bool redirected() const { return m_ownOut >= 0 && m_ownErr >= 0; }
+    static QString outPath(const QString &folder) { return QDir(folder).filePath(QStringLiteral("stdout.txt")); }
+    static QString errPath(const QString &folder) { return QDir(folder).filePath(QStringLiteral("stderr.txt")); }
+
+private:
+#ifdef Q_OS_WIN
+    static int number(FILE *stream) { return _fileno(stream); }
+    static int copyOf(int fd) { return _dup(fd); }
+    static bool replace(int fd, int by) { return _dup2(by, fd) >= 0; }
+    static void closeFd(int fd) { _close(fd); }
+#else
+    static int number(FILE *stream) { return fileno(stream); }
+    static int copyOf(int fd) { return dup(fd); }
+    static bool replace(int fd, int by) { return dup2(by, fd) >= 0; }
+    static void closeFd(int fd) { close(fd); }
+#endif
+    /* A copy of the stream's own descriptor, or -1 with the stream as it was. */
+    static int redirect(FILE *stream, const QString &path)
+    {
+        QFile file(path);
+        if( !file.open(QIODevice::WriteOnly | QIODevice::Truncate) ) return -1;
+        std::fflush(stream);
+        const int own = copyOf(number(stream));
+        if( own < 0 || replace(number(stream), file.handle()) ) return own;
+        closeFd(own);
+        return -1;
+    }
+    static void restore(FILE *stream, int own)
+    {
+        if( own < 0 ) return;
+        std::fflush(stream);
+        replace(number(stream), own);
+        closeFd(own);
+    }
+
+    const int m_ownOut;
+    const int m_ownErr;
+};
+
+/* The text of such a file, also printed on the stream it was taken from, so that the output of the test program still shows it. */
+QString shownAgain(const QString &path, FILE *stream)
+{
+    const QString text = readText(path);
+    std::fputs(text.toUtf8().constData(), stream);
+    return text;
+}
+
+QStringList anomalyLines(const QString &text)
+{
+    QStringList hits;
+    for( const QString &line : linesStartingWith(text, QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) ) hits << line.trimmed();
+    return hits;
+}
+
 struct RawcRun
 {
     int exitCode = -1;
-    QStringList lines; /* the physical lines of the log that start with the tag */
+    QStringList lines;    /* the physical lines of the log that start with the tag */
+    QStringList errLines; /* the same of stderr */
+    QStringList outLines; /* the same of stdout */
 };
 
 /* Exports writePlainClip's clip with this raw size and a RAWC block. stretchX and stretchY are the receipt's texts ("1" and "1" leave
@@ -4618,10 +4688,15 @@ RawcRun runRawcClip(const char *what, const QSize &raw, int samplingX, int sampl
             job.clips[0].outputName = outputName;
             BatchContext::setJob(job);
         }
+        const StreamsToFiles streams(dir.path());
+        ASSERT_TRUE(streams.redirected());
         r.exitCode = BatchRunner::run(clip, out);
     }
-    for( const QString &line : linesStartingWith(readText(log), QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) ) r.lines << line.trimmed();
-    std::printf("[RAWC-ASPECT] %s: exit=%d lines=%d\n", what, r.exitCode, static_cast<int>(r.lines.size()));
+    r.lines = anomalyLines(readText(log));
+    r.errLines = anomalyLines(shownAgain(StreamsToFiles::errPath(dir.path()), stderr));
+    r.outLines = anomalyLines(shownAgain(StreamsToFiles::outPath(dir.path()), stdout));
+    std::printf("[RAWC-ASPECT] %s: exit=%d lines=%d stderr=%d stdout=%d\n", what, r.exitCode, static_cast<int>(r.lines.size()),
+                static_cast<int>(r.errLines.size()), static_cast<int>(r.outLines.size()));
     for( const QString &line : r.lines ) std::printf("[RAWC-ASPECT]   %s\n", line.toUtf8().constData());
     return r;
 }
@@ -4632,7 +4707,7 @@ const char kAnomalyLine[] = "[BATCH] RAWC_ASPECT_ANOMALY plain raw=48x60 samplin
 
 } // namespace
 
-/* Each route has a call of its own. The export itself goes on as before. */
+/* Each route has a call of its own. The line goes to stderr, where a run without a log file shows it, and the export goes on as before. */
 TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOnceOnEachRoute)
 {
     const QString one = QStringLiteral("1");
@@ -4647,11 +4722,16 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOnceOnEachRoute)
     ASSERT_EQ(1, static_cast<int>(video.lines.size()));
     ASSERT_EQ(std::string(kAnomalyLine), dng.lines.first().toStdString());
     ASSERT_EQ(std::string(kAnomalyLine), video.lines.first().toStdString());
+    ASSERT_EQ(std::string(kAnomalyLine), dng.errLines.join(QLatin1Char('\n')).toStdString());
+    ASSERT_EQ(std::string(kAnomalyLine), video.errLines.join(QLatin1Char('\n')).toStdString());
+    for( const RawcRun &r : { dng, video, dngSquare, videoSquare } ) ASSERT_EQ(0, static_cast<int>(r.outLines.size()));
+    for( const RawcRun &r : { dngSquare, videoSquare } ) ASSERT_EQ(0, static_cast<int>(r.errLines.size()));
 }
 
 /* Each job entry that opens an anomalous clip gives its own line, also for one source under two output names; the sound clip between
  * them gives none. The line has the name of the route's FILE record before it: the output name on the CinemaDNG route, the source's
- * name on the rendered one (adversary 66a936db A1). The sound clip is raw 48x100, so that one encoder stand-in fits all three. */
+ * name on the rendered one (adversary 66a936db A1). The log has both records; stdout has the FILE records and stderr the warnings. The
+ * sound clip is raw 48x100, so that one encoder stand-in fits all three. */
 TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOncePerJobEntry)
 {
     QTemporaryDir dir;
@@ -4678,12 +4758,21 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOncePerJobEntry)
             BatchContext::setReceiptPath(receipt);
             if( rendered ) useRenderedH264(QCoreApplication::applicationFilePath());
             BatchContext::setJob(job);
+            const StreamsToFiles streams(dir.path());
+            ASSERT_TRUE(streams.redirected());
             exitCode = BatchRunner::run(narrow, out);
         }
-        QStringList lines; /* the FILE records and the warnings, as they stand in the log */
-        for( const QString &line : readText(log).split(QLatin1Char('\n')) )
-            if( line.startsWith(QStringLiteral("[BATCH] FILE ")) || line.startsWith(QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) )
-                lines << line.trimmed();
+        const auto records = [](const QString &text) /* the FILE records and the warnings, as they stand in the text */
+        {
+            QStringList hits;
+            for( const QString &line : text.split(QLatin1Char('\n')) )
+                if( line.startsWith(QStringLiteral("[BATCH] FILE ")) || line.startsWith(QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY")) )
+                    hits << line.trimmed();
+            return hits;
+        };
+        const QStringList lines = records(readText(log));
+        const QStringList errLines = records(shownAgain(StreamsToFiles::errPath(dir.path()), stderr));
+        const QStringList outLines = records(shownAgain(StreamsToFiles::outPath(dir.path()), stdout));
         const QStringList names = rendered ? QStringList{ QStringLiteral("narrow"), QStringLiteral("sound"), QStringLiteral("narrow") }
                                            : QStringList{ QStringLiteral("first"), QStringLiteral("between"), QStringLiteral("again") };
         QStringList expected;
@@ -4694,6 +4783,9 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsLoggedOncePerJobEntry)
         }
         ASSERT_EQ(0, exitCode);
         ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), lines.join(QLatin1Char('\n')).toStdString());
+        const QString file = QStringLiteral("[BATCH] FILE "), warning = QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY");
+        ASSERT_EQ(expected.filter(file).join(QLatin1Char('\n')).toStdString(), outLines.join(QLatin1Char('\n')).toStdString());
+        ASSERT_EQ(expected.filter(warning).join(QLatin1Char('\n')).toStdString(), errLines.join(QLatin1Char('\n')).toStdString());
     }
 }
 
@@ -4705,8 +4797,7 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsQuietForAHealthyPortraitCrop)
     const RawcRun video = runRawcClip("rendered 640x684", QSize(640, 684), 3, 5, one, one, QSize(640, 1140));
     ASSERT_EQ(0, dng.exitCode);
     ASSERT_EQ(0, video.exitCode);
-    ASSERT_EQ(0, static_cast<int>(dng.lines.size()));
-    ASSERT_EQ(0, static_cast<int>(video.lines.size()));
+    for( const RawcRun &r : { dng, video } ) ASSERT_EQ(0, static_cast<int>(r.lines.size() + r.errLines.size() + r.outLines.size()));
 }
 
 /* sol r2 blockers 2 and 3: the line is about the clip's header. A stretch in the receipt, one far out of range, or an explicit size
@@ -4729,6 +4820,7 @@ TEST(BatchRunnerCli, RawcAspectAnomalyDoesNotDependOnTheReceiptOrTheSize)
         ASSERT_EQ(exitCodes[i], r.exitCode);
         ASSERT_EQ(1, static_cast<int>(r.lines.size()));
         ASSERT_EQ(std::string(kAnomalyLine), r.lines.first().toStdString());
+        ASSERT_EQ(std::string(kAnomalyLine), r.errLines.join(QLatin1Char('\n')).toStdString());
     }
 }
 
@@ -4745,4 +4837,5 @@ TEST(BatchRunnerCli, RawcAspectAnomalyIsOneLineForANameWithALineBreak)
     ASSERT_EQ(std::string("[BATCH] RAWC_ASPECT_ANOMALY take%2\\u000d\\u000a[BATCH] RAWC_ASPECT_ANOMALY second raw=48x60 sampling=3x5"
                           " ratio=1.667 header_shape=0.480 (from the clip header; the export size can differ)"),
               withSize.first().toStdString());
+    ASSERT_EQ(withSize.first().toStdString(), r.errLines.filter(QStringLiteral(" raw=48x60 ")).join(QLatin1Char('\n')).toStdString());
 }
