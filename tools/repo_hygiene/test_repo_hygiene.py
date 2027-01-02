@@ -764,6 +764,104 @@ class PythonSetupStepTests(unittest.TestCase):
         self.assertNotIn("test_raw_uint16_per_frame_keys", heavy)
 
 
+# CI-CHECKOUT-STALL-BOUND-SMALL-1: every checkout step of tests.yml, as it must be written. Each row is the place of the
+# step in its job, its fetch-depth, its ref, its deadline in minutes and git's low-speed time in seconds (None: no limits).
+CHECKOUT_USES = "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5"
+CHECKOUT_STEPS = {
+    "protected-check-route": (0, 0, "${{ env.ROUTER_HEAD }}", 6, 90),
+    "repo-hygiene-python-ubuntu-shard": (1, 0, None, 15, 240),
+    "repo-hygiene-python-windows-shard": (1, 0, None, 15, 240),
+    "repo-hygiene-python-windows-containment": (0, 0, None, 15, 240),
+    "repo-hygiene-python-windows-coordination-heavy": (0, 0, None, 15, 240),
+    "repo-hygiene-python-windows-slot-heavy": (0, 0, None, 15, 240),
+    "repo-hygiene-python-windows-guardrails-heavy": (0, 0, None, 15, 240),
+    "repo-hygiene-python-windows-unittest-heavy": (1, 0, None, 15, 240),
+    "windows-product-oracles-part": (2, 1, "${{ env.EXPECTED_ROUTE_HEAD }}", None, None),
+    "windows-gui-pilot": (2, 1, "${{ env.EXPECTED_ROUTE_HEAD }}", None, None),
+    "batch-compile": (1, 1, None, None, None),
+}
+
+
+def checkout_step_text(job: str) -> str:
+    """The one accepted spelling of a job's checkout step."""
+    _, depth, ref, minutes, silent_seconds = CHECKOUT_STEPS[job]
+    lines = [f"      - uses: {CHECKOUT_USES}", "        with:", "          persist-credentials: false", f"          fetch-depth: {depth}"]
+    if ref:
+        lines.append(f"          ref: {ref}")
+    if minutes:
+        lines += [
+            f"        timeout-minutes: {minutes}",
+            "        env:",
+            '          GIT_HTTP_LOW_SPEED_LIMIT: "1"',
+            f'          GIT_HTTP_LOW_SPEED_TIME: "{silent_seconds}"',
+        ]
+    return "\n".join(lines)
+
+
+def checkout_step_problems(workflow_text: str) -> list[str]:
+    """Why a checkout step of tests.yml is not the pinned one. This compares text and is no YAML reader.
+
+    A step counts only as a whole item of its job's one ``steps:`` list and only in the exact spelling above, so a key at
+    another indent, twice, in a comment, as an expression, or on a neighbour step is a difference, and so is an extra key.
+    """
+    lines = [line.rstrip() for line in workflow_text.replace("\r\n", "\n").split("\n")]
+    lines = [line for line in lines if line and not line.lstrip().startswith("#")]
+    text = "\n".join(lines)
+    problems: list[str] = []
+    for what, pattern, want in (
+        ("a checkout action", r"(?i)\bcheckout@", len(CHECKOUT_STEPS)),
+        ("a git low-speed setting", r"(?i)low_?speed", 2 * sum(row[4] is not None for row in CHECKOUT_STEPS.values())),
+    ):
+        found = len(re.findall(pattern, text))
+        if found != want:
+            problems.append(f"workflow: {what} is named {found} times, not {want}")
+    jobs: dict[str, list[list[str]]] = {}
+    for line in lines[lines.index("jobs:") + 1 :]:
+        if re.match(r"  \S", line):
+            jobs.setdefault(line.strip().split(":", 1)[0].strip("\"' "), []).append([])
+        elif jobs:
+            list(jobs.values())[-1][-1].append(line)
+    for job, (place, *_) in CHECKOUT_STEPS.items():
+        bodies = jobs.get(job, [])
+        if len(bodies) != 1 or sum(bool(re.match(r"    [\"']?steps\b", line)) for line in bodies[0]) != 1 or "    steps:" not in bodies[0]:
+            problems.append(f"{job}: is not one job with one plain list of steps")
+            continue
+        body = bodies[0][bodies[0].index("    steps:") + 1 :]
+        end = next((at for at, line in enumerate(body) if not line.startswith("      ")), len(body))
+        steps = re.split(r"\n(?=      - )", "\n".join(body[:end]))
+        found_at = [at for at, step in enumerate(steps) if re.search(r"(?i)\bcheckout@", step)]
+        if found_at != [place]:
+            problems.append(f"{job}: its checkout steps are at {found_at}, not at [{place}]")
+        elif steps[place] != checkout_step_text(job):
+            missing = [line.strip() for line in checkout_step_text(job).split("\n") if line not in steps[place].split("\n")]
+            problems.append(f"{job}: the checkout step is not the pinned text; missing {missing}")
+    return problems
+
+
+def checkout_end(deadline: int, fetches: list[list[tuple[int, bool]]], pause: int = 20) -> tuple[str, int, int]:
+    """Sums for the pinned checkout action under a step deadline: (how it ends, fetch tries started, seconds).
+
+    ``fetches`` holds, per fetch of the action, its tries as (seconds, good). The action makes up to three tries per fetch
+    and pauses 10 to 20 s between them. A sum that reaches the deadline counts as ended by it. This is arithmetic over
+    fixed numbers; it does not run the action or the runner.
+    """
+    elapsed = started = 0
+    for tries in fetches:
+        for index, (seconds, good) in enumerate(tries[:3]):
+            elapsed += pause if index else 0
+            if elapsed >= deadline:
+                return "deadline", started, deadline
+            started += 1
+            elapsed += seconds
+            if elapsed >= deadline:
+                return "deadline", started, deadline
+            if good:
+                break
+        else:
+            return "fetch failed", started, elapsed
+    return "good", started, elapsed
+
+
 @unittest.skipUnless(sys.platform == "win32", "the script runs in the Windows jobs only")
 class PortableToolScriptTests(unittest.TestCase):
     """CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: the real script in a scratch tree, on an archive made from the running Python."""
@@ -1281,6 +1379,116 @@ class RepoHygieneTests(unittest.TestCase):
             workflow_job_timeouts(workflow("    timeout-minutes: 0\n")),
             {"repo-hygiene-python": 0},
         )
+
+    def test_full_history_checkouts_have_a_deadline_and_low_speed_settings(self) -> None:
+        # CI-CHECKOUT-STALL-BOUND-SMALL-1: the seven hygiene checkouts end after 15 minutes and the router's after 6. The
+        # three one-commit checkouts stay without a limit: good ones took 973 s and 1,015 s.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        self.assertEqual(checkout_step_problems(workflow), [])
+        self.assertEqual(checkout_step_problems(workflow.replace("\r\n", "\n").replace("\n", "\r\n")), [])
+
+    def test_a_changed_checkout_step_is_refused(self) -> None:
+        # On a small workflow made of the pinned steps, so that each row fails for its own change only.
+        other = "      - name: other\n        run: echo\n"
+        good = "name: Tests\n\njobs:\n" + "\n".join(
+            f"  {job}:\n    timeout-minutes: 50\n    steps:\n" + other * row[0] + checkout_step_text(job) + "\n\n" + other
+            for job, row in CHECKOUT_STEPS.items()
+        )
+        self.assertEqual(checkout_step_problems(good), [])
+        self.assertEqual(checkout_step_problems(good.replace("        with:\n", "        # a comment\n        with:\n")), [])
+        limit, sha = '          GIT_HTTP_LOW_SPEED_LIMIT: "1"\n', CHECKOUT_USES.split("@")[1].split(" ")[0]
+        for job, (place, depth, ref, minutes, silent) in CHECKOUT_STEPS.items():
+            step = checkout_step_text(job) + "\n"
+            rows = [
+                ("another action sha", sha, "0" * 40),
+                ("a tag", f"{sha} # v5", "v5"),
+                ("another depth", f"fetch-depth: {depth}", f"fetch-depth: {1 - depth}"),
+                ("no depth", f"          fetch-depth: {depth}\n", ""),
+                ("kept credentials", "persist-credentials: false", "persist-credentials: true"),
+                ("a condition", "        with:\n", "        if: ${{ always() }}\n        with:\n"),
+                ("a hidden failure", "        with:\n", "        continue-on-error: true\n        with:\n"),
+                ("no checkout", step, ""),
+                ("a second checkout", step, step * 2),
+                ("a second checkout, other case", step, step + "      - {uses: Actions/Checkout@v5}\n"),
+                ("another place", step + "\n" + other, other + step),
+            ]
+            rows.append(("another ref", f"ref: {ref}", "ref: master") if ref else ("a new ref", f"fetch-depth: {depth}\n", f"fetch-depth: {depth}\n          ref: master\n"))
+            if minutes:
+                deadline, seconds = f"        timeout-minutes: {minutes}\n", f'          GIT_HTTP_LOW_SPEED_TIME: "{silent}"\n'
+                rows += [
+                    ("no deadline", deadline, ""),
+                    ("no limit", limit, ""),
+                    ("no time", seconds, ""),
+                    ("no settings", "        env:\n" + limit + seconds, ""),
+                    ("deadline + 1", deadline, deadline.replace(str(minutes), str(minutes + 1))),
+                    ("deadline x 10", deadline, deadline.replace(str(minutes), f"{minutes}0")),
+                    ("deadline as an expression", deadline, "        timeout-minutes: ${{ vars.CAP }}\n"),
+                    ("deadline in a comment", deadline, deadline.replace("        t", "        # t")),
+                    ("deadline twice", deadline, deadline + "        timeout-minutes: 300\n"),
+                    ("deadline twice, quoted", deadline, deadline + '        "timeout-minutes": 300\n'),
+                    ("deadline as an input", deadline, "  " + deadline),
+                    ("deadline of the job only", deadline, deadline.replace("        ", "    ", 1)),
+                    ("limit 0", limit, limit.replace('"1"', '"0"')),
+                    ("limit as a number", limit, limit.replace('"1"', "1")),
+                    ("time 0", seconds, seconds.replace(str(silent), "0")),
+                    ("time as a number", seconds, seconds.replace('"', "")),
+                    ("settings at step level", limit + seconds, (limit + seconds).replace("          ", "        ")),
+                    ("limits on the next step", step + "\n" + other, step[: step.index(deadline)] + "\n" + other + step[step.index(deadline) :]),
+                    ("settings of the job only", step, step[: step.index("        env:\n")] + "    env:\n" + (limit + seconds).replace("          ", "      ")),
+                ]
+            else:
+                rows += [
+                    ("a new deadline", step, step + "        timeout-minutes: 15\n"),
+                    ("a new setting", step, step + "        env:\n" + limit),
+                    ("a setting of the job", "    timeout-minutes: 50\n", "    timeout-minutes: 50\n    env:\n" + limit.replace("          ", "      ")),
+                ]
+            head = good.index(f"  {job}:\n")
+            for label, old, new in rows:
+                with self.subTest(job=job, mutant=label):
+                    at = good.index(old, head)
+                    problems = checkout_step_problems(good[:at] + new + good[at + len(old) :])
+                    self.assertTrue(problems)
+                    self.assertLessEqual({p.split(":")[0] for p in problems}, {job, "workflow"})
+            with self.subTest(job=job, mutant="the job twice"):
+                self.assertIn(f"{job}: is not one job with one plain list of steps", checkout_step_problems(good + f'  "{job}":\n    steps:\n{step}'))
+            with self.subTest(job=job, mutant="a second list of steps"):
+                at = good.index("    steps:\n", head)
+                self.assertIn(f"{job}: is not one job with one plain list of steps", checkout_step_problems(good[:at] + '    "steps": []\n' + good[at:]))
+            with self.subTest(job=job, mutant="the step only as text of the job's name"):
+                at = good.index("    steps:\n", head)
+                moved = good[:at] + "    name: |\n" + step + good[at:].replace(step, "", 1)
+                self.assertIn(job, {p.split(":")[0] for p in checkout_step_problems(moved)})
+
+    def test_checkout_deadline_sums(self) -> None:
+        # Fixed numbers only. 223 s and 63 s are the longest good full-history checkouts that were measured (Windows hygiene
+        # and router). What GitHub does at the very second of a deadline is not known here; the sum counts it as too late.
+        for job, slowest in (("repo-hygiene-python-windows-shard", 223), ("repo-hygiene-python-ubuntu-shard", 223), ("protected-check-route", 63)):
+            _, _, _, minutes, silent = CHECKOUT_STEPS[job]
+            deadline, failed, last = minutes * 60, (silent, False), (slowest, True)
+            total = 2 * silent + 2 * 20 + slowest
+            self.assertEqual(total, {223: 743, 63: 283}[slowest])
+            latest = deadline - slowest - 20 - silent  # the last second at which a stall still leaves room for one good try
+            for label, fetches, want in (
+                ("slowest measured", [[last]], ("good", 1, slowest)),
+                ("two failed tries first", [[failed, failed, last]], ("good", 3, total)),
+                ("three failed tries", [[failed] * 3], ("fetch failed", 3, 3 * silent + 40)),
+                ("one moving checkout, a second early", [[(deadline - 1, True)]], ("good", 1, deadline - 1)),
+                ("one moving checkout, at the deadline", [[(deadline, True)]], ("deadline", 1, deadline)),
+                ("one moving checkout, a second late", [[(deadline + 1, True)]], ("deadline", 1, deadline)),
+                ("a stall in time", [[(latest - 1 + silent, False), last]], ("good", 2, deadline - 1)),
+                ("a late stall", [[(latest + silent, False), last]], ("deadline", 2, deadline)),
+                ("the pause crosses the deadline", [[(deadline - 10, False), last]], ("deadline", 1, deadline)),
+                ("a second fetch", [[last], [last]], ("good", 2, 2 * slowest)),
+                ("a second fetch after failed tries", [[failed, last], [failed, last]], ("good", 4, 2 * (silent + 20 + slowest)) if slowest == 63 else ("deadline", 4, deadline)),
+                ("a wait that git never ends", [[(10**6, False), last]], ("deadline", 1, deadline)),
+            ):
+                with self.subTest(job=job, case=label):
+                    self.assertEqual(checkout_end(deadline, fetches), want)
+        # The one-commit checkouts that took 973 s and 1,015 s would not fit; their steps carry no deadline.
+        for job in ("windows-product-oracles-part", "windows-gui-pilot", "batch-compile"):
+            self.assertEqual(CHECKOUT_STEPS[job][3:], (None, None))
+        for seconds in (973, 1015):
+            self.assertEqual(checkout_end(15 * 60, [[(seconds, True)]])[0], "deadline")
 
     def setUp(self) -> None:
         self.tempdir = Path(tempfile.mkdtemp(prefix="repo-hygiene-test-"))
