@@ -268,6 +268,8 @@ def windows_matrix(workflow_text: str) -> list[tuple[str, dict[str, int]]]:
             if conditions != [["matrix.part == 1"], ["matrix.part == 2"]]:
                 raise AssertionError(f"{job}: each part must run its own pytest step")
             for step in steps:
+                if re.findall(r"(?m)^        shell: (.*)$", step) != ["pwsh"]:
+                    raise AssertionError(f"{job}: pytest needs the standard pwsh shell")
                 command = step.split("\n        run: ", 1)[-1].removeprefix("|\n").replace("`\n", " ")
                 if not re.fullmatch(r"python -m pytest (?:[\w.\\]+ )+-q", " ".join(command.split())):
                     raise AssertionError(f"{job}: the pytest command must be the entire step body")
@@ -660,6 +662,9 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
             with self.subTest(job=job, skipped=2), self.assertRaisesRegex(AssertionError, job):
                 windows_matrix(self.workflow[:start] + self.workflow[start:].replace("if: matrix.part == 2", "if: matrix.part == 3", 1))
             part_two = self.workflow.index("        if: matrix.part == 2", start)
+            with self.subTest(job=job, print_only=True), self.assertRaisesRegex(AssertionError, job):
+                windows_matrix(self.workflow[:part_two] + self.workflow[part_two:].replace(
+                    "shell: pwsh", 'shell: pwsh -NoProfile -Command "Write-Output {0}"', 1))
             with self.subTest(job=job, early_return=True), self.assertRaisesRegex(AssertionError, job):
                 windows_matrix(self.workflow[:part_two] + self.workflow[part_two:].replace(
                     "python -m pytest", "return; python -m pytest", 1))
@@ -687,33 +692,38 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
             return "2027-01-02T" + clock + "Z"
 
         def progress(clock):
-            return [dict(status="completed", conclusion="success", completed_at=instant(clock))]
+            return [dict(number=1, status="completed", conclusion="success", completed_at=instant(clock))]
 
         jobs = [
             dict(name=f"Windows Product Oracles part {part}/8", runner_name=f"PC-MINI{pc}-mlvapp",
-                 runner_id=pc, status="in_progress", conclusion=None, run_id=42, run_attempt=1,
+                 id=part, runner_id=pc, status="in_progress", conclusion=None, run_id=42, run_attempt=1,
                  head_sha="a" * 40, labels=SELF_HOSTED_LABELS, steps=progress("00:25:03"))
             for part, pc in enumerate((1, 2, 4), start=2)
         ]
         stubs = """
 date() { echo 1800000000; }
-sleep() { test "$1" = 6; }
+sleep() { test "$1" = 10; }
+sample=before
 curl() {
     [[ "$*" == "--disable --fail --silent --show-error --max-time 6 --max-filesize 1048576 https://api.github.com/repos/test/repo/actions/runs/42/attempts/1/jobs?per_page=100" ]] || return 22
-    cat jobs.json
+    cat "$sample.json"
+    sample=after
     return "$CURL_EXIT"
 }
 python3() { "$TEST_PYTHON" "$@"; }
 """
         with tempfile.TemporaryDirectory() as td:
             def probe(expected, rows=jobs, *, stamp="00:10:00", result="success", error=0, enabled="true",
-                      writable=True, count=None):
+                      writable=True, count=None, prior=None):
                 with self.subTest(rows=rows, result=result, stamp=stamp, error=error, enabled=enabled):
-                    gate = dict(name="Windows Dispatch Order", status="in_progress", run_id=42, run_attempt=1,
+                    gate = dict(name="Windows Dispatch Order", status="in_progress", run_id=42,
                                 head_sha="a" * 40, created_at=instant(stamp), started_at=instant("00:25:00"))
                     data = rows if isinstance(rows, str) else json.dumps({
                         "total_count": len(rows) + 1 if count is None else count, "jobs": [gate, *rows]})
-                    (Path(td) / "jobs.json").write_text(data, encoding="utf-8")
+                    first = [j | dict(steps=[]) for j in jobs] if prior is None else prior
+                    (Path(td) / "before.json").write_text(json.dumps({
+                        "total_count": 1 + len(first), "jobs": [gate, *first]}), encoding="utf-8")
+                    (Path(td) / "after.json").write_text(data, encoding="utf-8")
                     output = Path(td) / "output"
                     output.write_text("", encoding="utf-8")
                     subprocess.run(
@@ -728,6 +738,16 @@ python3() { "$TEST_PYTHON" "$@"; }
                     self.assertEqual(output.read_text(encoding="utf-8"), "mini_window=open\n" if expected else "")
 
             probe(True)
+            # A five-second clock lead can date an old completion after the gate started.
+            probe(False, prior=[jobs[0] | dict(steps=[]), jobs[1] | dict(steps=[]), jobs[2]])
+            probe(False, prior=jobs)
+            probe(False, prior=[j | dict(steps=[], runner_id=99) for j in jobs])
+            probe(False, prior=[j | dict(steps=[], status="queued") for j in jobs])
+            probe(False, prior=[j | dict(steps=[], id=j["id"] + 10) for j in jobs])
+            probe(False, prior=[])
+            offset = dict(jobs[2]["steps"][0], completed_at="2027-01-01T16:25:03.000-08:00")
+            probe(True, jobs[:2] + [jobs[2] | dict(steps=[offset])])
+            probe(True, jobs[:2] + [jobs[2] | dict(steps=[dict(offset, number=2, completed_at=None), offset])])
             probe(True, stamp="00:24:59")
             probe(False, writable=False)
             for stamp in ("00:09:59", "00:04:59", "00:25:01", "", "invalid"):

@@ -102,33 +102,49 @@ jobs:
           PROBE_MINIS: ${{ github.event_name == 'merge_group' && github.run_attempt == '1' }}
         run: |
           echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
-          # Give the parallel oracles six seconds to report progress, then make one bounded
-          # public read. A lingering assignment alone is insufficient. This is evidence of
-          # recent work, not a reservation. No token, checkout or persistent state is needed.
+          # Compare two bounded public snapshots. An assignment or a clock reading alone
+          # is insufficient. No token, checkout, reservation or persistent state is needed.
           set -o pipefail
-          three_minis_active() {
+          read_jobs() {
             curl --disable --fail --silent --show-error --max-time 6 --max-filesize 1048576 \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100" |
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100"
+          }
+          three_minis_active() {
+            { read_jobs && sleep 10 && printf '\036' && read_jobs; } |
             python3 -I -c '
           import json, os, sys
-          from datetime import datetime
-          data = json.load(sys.stdin)
-          jobs = data["jobs"]
+          from datetime import datetime, timezone
+          before, after = map(json.loads, sys.stdin.read().split(chr(30)))
           def stamp(value):
-              return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+              t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+              if t.tzinfo is None:
+                  raise ValueError("missing timestamp offset")
+              return t.astimezone(timezone.utc)
 
           def same_run(j):
+              # The URL selects attempt 1 even if the optional field is absent.
+              attempt = j.get("run_attempt", 1)
               return (type(j["run_id"]) is int and j["run_id"] == int(os.environ["GITHUB_RUN_ID"])
-                      and type(j["run_attempt"]) is int and j["run_attempt"] == 1
+                      and type(attempt) is int and attempt == 1
                       and j["head_sha"] == os.environ["GITHUB_SHA"])
 
+          for data in (before, after):
+              if type(data["total_count"]) is not int or len(data["jobs"]) != data["total_count"]:
+                  sys.exit(1)
+          jobs = after["jobs"]
           # Use the job timestamps from GitHub. Reserve the entire five-minute dispatch
           # timeout within the twenty-minute budget, independent of the runner clocks.
           gate, = [j for j in jobs if j["name"] == "Windows Dispatch Order" and same_run(j)]
           start = stamp(gate["started_at"])
           wait = (start - stamp(gate["created_at"])).total_seconds()
           def progressed(j):
-              return any(s["status"] == "completed" and s["conclusion"] == "success"
+              prior, = [p for p in before["jobs"] if p["name"] == j["name"] and same_run(p)]
+              if (prior["id"], prior["runner_id"], prior["runner_name"], prior["status"]) != (
+                      j["id"], j["runner_id"], j["runner_name"], "in_progress"):
+                  return False
+              done = {s["number"] for s in prior["steps"] if s["status"] == "completed"}
+              return any(s["number"] not in done and s["status"] == "completed"
+                         and s["conclusion"] == "success" and s.get("completed_at")
                          and 0 < (stamp(s["completed_at"]) - start).total_seconds() <= 300 for s in j["steps"])
 
           names = {f"Windows Product Oracles part {n}/8" for n in range(2, 9)}
@@ -139,7 +155,7 @@ jobs:
                     and type(j["labels"]) is list and len(j["labels"]) == 4 and set(j["labels"]) == labels
                     and type(j["runner_id"]) is int and j["runner_id"] > 0]
           ready = (gate["status"] == "in_progress" and 0 <= wait <= 900
-                   and type(data["total_count"]) is int and len(jobs) == data["total_count"] and len(active) == 3
+                   and len(active) == 3 and len({j["id"] for j in active}) == 3
                    and {j["runner_name"] for j in active} == pool
                    and len({j["runner_id"] for j in active}) == len({j["name"] for j in active}) == 3)
           print("Dispatch wait (s):", wait, "Three minis with recent progress:", ready)
@@ -147,7 +163,7 @@ jobs:
           '
           }
           if [[ "$PROBE_MINIS" == true && "$ROUTE_RESULT" == success ]] &&
-             sleep 6 && three_minis_active &&
+             three_minis_active &&
              echo "mini_window=open" >> "$GITHUB_OUTPUT"; then
             echo "Mini PC placement available for the two short jobs"
           else
