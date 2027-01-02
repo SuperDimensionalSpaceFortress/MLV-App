@@ -513,7 +513,8 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                       *(["-CudaLaunchTimingMinMs", ms] for ms in ("0", "2", "2.5")), ["-SwapInterval", "1", "-CudaLaunchTimingMinMs", "2"],
                       ["-PresentTrace"], ["-GpuFaultInject", "702@120"], ["-GpuSafeStart", "clear"], heavy, store,
                       [*store, "-GpuPreLaunches", "702@120,702@120,none", "-GpuSafeStart", "clear"], ["-FirstPresentCapture"], ["-Unpaced"],
-                      ["-Unpaced", "-PresentTrace", "-SwapInterval", "0"], ["-Backend", "cpu", *cs4], ["-Backend", "cpu", *cs4, "-PlaybackProcessing", "receipt"],
+                      ["-Unpaced", "-PresentTrace", "-SwapInterval", "0"], ["-FrameHandoffs"], ["-Unpaced", "-PresentTrace", "-SwapInterval", "0", "-FrameHandoffs"],
+                      ["-Backend", "cpu", *cs4], ["-Backend", "cpu", *cs4, "-PlaybackProcessing", "receipt"],
                       ["-Backend", "cpu", *cs4, "-PlaybackProcessing", ""], cpu1, [*cpu1, "-DisableLookAssist"],
                       [*cpu1, "-DisplayMode", "windowed", "-DisableLookAssist"], scope_base, [*scope_base, "-Scope", "none"], [*scope_base, "-Scope", "histogram"],
                       [*scope_base, "-Scope", "histogram", "-ScopeIntervalMs", "0"],
@@ -1045,6 +1046,20 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertIn(mapping, runner)
         self.assertLess(runner.index(mapping), runner.index("if (-not $isLook -and $spec.generatorArgs.PSObject.Properties['forceLookAssist']"),
                         "the mapping must sit outside the forceLookAssist branch")
+
+    def test_the_frame_handoff_record_reaches_the_apps_env_only_when_asked(self) -> None:
+        """PLAYBACK-FRAME-HANDOFF-LAND-1: -FrameHandoffs adds MLVAPP_PLAYBACK_FRAME_HANDOFFS=1 to the app's env list, on its own and beside the present
+        trace; absent, the job is the text it was."""
+        line = "    'MLVAPP_PLAYBACK_FRAME_HANDOFFS=1',\n"
+        for name, base in (("plain", []), ("traced", ["-Unpaced", "-PresentTrace", "-SwapInterval", "0"])):
+            with self.subTest(base=name):
+                off = self.generate(GENERATOR, f"fh-{name}-off.job.ps1", base).read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertNotIn("FRAME_HANDOFFS", off)
+                job = self.generate(GENERATOR, f"fh-{name}-on.job.ps1", [*base, "-FrameHandoffs"])
+                self.assertEqual(self.parse_errors(job), 0)
+                on = job.read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertEqual(on.count(line), 1)
+                self.assertEqual(on.replace(line, ""), off, "the flag is the only difference")
 
     def test_the_util_sample_mapping_is_armed_only_by_a_json_true(self) -> None:
         """CUDA-HEADROOM-UTIL-SAMPLER-1: the runner maps generatorArgs.utilSample to the generator's -UtilSample only when it is a JSON true (the
@@ -1720,7 +1735,7 @@ switch ($cfg.mainMode) {
 # The stub records every named argument it was handed (so a test can see that the runner passed a clip ID and a play
 # window, and never a path), and can be told to refuse the way the real generator does.
 STUB_GENERATOR = r"""
-param($SourceCommit,$BuildManifestSha256,$ClipId,$FixtureSha256,$OutFile,$RepoRoot,$Venue,$Backend,$ScaleFactor,$TelemetryArm,$CpuQuiescenceThresholdPercent,[switch]$ContactSheet,$ContactSheetFrames,[switch]$ForceLookAssist,$LookFlavor,$VenueTablePath,$PlaySeconds,$ExpectedScaleRequest,$DisplayMode,$PlaybackConform,[switch]$VisualCapture,$AutomationSettingsDir,$GpuPreLaunches)
+param($SourceCommit,$BuildManifestSha256,$ClipId,$FixtureSha256,$OutFile,$RepoRoot,$Venue,$Backend,$ScaleFactor,$TelemetryArm,$CpuQuiescenceThresholdPercent,[switch]$ContactSheet,$ContactSheetFrames,[switch]$ForceLookAssist,$LookFlavor,$VenueTablePath,$PlaySeconds,$ExpectedScaleRequest,$DisplayMode,$PlaybackConform,[switch]$VisualCapture,[switch]$FrameHandoffs,$AutomationSettingsDir,$GpuPreLaunches)
 $cfg = Get-Content -LiteralPath $env:DVE_STUB -Raw | ConvertFrom-Json
 Add-Content -LiteralPath $cfg.genLog -Value (($PSBoundParameters.Keys | Sort-Object | ForEach-Object { $_ + '=' + $PSBoundParameters[$_] }) -join ';')
 if ($cfg.genRefusal) { throw $cfg.genRefusal }
@@ -1767,6 +1782,15 @@ def blanket_record(**overrides) -> dict:
     return dict({"kind": "blanket", "ownerSentence": BLANKET_SENTENCE, "ownerSentenceSha256": BLANKET_SENTENCE_SHA256,
                  "recordedUtc": "2026-10-11T03:41:42Z", "recordedBy": "owner", "writtenBy": "owner",
                  "source": "ledger 2026-10-11T03:41:42Z", "scope": "any clip id, any venue"}, **overrides)
+
+
+def handoff_lines(rows: int, session: int = 3, seen: int | None = None) -> list[str]:
+    """The app's frame hand-off record of one Play, as playback_smoke writes it after the summary: the header, then eight rows a line."""
+    cols = "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter"
+    data = [f"{14 + i},{i},{i},{i},1808,2268,0,0,1,0,1,0" for i in range(rows)]
+    return [f"playback_smoke.handoffs session={session} seen={rows if seen is None else seen} rows={rows} cols={cols} start_qpc_ms=86.000 stop_qpc_ms=427.000 "
+            "closed_qpc_ms=427.000 closed_cut_in=1 cut_in_moved=0",
+            *(f"playback_smoke.handoff_batch session={session} first={i} data={';'.join(data[i:i + 8])}" for i in range(0, rows, 8))]
 
 
 class RunnerHarness:
@@ -1842,7 +1866,8 @@ class RunnerHarness:
                         manifest_nonce: str | None | bool = True, log: bool = True, result: bool = True, isolated: str | None = "run_scoped",
                         declared_log_sha: str | None = None, compose_marker: str | None = None, raw_frames: bool = False,
                         exact_summary: dict | None = None, extra_log_lines: list[str] | None = None,
-                        look_assist_state: str | None = "look_assist_enabled=1", host_load: dict | None = None) -> None:
+                        look_assist_state: str | None = "look_assist_enabled=1", host_load: dict | None = None,
+                        tail_log_lines: list[str] | None = None) -> None:
         """Write the job's artifacts the way master's generator does, INCLUDING the run's own records the receipt is re-derived
         from: the launcher's result.json (evidence.runNonce = the nonce it generated, the sha256 of the log snapshot) and
         logs/smoke-run.log (the app's playback_smoke.summary line carrying source_advanced / required_source_frames / native_fps /
@@ -1852,11 +1877,11 @@ class RunnerHarness:
         self.artifacts.mkdir(parents=True, exist_ok=True)
         for stale in ("logs/smoke-run.log", "result.json", "contact-sheet/sheet.png", "contact-sheet/compose-status.txt"):
             (self.artifacts / stale).unlink(missing_ok=True)   # a case that omits a record must not inherit the previous case's
-        fields = {"source_advanced": 960, "required_source_frames": 600, "native_fps": "23.976", "pace_fps": "23.976", "fps_override": 0,
+        fields = {"presented_frames": 900, "source_advanced": 960, "required_source_frames": 600, "native_fps": "23.976", "pace_fps": "23.976", "fps_override": 0,
                   "wrapped": 0, "wrap_count": 0, "scale_request_last": 4, "scale_active_last": 4}
         fields.update(line or {})
         observed = nonce if observed_nonce is True else observed_nonce
-        summary_line = ("playback_smoke.summary session=3 reason=play-stop elapsed_ms=30000.000 presented_frames=900 "
+        summary_line = ("playback_smoke.summary session=3 reason=play-stop elapsed_ms=30000.000 "
                         + " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
                         + (f" run_nonce={observed}" if observed is not None else ""))
         log_lines = []
@@ -1868,6 +1893,7 @@ class RunnerHarness:
         log_lines += list(extra_log_lines or [])
         log_lines += ["playback_smoke.summary session=1 reason=warmup source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
                       "playback_smoke.measured_session id=3", summary_line]
+        log_lines += list(tail_log_lines or [])   # what the app writes after the summary of the measured session
         log_bytes = ("\n".join(self.run_log_lines(log_lines)) + "\n").encode("utf-8")
         if log:
             (self.artifacts / "logs").mkdir(exist_ok=True)
@@ -1993,6 +2019,53 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(receipt["health"]["pwshColdStartMs"], 9000)
         self.assertEqual(len(submitted), 1, f"only the health probe may be submitted, got {submitted}")
         self.assertTrue(submitted[0].endswith("-health"))
+
+    def test_the_frame_handoff_switch_reaches_the_generator_and_nothing_else_changes(self) -> None:
+        """PLAYBACK-FRAME-HANDOFF-LAND-1: -FrameHandoffs on the leg hands the generator exactly one more argument. Without it the call is what it was."""
+        spec = self.write_spec()
+        calls = []
+        for extra in ([], ["-FrameHandoffs"]):
+            proc, receipt, _ = self.run_leg("ultra-magnus", spec, extra=extra)
+            self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+            [call] = self.generator_calls()
+            calls.append([a for a in call.split(";") if not a.startswith("OutFile=")])   # the job file's name carries the run's own time stamp
+        off, on = calls
+        self.assertFalse(any("FrameHandoffs" in a for a in off), off)
+        self.assertEqual(sorted(on), sorted([*off, "FrameHandoffs=True"]))
+
+    def test_a_leg_asked_for_the_frame_record_passes_only_with_it(self) -> None:
+        """PLAYBACK-FRAME-HANDOFF-LAND-1 r40, blocker 2 of sol's review of 60cff145: a build from before the record ignores its variable, writes neither the
+        header nor a row, and its leg passed. A leg without the switch keeps its verdict and its receipt."""
+        spec = self.write_spec()
+        for backend in ("cpu", "cuda"):
+            receipts = {}
+            for name, lines, extra in (("ordinary", [], []), ("ordinary with the record", handoff_lines(9), []), ("old build", [], ["-FrameHandoffs"]),
+                                       ("no rows", handoff_lines(0), ["-FrameHandoffs"]), ("recorded", handoff_lines(9), ["-FrameHandoffs"])):
+                with self.subTest(backend=backend, leg=name):
+                    self.write_artifacts(line={"presented_frames": 9}, tail_log_lines=[*lines, "interaction_trace event=play.toggled.end checked=0"])
+                    proc, receipt, _ = self.run_leg("bachelor", spec, extra=["-Backend", backend, *extra])
+                    self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+                    receipts[name] = receipt
+                    # the hashed um-run.json holds the request, so a receipt that lost its block is found out; without the switch it is the text it always was
+                    um_run = (Path(receipt["evidence"]["localEvidenceDir"]) / "um-run.json").read_text(encoding="utf-8")
+                    self.assertEqual(um_run, '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"MEASUREMENT_CAPTURED"' + (',"frameHandoffs":true' if extra else "") + "}\n")
+                    if name in ("old build", "no rows"):
+                        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                        self.assertIn("FRAME_HANDOFFS_NOT_RECORDED: ", receipt["outcomeDetail"])
+                        self.assertIn({"old build": "no playback_smoke.handoffs line", "no rows": "rows=0"}[name], receipt["outcomeDetail"])
+                        self.assertEqual(receipt["frameHandoffs"]["verdict"], "NOT_RECORDED")
+                        self.assertIn("DVE_OUTCOME=INVALID", proc.stdout)
+                    else:
+                        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+                        self.assertEqual(receipt.get("frameHandoffs"), {"requested": True, "rows": 9, "verdict": "RECORDED"} if extra else None)
+                        self.assertEqual("frameHandoffs" in receipt, bool(extra))
+            self.assertEqual(len({r["outcomeDetail"] for name, r in receipts.items() if r["outcome"] == "PASS"}), 1, "the record changes no word of a leg that passes")
+
+    def test_mutation_without_the_gate_an_old_build_passes(self) -> None:
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", "$frameHandoffsVerdict.blocks) {", "$false) {")])
+        self.write_artifacts()
+        _, receipt, _ = self.run_leg("bachelor", self.write_spec(), extra=["-Backend", "cpu", "-FrameHandoffs"], dv=dv)
+        self.assertEqual(receipt["outcome"], "PASS", "with the gate removed the leg passes; so the gate is what stops it")
 
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")
@@ -18148,6 +18221,382 @@ class WorkerThreadsReceiptBlockIsReDerivedTests(EvidenceFactory, unittest.TestCa
         for variable in ("playback_max_threads", "force_threads", "omp_num_threads", "raw_uint16_prefetch_decoders", "disable_raw_uint16_prefetch"):
             repo, receipt = self.uncapped_under("unset", variable)
             self.assertAdvisory(receipt, repo)
+
+
+@requires_windows_pwsh
+class FrameHandoffsEvidenceTests(EvidenceFactory, unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r40: what counts as the record that -FrameHandoffs asks for, and the receipt's own frameHandoffs block re-derived from it."""
+
+    MARK, AFTER = "playback_smoke.measured_session id=3", "interaction_trace event=play.toggled.end checked=0"
+    BLOCK = {"requested": True, "rows": 17, "verdict": "RECORDED"}
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    @staticmethod
+    def summary(shown: int, session: int = 3) -> str:
+        return f"playback_smoke.summary session={session} reason=play-stop presented_frames={shown}"
+
+    @staticmethod
+    def columns(lines: list[str], names: str, values: str) -> list[str]:
+        """The record with more columns: names at the end of cols, values at the end of every row."""
+        return [lines[0].replace(",texture_presenter ", f",texture_presenter{names} "), *(line.replace(";", values + ";") + values for line in lines[1:])]
+
+    def judged(self, logs: list[str]) -> tuple[list[dict], dict, dict]:
+        """What the gate says of each log for a leg that was asked, of no log at all, and of a leg that was not asked. One pwsh for all."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "logs.json"
+            path.write_text(json.dumps(logs), encoding="utf-8")
+            proc, out = run_pwsh_json("$logs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($logs | ForEach-Object { Get-DvFrameHandoffsEvidence -Requested $true -LogText ([string]$_) }; "
+                                      "Get-DvFrameHandoffsEvidence -Requested $true -LogText $null; Get-DvFrameHandoffsEvidence -Requested $false -LogText '') "
+                                      "| ConvertTo-Json -Compress -AsArray", DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        *got, no_log, unasked = out
+        return got, no_log, unasked
+
+    def test_the_gate_knows_the_rows_and_columns_that_the_app_writes(self) -> None:
+        """Pass 20 on e5497ffd, A3: the limit and the columns are the recorder's own, so a change there without one here fails."""
+        header = (ROOT / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
+        module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        [columns] = re.findall(r'columns\(\)\s*\{\s*return "([^"]+)"', header)
+        self.assertEqual(re.findall(r"\$script:DvHandoffColumns = '([^']+)'", module), [columns])
+        self.assertEqual(re.findall(r"\$script:DvHandoffRowLimit = ([0-9]+)", module), re.findall(r"std::size_t limit = ([0-9]+);", header))
+        self.assertEqual(re.findall(r"std::size_t batchSize = ([0-9]+);", header), ["8"])
+        # the adversary pass on cc9063ab, A1: the largest value of each column is that of its type in Row, or the last name of its enumeration
+        row = re.search(r"struct Row\n\{(.*?)\n\};", header, re.S)[1]
+        types = [kind for kind, names in re.findall(r"^    ((?:std::)?\w+) ([^;]+);", row, re.M) for _ in names.split(",")]
+        def last(source: str, pattern: str) -> int:
+            [names] = re.findall(pattern, (ROOT / source).read_text(encoding="utf-8"))
+            return names.count(",")
+        presenters = last("platform/qt/PlaybackFrameHandoff.h", r"enum class Presenter \{([^}]+)\}")
+        largest = {"std::uint64_t": 2**64 - 1, "std::uint32_t": 2**32 - 1, "std::int64_t": 2**63 - 1, "int": 2**31 - 1, "bool": 1, "Presenter": presenters}
+        want = dict(zip(columns.split(","), (largest[kind] for kind in types), strict=True))
+        want["pipeline"] = last("platform/qt/MainWindowGpuPreviewPolicy.h", r"enum class GpuPlaybackPipelineStatus\s*\{([^}]+)\}")
+        want["cpu_observation"] = last("src/mlv/video_mlv.h", r"enum \{( MLV_CPU_[^}]+)\}")
+        [maxima] = re.findall(r"\$script:DvHandoffMaxima = '([^']+)'", module)
+        self.assertEqual(dict(zip(columns.split(","), map(int, maxima.split(",")), strict=True)), want)
+
+    def test_a_value_counts_only_when_its_column_can_hold_it(self) -> None:
+        """The adversary pass on cc9063ab, A1: render_failed=2, pipeline=5 or a request past 32 bits counted. Every column at its largest value, one past it, far past
+        it, one less, and below zero, in the first row and in the last. Only an unknown render input and engine mode are -1."""
+        names = ("serial", "display", "request", "render_input", "image_w", "image_h", "recon_texture_w", "recon_texture_h", "scale", "pipeline", "engine_mode",
+                 "texture_presenter", "cpu_observation", "handoff_us", "handoff_at_swap", "render_failed")
+        i32, i64 = 2**31 - 1, 2**63 - 1
+        largest = (2**64 - 1, 2**64 - 1, 2**32 - 1, i64, i32, i32, i32, i32, i32, 4, i32, 7, 4, i64, 1, 1)
+        header, batch = self.columns(handoff_lines(2), ",cpu_observation,handoff_us,handoff_at_swap,render_failed", ",1,97000,1,0")
+        front, data = batch.split(" data=")
+        cases = []
+        for i, (name, top) in enumerate(zip(names, largest, strict=True)):
+            for at in (0, 1):
+                for value, ok in ((top, True), (top - 1, True), (top + 1, False), (top * 10, False), (0, True), (-1, name in ("render_input", "engine_mode")), (-2, False)):
+                    rows = [row.split(",") for row in data.split(";")]
+                    rows[at][i] = str(value)
+                    cases.append((f"{name}={value} in row {at}", "\n".join([self.MARK, self.summary(2), header, f"{front} data={';'.join(map(','.join, rows))}", self.AFTER]) + "\n", ok))
+        got = self.judged([log for _, log, _ in cases])[0]
+        self.assertEqual([name for (name, _, ok), v in zip(cases, got, strict=True) if (v["verdict"] == "RECORDED") != ok], [])
+
+    def test_only_the_lines_in_the_apps_order_count(self) -> None:
+        """Pass 20 on e5497ffd, A2 to A4, over 400 logs made by chance. The oracle does not read a line: the log counts when nothing is left of it but the marker, the
+        summary, the header and the batches, once each and in this order, after taking away the lines known to be another Play's or none of these, and when something follows."""
+        chance = random.Random(20270101)
+        sound = [self.MARK, self.summary(17), *handoff_lines(17)]
+        records = [handoff_lines(9, session=2), handoff_lines(1, session=33), [self.summary(9, session=2)], [self.summary(1, session=33)], [self.AFTER],
+                   ["playback_smoke.summary_bad_frames session=3 bad_frames_skipped=0 bad_frames_known=0"], ["playback_smoke.gpu_summary session=3 cpu_frames=17"], [""]]
+        others = [line for record in records for line in record]
+        bad = ["playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", "playback_smoke.summary session=2 presented_frames=9 session=3",
+               "playback_smoke.handoff_batch session=2", "playback_smoke.handoff_batch session=2 first=0 data=1", "playback_smoke.measured_session id=2",
+               "playback_smoke.summary session=2 presented_frames=9 (session=3)", "playback_smoke.summary session=2 presented_frames=9 (session=3:7)", "PLAYBACK_SMOKE.HANDOFF_BATCH session=3 first=0 data=1", sound[1][:-1]]
+        logs, want = [], []
+        for _ in range(400):
+            lines = [*sound, self.AFTER]
+            for _ in range(chance.choice((0, 0, 1, 2))):
+                at, to, change = chance.randrange(len(lines)), chance.randrange(len(lines)), chance.choice(("swap", "drop", "twice", "bad", "cut"))
+                if change == "swap":
+                    lines[at], lines[to] = lines[to], lines[at]
+                elif change == "drop" and len(lines) > 1:
+                    del lines[at]
+                elif change == "twice":
+                    lines.insert(to, lines[at])
+                elif change == "bad":
+                    lines.insert(at, chance.choice(bad))
+                elif change == "cut":
+                    del lines[at + 1:]
+            for record in chance.sample(records, chance.randrange(4)):   # each whole and once, in the order of its own lines
+                at = chance.randrange(len(lines) + 1)
+                lines[at:at] = record
+            kept = [line for line in lines if line not in others]
+            followed = "".join(lines[max([i for i, line in enumerate(lines) if line == sound[-1]], default=0) + 1:])
+            # the adversary pass on 6e1af572, A2: a batch or summary that ends the log may be cut, whichever Play it is of
+            whole = not [line for line in lines if line][-1].startswith(("playback_smoke.handoff_batch ", "playback_smoke.summary "))
+            logs.append("\n".join(lines) + chance.choice(("", "\n")))
+            want.append("RECORDED" if kept == sound and followed and whole else "NOT_RECORDED")
+        self.assertGreater(min(want.count("RECORDED"), want.count("NOT_RECORDED")), 100)
+        got = [verdict["verdict"] for verdict in self.judged(logs)[0]]
+        self.assertEqual([(w, log) for w, g, log in zip(want, got, logs) if w != g], [])
+
+    def test_only_a_line_the_app_can_have_written_whole_is_another_plays(self) -> None:
+        """The adversary passes on 6e1af572 (A1, A2, A3, A5) and 5d710d89 (A1, A3): one line of another Play beside a sound record, made from its parts, and for a batch
+        what stands before it in its own record. The oracle comes from the writer: its loop over the rows after one header (MainWindow.cpp, with the sizes of
+        PlaybackFrameHandoff.h), its session counter, and its source location, the last thing on a line. It knows what the line was made from and never reads the line."""
+        source = (ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8")
+        self.assertIn('for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )\n'
+                      '            qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )', source)
+        self.assertIn("    ++m_playbackSmokeSessionId;\n    if( m_playbackSmokeSessionId == 0 ) ++m_playbackSmokeSessionId;\n", source)
+        self.assertRegex((ROOT / "platform" / "qt" / "MainWindow.h").read_text(encoding="utf-8"), r"(?:quint64|uint64_t) m_playbackSmokeSessionId = 0;")
+        header = (ROOT / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
+        limit, size = (int(re.search(rf"std::size_t {name} = ([0-9]+);", header)[1]) for name in ("limit", "batchSize"))
+        self.assertIn("if( m_rows.size() < limit ) m_rows.push_back( row );", header)   # so rows is seen, or the limit
+        self.assertIn("inline QString locationSuffix( const char *file, int line )", (ROOT / "platform" / "qt" / "LogLineField.h").read_text(encoding="utf-8"))
+        sessions = {**{str(n): True for n in (1, 2, 33, 2**63, 2**64 - 2, 2**64 - 1)}, **{text: False for text in ("0", "02", "+2", "-1", "", str(2**64), str(2**64 + 1), "1" + "0" * 20)}}
+        # a location with a second " (" in its path may be one, but it cannot be told from a line that lost its tail, so it does not count either
+        places = {"": True, " (C:/a b/MainWindow.cpp:41289)": True, " (..\\qt\\MainWindow.cpp:7)": True, " (C:/Build !/a(x)/MainWindow.cpp:41289)": True,
+                  " (data (C:/Build !/MainWindow.cpp:41289)": False, " (presented_frames (C:/Build !/MainWindow.cpp:40677)": False, " ( (C:/a b/MainWindow.cpp:1)": False,
+                  " (C:/a b/MainWindow.cpp:": False, " (C:/a b/MainWindow.cpp:41289": False, " (C:/a b/MainWindow.cpp)": False, " (session=3:7)": False, " (": False,
+                  # the line number is a C++ int, and a line of a source file is 1 or more
+                  " (C:/a b/MainWindow.cpp:2147483647)": True, " (C:/a b/MainWindow.cpp:2147483648)": False, " (C:/a b/MainWindow.cpp:0)": False, " (C:/a b/MainWindow.cpp:07)": False,
+                  " (C:/a b/MainWindow.cpp:%2)": False}
+        spots = ("first", "before the header", "between the rows", "after the rows", "last", "last, with a line end", "last, with empty lines")
+        sound, row = [self.MARK, self.summary(17), *handoff_lines(17)], "1,1,1,1,1,1,0,0,1,0,1,0"
+        # seen and kept are what the header of the other Play says, and heads is how often it stands there; gap leaves out the batch before this one
+        plain = {"kind": "batch", "session": "2", "seen": 1, "kept": 1, "heads": 1, "gap": False, "first": 0, "rows": 1, "place": "", "spot": "between the rows"}
+        made = [dict(plain, kind=kind, spot=spot) for kind in ("batch", "summary") for spot in spots]
+        made += [dict(plain, kind=kind, **{part: value}) for kind in ("batch", "summary") for part, values in (("session", sessions), ("place", places)) for value in values]
+        made += [dict(plain, seen=seen, kept=seen, first=first, rows=rows) for seen in (1, 2, 8, 9, 16, 17) for first in (0, 1, 4, 7, 8, 9, 16) for rows in (0, 1, 2, 7, 8, 9)]
+        made += [dict(plain, heads=heads, seen=seen, kept=seen, first=first, rows=1) for heads in (0, 1, 2) for seen, first in ((1, 0), (9, 8))]
+        made += [dict(plain, gap=gap, seen=seen, kept=seen, first=first, rows=1) for gap in (False, True) for seen, first in ((9, 8), (17, 16))]
+        made += [dict(plain, seen=seen, kept=kept, first=first, rows=rows) for seen, kept, first, rows in (
+            (2, 1, 0, 1), (1, 2, 0, 2), (limit, limit, limit - 8, 8), (limit, limit, limit - 8, 7), (limit - 1, limit - 1, limit - 8, 7), (limit - 1, limit - 1, limit - 8, 8),
+            (limit + 1, limit, limit - 8, 8), (2**64 - 1, limit, 0, 8), (limit + 1, limit + 1, 0, 8), (limit + 1, limit + 1, limit, 1), (limit, limit, limit, 1), (limit, limit, limit - 1, 1))]
+        chance = random.Random(20270103)
+        good_sessions, good_places = [text for text, ok in sessions.items() if ok], [text for text, ok in places.items() if ok]
+        for _ in range(300):   # two in three are made of good parts only
+            sure, seen = chance.random() < 0.67, chance.randrange(1, 41)
+            first = size * chance.randrange((seen + size - 1) // size) if sure else chance.randrange(44)
+            made.append({"kind": chance.choice(("batch", "batch", "summary")), "session": chance.choice(good_sessions if sure else [*sessions]), "seen": seen, "kept": seen, "heads": 1, "gap": False,
+                         "first": first, "rows": min(size, seen - first) if sure else chance.randrange(size + 2),
+                         "place": chance.choice(good_places if sure else [*places]), "spot": chance.choice(spots[:4] if sure else spots)})
+        logs, want = [], []
+        for line in made:
+            session, kept, first = line["session"], line["kept"], line["first"]
+            def batch(at: int, rows: int) -> str:
+                return f"playback_smoke.handoff_batch session={session} first={at} data={';'.join([row] * rows)}"
+            if line["kind"] == "summary":
+                block = [self.summary(9).replace("session=3", f"session={session}") + line["place"]]
+                written = True
+            else:
+                before = [batch(at, min(size, kept - at)) for at in range(0, min(first, kept), size)]
+                block = [*[handoff_lines(0, session=session)[0].replace("seen=0 rows=0", f"seen={line['seen']} rows={kept}")] * line["heads"],
+                         *before[:len(before) - line["gap"]], batch(first, line["rows"]) + line["place"]]
+                written = (line["heads"] == 1 and not line["gap"] and kept == min(line["seen"], limit)
+                           and (first, line["rows"]) in [(at, min(size, kept - at)) for at in range(0, kept, size)])
+            at = {"first": 0, "before the header": 2, "between the rows": 4, "after the rows": len(sound)}.get(line["spot"], len(sound) + 1)
+            lines = [*sound, self.AFTER]
+            lines[at:at] = block
+            logs.append("\n".join(lines) + {"last": "", "last, with empty lines": "\n\n \n"}.get(line["spot"], "\n"))
+            written = written and sessions[session] and places[line["place"]]
+            want.append("RECORDED" if written and not line["spot"].startswith("last") else "NOT_RECORDED")
+        self.assertGreater(min(want.count("RECORDED"), want.count("NOT_RECORDED")), 100)
+        got = [verdict["verdict"] for verdict in self.judged(logs)[0]]
+        self.assertEqual([(w, line) for w, g, line in zip(want, got, made, strict=True) if w != g], [])
+
+    def test_only_a_whole_record_of_the_measured_play_counts(self) -> None:
+        good, two, other = handoff_lines(17), handoff_lines(2), handoff_lines(1, session=2)
+        framed = [f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] {line} (C:/a b/MainWindow.cpp:41313)" for line in good]
+        def log(lines: list[str], shown: int = 17, marks: tuple[str, ...] = (self.MARK,), after: tuple[str, ...] = (self.AFTER,), end: str = "\n") -> str:
+            return "\n".join([*marks, self.summary(shown), *lines, *after]) + end
+        cases = {"whole": (log(good), True), "framed, with a source location": (log(framed), True), "one row": (log(handoff_lines(1), 1), True),
+                 "an earlier Play too": (log(handoff_lines(3, session=1) + good), True), "a full batch and no more": (log(handoff_lines(16), 16), True),
+                 "nothing": (log([]), False), "no rows": (log(handoff_lines(0), 0), False), "header only": (log(good[:1]), False), "rows only": (log(good[1:]), False),
+                 "another Play": (log(handoff_lines(17, session=1)), False), "a batch missing": (log([good[0], good[1], good[3]]), False), "the last batch missing": (log(good[:-1]), False),
+                 "a batch twice": (log([*good[:2], *good[1:]]), False), "two headers": (log([good[0], *good]), False), "a capped record": (log(handoff_lines(17, seen=18), 18), False),
+                 "text inside another line": (log([f"run_metadata cmd {line}" for line in good]), False), "a cut row list": (log([*good[:-1], good[-1].split(" data=")[0]]), False),
+                 "an empty row": (log([*good[:2], good[2].replace(";", ";;", 1), good[3]]), False), "rows is no number": (log([good[0].replace("rows=17", "rows=x"), *good[1:]]), False),
+                 # the adversary pass on a82b6f47: A1, a record of fewer frames than the Play showed
+                 "fewer rows than the summary's frames": (log(handoff_lines(1)), False), "more rows than the summary's frames": (log(good, 16), False),
+                 "a summary that names no frames": (log(good).replace(" presented_frames=17", ""), False),
+                 # A2: a last row cut at the end of the file, or cut there and ended by another writer, placeholder data, missing columns, a split batch
+                 "a last row that lost its last column": (log([*two[:-1], two[-1].rsplit(",", 1)[0]], 2, after=(), end=""), False),
+                 "a last row that lost its line end": (log(two, 2, after=(), end=""), False), "a last row with nothing after it": (log(two, 2, after=()), False),
+                 "placeholder data": (log([two[0], "playback_smoke.handoff_batch session=3 first=0 data=x;y"], 2), False),
+                 "a row that lacks a column": (log([two[0], two[1].replace("14,0,", "14,", 1)], 2), False),
+                 "a batch in two parts": (log([two[0], *(f"playback_smoke.handoff_batch session=3 first={i} data={row}" for i, row in enumerate(two[1].split(" data=")[1].split(";")))], 2), False),
+                 "columns this reader does not know": (log([two[0].replace("cols=serial,display", "cols=display,serial"), two[1]], 2), False),
+                 "a batch before the header": (log([two[1], two[0]], 2), False), "a second batch line that is no batch": (log([*two, "playback_smoke.handoff_batch session=3 first=2 data="], 2), False),
+                 # A3: a log that does not say, or says twice, which Play was measured
+                 "no marker": (log(two, 2, marks=(), after=(self.summary(2, session=4),)), False), "two markers": (log(two, 2, marks=(self.MARK, "playback_smoke.measured_session id=4")), False),
+                 "the marker twice": (log(two, 2, marks=(self.MARK, self.MARK)), False), "two summaries": (log([self.summary(2), *two], 2), False),
+                 # pass 20 on e5497ffd. A2, the lines in another order than the app writes them, and a summary that was cut in the last line
+                 "the marker after the rows": (log(good, marks=(), after=(self.MARK, self.AFTER)), False),
+                 "the marker between the summary and the header": (log([self.MARK, *good], marks=()), False),
+                 "the summary after the rows": ("\n".join([self.MARK, *two, self.summary(2), self.AFTER]) + "\n", False),
+                 "a last summary that was cut": ("\n".join([self.MARK, *two, self.summary(2)]), False),
+                 "the summary between the header and the rows": ("\n".join([self.MARK, two[0], self.summary(2), two[1], self.AFTER]) + "\n", False),
+                 # A3, a record the app cannot have written: more rows than it keeps, a column without a name, a value it has no such number for
+                 "as many rows as the app keeps": (log(handoff_lines(4096), 4096), True), "more rows than the app keeps": (log(handoff_lines(4097), 4097), False),
+                 "columns without a name": (log(self.columns(two, ",,", ",0,0"), 2), False), "a column the app does not write": (log(self.columns(two, ",extra", ",0"), 2), False),
+                 "the columns of each build": (log(self.columns(two, ",cpu_observation,handoff_us,handoff_at_swap,render_failed", ",1,97000,1,0"), 2), True),
+                 "no render input, no engine mode": (log([two[0], two[1].replace("14,0,0,0,", "14,0,0,-1,").replace(",1,0;", ",-1,0;", 1)], 2), True),
+                 "a negative serial": (log([two[0], two[1].replace("data=14,", "data=-14,")], 2), False), "a serial with a zero before it": (log([two[0], two[1].replace("data=14,", "data=014,")], 2), False),
+                 # A4, a line that is not surely one of another Play
+                 "a batch of two Plays": (log([two[0], "playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", two[1]], 2), False),
+                 "a batch of two Plays before the header": (log(["playback_smoke.handoff_batch session=2 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0 session=3", *two], 2), False),
+                 "a batch of this Play in another spelling": (log([*two, "playback_smoke.handoff_batch session=03 first=0 data=99,9,9,9,1808,2268,0,0,1,0,1,0"], 2), False),
+                 "a summary of two Plays": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9 session=3", *two], 2), False),
+                 "a summary of two Plays, with a tab": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9\tsession=3", *two], 2), False),
+                 # r43, the same class as A3: the counts as the app writes them, without a sign or a zero before them
+                 "counts with a sign": (log([two[0].replace("seen=2 rows=2", "seen=+2 rows=+2"), two[1]], 2), False),
+                 "counts with a zero before them": (log([two[0].replace("seen=2 rows=2", "seen=02 rows=02"), two[1]], 2), False),
+                 "a number seen with a zero before it": (log([two[0].replace("seen=2 rows=2", "seen=02 rows=2"), two[1]], 2), False),
+                 "a number shown with a sign": (log(two, 2).replace("presented_frames=2", "presented_frames=+2"), False),
+                 # the adversary pass on cc9063ab, A2: a line of another Play that lost its tail, or that is not whole
+                 "another Play's summary that lost its tail": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9 (session=3)", *two], 2), False),
+                 "another Play's summary with a field in its location": (log(["playback_smoke.summary session=2 reason=warmup presented_frames=9 (session=3:7)", *two], 2), False),
+                 "another Play's batch with a field in its location": (log([two[0], other[0], other[1] + " (session=3:7)", two[1]], 2), False),
+                 "another Play's batch of one number": (log([two[0], other[0], "playback_smoke.handoff_batch session=2 first=0 data=1", two[1]], 2), False),
+                 "another Play's batch of nine rows": (log([two[0], handoff_lines(9, session=2)[0], "playback_smoke.handoff_batch session=2 first=0 data=" + ";".join(["1,1,1,1,1,1,0,0,1,0,1,0"] * 9), two[1]], 2), False),
+                 "another Play's batch past the rows the app keeps": (log([two[0], other[0], other[1].replace("first=0", "first=4096"), two[1]], 2), False),
+                 "another Play's lines, framed": (log([f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] {line} (C:/a b/MainWindow.cpp:41313)"
+                                                       for line in (self.summary(9, session=2), *handoff_lines(9, session=2))] + two, 2), True),
+                 "another Play's batch between": (log([two[0], *handoff_lines(1, session=2), two[1]], 2), True),
+                 # the adversary pass on 6e1af572, its own inputs: A1, A2, A3, A5
+                 "another Play's batch that starts at row 1": (log([two[0], other[0], other[1].replace("first=0", "first=1"), two[1]], 2), False),
+                 "another Play's batch that starts at row 4095": (log([two[0], other[0], other[1].replace("first=0", "first=4095"), two[1]], 2), False),
+                 "another Play's batch cut before its second row": (log(two, 2, after=(self.AFTER, handoff_lines(2, session=2)[0], other[1])), False),
+                 "another Play's batch cut before its second row, without a line end": (log(two, 2, after=(self.AFTER, handoff_lines(2, session=2)[0], other[1]), end=""), False),
+                 "another Play's record at the end": (log(two, 2, after=(self.AFTER, *other)), False),
+                 "another Play's summary at the end": (log(two, 2, after=(self.AFTER, self.summary(9, session=2))), False),
+                 "another Play's batch whose data was cut at a parenthesis": (log([two[0], other[0], other[1] + " (data (C:/Build !/MainWindow.cpp:41289)", two[1]], 2), False),
+                 "another Play's summary that was cut at a parenthesis": (log([self.summary(9, session=2) + " (presented_frames (C:/Build !/MainWindow.cpp:40677)", *two], 2), False),
+                 "a batch of a Play past 64 bits": (log([two[0], *handoff_lines(1, session=2**64), two[1]], 2), False),
+                 "a summary of a Play past 64 bits": (log([self.summary(9, session=2**64), *two], 2), False),
+                 # the same class: the app counts its Plays from 1, and a measured Play has such a number too
+                 "the largest number of a measured Play": (log(handoff_lines(2, session=2**64 - 1), 2).replace("id=3", f"id={2**64 - 1}").replace("session=3", f"session={2**64 - 1}"), True),
+                 **{f"a measured Play with the number {n}": (log(two, 2).replace("id=3", f"id={n}").replace("session=3", f"session={n}"), False) for n in ("0", "03", str(2**64))},
+                 # the adversary pass on 5d710d89, its own inputs: A1, a batch of fewer rows than its own header says, or that the header has no room for
+                 "another Play's batch of fewer rows than its header": (log([self.summary(2, session=2), handoff_lines(2, session=2)[0], other[1], *two], 2), False),
+                 "another Play's batch past the rows of its header": (log([handoff_lines(2, session=2)[0], other[1].replace("first=0", "first=8"), *two], 2), False),
+                 "another Play's batch without its header": (log([two[0], other[1], two[1]], 2), False),
+                 # A2, the marker and the summary spell the Play in a way that only the older readers take for 3
+                 "a marker and a summary with a zero before the number": (log(two, 2).replace("id=3", "id=03").replace("summary session=3", "summary session=03"), False),
+                 # A3, a line number that no C++ int holds
+                 "another Play's batch from a line past 31 bits": (log([two[0], other[0], other[1] + " (C:/Build !/MainWindow.cpp:2147483648)", two[1]], 2), False),
+                 "another Play's summary from a line past 31 bits": (log([self.summary(9, session=2) + " (C:/Build !/MainWindow.cpp:2147483648)", *two], 2), False),
+                 # its A6: a soft hyphen in a count, which PowerShell's own comparison passes over
+                 "a number shown with a soft hyphen": (log(two, 2).replace("presented_frames=2", "presented_frames=2\u00ad"), False),
+                 "a number seen with a soft hyphen": (log([two[0].replace("seen=2 ", "seen=2\u00ad "), two[1]], 2), False),
+                 "columns with a soft hyphen": (log([two[0].replace("cols=serial", "cols=serial\u00ad"), two[1]], 2), False)}
+        got, no_log, unasked = self.judged([text for text, _ in cases.values()])
+        reasons = {name: v["reason"] for name, v in zip(cases, got)}
+        for name, word in (("the marker after the rows", "order"), ("a last summary that was cut", "order"), ("more rows than the app keeps", "4096"),
+                           ("columns without a name", "columns"), ("a batch of two Plays", "not whole"), ("a summary of two Plays", "2 playback_smoke.summary lines")):
+            with self.subTest(reason=name):
+                self.assertIn(word, reasons[name] or "")
+        for (name, (_, ok)), v in zip(cases.items(), got, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((v["verdict"], v["blocks"], v["reason"] is None), ("RECORDED", False, True) if ok else ("NOT_RECORDED", True, False))
+        self.assertEqual((no_log["verdict"], no_log["blocks"]), ("NOT_RECORDED", True))
+        self.assertEqual((unasked["verdict"], unasked["blocks"], unasked["requested"]), ("NOT_REQUESTED", False, False))
+
+    def test_the_validator_re_derives_the_block_of_the_receipt(self) -> None:
+        repo = self.prod_repo()
+        def evidence(name, asked, **options):
+            ev = self.evidence(name, **options)
+            if asked is not None:   # what the runner writes there for a leg with the switch
+                path = ev / "um-run.json"
+                path.write_text(json.dumps(dict(json.loads(path.read_text(encoding="utf-8")), frameHandoffs=asked)), encoding="utf-8")
+            return ev
+        record = {"line": {"presented_frames": 17}, "tail_log_lines": [*handoff_lines(17), self.AFTER]}
+        whole, old, ordinary = evidence("fh-whole", True, **record), evidence("fh-old", True), evidence("fh-ordinary", None)
+        whole_unasked, odd = evidence("fh-unasked", None, **record), evidence("fh-odd", "yes", **record)
+        absent = object()
+        def receipt(ev, block):
+            made = self.receipt_for(repo, ev)
+            return made if block is absent else dict(made, frameHandoffs=block)
+        cases = [("ordinary leg", ordinary, absent, "ADVISORY", None), ("recorded", whole, self.BLOCK, "ADVISORY", None),
+                 ("an old build that claims it", old, self.BLOCK, "INVALID", "FRAME_HANDOFFS_NOT_RECORDED"),
+                 ("another number of rows", whole, dict(self.BLOCK, rows=18), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("another verdict", whole, dict(self.BLOCK, verdict="NOT_RECORDED"), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a request that is no boolean", whole, dict(self.BLOCK, requested="true"), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a block that asks for nothing", old, dict(self.BLOCK, requested=False), "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 # the adversary pass on a82b6f47, A5: the parser keeps the last of two members of one name, so a null after the block reads as a null block
+                 ("a block that is null", old, None, "INVALID", "FRAME_HANDOFFS_NOT_RECORDED"), ("a block that was left out", old, absent, "INVALID", "FRAME_HANDOFFS_NOT_RECORDED"),
+                 ("a null block and a whole record", whole, None, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a block left out and a whole record", whole, absent, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a null block of a leg that was not asked", ordinary, None, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a request that the evidence does not hold", whole_unasked, self.BLOCK, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("a request in the evidence that is no boolean", odd, self.BLOCK, "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE")]
+        for (name, _, _, kind, needle), got in zip(cases, self.status_batch(repo, [(receipt(ev, block), None) for _, ev, block, _, _ in cases])):
+            with self.subTest(case=name):
+                self.expect(got, kind, name, needle)
+
+    def test_a_file_that_names_a_member_twice_is_refused(self) -> None:
+        """Pass 20 on e5497ffd, A1: the parser keeps the last of two members of one name, so a request given twice, the second time null, read as no request, and a
+        receipt with two blocks was judged by its last one. A request that is null was no request either. The receipt is read from its text, as its readers do."""
+        repo = self.prod_repo()
+        tail = {"line": {"presented_frames": 17}, "tail_log_lines": [*handoff_lines(17), self.AFTER]}
+        um_run = '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"MEASUREMENT_CAPTURED"%s}\n'
+        def evidence(name: str, asked: str, **options) -> Path:
+            ev = self.evidence(name, **options)
+            (ev / "um-run.json").write_bytes((um_run % asked).encode("utf-8"))
+            return ev
+        ordinary, whole = evidence("fhd-ordinary", ""), evidence("fhd-whole", ',"frameHandoffs":true', **tail)
+        block, other = json.dumps(self.BLOCK), json.dumps(dict(self.BLOCK, verdict="NOT_RECORDED"))
+        twice_true = evidence("fhd-true-true", ',"frameHandoffs":true,"frameHandoffs":true', **tail)
+        summary_twice = evidence("fhd-summary", "")
+        text = (summary_twice / "summary.json").read_text(encoding="utf-8")
+        (summary_twice / "summary.json").write_text(text[:-1] + ', "clipId": ' + json.dumps(OWNER_CLIP) + "}", encoding="utf-8")
+        cases = [("ordinary", ordinary, "", "ADVISORY", None), ("recorded", whole, f', "frameHandoffs": {block}', "ADVISORY", None),
+                 ("asked, then null", evidence("fhd-true-null", ',"frameHandoffs":true,"frameHandoffs":null'), "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("asked, then null, the name written with an escape", evidence("fhd-escape", ',"frameHandoffs":true,"frame\\u0048andoffs":null'), "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("asked twice", twice_true, f', "frameHandoffs": {block}', "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("another member twice", evidence("fhd-exit", ',"exitCode":0'), "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("a summary that names a member twice", summary_twice, "", "INVALID", "EVIDENCE_DUPLICATE_MEMBER"),
+                 ("a request that is null", evidence("fhd-null", ',"frameHandoffs":null'), "", "INVALID", "FRAME_HANDOFFS_NOT_FROM_EVIDENCE"),
+                 ("two blocks that differ", whole, f', "frameHandoffs": {other}, "frameHandoffs": {block}', "INVALID", "RECEIPT_DUPLICATE_MEMBER"),
+                 ("two blocks that are the same", whole, f', "frameHandoffs": {block}, "frameHandoffs": {block}', "INVALID", "RECEIPT_DUPLICATE_MEMBER"),
+                 ("a block that names a member twice", whole, f', "frameHandoffs": {block[:-1]}, "verdict": "RECORDED"}}', "INVALID", "RECEIPT_DUPLICATE_MEMBER"),
+                 ("another member of the receipt twice", ordinary, ', "outcomeDetail": "unit"', "INVALID", "RECEIPT_DUPLICATE_MEMBER")]
+        path = self.tmp / "receipt-texts.json"
+        path.write_text(json.dumps([json.dumps(self.receipt_for(repo, ev))[:-1] + more + "}" for _, ev, more, _, _ in cases]), encoding="utf-8")
+        proc, out = run_pwsh_json("@(Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json | ForEach-Object {\n"
+                                  "  $v = Test-DvReceiptValid -Receipt ($_ | ConvertFrom-Json) -RepoRoot $env:DVE_REPO -ReceiptText $_\n"
+                                  "  [ordered]@{ status = $v.status; valid = $v.valid; reasons = @($v.reasons) } }) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                  DVE_CASES=str(path), DVE_REPO=str(repo.root))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (name, _, _, kind, needle), got in zip(cases, out, strict=True):
+            with self.subTest(case=name):
+                self.expect((got["status"], got["valid"], got["reasons"], []), kind, name, needle)
+
+    def test_the_one_reader_of_repeated_members(self) -> None:
+        """Get-DvJsonTextRepeatedMember over 400 texts made by chance, against Python's own parser, which shows every member of an object as it stands. Names are the
+        same whatever their letter case, as PowerShell reads them. A text that is no strict JSON is no text without a repeated member: the reader throws."""
+        chance = random.Random(20270102)
+        names = ["a", "b", "c", "frameHandoffs", "d\u00e9", ""]
+        def made(depth: int) -> str:
+            kind = 5 if depth == 4 else chance.randrange(6 if depth else 4)     # the text itself is an object
+            if kind < 4:
+                return ("1", "null", '"a"', '"x\\"a\\":1"')[kind]
+            inner = [made(depth - 1) for _ in range(chance.randrange(4))]
+            if kind == 4:
+                return "[" + ", ".join(inner) + "]"
+            return "{" + ",".join(json.dumps(chance.choice((name, name.upper()))) + ":" + value for name, value in zip(chance.choices(names, k=len(inner)), inner)) + "}"
+        def repeats(text: str) -> bool:
+            found = []
+            json.loads(text, object_pairs_hook=lambda pairs: found.append(len({name.upper() for name, _ in pairs}) < len(pairs)))
+            return any(found)
+        texts = [made(4) for _ in range(400)]
+        want = ["twice" if repeats(text) else "none" for text in texts]
+        self.assertGreater(min(want.count("twice"), want.count("none")), 40)
+        broken = ['{"a":1,/* */"a":null}', '{"a":1,}', "{'a':1}", "", "{"]
+        path = self.tmp / "texts.json"
+        path.write_text(json.dumps(texts + broken + ["[" * 200 + '{"a":1,"a":2}' + "]" * 200]), encoding="utf-8")
+        proc, out = run_pwsh_json("& (Get-Module DualVenueRunner) { @(Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json | ForEach-Object {\n"
+                                  "  try { if ($null -eq (Get-DvJsonTextRepeatedMember -Text $_)) { 'none' } else { 'twice' } } catch { 'unreadable' } }) | ConvertTo-Json -Compress -AsArray }",
+                                  DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual([(text, w, g) for text, w, g in zip(texts, want, out) if w != g], [])
+        self.assertEqual(out[len(texts):], ["unreadable"] * len(broken) + ["twice"])
 
 
 class ReconReleaseDeferredLegSpecTests(unittest.TestCase):

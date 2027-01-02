@@ -12,6 +12,7 @@
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/WorkerThreadCount.h"
 #include "../../platform/qt/ExportProcess.h"
+#include "../../platform/qt/PlaybackFrameHandoff.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/dng/dng.h"
 extern "C" {
@@ -4549,4 +4550,82 @@ TEST(BatchRunnerCli, RenderFailureAfterAnAppliedForcedHqMerge)
     ASSERT_FALSE(isFlat(second)); /* the black frame did not come back out of the cache */
     ASSERT_EQ(1, firstFlag);
     ASSERT_EQ(0, secondFlag);
+}
+
+/* PLAYBACK-FRAME-HANDOFF-LAND-1 r25: the render entries whose picture playback publishes, on one thread, in the order the render
+ * thread keeps: render, ask at once, put the answer in the frame's hand-off row. Only the frame that failed carries the mark: the
+ * good frame before it, the good one after it and its own second render do not. */
+TEST(BatchRunnerCli, AFailedRenderIsMarkedInItsOwnHandOffRowOnly)
+{
+    struct Step { const char *name; void (*arm)(); };
+    const Step steps[] = {
+        { "refused debayer", []() { amazeDemosaicSetAllocationFailureForTesting(2); } },
+        { "refused allocation", []() { debayerAmazeSetAllocationFailureForTesting(1); } },
+        { "failed raw read", []() { mlvCacheSetRawAcquisitionFailureForTesting(1); } } };
+    const char *const entries[] = { "processed 16", "processed 8", "processed 8 scaled entry", "debayered 16" };
+    FullPlaybackResolutionScope fullResolution;
+    for( int entry = 0; entry < 4; ++entry )
+    {
+        for( const Step &step : steps )
+        {
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            MlvPipelineFixture fixture;
+            openPlainFixture(fixture, dir, true);
+            playback_frame_handoff::Recorder trace;
+            trace.begin(true);
+            RenderFailureScope failure;
+            std::string flat;
+            const uint64_t frames[] = { 0, 1, 1, 2 };
+            for( int i = 0; i < 4; ++i )
+            {
+                if( i == 1 ) step.arm();
+                const std::vector<uint16_t> picture = entry == 3 ? fixture.renderDebayeredFrame16(frames[i])
+                                                                 : renderBy(fixture, static_cast<RenderEntry>(entry), frames[i]);
+                playback_frame_handoff::Row row{};
+                row.serial = 14 + static_cast<uint64_t>(i);
+                row.display = frames[i];
+                row.renderFailed = mlvLastFrameRenderFailed() != 0;
+                RenderFailureScope::off();
+                trace.note(row);
+                flat += isFlat(picture) ? '1' : '0';
+            }
+            const std::string data = trace.batch(0) + ';';
+            std::string marks;
+            for( size_t at = data.find(';'); at != std::string::npos; at = data.find(';', at + 1) ) marks += data[at - 1];
+            std::printf("[RENDER-FAILURE] hand-off row: %s, %s: flat=%s marks=%s\n", entries[entry], step.name, flat.c_str(), marks.c_str());
+            ASSERT_EQ(std::string("0100"), flat);
+            ASSERT_EQ(std::string("0100"), marks);
+            ASSERT_EQ(4u, trace.seen());
+            ASSERT_EQ(4u, trace.size());
+        }
+    }
+    const std::string columns = playback_frame_handoff::Recorder::columns();
+    ASSERT_EQ(std::string(",render_failed"), columns.substr(columns.rfind(',')));
+}
+
+/* The render thread hands the raw floats to the GPU debayers. A read without a frame gives zeros and says so; the next good one
+ * clears that. A frame known to be unreadable stays outside the status, as for every other entry. */
+TEST(BatchRunnerCli, ARawFloatReadWithoutAFrameSaysSo)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainFixture(fixture, dir, true);
+    const auto read = [&](uint64_t frame) {
+        const std::vector<float> raw = fixture.renderRawFrameFloat(frame);
+        bool blank = true;
+        for( const float v : raw ) blank = blank && v == 0.0f;
+        return std::make_pair(blank ? 1 : 0, mlvLastFrameRenderFailed());
+    };
+    ASSERT_TRUE(read(0) == std::make_pair(0, 0));
+    /* No picture has 0 bits per pixel: the read is refused before the frame's data, and the frame is not marked bad for it. */
+    const auto bitsOfTheClip = fixture.video()->RAWI.raw_info.bits_per_pixel;
+    fixture.video()->RAWI.raw_info.bits_per_pixel = 0;
+    const std::pair<int, int> refused = read(1);
+    fixture.video()->RAWI.raw_info.bits_per_pixel = bitsOfTheClip;
+    ASSERT_TRUE(refused == std::make_pair(1, 1));
+    ASSERT_TRUE(read(1) == std::make_pair(0, 0));
+    ASSERT_EQ(1, mlvMarkFrameBad(fixture.video(), 2));
+    ASSERT_TRUE(read(2) == std::make_pair(1, 0));
 }

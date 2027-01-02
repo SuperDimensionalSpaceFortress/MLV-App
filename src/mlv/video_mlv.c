@@ -5938,6 +5938,7 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
 void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outputFrame)
 {
     const double total_start = mlv_stage_timing_now();
+    g_mlv_last_frame_render_failed = 0;
     mlv_reset_last_raw_stage_telemetry();
     g_mlv_last_llrawproc_ms = 0.0;
     g_mlv_last_raw_float_convert_ms = 0.0;
@@ -5945,6 +5946,7 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
     uint16_t * unpacked_frame = mlv_ensure_thread_u16_buffer((uint64_t)pixels_count);
     if (!unpacked_frame)
     {
+        mlv_note_frame_render_failed(video, frameIndex);
         memset(outputFrame, 0, pixels_count * sizeof(float));
         mlv_stage_timing_note("raw_float_total", frameIndex, total_start);
         return;
@@ -5953,6 +5955,7 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
     int shift_val = 0;
     if(getMlvRawFrameProcessedUint16(video, frameIndex, unpacked_frame, &shift_val))
     {
+        mlv_note_frame_render_failed(video, frameIndex);
         memset(outputFrame, 0, pixels_count * sizeof(float));
         mlv_stage_timing_note("raw_float_total", frameIndex, total_start);
         return;
@@ -8117,7 +8120,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             video->cache_next = frameIndex;
     }
     pthread_mutex_unlock(&video->g_mutexFind);
-    if (copied_from_cache) return 1;
+    if (copied_from_cache)
+    {
+        mlvNoteCpuDebayerCacheHit(video, frameIndex);
+        return 1;
+    }
 
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: no wait for a frame known bad (the cache never publishes it), and the
      * wait ends the moment a worker marks this frame BAD. */
@@ -8137,7 +8144,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
                 copied_from_cache = 1;
             }
             pthread_mutex_unlock(&video->g_mutexFind);
-            if (copied_from_cache) return 1;
+            if (copied_from_cache)
+            {
+                mlvNoteCpuDebayerCacheHit(video, frameIndex);
+                return 1;
+            }
             usleep(100);
         }
     }
@@ -8182,6 +8193,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
 
 void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame)
 {
+    g_mlv_last_frame_render_failed = 0;
     g_mlv_last_debayered_frame_ms = 0.0;
     g_mlv_last_processing_ms = 0.0;
     const double debayer_start = mlv_stage_timing_now();
@@ -9273,6 +9285,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                 memcpy(outputFrame, video->rgb_processed_current_frame, (size_t)rgb_frame_size * sizeof(uint16_t));
             }
 
+            mlvNoteCpuDebayerCacheHit(video, frameIndex);
             g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
             mlv_stage_timing_note("processed16_total", frameIndex, total_start);
             return;
@@ -9313,6 +9326,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                     video->current_processed_frame_signature = 0;
                 }
 
+                mlvNoteCpuDebayerCacheHit(video, frameIndex);
                 g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
                 mlv_stage_timing_note("processed16_total", frameIndex, total_start);
                 return;
@@ -9793,6 +9807,8 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                                    &cached_phase4b_path,
                                                    &cached_phase4b_y_crop_rows))
     {
+        /* One note per attempt: below this return a finished processed16 frame notes its own cache hit. */
+        mlvNoteCpuDebayerCacheHit(video, frameIndex);
         g_mlv_last_processed8_cache_hit = 1;
         g_mlv_last_processed8_cache_hit_scale_factor = normalizedScale;
         g_mlv_last_processed8_prefetch_hit = prefetched_hit;

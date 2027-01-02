@@ -9,7 +9,8 @@
  * holding MLVAPP_PLAYBACK_SCOPE_INTERVAL_MS="150\rprep_conflated_move_active=1" or MLVAPP_FORCE_SINGLETHREAD="0\rworker_threads=8"
  * wrote a field of its own onto the start line. fieldValue() maps every character that could end a field, or be read as one
  * later, to '_': C0 and C1 controls, DEL, every Unicode space, line and paragraph separator, every format character (zero-width
- * space and joiners, bidi marks) and '%' (a QString::arg placeholder, so a value cannot shift the fields after it).
+ * space and joiners, bidi marks), '%' (a QString::arg placeholder, so a value cannot shift the fields after it) and '"' (it opens a
+ * quoted value). An '=' or a "'" inside a value ends no field and is kept.
  */
 
 #ifndef LOGLINEFIELD_H
@@ -29,7 +30,7 @@ namespace log_line_field
 inline bool breaksField( uint u )
 {
     if( u < 0x20 || u == 0x7f || ( u >= 0x80 && u <= 0x9f ) ) return true;   // C0, DEL, C1
-    if( u == '%' ) return true;
+    if( u == '%' || u == '"' ) return true;   // PLAYBACK-FRAME-HANDOFF-LAND-1 r16: a '"' opens a quoted value for a reader
     if( u >= 0xd800 && u <= 0xdfff ) return true;   // an unpaired surrogate
     if( QChar::isSpace( u ) ) return true;
     switch( QChar::category( u ) )

@@ -1870,6 +1870,148 @@ function Get-DvUnpacedEvidence {
     [ordered]@{ requested = $requested; active = $active; dropFrame = $dropFrame; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
+# The columns of a frame hand-off record (PlaybackFrameHandoff.h columns()). The first builds wrote twelve, and later ones added the rest one by one at the end, so a record
+# has the first 12, 13, 14, 15 or 16 of them (playback_handoffs.py COLUMNS to RENDER_COLUMNS). And how many rows the app keeps (Recorder::limit).
+$script:DvHandoffColumns = 'serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us,handoff_at_swap,render_failed'
+$script:DvHandoffRowLimit = 4096
+# The largest value of each of those columns: its type in PlaybackFrameHandoff.h Row, or the last name of its enumeration (pipeline, texture_presenter, cpu_observation).
+$script:DvHandoffMaxima = '18446744073709551615,18446744073709551615,4294967295,9223372036854775807,2147483647,2147483647,2147483647,2147483647,2147483647,4,2147483647,7,4,9223372036854775807,1,1'
+
+function Get-DvCountPattern {
+    <#
+    .SYNOPSIS
+    PLAYBACK-FRAME-HANDOFF-LAND-1 r43 (the adversary pass on cc9063ab, A1): the pattern of the whole numbers from 0 to Max, written without a sign or a zero before them.
+    Compared as text, digit by digit, so no number is too large for it. Max is written the same way and is 1 or more.
+    #>
+    param([Parameter(Mandatory)][string]$Max)
+    $n = $Max.Length
+    $parts = @('0')
+    if ($n -gt 1) { $parts += "[1-9][0-9]{0,$($n - 2)}" }
+    # as many digits as Max: the same up to digit i, then a smaller one, then any
+    for ($i = 0; $i -lt $n; $i++) {
+        $low = $(if ($i -eq 0) { 1 } else { 0 })
+        $digit = [int][string]$Max[$i]
+        if ($digit -gt $low) { $parts += $Max.Substring(0, $i) + "[$low-$($digit - 1)][0-9]{$($n - $i - 1)}" }
+    }
+    '(?:' + (@($parts) + $Max -join '|') + ')'
+}
+
+function Get-DvFrameHandoffsEvidence {
+    <#
+    .SYNOPSIS
+    PLAYBACK-FRAME-HANDOFF-LAND-1 r40: does the run log of a leg that was asked for the frame hand-off record (Invoke-VenueLeg -FrameHandoffs) hold it? Read from the
+    app's own `playback_smoke.handoffs` header and `playback_smoke.handoff_batch` rows of the MEASURED session. FAIL CLOSED: `blocks` is true when the leg asked and the
+    header is absent or unreadable, says no row or fewer than the app saw (its record is full, and playback_handoffs.py refuses such a log), or its rows are not all
+    there. A build from before the record ignores the variable and writes neither. What the rows say is playback_handoffs.py's to judge, not this function's.
+    The adversary pass on a82b6f47 added what that reader asks for too: the log names one measured Play, in one marker and one summary (A3: the older readers take the
+    first summary when there is no marker, and the first of two markers); the rows are as many as the frames of that summary (A1); each batch is whole, so every row has
+    a number for every column of the header, and something follows the line (A2: a last line can be cut, whoever added its line end; the app writes on after its rows).
+    r43 (pass 20 on e5497ffd): a record the app cannot have written does not count: the marker, the summary and the record in another order, more rows than it keeps, a
+    column or a value it does not write, or a batch or summary line that is neither this Play's nor wholly another's. The adversary pass on cc9063ab: a value is one
+    its own column can hold (A1), and a line that lost its tail, or whose cut location names a field, or a batch that is not whole, is not wholly another's (A2).
+    r45 (the adversary pass on 6e1af572): nor is a batch that starts where the app starts none (A1), a line that ends the log (A2), one whose cut text is not exactly
+    one location (A3; a path that itself holds ` (` reads like a lost tail, so it blocks too), or one of a Play with a number the app cannot give (A5). The pass on
+    5d710d89: another Play's batch is passed over only as the next one of its own record, after its one header and with the rows that header has left (A1), the marker
+    and the summary spell the measured Play as the header does (A2), and a location's line number is a C++ int (A3).
+    A leg that was not asked never blocks. Pure and shared: the runner gates on it, and Test-DvReceiptValid re-derives a receipt's frameHandoffs block from it.
+    #>
+    param([Parameter(Mandatory)][bool]$Requested, [AllowNull()][AllowEmptyString()][string]$LogText)
+    $rows = $null
+    $verdict = 'NOT_REQUESTED'
+    $reason = $null
+    if ($Requested) {
+        $verdict = 'NOT_RECORDED'
+        $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'handoffs'
+        # the app writes a count without a sign or a zero before it, so the other two counts are compared with this one as text
+        $rows = $(if ([string]$read.fields['rows'] -cmatch '\A(?:0|[1-9][0-9]{0,18})\z') { ConvertTo-DvInt64 $read.fields['rows'] } else { $null })
+        $columns = @(([string]$read.fields['cols']).Split(','))
+        $known = @($script:DvHandoffColumns.Split(','))
+        $session = [regex]::Escape([string]$read.fields['session'])
+        $bodies = Get-DvLogRecordBodies -LogText $LogText
+        $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)   # index for index with the bodies
+        $last = $bodies.Count - 1
+        while ($last -ge 0 -and [string]::IsNullOrWhiteSpace($bodies[$last])) { $last-- }
+        # a line is whole when something follows it, and when what was cut from it is nothing or exactly one source location, whose line number is a C++ int from 1
+        $location = '\A(?: \((?:(?! \()[^=])+:(?!0\))' + (Get-DvCountPattern -Max '2147483647') + '\))?\z'
+        $uncut = { param([int]$at) $at -lt $last -and (Get-DvLogRecordDiscardedText -Line $rawLines[$at]) -cmatch $location }
+        # how many records name the measured Play, and how many sum it up (in any case, as the session readers find theirs), and the line of each, and of the header.
+        # A summary or a batch of another Play is passed over only when the whole line is one: its one session is another, written as the app writes it.
+        $invariant = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+        $play = '(?!0(?![0-9]))' + (Get-DvCountPattern -Max '18446744073709551615')   # the app counts its Plays in 64 bits, from 1
+        $another = ' session=(?!' + $session + ' )(?<play>' + $play + ') '
+        $otherSummary = [regex]::new($script:DvRecordStart + 'playback_smoke\.summary' + $another + '(?!.*(?<!' + $script:DvNameChar + ')[sS][eE][sS][sS][iI][oO][nN](?!' + $script:DvNameChar + '))', $invariant)
+        $header = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoffs session=' + $session + ' ', $invariant)
+        $marks = 0
+        $summaries = 0
+        $markAt = $summaryAt = $headerAt = -1
+        $marker = [regex]::new($script:DvRecordStart + 'playback_smoke\.(?:(?<mark>measured_session)|summary)(?!' + $script:DvNameChar + ')', $script:DvCi)
+        for ($i = 0; $i -lt $bodies.Count; $i++) {
+            $body = $bodies[$i]
+            if ($body.IndexOf('playback_smoke.', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            if ($header.IsMatch($body)) { $headerAt = $i; continue }
+            $m = $marker.Match($body)
+            if (-not $m.Success) { continue }
+            if ($m.Groups['mark'].Success) { $marks++; $markAt = $i }
+            elseif (-not ($otherSummary.IsMatch($body) -and (& $uncut $i))) { $summaries++; $summaryAt = $i }
+        }
+        $measured = Get-DvSmokeSummaryFields -LogText $LogText
+        $shown = $measured.fields['presented_frames']
+        if ($read.unreadable) { $reason = "the measured session's playback_smoke.handoffs record is unreadable ($($read.count) records)" }
+        elseif (-not $read.found) { $reason = 'the run log has no playback_smoke.handoffs line for the measured session, so this build wrote no frame hand-off record' }
+        # the header's reader takes 03 for 3, so the number that the marker and the summary give is held against it as text
+        elseif ([string]$read.fields['session'] -cnotmatch ('\A' + $play + '\z') -or -not [string]::Equals([string]$measured.session, [string]$read.fields['session'], [StringComparison]::Ordinal)) { $reason = "the run log calls the measured Play $($measured.session) and playback_smoke.handoffs says session=$($read.fields['session']), which is not one number as the app writes it" }
+        elseif ($marks -ne 1 -or $summaries -ne 1) { $reason = "the run log has $marks playback_smoke.measured_session lines and $summaries playback_smoke.summary lines of that session, not one of each, so it does not say which Play the record is of" }
+        elseif (-not ($markAt -lt $summaryAt -and $summaryAt -lt $headerAt)) { $reason = 'the run log does not hold playback_smoke.measured_session, playback_smoke.summary and playback_smoke.handoffs in the order in which the app writes them' }
+        elseif ($null -eq $rows -or $rows -lt 1) { $reason = "playback_smoke.handoffs says rows=$($read.fields['rows']), so the record holds no frame" }
+        elseif ($rows -gt $script:DvHandoffRowLimit) { $reason = "playback_smoke.handoffs says rows=$rows, and the app keeps no more than $($script:DvHandoffRowLimit)" }
+        elseif ([string]$read.fields['seen'] -cne [string]$rows) { $reason = "playback_smoke.handoffs says seen=$($read.fields['seen']) rows=$rows, so the record does not hold every frame" }
+        elseif (-not [string]::Equals([string]$shown, [string]$rows, [StringComparison]::Ordinal)) { $reason = "playback_smoke.summary says presented_frames=$shown and playback_smoke.handoffs says rows=$rows, so the record is not the one of these frames" }
+        elseif ($columns.Count -lt 12 -or $columns.Count -gt $known.Count -or ($columns -join ',') -cne ($known[0..($columns.Count - 1)] -join ',')) { $reason = "playback_smoke.handoffs names columns this reader does not know (cols=$($columns -join ','))" }
+        else {
+            # the batches in the app's order: after the header, each starts at the count of the rows before it and holds eight rows, or the rest
+            # a value is a count that its column can hold, without a sign or a zero before it; only render_input and engine_mode can be -1, for unknown
+            $maxima = @($script:DvHandoffMaxima.Split(','))
+            $row = @(for ($c = 0; $c -lt $columns.Count; $c++) { $(if ($columns[$c] -cin @('render_input', 'engine_mode')) { '(?:-1|' + (Get-DvCountPattern -Max $maxima[$c]) + ')' } else { Get-DvCountPattern -Max $maxima[$c] }) }) -join ','
+            $data = 'first=(?<first>' + (Get-DvCountPattern -Max ([string]($script:DvHandoffRowLimit - 1))) + ') data=(?<data>' + $row + '(?:;' + $row + '){0,7})\z'
+            $rowLine = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch session=' + $session + ' ' + $data, $invariant)
+            $otherBatch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch' + $another + $data, $invariant)
+            $batch = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoff_batch(?!' + $script:DvNameChar + ')', $script:DvCi)
+            # another Play's batch is passed over only as the next one of its own record: its number -> the rows its one header names, and those passed over so far
+            $otherHeader = [regex]::new($script:DvRecordStart + 'playback_smoke\.handoffs' + $another + 'seen=(?<seen>[0-9]{1,20}) rows=(?<rows>[0-9]{1,20}) ', $invariant)
+            $others = @{}
+            [int64]$held = 0
+            $broken = $null
+            for ($i = 0; $i -le $last -and $null -eq $broken; $i++) {
+                $body = $bodies[$i]
+                if ($body.IndexOf('playback_smoke.hand', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                $o = $otherHeader.Match($body)
+                if ($o.Success) {
+                    # the app keeps every row it has seen, up to its limit; a second header, or other counts, is no record of the app, and none of its batches is passed over
+                    $of = $o.Groups['play'].Value
+                    $named = [decimal]$o.Groups['rows'].Value
+                    $others[$of] = $(if (-not $others.ContainsKey($of) -and $named -eq [Math]::Min([decimal]$o.Groups['seen'].Value, [decimal]$script:DvHandoffRowLimit)) { @{ rows = [int64]$named; held = [int64]0 } } else { $null })
+                }
+                if (-not $batch.IsMatch($body)) { continue }
+                $o = $otherBatch.Match($body)
+                $record = $(if ($o.Success) { $others[$o.Groups['play'].Value] } else { $null })
+                if ($null -ne $record -and [int64]$o.Groups['first'].Value -eq $record.held -and $o.Groups['data'].Value.Split(';').Count -eq [Math]::Min([int64]8, $record.rows - $record.held) -and (& $uncut $i)) {
+                    $record.held += $o.Groups['data'].Value.Split(';').Count
+                    continue
+                }
+                $m = $rowLine.Match($body)
+                if ($i -eq $last) { $broken = 'the log ends at the next one, which may be cut short' }
+                elseif ($i -lt $headerAt) { $broken = 'one stands before the header' }
+                elseif (-not $m.Success) { $broken = 'the next one is not whole' }
+                elseif ([int64]$m.Groups['first'].Value -ne $held -or $m.Groups['data'].Value.Split(';').Count -ne [Math]::Min([int64]8, $rows - $held)) { $broken = 'the next one is not the batch that follows' }
+                else { $held += $m.Groups['data'].Value.Split(';').Count }
+            }
+            if ($null -eq $broken -and $held -eq $rows) { $verdict = 'RECORDED' }
+            else { $reason = "playback_smoke.handoffs says rows=$rows, and the playback_smoke.handoff_batch lines hold $held$(if ($null -ne $broken) { ", then $broken" }), so rows are missing" }
+        }
+    }
+    [ordered]@{ requested = $Requested; rows = $rows; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_RECORDED') }
+}
+
 function Get-DvLookLabelEvidence {
     <#
     .SYNOPSIS
@@ -4530,8 +4672,15 @@ function Read-DvEvidenceSet {
             $parsed = @{}
             foreach ($pair in @(@('summaryJsonSha256', 'summary'), @('evidenceManifestSha256', 'manifest'), @('resultJsonSha256', 'result'), @('umRunJsonSha256', 'umRun'), @('contactFramesJsonSha256', 'contactFrames'))) {
                 if (-not $bytes.ContainsKey($pair[0])) { continue }
-                try { $parsed[$pair[1]] = (ConvertTo-DvText $bytes[$pair[0]]) | ConvertFrom-Json -ErrorAction Stop }
+                $twice = $null
+                try {
+                    $text = ConvertTo-DvText $bytes[$pair[0]]
+                    $twice = Get-DvJsonTextRepeatedMember -Text $text
+                    $parsed[$pair[1]] = $text | ConvertFrom-Json -ErrorAction Stop
+                }
                 catch { $invalid.Add("EVIDENCE_UNPARSABLE: $($script:EvidenceFileMap[$pair[0]]) is not valid JSON") }
+                # PLAYBACK-FRAME-HANDOFF-LAND-1 r43 (pass 20 on e5497ffd, A1): `"frameHandoffs":true,"frameHandoffs":null` read as a leg that was not asked
+                if ($null -ne $twice) { $invalid.Add("EVIDENCE_DUPLICATE_MEMBER: $($script:EvidenceFileMap[$pair[0]]) names '$(ConvertTo-DvEscapedText $twice)' more than once in one object; ConvertFrom-Json keeps only the last, so the file contradicts itself") }
             }
             if ($invalid.Count -eq 0) {
                 $res.summary = $parsed['summary']; $res.result = $parsed['result']; $res.umRun = $parsed['umRun']
@@ -7980,6 +8129,11 @@ function Test-DvReceiptValid {
     if ($textFacts.unreadable) { $invalid.Add('DISPLAY_PATH_TEXT_UNREADABLE: the receipt text is not strict JSON the display-path reader can inspect (System.Text.Json default options: depth 64, no comments, an object root), so a duplicate venue or venue.displayPath member cannot be ruled out') }
     # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A6): the same for the playbackDebayer block (text the reader cannot inspect is INVALID above)
     if (Test-DvReceiptTextRepeatsDebayer -ReceiptText $ReceiptText) { $invalid.Add('PLAYBACK_DEBAYER_DUPLICATE_MEMBER: the receipt text names playbackDebayer, or a member of it, more than once; ConvertFrom-Json keeps only the last, so the receipt contradicts itself') }
+    # PLAYBACK-FRAME-HANDOFF-LAND-1 r43 (pass 20 on e5497ffd, A1): and for every other member (text the reader cannot inspect is INVALID above)
+    if (-not [string]::IsNullOrEmpty($ReceiptText) -and -not $textFacts.unreadable) {
+        $twice = Get-DvJsonTextRepeatedMember -Text $ReceiptText
+        if ($null -ne $twice) { $invalid.Add("RECEIPT_DUPLICATE_MEMBER: the receipt text names '$(ConvertTo-DvEscapedText $twice)' more than once in one object; ConvertFrom-Json keeps only the last, so the receipt contradicts itself") }
+    }
 
     $subject = Get-DvProp $Receipt 'subject'
     $clipId = [string](Get-DvProp $subject 'clipId')
@@ -8271,6 +8425,20 @@ function Test-DvReceiptValid {
             # CUDA-HEADROOM-1: an unpaced leg the app did not run unpaced is the pace wall, not throughput (Get-DvUnpacedEvidence).
             $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $ev.logText
             if ($unpacedVerdict.blocks) { $invalid.Add("UNPACED_NOT_HONOURED: $($unpacedVerdict.reason); a paced run is no throughput measurement") }
+            # PLAYBACK-FRAME-HANDOFF-LAND-1 r40: a leg that was asked for the frame hand-off record must be backed by the hashed run log. The switch is the runner's own: no spec
+            # and no summary names it, but the hashed um-run.json does (adversary pass on a82b6f47, A5). So a receipt whose block is gone, null or given twice is found out, and
+            # so is a block for a leg that was not asked. A receipt and an um-run.json that both do not have the member are an ordinary leg; one that is there and null is not.
+            $storedHandoffs = @(Get-DvObjectMembersNamed $Receipt 'frameHandoffs')
+            $askedHandoffs = @(Get-DvObjectMembersNamed $ev.umRun 'frameHandoffs')
+            if ($storedHandoffs.Count -gt 0 -or $askedHandoffs.Count -gt 0) {
+                $storedFrameHandoffs = $(if ($storedHandoffs.Count -eq 1) { $storedHandoffs[0].Value } else { $null })
+                if (-not ($askedHandoffs.Count -eq 1 -and $askedHandoffs[0].Value -is [bool] -and $askedHandoffs[0].Value)) { $invalid.Add('FRAME_HANDOFFS_NOT_FROM_EVIDENCE: the hashed um-run.json does not say that the leg was asked for the frame hand-off record') }
+                $frameHandoffsVerdict = Get-DvFrameHandoffsEvidence -Requested $true -LogText $ev.logText
+                if ($frameHandoffsVerdict.blocks) { $invalid.Add("FRAME_HANDOFFS_NOT_RECORDED: $($frameHandoffsVerdict.reason); a leg without the evidence it was asked for does not pass") }
+                foreach ($f in @('requested', 'rows', 'verdict')) {
+                    if (-not (Test-DvJsonEquivalent (Get-DvProp $storedFrameHandoffs $f) $frameHandoffsVerdict[$f])) { $invalid.Add("FRAME_HANDOFFS_NOT_FROM_EVIDENCE: frameHandoffs.$f is not what the hashed run log derives") }
+                }
+            }
             # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r1: a receipt that CLAIMS the look ran (lookAssistOn true) must be backed by the hashed evidence -- the app's own run log says
             # look_assist_enabled=1, the hashed summary.json says the look was forced and the flavor the app reported is the one requested, and lookAssistFlavor is that flavor.
             # Only the claim is re-derived (a receipt that predates the field, or says false, claims nothing); the leg TYPE binding above is untouched.
@@ -9155,6 +9323,36 @@ $script:TailCreditPaintBases = @('gl_window_paint', 'gl_viewport_paint', 'pixmap
 $script:CriteriaDerivedOnlyMetrics = @('conformTailUnpaintedAtCloseFrames', 'conformTailInFlightCreditedFrames', 'conformTailInFlightCreditNote',
     'conformFrozenTailFrames', 'conformTailAllowanceFrames', 'conformPaintStepsImpliedMaxJump')
 
+function Get-DvJsonRepeatedMember {
+    # PLAYBACK-FRAME-HANDOFF-LAND-1 r43: the one reader of repeated members. The name of a member that some object, at any depth under -Element, holds more than once
+    # (letter case ignored, as Get-DvProp reads names; JSON escapes decoded), or $null. ConvertFrom-Json keeps only the last of them. An empty name is a name, so compare
+    # the answer with $null. Throws on a name that cannot be read back (an escaped lone surrogate): no repeat can be ruled out.
+    param([System.Text.Json.JsonElement]$Element)
+    $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+    $pending.Push($Element)
+    while ($pending.Count -gt 0) {
+        $el = $pending.Pop()
+        if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+            $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($p in $el.EnumerateObject()) {
+                $name = $p.Name
+                if ($null -eq $name) { throw 'a member name cannot be read back' }
+                if (-not $names.Add($name)) { return $name }
+                $pending.Push($p.Value)
+            }
+        }
+        elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
+    }
+    $null
+}
+
+function Get-DvJsonTextRepeatedMember {
+    # Get-DvJsonRepeatedMember over a text. Strict JSON, to the depth that ConvertFrom-Json reads (1024). Throws on a text it cannot read, so that is never "none".
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text, [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024 })
+    try { Get-DvJsonRepeatedMember -Element $doc.RootElement } finally { $doc.Dispose() }
+}
+
 function ConvertFrom-DvStrictJsonBytes {
     <#
     .SYNOPSIS
@@ -9173,19 +9371,7 @@ function ConvertFrom-DvStrictJsonBytes {
         $doc = [System.Text.Json.JsonDocument]::Parse($text)
         try {
             if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
-            $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
-            $pending.Push($doc.RootElement)
-            while ($pending.Count -gt 0) {
-                $el = $pending.Pop()
-                if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-                    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-                    foreach ($p in $el.EnumerateObject()) {
-                        if (-not $names.Add($p.Name)) { return $null }
-                        $pending.Push($p.Value)
-                    }
-                }
-                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
-            }
+            if ($null -ne (Get-DvJsonRepeatedMember -Element $doc.RootElement)) { return $null }
         }
         finally { $doc.Dispose() }
         $parsed = $text | ConvertFrom-Json -ErrorAction Stop
@@ -10642,7 +10828,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvLegSpecTextRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvFrameHandoffsEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

@@ -56,6 +56,9 @@ param(
     # summary table. -Venue / -SourceCommit / -BuildManifestSha256 are mandatory for a leg and for a set that runs (checked by hand in set mode, because -PlanOnly needs none).
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][Parameter(ParameterSetName = 'Set')][ValidateSet('bachelor', 'ultra-magnus')][string]$Venue,
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][string]$LegSpec,
+    # PLAYBACK-FRAME-HANDOFF-LAND-1: record every frame hand-off of THIS leg's Play (generator -FrameHandoffs). One leg at a time, never a set. An export leg plays nothing, so it has no
+    # effect there. Absent: the generated job is the text it always was. A leg whose run log does not hold the record it asked for is INVALID (FRAME_HANDOFFS_NOT_RECORDED).
+    [Parameter(ParameterSetName = 'Leg')][switch]$FrameHandoffs,
     # The leg set to run, by name: tools\profiling\dual-venue\legsets\<name>.json (e.g. display-matrix).
     [Parameter(ParameterSetName = 'Set', Mandatory = $true)][ValidatePattern('^[a-z0-9][a-z0-9-]{1,62}$')][string]$LegSet,
     # How many times the set's cells are walked (repeat 1 forward, repeat 2 back, ...: the cells are interleaved across repeats).
@@ -613,6 +616,7 @@ try {
     $gen['ExpectedScaleRequest'] = [int]$scale.acceptedEffectiveScale
     # DUAL-VENUE-DISPLAY-MATRIX-1: a windowed leg makes the generator pass the app's --windowed. A full-screen leg passes nothing, so its job is the text it always was.
     if ($display.requestedMode -ceq 'windowed') { $gen['DisplayMode'] = 'windowed' }
+    if ($FrameHandoffs) { $gen['FrameHandoffs'] = $true }   # PLAYBACK-FRAME-HANDOFF-LAND-1 (an export leg replaces this table below)
     if ($OfflineTestMode -and -not [string]::IsNullOrWhiteSpace($VenueTablePath)) { $gen['VenueTablePath'] = $VenueTablePath }
     if ($null -ne $spec.PSObject.Properties['generatorArgs']) {
         if ($spec.generatorArgs.PSObject.Properties['telemetryArm']) { $gen['TelemetryArm'] = [string]$spec.generatorArgs.telemetryArm }
@@ -933,7 +937,9 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     # The job's exit code and RESULT token are not in any file the job wrote: record them as a hashed file too, so the outcome is
     # re-derivable (a capture that exited non-zero is not evidence).
     $umRunLocal = Join-Path $evidenceDir 'um-run.json'
-    $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token } | ConvertTo-Json -Compress) + "`n")
+    $umRunRecord = [ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token }
+    if ($FrameHandoffs) { $umRunRecord['frameHandoffs'] = $true }   # PLAYBACK-FRAME-HANDOFF-LAND-1 r40: no file of the job says that the record was asked for
+    $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(($umRunRecord | ConvertTo-Json -Compress) + "`n")
     Invoke-DvCollect 'write' $umRunLocal { [IO.File]::WriteAllBytes($umRunLocal, $umRunBytes) }
     $receipt.evidence.umRunJsonSha256 = Get-DvSha256OfBytes $umRunBytes
     $summaryLocal = Join-Path $evidenceDir 'summary.json'
@@ -1232,6 +1238,16 @@ $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $runLogText
 if ($outcome -in @('PASS', 'FAIL') -and $unpacedVerdict.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but UNPACED_NOT_HONOURED: $($unpacedVerdict.reason). A paced run is no throughput measurement"
     $outcome = 'INVALID'
+}
+# PLAYBACK-FRAME-HANDOFF-LAND-1 r40, FAIL CLOSED: a leg run with -FrameHandoffs counts only when the measured session's own record is in the run log. A build from before the
+# record ignores its variable and writes nothing: a typed INVALID with the missing part named, never a PASS or FAIL. Without the switch nothing is read and nothing is added.
+if ($FrameHandoffs) {
+    $frameHandoffsVerdict = Get-DvFrameHandoffsEvidence -Requested $true -LogText $runLogText
+    $receipt['frameHandoffs'] = [ordered]@{ requested = $true; rows = $frameHandoffsVerdict.rows; verdict = $frameHandoffsVerdict.verdict }
+    if ($outcome -in @('PASS', 'FAIL') -and $frameHandoffsVerdict.blocks) {
+        $detail = "INVALID: the job result was $outcome ($detail) but FRAME_HANDOFFS_NOT_RECORDED: $($frameHandoffsVerdict.reason). A leg without the evidence it was asked for does not pass"
+        $outcome = 'INVALID'
+    }
 }
 # VENUE-LEG-PLAYBACK-MAX-THREADS-ARG-1, FAIL CLOSED: a leg that asks for a worker-thread cap of n counts only when the measured session's own worker count and the
 # job's proof fields all say n; a mismatch or an unreadable count is a typed INVALID, never a PASS or FAIL. A leg that does not ask for it is INVALID only under an inherited thread-count variable.

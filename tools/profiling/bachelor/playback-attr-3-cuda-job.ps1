@@ -452,6 +452,11 @@ param(
     # land in the run log after the Play stops). Absent: nothing is set and the emitted job is the text it was before this parameter.
     [switch]$PresentTrace,
 
+    # PLAYBACK-FRAME-HANDOFF-LAND-1: the app's opt-in per-frame hand-off record (MLVAPP_PLAYBACK_FRAME_HANDOFFS=1: which frame, size, pipeline and CPU
+    # debayer each present had, and the swap ring; written to the run log after the Play stops, read by tools/profiling/playback_handoffs.py).
+    # Absent: nothing is set and the emitted job is the text it was before this parameter.
+    [switch]$FrameHandoffs,
+
     # PLAYBACK-STARTUP-WAIT-PREWARM-1: the app's opt-in first-present identity capture (MLVAPP_SMOKE_FIRST_PRESENT_CAPTURE=1: the paused start
     # frame before the measured Play and the first present after its swap, both into the contact-sheet dir as identity-*). Absent: nothing is
     # set and the emitted job is the text it was before this parameter.
@@ -7081,6 +7086,16 @@ if ($PresentTrace) {
     })
 }
 
+# PLAYBACK-FRAME-HANDOFF-LAND-1: the same env-list site gains the frame hand-off flag, only when asked.
+if ($FrameHandoffs) {
+    $handoffAnchor = [regex]"(?<ind>[ \t]*)'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=1',(?<nl>\r?\n)"
+    if ($handoffAnchor.Matches($text).Count -ne 1) { throw 'DUAL_VENUE_FRAME_HANDOFFS_ANCHOR_MISSING the job template has no single env-list site to add MLVAPP_PLAYBACK_FRAME_HANDOFFS to' }
+    $text = $handoffAnchor.Replace($text, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($m)
+        $m.Value + $m.Groups['ind'].Value + "'MLVAPP_PLAYBACK_FRAME_HANDOFFS=1'," + $m.Groups['nl'].Value
+    })
+}
+
 # PLAYBACK-STARTUP-WAIT-PREWARM-1: the same env-list site gains the first-present identity capture flag, only when asked.
 if ($FirstPresentCapture) {
     $identityAnchor = [regex]"(?<ind>[ \t]*)'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=1',(?<nl>\r?\n)"
@@ -8813,6 +8828,7 @@ $clipContentSha256 = if ($isFixtureRehearsal) {
     playbackConform = $(if ($PlaybackConform -ne '') { $PlaybackConform } else { $null })
     cudaLaunchTimingMinMs = $(if ($CudaLaunchTimingMinMs -ge 0) { $CudaLaunchTimingMinMs } else { $null })
     presentTrace = [bool]$PresentTrace
+    frameHandoffs = [bool]$FrameHandoffs
     firstPresentCapture = [bool]$FirstPresentCapture
     unpaced = [bool]$Unpaced
     disablePrepPointwiseFast = [bool]$DisablePrepPointwiseFast

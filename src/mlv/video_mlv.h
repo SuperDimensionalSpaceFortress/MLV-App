@@ -230,7 +230,8 @@ static inline int mlvLookAssistEvidenceEnabled(void)
 int mlvLastRenderDecodeFailed(void);
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);
 /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: valid on the calling thread right after getMlvProcessedFrame8 / 16 or their
- * Scaled forms (the ...FromRaw16 / ...FromReconnedRaw16 entries never set or reset it), while that clip is still open.
+ * Scaled forms (the ...FromRaw16 / ...FromReconnedRaw16 entries never set or reset it), and after getMlvRawFrameDebayered or
+ * getMlvRawFrameFloat called on their own, while that clip is still open.
  * 1 = the output is not a picture (no memory for the debayer or a buffer, or a raw read that failed): do not write or
  * keep it. 0 for a frame that mlvFrameIsKnownBad() reports by the time this is asked, whoever found it unreadable: ask
  * that function, after this one, and ask this one once per render. A render that sets it has stored no processed
@@ -583,6 +584,17 @@ double getMlvLastLlrawprocMilliseconds(void);
 double getMlvLastRawFloatConvertMilliseconds(void);
 double getMlvLastDebayeredFrameMilliseconds(void);
 void resetMlvLastDebayerStageMilliseconds(void);
+/* Observations are thread-local to one render attempt. A cache hit is
+ * distinct from fresh execution. Other threads and unobserved paths do
+ * not establish which algorithm produced the displayed pixels.
+ * Off by default, and then no call below touches the thread-local state. Set it
+ * once, before any thread renders. */
+void mlvSetCpuDebayerObservation(int on);
+enum { MLV_CPU_UNOBSERVED, MLV_CPU_BILINEAR, MLV_CPU_AMAZE, MLV_CPU_CACHE, MLV_CPU_AMBIGUOUS };
+void mlvBeginCpuDebayerObservation(const mlvObject_t *video, uint64_t frame);
+void mlvNoteCpuDebayerCacheHit(const mlvObject_t *video, uint64_t frame);
+void mlvNoteCpuBilinearKernel(int width, int height);
+int mlvEndCpuDebayerObservation(void);
 double getMlvLastDebayerWbPrepareMilliseconds(void);
 double getMlvLastDebayerCaMilliseconds(void);
 double getMlvLastDebayerKernelMilliseconds(void);

@@ -81,6 +81,44 @@ inline bool nextBadFrameRedraw( int64_t *redraws, uint64_t frames, int64_t rende
     return true;
 }
 
+// PLAYBACK-FRAME-HANDOFF-LAND-1 r30: drawFrame is about to render another source than the one the slot's texture was made from,
+// by the decode worker or by an earlier attempt. The window would show that texture instead of the new picture, so the slot
+// forgets it, together with what the earlier attempt said about its debayer. The retained device picture and the offload slot
+// stay: enqueueSlotRetainedBayerReleaseLocked still has to release them, and without a candidate nothing shows them.
+template <typename Slot>
+inline void dropTextureOfOtherSource( Slot &slot )
+{
+    slot.usedGpuBilinearDebayer = false;
+    slot.gpuBilinearFallbackReason.clear();
+    slot.gpuBilinearRendererDescription.clear();
+    slot.usedGpuAmazeDebayer = false;
+    slot.gpuAmazeFallbackReason.clear();
+    slot.gpuAmazeRendererDescription.clear();
+    slot.gpuAmazeTexturePresentCandidate = false;
+    slot.gpuAmazeTextureRawFrame.clear();
+    slot.gpuAmazeTextureWidth = 0;
+    slot.gpuAmazeTextureHeight = 0;
+    slot.gpuAmazeTextureBlackLevel = 0;
+    slot.gpuAmazeTextureWbMultipliers = {{1.0, 1.0, 1.0}};
+    slot.gpuPlaybackReconTexturePresentCandidate = false;
+    slot.gpuPlaybackReconTextureNoReadbackCandidate = false;
+    slot.gpuPlaybackReconTextureInputBayerFrame.clear();
+    slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16 = false;
+    slot.gpuPlaybackReconTextureBayerFrame.clear();
+    slot.gpuPlaybackReconTextureState = {};
+    slot.gpuPlaybackReconTextureWidth = 0;
+    slot.gpuPlaybackReconTextureHeight = 0;
+    slot.gpuPlaybackReconTextureBlackLevel = 0;
+    slot.gpuPlaybackReconTextureWbMultipliers = {{1.0, 1.0, 1.0}};
+    // Keys that an attempt sets only when it applies. The next attempt would not take them back.
+    for( const QString &key : { QStringLiteral("gpu_amaze_debayer_active"), QStringLiteral("gpu_amaze_texture_present_candidate"),
+                                QStringLiteral("gpu_playback_recon_amaze_texture_present_candidate"),
+                                QStringLiteral("render_thread_cpu_amaze_debayer_skipped_for_gpu_tex_nr"),
+                                QStringLiteral("render_thread_processed8_skipped_for_gpu_tex_nr"),
+                                QStringLiteral("cpu_dualiso_reduced_recon_consumed") } )
+        slot.stageTimingTelemetry.remove( key );
+}
+
 // Status-bar text for the bad-frame count; empty when the clip has none.
 inline QString skippedStatusText( uint64_t badCount )
 {

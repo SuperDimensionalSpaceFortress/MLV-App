@@ -13407,6 +13407,51 @@ TEST(DualIsoPipeline, Phase4B_PreDualIsoFixCompletedTelemetryIsClearedOnProcesse
     ASSERT_EQ(0.0, llrpGetLastPreDualIsoFixMilliseconds());
 }
 
+// PLAYBACK-FRAME-HANDOFF-LAND-1 r13 (A5): a finished frame taken from the processed8 cache or from either processed16 cache
+// is one cache hit for the attempt that asked for it: never "unobserved", and never two notes ("ambiguous"). A render
+// that ran is no hit. Mutation: dropping any one of the three mlvNoteCpuDebayerCacheHit calls beside those returns fails here,
+// and so does a second note on the 8-bit entry's way through a finished processed16 frame.
+TEST(DualIsoPipeline, AFinishedFrameFromAnyProcessedCacheIsObservedOnceAsACacheHit)
+{
+    ScopedPlaybackPathTestState playbackPathState(
+        ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
+    ScopedAggressivePreviewMode aggressivePreview(0);
+
+    MlvPipelineFixture fixture;
+    QString error_message;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error_message));
+    ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"), &error_message));
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+    fixture.processing()->use_cam_matrix = 0;   // the 8-bit entry then goes through processed16
+    ASSERT_TRUE(processingCanUseDirect8BitOutput(fixture.processing()) == 0);
+    ASSERT_TRUE(getMlvFrames(fixture.video()) >= 2);
+    struct ObservationOn   // off by default; the app sets it once at its start
+    {
+        ObservationOn() { mlvSetCpuDebayerObservation(1); }
+        ~ObservationOn() { mlvSetCpuDebayerObservation(0); }
+    } const observationOn;
+
+    const auto observe = [&](uint64_t frame, auto render) {
+        mlvBeginCpuDebayerObservation(fixture.video(), frame);
+        ASSERT_FALSE(render(frame).empty());
+        return mlvEndCpuDebayerObservation();
+    };
+    const auto full16 = [&](uint64_t frame) { return fixture.renderFrame16(frame, 1); };
+    const auto full8 = [&](uint64_t frame) { return fixture.renderFrame8(frame, 1); };
+
+    ASSERT_TRUE(observe(0, full16) != int(MLV_CPU_CACHE));
+    ASSERT_EQ(int(MLV_CPU_CACHE), observe(0, full16));   // the current processed16 frame
+    ASSERT_TRUE(observe(1, full16) != int(MLV_CPU_CACHE));
+    ASSERT_EQ(int(MLV_CPU_CACHE), observe(0, full16));   // a kept slot: the current frame was 1
+    ASSERT_EQ(int(MLV_CPU_CACHE), observe(0, full8));    // the 8-bit entry through the finished processed16 frame
+    ASSERT_EQ(0, getMlvLastProcessed8CacheHit());
+    ASSERT_EQ(int(MLV_CPU_CACHE), observe(0, full8));    // the processed8 cache
+    ASSERT_EQ(1, getMlvLastProcessed8CacheHit());
+    // Outside an attempt (exports, grabs, workers) a hit leaves nothing behind.
+    ASSERT_FALSE(full8(0).empty());
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), mlvEndCpuDebayerObservation());
+}
+
 // PROD-TELEMETRY-DURATION-AS-PROOF-3b round 2: the per-entry reset at the top of mlv_render_scaled_rgb16_from_raw
 // (reached through getMlvProcessedFrame8ScaledFromRaw16 -> mlv_render_processed_frame8_direct_with_processing_from_raw)
 // had no covering test. The second render goes through a phase-4b scaled-buffer path (x2 aggressive, no raw fixes ->

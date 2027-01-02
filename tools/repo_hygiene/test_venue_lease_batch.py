@@ -4299,11 +4299,21 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
 
 # LEASE-BATCH-MULTI-BUILD-1: a wrapper around fake-leg.ps1 that records the build, backend and spec each leg was called with, then runs the fake leg unchanged.
 FAKE_LEG_ARGS = r"""
-param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$LeaseBatch = '', [string]$ExpectSpecSha256 = '')
-Add-Content -LiteralPath $env:FAKE_LEG_ARGS -Value (([ordered]@{ leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec); sourceCommit = $SourceCommit; buildManifestSha256 = $BuildManifestSha256; backend = $Backend; leaseBatch = $LeaseBatch }) | ConvertTo-Json -Compress)
+param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$LeaseBatch = '', [string]$ExpectSpecSha256 = '', [switch]$FrameHandoffs)
+Add-Content -LiteralPath $env:FAKE_LEG_ARGS -Value (([ordered]@{ leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec); sourceCommit = $SourceCommit; buildManifestSha256 = $BuildManifestSha256; backend = $Backend; leaseBatch = $LeaseBatch; frameHandoffs = $PSBoundParameters.ContainsKey('FrameHandoffs') }) | ConvertTo-Json -Compress)
+$null = $PSBoundParameters.Remove('FrameHandoffs')   # the wrapped fake leg has no such parameter
 & (Join-Path $PSScriptRoot 'fake-leg.ps1') @PSBoundParameters
 exit $LASTEXITCODE
 """
+
+
+# PLAYBACK-FRAME-HANDOFF-LAND-1 r40: a leg that meets a busy venue at its first call, and then judges the log of its build by the rule of the real leg.
+FAKE_LEG_JUDGES_LOG = FAKE_LEG_ARGS.replace("$null = $PSBoundParameters.Remove(", r"""Import-Module 'MODULE_PATH' -Force -DisableNameChecking
+$first = @(Get-Content -LiteralPath $env:FAKE_LEG_ARGS).Count -eq 1
+$log = [IO.File]::ReadAllText((Join-Path $env:FAKE_LEG_ROOT "log-$SourceCommit.txt"))
+$blocks = (Get-Command Get-DvFrameHandoffsEvidence -ErrorAction SilentlyContinue) -and (Get-DvFrameHandoffsEvidence -Requested ([bool]$FrameHandoffs) -LogText $log).blocks
+$env:FAKE_LEG_OUTCOMES = $(if ($first) { 'VENUE_NOT_QUIESCENT' } elseif ($blocks) { 'INVALID' } else { 'PASS' })
+$null = $PSBoundParameters.Remove(""", 1)
 
 
 @requires_windows_pwsh
@@ -4417,6 +4427,40 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         kept = json.loads((self.run_dir / "leg-plan.json").read_text(encoding="utf-8"))
         self.assertEqual([x["arm"] for x in kept["legs"]], ["A", "B", "A", "B"])
         self.assertEqual(sorted((s["sourceCommit"], s["state"]) for s in kept["builds"]), [(a, "STAGED"), (b, "STAGED")])
+
+    def test_the_frame_handoff_switch_reaches_every_leg_of_the_plan_and_its_retry_only_when_asked(self) -> None:
+        # PLAYBACK-FRAME-HANDOFF-LAND-1: -FrameHandoffs is handed to every leg, an in-lease retry included; without it no leg sees the argument at all
+        for extra, want in (((), False), (("-FrameHandoffs",), True)):
+            with self.subTest(extra=extra):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                self._stage_case()
+                plan = self.write_plan([self.item(self.specs[0], "A", self.commit_a), self.item(self.specs[1], "B", self.commit_b)])
+                r = self.run_plan(plan, *extra, FAKE_LEG_OUTCOMES="VENUE_NOT_QUIESCENT,PASS,PASS")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([c["frameHandoffs"] for c in self.leg_calls()], [want] * 3)
+
+    def test_a_leg_of_the_plan_or_its_retry_without_the_frame_record_does_not_pass(self) -> None:
+        # PLAYBACK-FRAME-HANDOFF-LAND-1 r40, blocker 2 of sol's review of 60cff145: build A is from before the record. The leg here judges its log by the rule of the real leg
+        # (Get-DvFrameHandoffsEvidence), and its first try meets a busy venue, so what is judged is the retry in the same lease.
+        head = "playback_smoke.measured_session id=3\nplayback_smoke.summary session=3 reason=play-stop presented_frames=1\n"
+        cols = "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter"
+        record = (f"playback_smoke.handoffs session=3 seen=1 rows=1 cols={cols} start_qpc_ms=86.000 stop_qpc_ms=427.000 closed_qpc_ms=427.000 closed_cut_in=1 cut_in_moved=0\n"
+                  "playback_smoke.handoff_batch session=3 first=0 data=14,0,0,0,1808,2268,0,0,1,0,1,0\ninteraction_trace event=play.toggled.end checked=0\n")
+        leg = self.tmp / "fake-leg-judges-log.ps1"
+        leg.write_text(FAKE_LEG_JUDGES_LOG.replace("MODULE_PATH", psq(ROOT / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1")), encoding="utf-8")
+        for extra, want in (((), ["PASS", "PASS"]), (("-FrameHandoffs",), ["INVALID", "PASS"])):
+            with self.subTest(extra=extra):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                self._stage_case()
+                (self.case / f"log-{self.commit_a}.txt").write_text(head, encoding="utf-8")
+                (self.case / f"log-{self.commit_b}.txt").write_text(head + record, encoding="utf-8")
+                plan = self.write_plan([self.item(self.specs[0], "A", self.commit_a), self.item(self.specs[1], "B", self.commit_b)])
+                args, env = self.plan_cmd(plan, *extra)
+                args[args.index("-LegScript") + 1] = str(leg)
+                r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=env)
+                calls = self.leg_calls()
+                self.assertEqual([c["sourceCommit"] for c in calls], [self.commit_a, self.commit_a, self.commit_b], r.stdout + r.stderr)
+                self.assertEqual([leg_row["outcome"] for leg_row in batch_result(r.stdout)["legs"]], want)
 
     def test_the_plan_runs_as_given_without_the_interleave_option(self) -> None:
         r = self.run_plan(self.ab_block_plan())
