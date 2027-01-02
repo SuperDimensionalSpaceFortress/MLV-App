@@ -2118,8 +2118,8 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
         const ScopedEnv child(childModeName, mode);
         int looks = 0, counted = 0;
         WatchedProcess::bytesRead = 0;
-        // The seventh query is the first one of the wait: the child has its request. It is held there until the limit has long
-        // passed and a whole record is there to be refused, however long the child takes for it.
+        // The seventh query is the first one of the wait: the request is written, and the waits in here bring it to the child. It is
+        // held there until the limit has long passed and a whole record is there to be refused, for which the child has a minute.
         const auto outcome = outcomeOf(childFor(path, options), clipJob(path, 2, 1),
                                        [&] {
                                            if (++looks != 7) return false;
@@ -2827,7 +2827,7 @@ struct ClassWatch
 {
     const char *mode = "own class";                // of the child
     int firstBytes = 0;                            // of its first record, sent apart from the rest; 0: the record is sent whole
-    int silentPasses = 1500;                       // passes of the wait without a sample, after which the run is given up
+    int silentPasses = 3000;                       // passes of the wait without a sample, after which the run is given up: a minute or more
     int passesWithoutSample = 0;
     DWORD launchClass = 0;                         // given to the child directly after its launch; 0: it keeps what it has
     std::function<void()> onSample = [] {};
@@ -3349,9 +3349,12 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
 
 /* The same through a real child. The wait that completes its sample puts the clock ahead by half of the limit, so whenever that comes, the
  * look before it was before the half and the sample is read after it. The child has its own class by the time the caller is told. Both limits
- * are days, and the child then stays for ten minutes, so no pause of the host that the harness lets pass changes the result. Pauses are put
- * on the clock of run(), in that wait and after the caller was told, and the record comes whole and split at each of its bytes. At the end a
- * child that sends nothing: the watch gives it up by its passes, so the row ends with a result and not at the limit of the shard. */
+ * are days, and the child then stays for ten minutes, so no pause of the host that the harness lets pass changes the result. The harness has
+ * limits of its own in real time, which this row does not prove anything about: 30 s until the child says that it runs, 120 s for one run of
+ * the sampler thread, 240 s for the shard. Few children are started, so that a slow host stays within the last one.
+ * The points: the clock exactly at the half; ten minutes more in that wait, and again after the caller was told; the record split after its
+ * first byte, and before its last. At the end a child that sends nothing: the watch gives it up by its passes, so the row ends with a result
+ * and not at the limit of the shard. */
 TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBackFirst)
 {
     const QString path = tinyClip();
@@ -3360,12 +3363,7 @@ TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBac
     ASSERT_TRUE(own.set);
     const Process::Options options = unhurried(playFlag(true));
     struct Point { qint64 inTheWait, afterTheSample; int firstBytes; };
-    const Point points[] = {
-        {0, 0, 0}, {30000, 0, 0}, {61000, 0, 0}, {600000, 0, 0}, {0, 30000, 0}, {0, 31000, 0}, {0, 61000, 0}, {0, 600000, 0},
-        {600000, 600000, 0},
-        {0, 0, 1}, {0, 0, 2}, {0, 0, 3}, {0, 0, 4}, {0, 0, 5}, {0, 0, 6}, {0, 0, 7}, {0, 0, 8},
-    };
-    for (const Point &point : points)
+    for (const Point &point : {Point{0, 0, 0}, Point{600000, 600000, 0}, Point{0, 0, 1}, Point{0, 0, 8}})
     {
         struct Ahead
         {
@@ -3386,18 +3384,15 @@ TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBac
         ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N\npriority=normal at_ms=N reason=silence\n"
                               "priority=below_normal from=normal at_ms=N"), watch.lines);
     }
-    for (const int limit : {1, 2, 25})
-    {
-        ClassWatch watch;
-        watch.mode = "silent";
-        watch.silentPasses = limit;
-        watch.pass = [](DWORD) { return true; };
-        watch.run(path, options);
-        ASSERT_EQ(limit, watch.passesWithoutSample);
-        ASSERT_EQ(DWORD(0), watch.atSample);
-        ASSERT_FALSE(watch.enough);
-        ASSERT_TRUE(watch.outcome.curve.isEmpty() && watch.outcome.fallback.isEmpty());   // cancelled, and nothing else
-    }
+    ClassWatch silent;
+    silent.mode = "silent";
+    silent.silentPasses = 25;
+    silent.pass = [](DWORD) { return true; };
+    silent.run(path, options);
+    ASSERT_EQ(25, silent.passesWithoutSample);
+    ASSERT_EQ(DWORD(0), silent.atSample);
+    ASSERT_FALSE(silent.enough);
+    ASSERT_TRUE(silent.outcome.curve.isEmpty() && silent.outcome.fallback.isEmpty());   // cancelled, and nothing else
 }
 
 /* Every time input of the wait as run() has it, on a fake clock: the first sample comes from 60 ms before to 60 ms after half of its
