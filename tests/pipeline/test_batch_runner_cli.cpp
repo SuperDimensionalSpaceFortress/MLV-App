@@ -4762,11 +4762,12 @@ void openPlainForLookAssist(MlvPipelineFixture &fixture, const QTemporaryDir &di
 }
 
 QString solveLog(MlvPipelineFixture &fixture, const QTemporaryDir &dir, bool *applied, ReceiptApplier::AnalysisResult *result = nullptr,
-                 const std::function<bool()> &expired = {})
+                 const std::function<bool()> &expired = {}, processingObject_t *notTheClipsOwn = nullptr)
 {
     const QString path = QDir(dir.path()).filePath(QStringLiteral("solve.log"));
     BatchLogger::init(path);
-    *applied = ReceiptApplier::applyHeadlessLookAssist(&fixture.receipt(), fixture.video(), fixture.processing(), 0, false, result, QString(),
+    *applied = ReceiptApplier::applyHeadlessLookAssist(&fixture.receipt(), fixture.video(),
+                                                       notTheClipsOwn ? notTheClipsOwn : fixture.processing(), 0, false, result, QString(),
                                                        expired);
     BatchLogger::shutdown();
     return readText(path);
@@ -5232,8 +5233,8 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
  * out at every question from the first one after the grade was written to the last, and at the first question after the keys were
  * stored. Each time the entry comes back, without keys: the next solve would take sampled keys that stayed behind for saved ones.
  * At 4300 K this clip's solve keeps the camera's balance and has nothing to verify, so it does not depend on the blur of its very
- * small picture (see assertADeadlineGivesBackTheEntry). */
-TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
+ * small picture (see assertADeadlineGivesBackTheEntry). The caller may or may not ask for a result: the last question is the same. */
+void assertADeadlineAfterTheSampledKeysGivesBackTheEntryKeys(bool withResult)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -5263,7 +5264,7 @@ TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
         askedAtTheGrade = 0;
         ranOut = false;
         keysWereStored = false;
-        return solveLog(fixture, dir, &applied, &result, [&]() {
+        return solveLog(fixture, dir, &applied, withResult ? &result : nullptr, [&]() {
             const int question = ++asked;
             const bool stored = !receipt.lookAssistKeyframes().isEmpty();
             if( askedAtTheGrade == 0 && receipt.exposure() != entryExposure ) askedAtTheGrade = question;
@@ -5288,14 +5289,14 @@ TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
     solveFromTheEntry(INT_MAX);
     const QString whole = solveFromTheEntry(INT_MAX);
     const int first = askedAtTheGrade, last = asked;
-    std::printf("[AS-SHOT] sampled keys: applied=%d measured=%d..%d questions=%d from=%d keys=%s | %s\n", applied ? 1 : 0,
-                result.measuredFirst, result.measuredLast, last, first, receipt.lookAssistKeyframes().toUtf8().constData(),
+    std::printf("[AS-SHOT] sampled keys: with_result=%d applied=%d measured=%d..%d questions=%d from=%d keys=%s | %s\n",
+                withResult ? 1 : 0, applied ? 1 : 0, result.measuredFirst, result.measuredLast, last, first, receipt.lookAssistKeyframes().toUtf8().constData(),
                 appliedLine(whole).toUtf8().constData());
     ASSERT_TRUE(applied);
     ASSERT_TRUE(whole.contains(sampled));
     ASSERT_FALSE(receipt.lookAssistKeyframes().isEmpty());
-    ASSERT_EQ(0, result.measuredFirst);
-    ASSERT_EQ(kPlainFrames - 1, result.measuredLast);
+    ASSERT_EQ(withResult ? 0 : -1, result.measuredFirst);
+    ASSERT_EQ(withResult ? kPlainFrames - 1 : -1, result.measuredLast);
     ASSERT_TRUE(first > 0 && last - first > 3);
 
     std::vector<int> deadlines;
@@ -5315,14 +5316,74 @@ TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
     std::printf("[AS-SHOT] sampled keys: points=%d of %d after_the_keys=%d finished=%d kept=%d\n[AS-SHOT]   entry %s\n[AS-SHOT]   first %s\n",
                 points, static_cast<int>(deadlines.size()), afterTheKeys, finished, kept, entry.toUtf8().constData(),
                 firstLeft.toUtf8().constData());
-    ASSERT_EQ(static_cast<int>(deadlines.size()), points);
-    ASSERT_TRUE(ranOut && keysWereStored); /* of the last point */
     ASSERT_EQ(0, finished);
     ASSERT_EQ(0, kept);
+    ASSERT_EQ(static_cast<int>(deadlines.size()), points);
+    ASSERT_TRUE(ranOut && keysWereStored); /* of the last point */
     ASSERT_TRUE(receipt.lookAssistKeyframes().isEmpty());
 
     ASSERT_TRUE(solve(INT_MAX).contains(sampled));
     ASSERT_TRUE(applied);
+}
+
+TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysGivesBackTheEntryKeys)
+{
+    assertADeadlineAfterTheSampledKeysGivesBackTheEntryKeys(true);
+}
+
+TEST(BatchRunnerCli, ADeadlineAfterTheSampledKeysIsAskedWithoutAResultToo)
+{
+    assertADeadlineAfterTheSampledKeysGivesBackTheEntryKeys(false);
+}
+
+/* The solve writes the balance to the object it is given and renders its first pictures from the clip's own. Any other object is
+ * refused before anything is changed, on a first solve and with a saved baseline. The clip's own object is taken: every other row. */
+TEST(BatchRunnerCli, AProcessingObjectThatIsNotTheClipsOwnIsRefused)
+{
+    for( const bool saved : { false, true } )
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        MlvPipelineFixture fixture;
+        openPlainForLookAssist(fixture, dir, { 2, 0 }); /* Cloudy: 6000 K / 0 */
+        ReceiptSettings &receipt = fixture.receipt();
+        mlvObject_t *video = fixture.video();
+        processingObject_t *own = fixture.processing();
+        processingSetWhiteBalance(own, 4300, 0.0);
+        const std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> other(initProcessingObject(), freeProcessingObject);
+        ASSERT_TRUE(other != nullptr);
+        processingSetWhiteBalance(other.get(), 6000, 0.0);
+        receipt.setLookAssistBaselineTemperature(5200);
+        receipt.setLookAssistBaselineTint(5);
+        receipt.setLookAssistBaselineExposure(17);
+        receipt.setLookAssistBaselineRawBlack(receipt.rawBlack());
+        receipt.setLookAssistBaselineRawWhite(receipt.rawWhite());
+        receipt.setLookAssistBaselineValid(saved);
+
+        const auto state = [&]() {
+            return balanceAndLook(fixture) + QStringLiteral(" raw=%1/%2 live_raw=%3/%4 saved=%5/%6/%7")
+                .arg(receipt.rawBlack()).arg(receipt.rawWhite()).arg(getMlvBlackLevel(video)).arg(getMlvWhiteLevel(video))
+                .arg(receipt.lookAssistBaselineTemperature()).arg(receipt.lookAssistBaselineTint()).arg(receipt.lookAssistBaselineExposure());
+        };
+        const auto bytesOf = [](const processingObject_t *object) {
+            return QByteArray(reinterpret_cast<const char *>(object), static_cast<int>(sizeof *object));
+        };
+        const QString entry = state();
+        const QByteArray ownBytes = bytesOf(own), otherBytes = bytesOf(other.get());
+
+        bool applied = true;
+        const QString log = solveLog(fixture, dir, &applied, nullptr, {}, other.get());
+        const QString left = state();
+        const bool ownKept = bytesOf(own) == ownBytes, otherKept = bytesOf(other.get()) == otherBytes;
+        std::printf("[AS-SHOT] foreign object: saved=%d applied=%d own_kept=%d other_kept=%d other=%.0f/%.9f\n[AS-SHOT]   entry %s\n"
+                    "[AS-SHOT]   left  %s\n", saved ? 1 : 0, applied ? 1 : 0, ownKept ? 1 : 0, otherKept ? 1 : 0, other->kelvin, other->wb_tint,
+                    entry.toUtf8().constData(), left.toUtf8().constData());
+        ASSERT_FALSE(applied);
+        ASSERT_TRUE(left == entry);
+        ASSERT_TRUE(ownKept && otherKept);
+        ASSERT_EQ(1, static_cast<int>(linesStartingWith(log, QStringLiteral("[BATCH] ")).size()));
+        ASSERT_EQ(1, static_cast<int>(linesStartingWith(log, QStringLiteral("[BATCH] WARNING LOOK_ASSIST skipped: ")).size()));
+    }
 }
 
 /* What is not the new case is still analysed at the balance the processing object holds when the call starts. */
