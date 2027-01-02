@@ -19,6 +19,7 @@
 #include <QMap>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 
 enum class QueuedJobState { Queued, Running, Paused, Done, Failed, Cancelled };
 
@@ -42,6 +43,11 @@ struct QueuedJob
     /* IN-APP-BATCH-GPU-EXPORT-GATE-1: asked for GPU export. It is used only while a GPU export proof is valid
      * for this machine (BatchManager::gpuExportAllowed); otherwise the job runs on the CPU. */
     bool gpuExport = false;
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: what the child of this run warned about. Persisted, never part of message
+     * (a good end clears that, a failed one reads its reason from it). warnings holds the first different texts and the
+     * newest (BatchJobStore::addWarning); warningCount counts every warning. Both are cleared by resetRun. */
+    QStringList warnings;
+    int warningCount = 0;
 
     /* Run-local (not persisted): per-clip counts, the rate window, and any CPU fallback reason of the current child. */
     QString gpuFallbackReason;
@@ -69,6 +75,9 @@ class BatchJobStore
 {
 public:
     static constexpr const char *kSchema = "mlvapp.batch-queue/1";
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a job keeps at most this many different warning texts, each this long */
+    static constexpr int kMaxWarnings = 4;
+    static constexpr int kMaxWarningChars = 1000;
 
     explicit BatchJobStore( const QString &directory );
 
@@ -119,6 +128,17 @@ public:
      * FAIL settled drops back to what is committed: its resume credit (frames an earlier run wrote), else 0; the
      * job's totals follow. Settled clips keep their counts. */
     static void settleUncommitted( QueuedJob *job );
+
+    /* Count one warning and keep its text if it is new: the first different texts stay and the last place holds the
+     * newest different one (a text that comes again is counted and keeps its place). A long text is cut in its middle,
+     * because a path with its file name stands at the end, and a mark of the whole text stands at the cut, so two long
+     * texts are the same one only if all of them is. */
+    static void addWarning( QueuedJob *job, const QString &text );
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the text of a job's Message cell in the panel, and its tooltip: the
+     * message, then the warnings if there are any. The cell is plain text; the tooltip with warnings is rich text with
+     * the message and the warnings escaped. */
+    static QString rowText( const QueuedJob &job );
+    static QString rowToolTip( const QueuedJob &job );
 
     /* The cumulative bar: frames done over frames total across every job that is not Cancelled, so a long
      * clip weighs more than a short one. Done jobs count as complete. 0..1; r8 A3: -1 (no percent) when a job

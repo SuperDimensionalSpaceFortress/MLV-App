@@ -14,13 +14,18 @@
  * user's own MLV App settings. No child process is started by any of these tests. */
 
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
 
 #include "../../platform/qt/AutomationSettings.h"
 #include "../../platform/qt/BatchManager.h"
+#include "../../src/batch/BatchProgressJson.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcess>
 #include <QTemporaryDir>
 
@@ -1853,4 +1858,566 @@ TEST(BatchManager, AnEarlierJobThatNeverWroteDoesNotBlockTheOutputsOwner)
         ASSERT_TRUE(a->outputClaimed);
         ASSERT_EQ(0, m.pool().runningCount());
     }
+}
+
+namespace {
+
+/* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the event the child sends for one warning line, made by the real translator */
+QJsonObject warningEvent( const QString &text )
+{
+    const QList<QJsonObject> events =
+        BatchProgressJson::translateRecord( QStringLiteral("[BATCH] WARNING ") + text + QLatin1Char('\n') );
+    return events.size() == 1 ? events.first() : QJsonObject();
+}
+
+QJsonObject savedQueue( const QString &directory )
+{
+    return QJsonDocument::fromJson( readFile( QDir( directory ).filePath( QStringLiteral("queue.json") ) ) ).object();
+}
+
+/* one entry of queue.json as it was saved; empty when there is none */
+QJsonObject savedEntry( const QString &directory, const QString &id )
+{
+    const QJsonArray jobs = savedQueue( directory ).value( QStringLiteral("jobs") ).toArray();
+    for( const QJsonValue &value : jobs )
+    {
+        const QJsonObject entry = value.toObject();
+        if( entry.value( QStringLiteral("job") ).toObject().value( QStringLiteral("id") ).toString() == id ) return entry;
+    }
+    return QJsonObject();
+}
+
+QString savedEntryText( const QString &directory, const QString &id )
+{
+    return QString::fromUtf8( QJsonDocument( savedEntry( directory, id ) ).toJson() );
+}
+
+const QString kDarkFrameWarning = QStringLiteral("The dark frame could not be read. The clip was exported without it.");
+
+} // namespace
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a job that warns and then ends well is Done, and its row and queue.json say what
+// it warned about. The warning changes no state, no frame count and not the message: a twin job that had the same events
+// without the warning ends the same.
+TEST(BatchManager, AWarningOfAJobIsShownWithTheJobAndSaved)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString warned = QStringLiteral("warned");
+    const QString twin = QStringLiteral("twin");
+    int changes = 0;
+    QObject::connect( &m, &BatchManager::jobChanged, [&]( const QString &id ) { if( id == warned ) ++changes; } );
+    QJsonObject done = event( "done" );
+    done.insert( QStringLiteral("exported"), 5.0 );
+    done.insert( QStringLiteral("skipped"), 0.0 );
+    for( const QString &id : { warned, twin } )
+    {
+        ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), id, QStringLiteral("D:/out") ), 5, &error ));
+        m.store().find( id )->state = QueuedJobState::Running;
+        emit m.pool().jobEvent( id, event( "file" ) );
+        emit m.pool().jobEvent( id, event( "frame", 3, 5 ) );
+        if( id == warned )
+        {
+            const int before = changes;
+            emit m.pool().jobEvent( id, warningEvent( kDarkFrameWarning ) );
+            ASSERT_EQ(before + 1, changes);
+            ASSERT_TRUE(findJob( m, id )->state == QueuedJobState::Running);
+            ASSERT_EQ(3, (int)findJob( m, id )->framesDone);
+        }
+        emit m.pool().jobEvent( id, done );
+        emit m.pool().jobFinished( id, 0, false );
+    }
+    const QueuedJob *q = findJob( m, warned );
+    const QueuedJob *t = findJob( m, twin );
+    ASSERT_TRUE(q != nullptr && t != nullptr);
+    ASSERT_TRUE(q->state == QueuedJobState::Done);
+    ASSERT_TRUE(t->state == QueuedJobState::Done);
+    ASSERT_TRUE(q->message.isEmpty());
+    ASSERT_EQ((int)t->framesDone, (int)q->framesDone);
+    ASSERT_EQ((int)t->framesTotal, (int)q->framesTotal);
+    ASSERT_TRUE(BatchJobStore::rowText( *t ).isEmpty());
+    const QString row = BatchJobStore::rowText( *q );
+    ASSERT_TRUE(row.contains( QStringLiteral("1 warning") ));
+    ASSERT_TRUE(row.contains( kDarkFrameWarning ));
+    ASSERT_TRUE(savedEntryText( store.path(), warned ).contains( kDarkFrameWarning ));
+    ASSERT_TRUE(!savedEntry( store.path(), twin ).contains( QStringLiteral("warnings") ));
+    ASSERT_TRUE(!savedEntry( store.path(), twin ).contains( QStringLiteral("warningCount") ));
+    BatchJobStore reread( store.path() );
+    ASSERT_TRUE(reread.load( &error ));
+    ASSERT_TRUE(reread.find( warned ) != nullptr);
+    ASSERT_TRUE(BatchJobStore::rowText( *reread.find( warned ) ) == row);
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the reason of a failed job stands first, and its warning is still there.
+TEST(BatchManager, AFailedJobShowsItsReasonBeforeItsWarning)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString id = QStringLiteral("f");
+    ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 5, &error ));
+    m.store().find( id )->state = QueuedJobState::Running;
+    QJsonObject fail = event( "fail" );
+    fail.insert( QStringLiteral("error"), QStringLiteral("disk full") );
+    emit m.pool().jobEvent( id, event( "file" ) );
+    emit m.pool().jobEvent( id, warningEvent( kDarkFrameWarning ) );
+    emit m.pool().jobEvent( id, fail );
+    emit m.pool().jobFinished( id, 4, false );
+    const QueuedJob *q = findJob( m, id );
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->state == QueuedJobState::Failed);
+    ASSERT_TRUE(q->message == QStringLiteral("exit 4: disk full"));
+    ASSERT_TRUE(BatchJobStore::rowText( *q ).startsWith( QStringLiteral("exit 4: disk full") ));
+    ASSERT_TRUE(BatchJobStore::rowText( *q ).contains( kDarkFrameWarning ));
+    ASSERT_TRUE(BatchJobStore::rowToolTip( *q ).contains( QStringLiteral("exit 4: disk full") ));
+    ASSERT_TRUE(BatchJobStore::rowToolTip( *q ).contains( kDarkFrameWarning ));
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a job that warns once per frame neither grows the queue file without end nor
+// pushes out the last warning, which names a file left behind. The count stays exact. A text that is too long is cut in
+// its middle, so the file name at its end stays.
+TEST(BatchManager, AFloodOfWarningsIsBounded)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString flood = QStringLiteral("flood");
+    const QString same = QStringLiteral("same");
+    for( const QString &id : { flood, same } )
+    {
+        ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), id, QStringLiteral("D:/out") ), 5, &error ));
+        m.store().find( id )->state = QueuedJobState::Running;
+    }
+    for( int frame = 0; frame < 5000; ++frame )
+        emit m.pool().jobEvent( flood, warningEvent(
+            QStringLiteral("RENDER_DUAL_ISO_UNREADABLE_FRAME clip=A frame=%1 outcome=UNKNOWN submitted=as-master").arg( frame ) ) );
+    const QString longPath = QStringLiteral("D:/out/") + QString( 1200, QLatin1Char('x') ) + QStringLiteral("/kept-partial.tmp");
+    emit m.pool().jobEvent( flood, warningEvent( QStringLiteral("RENDER_PARTIAL_KEPT path=") + longPath
+                                                 + QStringLiteral(" (could not be removed)") ) );
+    for( int i = 0; i < 100; ++i ) emit m.pool().jobEvent( same, warningEvent( kDarkFrameWarning ) );
+    emit m.pool().jobFinished( flood, 0, false );
+    emit m.pool().jobFinished( same, 0, false );
+
+    const QJsonObject floodEntry = savedEntry( store.path(), flood );
+    const QJsonArray texts = floodEntry.value( QStringLiteral("warnings") ).toArray();
+    ASSERT_EQ(4, (int)texts.size());
+    for( const QJsonValue &text : texts ) ASSERT_TRUE(text.toString().size() <= 1000);
+    for( int i = 0; i < 3; ++i )
+        ASSERT_TRUE(texts.at( i ).toString().contains( QStringLiteral(" frame=%1 ").arg( i ) ));
+    ASSERT_TRUE(texts.at( 3 ).toString().startsWith( QStringLiteral("RENDER_PARTIAL_KEPT path=D:/out/") ));
+    ASSERT_TRUE(texts.at( 3 ).toString().contains( QStringLiteral("kept-partial.tmp") ));
+    ASSERT_TRUE(texts.at( 3 ).toString().contains( QStringLiteral("could not be removed") ));
+    ASSERT_EQ(5001, floodEntry.value( QStringLiteral("warningCount") ).toInt());
+    ASSERT_TRUE(BatchJobStore::rowText( *findJob( m, flood ) ).startsWith( QStringLiteral("5001 warnings: RENDER_PARTIAL_KEPT") ));
+
+    const QJsonObject sameEntry = savedEntry( store.path(), same );
+    ASSERT_EQ(1, (int)sameEntry.value( QStringLiteral("warnings") ).toArray().size());
+    ASSERT_EQ(100, sameEntry.value( QStringLiteral("warningCount") ).toInt());
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: the warnings are those of one run. Retry of a failed job clears them at once, and
+// a paused job that is resumed loses them when its child is launched. No child starts: the program does not exist.
+TEST(BatchManager, AJobStartedAgainDropsItsWarnings)
+{
+    IsolatedSettings settings;
+    for( const bool paused : { false, true } )
+    {
+        QTemporaryDir store;
+        QTemporaryDir destination;
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        const QString id = QStringLiteral("again");
+        ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), QStringLiteral("A"), destination.path() ), 5, &error ));
+        m.store().find( id )->state = QueuedJobState::Running;
+        emit m.pool().jobEvent( id, event( "file" ) );
+        emit m.pool().jobEvent( id, warningEvent( kDarkFrameWarning ) );
+        if( paused ) m.pauseJob( id );
+        emit m.pool().jobFinished( id, paused ? -1 : 1, paused );
+        ASSERT_TRUE(findJob( m, id )->state == ( paused ? QueuedJobState::Paused : QueuedJobState::Failed ));
+        ASSERT_TRUE(BatchJobStore::rowText( *findJob( m, id ) ).contains( kDarkFrameWarning ));
+        ASSERT_TRUE(savedEntryText( store.path(), id ).contains( kDarkFrameWarning ));
+        if( paused )
+        {
+            m.resumeJob( id );
+            m.startQueue();
+            ASSERT_TRUE(findJob( m, id )->state == QueuedJobState::Failed);
+        }
+        else
+        {
+            m.retryJob( id );
+            ASSERT_TRUE(findJob( m, id )->state == QueuedJobState::Queued);
+        }
+        ASSERT_EQ(0, m.pool().runningCount());
+        ASSERT_TRUE(!BatchJobStore::rowText( *findJob( m, id ) ).contains( kDarkFrameWarning ));
+        ASSERT_TRUE(!savedEntry( store.path(), id ).isEmpty());
+        ASSERT_TRUE(!savedEntryText( store.path(), id ).contains( kDarkFrameWarning ));
+    }
+}
+
+namespace {
+
+/* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: five jobs: no warning keys, good ones, two kinds of bad ones, and too many */
+QByteArray queueWithWarningKeys()
+{
+    QByteArray many;
+    for( int i = 0; i < 1000; ++i ) many += ( i ? ",\"text " : "\"text " ) + QByteArray::number( i ) + '"';
+    auto entry = []( const char *state, const char *id, const QByteArray &keys ) -> QByteArray {
+        return QByteArray( "{\"state\":\"" ) + state + "\"," + keys + "\"job\":{\"id\":\"" + id
+             + "\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"" + id + "\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}";
+    };
+    return "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+         + entry( "done", "none", "" ) + ","
+         + entry( "failed", "good", "\"warnings\":[\"first\",\"second\"],\"warningCount\":7," ) + ","
+         + entry( "paused", "types", "\"warnings\":5,\"warningCount\":\"x\"," ) + ","
+         + entry( "queued", "mixed", "\"warnings\":[1,{},\"\",null,\" \\t\"],\"warningCount\":-3," ) + ","
+         + entry( "cancelled", "many", "\"warnings\":[" + many + "],\"warningCount\":1e300," ) + "]}";
+}
+
+} // namespace
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: no form of the two warning keys loses a job or changes its state, and the schema
+// stays the one that an older app reads. This row also passes without the change: that app reads the newer file.
+TEST(BatchManager, AQueueFileWithOrWithoutWarningKeysKeepsItsJobs)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    writeQueue( store.path(), queueWithWarningKeys() );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.store().save( &error ));
+    BatchJobStore reread( store.path() );
+    ASSERT_TRUE(reread.load( &error ));
+    struct Row { const char *id; QueuedJobState state; };
+    const Row rows[] = { { "none", QueuedJobState::Done }, { "good", QueuedJobState::Failed },
+                         { "types", QueuedJobState::Paused }, { "mixed", QueuedJobState::Queued },
+                         { "many", QueuedJobState::Cancelled } };
+    ASSERT_EQ(5, (int)m.store().jobs().size());
+    ASSERT_EQ(5, (int)reread.jobs().size());
+    for( const Row &r : rows )
+    {
+        const QString id = QString::fromLatin1( r.id );
+        ASSERT_TRUE(findJob( m, id ) != nullptr);
+        ASSERT_TRUE(findJob( m, id )->state == r.state);
+        ASSERT_TRUE(reread.find( id ) != nullptr);
+        ASSERT_TRUE(reread.find( id )->state == r.state);
+    }
+    ASSERT_TRUE(savedQueue( store.path() ).value( QStringLiteral("schema") ).toString() == QStringLiteral("mlvapp.batch-queue/1"));
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: what a queue file says about warnings is read within the same bounds as the
+// events of a child, good keys survive a save, and keys of another type or with no text are no warning.
+TEST(BatchManager, TheWarningsOfAQueueFileAreBounded)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    writeQueue( store.path(), queueWithWarningKeys() );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.store().save( &error ));
+    const QJsonObject many = savedEntry( store.path(), QStringLiteral("many") );
+    const QJsonArray texts = many.value( QStringLiteral("warnings") ).toArray();
+    ASSERT_EQ(4, (int)texts.size());
+    ASSERT_TRUE(texts.at( 0 ).toString() == QStringLiteral("text 0"));
+    ASSERT_TRUE(texts.at( 3 ).toString() == QStringLiteral("text 999"));
+    ASSERT_NEAR(1e9, many.value( QStringLiteral("warningCount") ).toDouble(), 0.5);
+    const QJsonObject good = savedEntry( store.path(), QStringLiteral("good") );
+    const QJsonArray kept{ QStringLiteral("first"), QStringLiteral("second") };
+    ASSERT_TRUE(good.value( QStringLiteral("warnings") ).toArray() == kept);
+    ASSERT_EQ(7, good.value( QStringLiteral("warningCount") ).toInt());
+    for( const char *id : { "none", "types", "mixed" } )
+    {
+        const QJsonObject entry = savedEntry( store.path(), QString::fromLatin1( id ) );
+        ASSERT_TRUE(!entry.isEmpty());
+        ASSERT_TRUE(!entry.contains( QStringLiteral("warnings") ));
+        ASSERT_TRUE(!entry.contains( QStringLiteral("warningCount") ));
+    }
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r2 (adversary 63ef992a A4): a warning is kept as the child sent it. A path may end
+// in a space, and without it the text names another file. A warning with no text but spaces is still none.
+TEST(BatchManager, AWarningKeepsThePathThatEndsInASpace)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString id = QStringLiteral("space");
+    ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 5, &error ));
+    m.store().find( id )->state = QueuedJobState::Running;
+    const QString text = QStringLiteral("dark frame file not found, subtraction off: /d/dark frame ");
+    emit m.pool().jobEvent( id, warningEvent( text ) );
+    emit m.pool().jobEvent( id, warningEvent( QStringLiteral("  ") ) );
+    emit m.pool().jobFinished( id, 0, false );
+    const QJsonObject entry = savedEntry( store.path(), id );
+    ASSERT_EQ(1, entry.value( QStringLiteral("warningCount") ).toInt());
+    ASSERT_TRUE(entry.value( QStringLiteral("warnings") ).toArray().at( 0 ).toString() == text);
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r2 (adversary 63ef992a A5): a file name may hold a line break (POSIX). Texts that
+// differ only there stay different in the tooltip, each on one line.
+TEST(BatchManager, WarningsThatDifferInALineBreakLookDifferent)
+{
+    QueuedJob q;
+    for( const char *name : { "A B", "A\nB", "A\rB", "A\r\nB" } )
+        ASSERT_TRUE(BatchJobStore::applyEvent( &q, warningEvent( QStringLiteral("not found: /d/") + QString::fromLatin1( name ) ) ));
+    const QStringList lines = BatchJobStore::rowToolTip( q ).remove( QStringLiteral("</p>") ).split( QLatin1Char('\n') );
+    ASSERT_EQ(5, (int)lines.size());
+    const QSet<QString> shown( lines.constBegin() + 1, lines.constEnd() );
+    ASSERT_EQ(4, (int)shown.size());
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r3 (adversary aa331474 A1): a file name may also hold the very sign that the tooltip
+// shows for a line break. The sign of a line break is marked and the one of a file name is not, so the two look different.
+// r4 (adversary 83232846 A1, A4): the mark is a colour behind the sign, which no font sets, and the row pins the whole line.
+TEST(BatchManager, ALineBreakAndItsSignInAFileNameLookDifferent)
+{
+    const ushort pairs[][2] = { { 0x000A, 0x240A }, { 0x000D, 0x240D }, { 0x2028, 0x21B5 }, { 0x2029, 0x00B6 } };
+    for( const auto &pair : pairs )
+    {
+        QueuedJob q;
+        for( const ushort code : pair )
+        {
+            QJsonObject warning = event( "warning" );
+            warning.insert( QStringLiteral("message"), QStringLiteral("not found: /d/A") + QChar( code ) + QStringLiteral("B") );
+            ASSERT_TRUE(BatchJobStore::applyEvent( &q, warning ));
+        }
+        ASSERT_EQ(2, (int)q.warnings.size());
+        const QStringList lines = BatchJobStore::rowToolTip( q ).remove( QStringLiteral("</p>") ).split( QLatin1Char('\n') );
+        ASSERT_EQ(3, (int)lines.size());
+        ASSERT_TRUE(lines.at( 1 ) == QStringLiteral("not found: /d/A<span style=\"background-color:#b00020;color:#ffffff\">")
+                                     + QChar( pair[1] ) + QStringLiteral("</span>B"));
+        ASSERT_TRUE(lines.at( 2 ) == QStringLiteral("not found: /d/A") + QChar( pair[1] ) + QStringLiteral("B"));
+    }
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r2 (adversary 63ef992a A6): a tooltip whose first line holds a known tag is read as
+// rich text, and then a tag inside a file name is not shown. With warnings the tooltip is rich text with its texts escaped.
+TEST(BatchManager, TheToolTipShowsMarkupInAWarningAsText)
+{
+    QueuedJob q;
+    q.message = QStringLiteral("exit 4: cannot open /d/<b>first");
+    ASSERT_TRUE(BatchJobStore::applyEvent( &q, warningEvent( QStringLiteral("not found: /d/<b>second & third") ) ));
+    const QString tip = BatchJobStore::rowToolTip( q );
+    ASSERT_TRUE(!tip.contains( QStringLiteral("<b>") ));
+    ASSERT_TRUE(tip.startsWith( QStringLiteral("<p ") ));
+    ASSERT_TRUE(tip.contains( QStringLiteral("exit 4: cannot open /d/&lt;b&gt;first\n") ));
+    ASSERT_TRUE(tip.contains( QStringLiteral("not found: /d/&lt;b&gt;second &amp; third") ));
+    /* the Message cell is plain text and shows the same characters */
+    ASSERT_TRUE(BatchJobStore::rowText( q ).endsWith( QStringLiteral("not found: /d/<b>second & third") ));
+}
+
+namespace {
+
+/* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7: a text over the limit whose one differing word stands where the text is cut */
+QString longWarning( const QString &word )
+{
+    return QStringLiteral("the same start ").repeated( 30 ) + word + QStringLiteral(" the same end").repeated( 60 );
+}
+
+/* the text that a job keeps of one warning */
+QString keptWarning( const QString &text )
+{
+    QueuedJob q;
+    QJsonObject warning = event( "warning" );
+    warning.insert( QStringLiteral("message"), text );
+    BatchJobStore::applyEvent( &q, warning );
+    return q.warnings.value( 0 );
+}
+
+} // namespace
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 blocker 1): two long warnings that differ only in the part that is cut out
+// are two texts. The same long text twice is one, and it stays one after a save and a load.
+TEST(BatchManager, TwoLongWarningsThatDifferWhereTheyAreCutStayTwo)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString red = longWarning( QStringLiteral("red") );
+    const QString blue = longWarning( QStringLiteral("blue") );
+    struct Row { const char *id; QString second; int texts; };
+    const Row rows[] = { { "same", red, 1 }, { "pair", blue, 2 } };
+    for( const Row &r : rows )
+    {
+        const QString id = QString::fromLatin1( r.id );
+        ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), id, QStringLiteral("D:/out") ), 5, &error ));
+        m.store().find( id )->state = QueuedJobState::Running;
+        emit m.pool().jobEvent( id, warningEvent( red ) );
+        emit m.pool().jobEvent( id, warningEvent( r.second ) );
+        emit m.pool().jobFinished( id, 0, false );
+        const QJsonObject entry = savedEntry( store.path(), id );
+        ASSERT_EQ(2, entry.value( QStringLiteral("warningCount") ).toInt());
+        const QJsonArray texts = entry.value( QStringLiteral("warnings") ).toArray();
+        ASSERT_EQ(r.texts, (int)texts.size());
+        for( const QJsonValue &text : texts )
+        {
+            ASSERT_TRUE(text.toString().size() <= 1000);
+            ASSERT_TRUE(text.toString().startsWith( QStringLiteral("the same start the same start ") ));
+            ASSERT_TRUE(text.toString().endsWith( QStringLiteral(" the same end the same end") ));
+        }
+
+        BatchJobStore reread( store.path() );
+        ASSERT_TRUE(reread.load( &error ));
+        QueuedJob *q = reread.find( id );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->warnings == m.store().find( id )->warnings);
+        ASSERT_TRUE(BatchJobStore::applyEvent( q, warningEvent( red ) ));
+        ASSERT_TRUE(BatchJobStore::applyEvent( q, warningEvent( r.second ) ));
+        ASSERT_EQ(4, q->warningCount);
+        ASSERT_TRUE(q->warnings == m.store().find( id )->warnings);
+    }
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 blocker 1): the same for the texts of a queue file. A text that is not
+// over the limit is read as it is, also one that was cut before the cut had a mark, and a second load changes nothing.
+TEST(BatchManager, TwoLongWarningsOfAQueueFileStayTwo)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QString red = longWarning( QStringLiteral("red") );
+    const QString blue = longWarning( QStringLiteral("blue") );
+    const QString cutWithoutMark = red.left( 300 ) + QStringLiteral("...") + red.right( 697 );
+    auto entry = []( const char *id, const QJsonArray &warnings ) -> QJsonObject {
+        const QJsonObject clip{ { QStringLiteral("path"), QStringLiteral("C:/c/A") },
+                                { QStringLiteral("outputName"), QString::fromLatin1( id ) } };
+        const QJsonObject job{ { QStringLiteral("id"), QString::fromLatin1( id ) }, { QStringLiteral("clips"), QJsonArray{ clip } },
+                               { QStringLiteral("output"), QStringLiteral("D:/out") }, { QStringLiteral("format"), QStringLiteral("cdng") } };
+        return QJsonObject{ { QStringLiteral("state"), QStringLiteral("done") }, { QStringLiteral("job"), job },
+                            { QStringLiteral("warnings"), warnings }, { QStringLiteral("warningCount"), 2 } };
+    };
+    const QJsonArray jobs{ entry( "pair", { red, blue } ), entry( "same", { red, red } ), entry( "old", { cutWithoutMark } ) };
+    writeQueue( store.path(), QJsonDocument( QJsonObject{ { QStringLiteral("schema"), QStringLiteral("mlvapp.batch-queue/1") },
+                                                          { QStringLiteral("jobs"), jobs } } ).toJson() );
+    QString error;
+    BatchJobStore first( store.path() );
+    ASSERT_TRUE(first.load( &error ));
+    ASSERT_EQ(3, (int)first.jobs().size());
+    struct Row { const char *id; int texts; };
+    for( const Row &r : { Row{ "pair", 2 }, Row{ "same", 1 }, Row{ "old", 1 } } )
+    {
+        const QueuedJob *q = first.find( QString::fromLatin1( r.id ) );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_EQ(r.texts, (int)q->warnings.size());
+        ASSERT_EQ(2, q->warningCount);
+        for( const QString &text : q->warnings ) ASSERT_TRUE(text.size() <= 1000);
+    }
+    ASSERT_TRUE(first.find( QStringLiteral("old") )->warnings.first() == cutWithoutMark);
+    ASSERT_TRUE(first.save( &error ));
+    BatchJobStore second( store.path() );
+    ASSERT_TRUE(second.load( &error ));
+    for( const char *id : { "pair", "same", "old" } )
+        ASSERT_TRUE(second.find( QString::fromLatin1( id ) )->warnings == first.find( QString::fromLatin1( id ) )->warnings);
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 blocker 1): generated texts, with the whole text as the oracle. All of them
+// are different, by one character at every place and by their length, so all kept texts are different and within the limit.
+TEST(BatchManager, DifferentLongWarningsAreKeptAsDifferentTexts)
+{
+    for( const int size : { 999, 1000, 1001, 1002, 1300 } )
+    {
+        QSet<QString> whole;
+        QSet<QString> kept;
+        for( int place = 0; place < size; ++place )
+        {
+            QString text( size, QLatin1Char('x') );
+            text[place] = QLatin1Char('y');
+            whole.insert( text );
+            const QString shown = keptWarning( text );
+            ASSERT_TRUE(shown.size() <= 1000);
+            ASSERT_TRUE(( size <= 1000 ) == ( shown == text ));
+            kept.insert( shown );
+        }
+        ASSERT_EQ((int)whole.size(), (int)kept.size());
+    }
+    QSet<QString> lengths;
+    for( int size = 900; size < 2500; ++size ) lengths.insert( keptWarning( QString( size, QLatin1Char('x') ) ) );
+    ASSERT_EQ(1600, (int)lengths.size());
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7: a character of two units is not cut in half. Half of one does not survive the
+// save, so the loaded text would be another one than the same warning gives again.
+TEST(BatchManager, ALongWarningIsNotCutInsideACharacter)
+{
+    const QString pair = QString( QChar( 0xD83D ) ) + QChar( 0xDE00 );
+    for( const int before : { 0, 1 } )
+    {
+        for( const int after : { 0, 1 } )
+        {
+            QTemporaryDir directory;
+            BatchJobStore store( directory.path() );
+            QString error;
+            const QString id = QStringLiteral("wide");
+            ASSERT_TRUE(store.add( cdngJob( id, QStringLiteral("C:/c/A"), id, QStringLiteral("D:/out") ), 5, &error ));
+            QJsonObject warning = event( "warning" );
+            warning.insert( QStringLiteral("message"), QString( before, QLatin1Char('x') ) + pair.repeated( 700 )
+                                                       + QString( after, QLatin1Char('x') ) );
+            ASSERT_TRUE(BatchJobStore::applyEvent( store.find( id ), warning ));
+            const QString kept = store.find( id )->warnings.first();
+            ASSERT_TRUE(kept.size() <= 1000);
+            ASSERT_TRUE(kept.isValidUtf16());
+            ASSERT_TRUE(store.save( &error ));
+            BatchJobStore reread( directory.path() );
+            ASSERT_TRUE(reread.load( &error ));
+            ASSERT_TRUE(reread.find( id ) != nullptr);
+            ASSERT_TRUE(reread.find( id )->warnings.first() == kept);
+            ASSERT_TRUE(BatchJobStore::applyEvent( reread.find( id ), warning ));
+            ASSERT_EQ(1, (int)reread.find( id )->warnings.size());
+            ASSERT_EQ(2, reread.find( id )->warningCount);
+        }
+    }
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1 r7 (sol r5 hardening): a warning that comes after the error of a job takes nothing
+// from the reason and is kept beside it.
+TEST(BatchManager, AWarningAfterTheErrorOfAJobLeavesTheReason)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    const QString id = QStringLiteral("late");
+    ASSERT_TRUE(m.addJob( cdngJob( id, QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 5, &error ));
+    m.store().find( id )->state = QueuedJobState::Running;
+    QJsonObject failure = event( "error" );
+    failure.insert( QStringLiteral("message"), QStringLiteral("disk full") );
+    emit m.pool().jobEvent( id, failure );
+    emit m.pool().jobEvent( id, warningEvent( kDarkFrameWarning ) );
+    emit m.pool().jobFinished( id, 4, false );
+    const QueuedJob *q = findJob( m, id );
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->state == QueuedJobState::Failed);
+    ASSERT_TRUE(q->message == QStringLiteral("exit 4: disk full"));
+    ASSERT_TRUE(BatchJobStore::rowText( *q ) == QStringLiteral("exit 4: disk full | 1 warning: ") + kDarkFrameWarning);
+    ASSERT_TRUE(savedEntryText( store.path(), id ).contains( kDarkFrameWarning ));
+}
+
+// BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a pin of the source text, because the panel needs a window: the Message cell
+// takes its text and its tooltip from the job store, and nothing else in updateRow writes that cell.
+TEST(BatchManager, ThePanelShowsTheRowTextOfTheStore)
+{
+    const QString source = QString::fromUtf8( readFile( repo_file_path( QStringLiteral("platform/qt/BatchPanel.cpp") ) ) )
+                               .remove( QLatin1Char('\r') );
+    const int start = source.indexOf( QStringLiteral("void BatchPanel::updateRow(") );
+    ASSERT_TRUE(start >= 0);
+    const int end = source.indexOf( QStringLiteral("\n}\n"), start );
+    ASSERT_TRUE(end > start);
+    const QString body = source.mid( start, end - start );
+    ASSERT_TRUE(body.contains( QStringLiteral("item->setText( ColMessage, BatchJobStore::rowText( *q ) );") ));
+    ASSERT_TRUE(body.contains( QStringLiteral("item->setToolTip( ColMessage, BatchJobStore::rowToolTip( *q ) );") ));
+    ASSERT_EQ(2, (int)body.count( QStringLiteral("ColMessage") ));
 }

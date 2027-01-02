@@ -3,6 +3,7 @@
 #include "AtomicFileReplace.h"
 #include "../../src/batch/BatchJob.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -150,6 +151,12 @@ bool BatchJobStore::load( QString *error )
         /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
         q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0 || wasRunning;
         q.gpuExport = o.value( QStringLiteral("gpuExport") ).toBool( false );
+        /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a key that is missing or has another type is no warning, never an error */
+        const QJsonArray savedWarnings = o.value( QStringLiteral("warnings") ).toArray();
+        for( const QJsonValue &text : savedWarnings )
+            if( !text.toString().trimmed().isEmpty() ) addWarning( &q, text.toString() );
+        const double savedCount = qBound( 0.0, o.value( QStringLiteral("warningCount") ).toDouble( 0.0 ), 1e9 );
+        q.warningCount = qMax( q.warningCount, static_cast<int>( savedCount ) );
         readable.append( qMakePair( q, value ) );
     }
     QHash<QString, int> uses; /* r8 pass 8 A1: an id two entries share names one document, so neither is listed */
@@ -187,6 +194,11 @@ bool BatchJobStore::save( QString *error ) const
         o.insert( QStringLiteral("message"), q.message );
         o.insert( QStringLiteral("outputClaimed"), q.outputClaimed ); /* sol r8b A3 */
         o.insert( QStringLiteral("gpuExport"), q.gpuExport );
+        if( q.warningCount > 0 ) /* an entry without warnings stays as it was before these keys */
+        {
+            o.insert( QStringLiteral("warnings"), QJsonArray::fromStringList( q.warnings ) );
+            o.insert( QStringLiteral("warningCount"), q.warningCount );
+        }
         jobs.append( o );
     }
     for( const QJsonValue &kept : m_unreadable ) jobs.append( kept ); /* sol r6 A4 */
@@ -335,6 +347,8 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->exitCode = -1;
     job->message.clear();
     job->gpuFallbackReason.clear();
+    job->warnings.clear();
+    job->warningCount = 0;
 }
 
 namespace {
@@ -386,6 +400,14 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             return true;
         }
         return false;
+    }
+    /* BATCH-QUEUE-IGNORES-WARNING-EVENTS-1: a warning changes no state, no count and not the message */
+    if( kind == QLatin1String("warning") )
+    {
+        const QString text = event.value( QStringLiteral("message") ).toString();
+        if( text.trimmed().isEmpty() ) return false;
+        addWarning( job, text ); /* as it was sent: a path at its end may end in a space */
+        return true;
     }
     /* sol r4b A7: a job can export one clip twice (two output names), and both exports report the clip's
      * name. The child exports its clips one after another and opens each with a FILE event, so progress is
@@ -531,6 +553,92 @@ void BatchJobStore::settleUncommitted( QueuedJob *job )
     job->clipProcessed.clear();
     job->clipOpen = false;
     if( changed || !job->clipDone.isEmpty() ) refreshTotals( job );
+}
+
+namespace {
+
+/* A warning over the limit: its start, a mark and its end. The mark holds a hash of the WHOLE text, so two texts that differ
+ * only in the part that is cut out stay two texts where the kept ones are compared (sol r5 blocker 1). */
+QString cutInTheMiddle( const QString &text, int limit )
+{
+    const QByteArray units = QByteArray::fromRawData( reinterpret_cast<const char *>( text.utf16() ),
+                                                      text.size() * int( sizeof( QChar ) ) );
+    const QString mark = QStringLiteral("...[cut ")
+        + QString::fromLatin1( QCryptographicHash::hash( units, QCryptographicHash::Sha256 ).toHex().left( 16 ) )
+        + QStringLiteral("]...");
+    int head = 300;
+    int tail = int( text.size() ) - ( limit - head - int( mark.size() ) );
+    /* never through a character of two units: half of one does not survive the save */
+    if( text.at( head ).isLowSurrogate() ) --head;
+    if( text.at( tail ).isLowSurrogate() ) ++tail;
+    return text.left( head ) + mark + text.mid( tail );
+}
+
+} // namespace
+
+void BatchJobStore::addWarning( QueuedJob *job, const QString &text )
+{
+    const QString kept = text.size() <= kMaxWarningChars ? text : cutInTheMiddle( text, kMaxWarningChars );
+    ++job->warningCount;
+    if( job->warnings.contains( kept ) ) return;
+    if( job->warnings.size() >= kMaxWarnings ) job->warnings.removeLast();
+    job->warnings.append( kept );
+}
+
+namespace {
+
+QString warningCountText( int count )
+{
+    return QString::number( count ) + ( count == 1 ? QStringLiteral(" warning") : QStringLiteral(" warnings") );
+}
+
+/* A warning on one line of the panel: a path may hold a line break (POSIX). */
+QString onOneLine( QString text )
+{
+    text.replace( QStringLiteral("\r\n"), QStringLiteral(" ") );
+    for( const ushort lineBreak : { 0x000A, 0x000D, 0x2028, 0x2029 } ) text.replace( QChar( lineBreak ), QLatin1Char(' ') );
+    return text;
+}
+
+/* The same for the tooltip, as rich text, where each kind of line break has a sign of its own on a red ground. An escaped
+ * text holds no tag, so a sign that is part of a file name never has that ground. It is a colour and not an underline or a
+ * weight, because the font of the tooltip can have those itself. */
+QString warningAsRichText( const QString &text )
+{
+    const auto sign = []( ushort code ) -> QString
+    {
+        return QStringLiteral("<span style=\"background-color:#b00020;color:#ffffff\">") + QChar( code ) + QStringLiteral("</span>");
+    };
+    QString html = text.toHtmlEscaped();
+    html.replace( QChar( 0x000A ), sign( 0x240A ) ); /* SYMBOL FOR LINE FEED */
+    html.replace( QChar( 0x000D ), sign( 0x240D ) ); /* SYMBOL FOR CARRIAGE RETURN */
+    html.replace( QChar( 0x2028 ), sign( 0x21B5 ) );
+    html.replace( QChar( 0x2029 ), sign( 0x00B6 ) );
+    return html;
+}
+
+} // namespace
+
+QString BatchJobStore::rowText( const QueuedJob &job )
+{
+    if( job.warningCount <= 0 ) return job.message;
+    QString text = warningCountText( job.warningCount );
+    /* a queue file can hold a count without a text */
+    if( !job.warnings.isEmpty() ) text += QStringLiteral(": ") + onOneLine( job.warnings.last() );
+    return job.message.isEmpty() ? text : job.message + QStringLiteral(" | ") + text;
+}
+
+QString BatchJobStore::rowToolTip( const QueuedJob &job )
+{
+    if( job.warningCount <= 0 ) return job.message;
+    QString text = job.message.isEmpty() ? QString() : job.message + QLatin1Char('\n');
+    text += warningCountText( job.warningCount ) + QStringLiteral(", different texts kept: ")
+          + QString::number( job.warnings.size() );
+    /* Qt reads a tooltip as rich text when its first line holds a known tag, and a file name may hold one (POSIX). So it is
+     * always rich text here, with every character of the texts escaped and every space and line kept. */
+    QString html = text.toHtmlEscaped();
+    for( const QString &warning : job.warnings ) html += QLatin1Char('\n') + warningAsRichText( warning );
+    return QStringLiteral("<p style=\"white-space:pre-wrap\">") + html + QStringLiteral("</p>");
 }
 
 qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )
