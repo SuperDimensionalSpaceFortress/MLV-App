@@ -1194,7 +1194,7 @@ class HelperBehaviourTests(unittest.TestCase):
     _STOP_MS = "$stopMs = if ($null -ne $global:ffxSeenMs) { $global:ffxSeenMs } else { [int]::MaxValue }\n"
     # The root's child: the first row of the query that was not listed before the root (an older process can name the root's id too).
     _CHILD_OF_ROOT = (
-        # the probe's first answer within $Ms, or nothing: no probe starts at or past the cutoff, and a late answer is none (adversary 4b02cfee-A6)
+        # the probe's first answer within $Ms, or nothing: no answer from past the cutoff is taken (adversary 4b02cfee-A6)
         "function global:Wait-FixtureState([int]$Ms, [scriptblock]$Probe) {\n"
         "    $waited = [System.Diagnostics.Stopwatch]::StartNew()\n"
         "    while ($true) { [System.Threading.Thread]::Sleep(100); if ($waited.Elapsed.TotalMilliseconds -ge $Ms) { return }\n"
@@ -1306,6 +1306,7 @@ class HelperBehaviourTests(unittest.TestCase):
     _STILL_RUNNING = re.compile(r"pid\(s\) [0-9, ]+ still running after the root-only kill \(a member, [^;]*\)")
 
     _ORPHANS_ALONE = re.compile(r"orphan-possible: pid\(s\) (\d+(?:, \d+)*) not in the pre-start baseline and with [^;]*; the tree is not confirmed")
+    _JOB_LIVES = "processes of the root's job are still alive: "
 
     def _stop_trial(self, result: dict) -> KillTrial:
         """The stop's survivors, for first_valid_trial. Possible orphans are not survivors. Where the caller would fail on them (CI), each one is either
@@ -1320,7 +1321,7 @@ class HelperBehaviourTests(unittest.TestCase):
         # adversary 4b02cfee-A1: under a kept listing a descendant can start that no row shows; the job holds it
         living = (result.get("job") or {}).get("alive")
         if living:
-            faults.append("processes of the root's job are still alive: " + ", ".join(f"pid={pid}" for pid in living))
+            faults.append(self._JOB_LIVES + ", ".join(f"pid={pid}" for pid in living))
         orphans = survivors_from(result["named"] if alone else result["orphans"]) if os.environ.get("CI") else ()
         foreign = tuple(row for row in orphans if ran_outside_the_roots_job(row, result.get("job")))
         if len(foreign) < len(orphans):
@@ -1545,6 +1546,7 @@ class HelperBehaviourTests(unittest.TestCase):
             helper = subprocess.Popen([sys.executable, "-c", self._HOST_HELPER, go, ping])
             self.addCleanup(lambda: (helper.kill(), helper.wait()))
             result = self._real_stop(ping, ["-n", "60", "127.0.0.1"], None, host_go=go, host_helper=helper.pid)
+            self.assertTrue(Path(go + ".pid").exists(), f"the fixture's helper started no process in time, so the stop was not judged: {result}")
             started = int(Path(go + ".pid").read_text())
         self.assertIn(started, self._unplaced(result), result)
         with mock.patch.dict(os.environ, CI="1"):
@@ -1602,6 +1604,20 @@ class HelperBehaviourTests(unittest.TestCase):
             self.assertTrue(self._stop_trial(beside).is_void)
             self.assertEqual(self._judge_first({**beside, "job": {**job, "started": 3}})[0], [1], "no second trial")
 
+    def test_a_confirmed_stop_fails_when_the_roots_job_still_holds_a_live_process(self) -> None:
+        # adversary 1d6dcdc6-A1. A job that was not read, or a stop past its budget, fails no confirmed stop here (as before this rule)
+        job = {"harness": 4096, "root": 9000, "started": 2, "pids": [9000, 9012], "alive": []}
+        clean = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "confirmed": True, "named": [], "orphans": [], "stopMs": 3200, "killError": "", "job": job}
+        for change, pids in (({}, ""), ({"stopMs": 4100}, ""), ({"job": {**job, "started": None, "alive": None}}, ""), ({"job": {**job, "alive": [9012]}}, "pid=9012"),
+                             ({"job": {**job, "started": 3, "alive": [9012, 9016]}, "stopMs": 4100}, "pid=9012, pid=9016")):
+            with self.subTest(**change):
+                ran, failure = self._judge_first({**clean, **change})
+                self.assertEqual(ran, [1])
+                if pids:
+                    self.assertIn(self._JOB_LIVES + pids, failure)
+                else:
+                    self.assertEqual(failure, "")
+
     def test_a_wait_for_a_state_takes_no_answer_from_past_its_cutoff(self) -> None:
         script = self._CHILD_OF_ROOT + (
             "$sleep = { param($Ms) [System.Threading.Thread]::Sleep($Ms) }; $global:probes = 0\n"
@@ -1629,6 +1645,9 @@ class HelperBehaviourTests(unittest.TestCase):
     def _assert_a_root_with_no_descendant_is_gone(self, trial: KillTrial) -> None:
         result = trial.result
         said = "\n".join([str(result), *map(str, survivors_from(result["named"]))])
+        # adversary 1d6dcdc6-A1: a confirmed stop names no row, and the job can still hold a process of the root. Of the trial's faults only this one is read
+        # here: a stop past its budget on a slow host is none of the product
+        self.assertNotIn(self._JOB_LIVES, trial.fault, said)
         self.assertTrue(result["rootExited"], said)
         self.assertTrue(result["exited"], said)
         error = result["killError"]
