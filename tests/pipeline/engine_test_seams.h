@@ -1,7 +1,8 @@
 /* LOOK-ASSIST-THUMBNAIL-SHUTDOWN-BOUNDED-WAIT-1: for pipeline_tests only. A *_with_prints.c file includes this and then one
  * engine source verbatim, so nothing in src/ is changed. Each print, each opened and closed file, each fread and each mutex
  * made and destroyed in that source goes to a function in test_look_assist_fixture_scene.cpp, which does the real call and
- * counts it while a row on that thread asks for it. Not seen: a directory listing (_findfirst, opendir) and memory. STDOUT_SILENT takes the prints out of the other engine sources; the app has them.
+ * counts it while a row on that thread asks for it. Not seen: a directory listing (_findfirst, opendir) and memory, but for
+ * what darkframe_with_prints.c adds. STDOUT_SILENT takes the prints out of the other engine sources; the app has them.
  * The system headers come first so that the renames below do not reach their declarations. */
 #ifndef ENGINE_TEST_SEAMS_H
 #define ENGINE_TEST_SEAMS_H

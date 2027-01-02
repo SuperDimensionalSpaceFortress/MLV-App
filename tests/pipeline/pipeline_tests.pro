@@ -8,8 +8,8 @@ TEMPLATE = app
 TARGET = pipeline_tests
 
 DEFINES += STDOUT_SILENT
-# video_mlv.c, audio_mlv.c, mcraw.c and darkframe.c are compiled through tests/pipeline/*_with_prints.c: their prints go to
-# a seam, not to stdout (engine_test_seams.h).
+# video_mlv.c, audio_mlv.c, mcraw.c, darkframe.c and dng_reader.c are compiled through tests/pipeline/*_with_prints.c: their
+# prints go to a seam, not to stdout (engine_test_seams.h). dng.c is compiled through dng_with_lj92_open.c.
 
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than
@@ -112,8 +112,8 @@ SOURCES += \
     $$REPO_ROOT/src/processing/sobel/sobel.c \
     $$REPO_ROOT/src/processing/cafilter/ColorAberrationCorrection.c \
     $$REPO_ROOT/src/processing/tinyexpr/tinyexpr.c \
-    $$REPO_ROOT/src/dng/dng.c \
-    $$REPO_ROOT/src/dng/dng_reader.c \
+    $$REPO_ROOT/tests/pipeline/dng_with_lj92_open.c \
+    $$REPO_ROOT/tests/pipeline/dng_reader_with_prints.c \
     $$REPO_ROOT/platform/mlv_blender/MLVBlender.c \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
     $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
