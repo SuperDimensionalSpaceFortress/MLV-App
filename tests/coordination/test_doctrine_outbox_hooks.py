@@ -166,9 +166,10 @@ CANDIDATE_BUS_PATH = "tools/factory/doctrine_outbox.py"
 # (OUTBOX-SENT-CARD-NEVER-EDITED-1; the guard is test_a_commit_that_edits_a_sent_item_is_refused_by_name_and_key). A tool
 # change adds the next superseding card instead. test_the_steward_handoff_card_supersedes_the_earlier_card derives the name
 # from that card's own heading. ROUTE_EXERCISE_CARD is the oldest, long since superseded; only its static route text is checked.
-HANDOFF_CARD = REPO_ROOT / "doctrine-outbox" / "20261113-doctrine-outbox-markup-class-completeness-candidate.md"
-EARLIER_CARDS = (REPO_ROOT / "doctrine-outbox" / "20261112-doctrine-outbox-fused-field-key-candidate.md",)
+HANDOFF_CARD = REPO_ROOT / "doctrine-outbox" / "20261202-doctrine-outbox-trailer-edit-of-added-item-candidate.md"
+EARLIER_CARDS = (REPO_ROOT / "doctrine-outbox" / "20261113-doctrine-outbox-markup-class-completeness-candidate.md",)
 OLDER_SENT_CARDS = (REPO_ROOT / "doctrine-outbox" / "20261023-doctrine-outbox-nlf-old-git-refuse-candidate.md",
+                    REPO_ROOT / "doctrine-outbox" / "20261112-doctrine-outbox-fused-field-key-candidate.md",
                     REPO_ROOT / "doctrine-outbox" / "20261109-doctrine-outbox-scratch-removal-hardening-candidate.md",
                     REPO_ROOT / "doctrine-outbox" / "20261020-doctrine-outbox-markup-forms-candidate.md",
                     REPO_ROOT / "doctrine-outbox" / "20261022-doctrine-outbox-comment-history-candidate.md",
@@ -203,6 +204,20 @@ def test_the_steward_handoff_card_supersedes_the_earlier_card():
     for earlier in EARLIER_CARDS:
         ids = [line[3:].strip() for line in earlier.read_text(encoding="utf-8").splitlines() if line.startswith("## ")]
         assert len(ids) == 1 and ids[0] in fields[0], (earlier.name, ids, fields[0])
+
+
+def test_the_steward_handoff_card_scopes_its_untouched_citation_refusal_to_the_edit_only_range():
+    """Sol r1 B1 (review-pr981-sol-r1-20261202T0652Z): the card promised that a commit which does not touch the branch's
+    item "stays refused". That holds only in the edit-only range (`refs/remotes/fork/<branch>..HEAD`); a full range that
+    also holds the commit ADDING the item admits any commit citing it (test_a_full_range_that_holds_the_add_admits_an_
+    untouched_citation). The card must say which range the refusal belongs to, and name the full-range admission."""
+    mechanism = [line for line in HANDOFF_CARD.read_text(encoding="utf-8").splitlines() if line.startswith("mechanism:")]
+    assert len(mechanism) == 1, mechanism
+    text = mechanism[0]
+    assert "In that edit-only range" in text and "does not touch the item stay refused" in text, text
+    assert "full range that also holds the commit adding the item" in text, text
+    assert "admits any commit citing that item" in text, text
+    assert "unchanged" in text.split("full range that also holds the commit adding the item", 1)[1], text
 
 
 def test_only_the_live_handoff_card_carries_the_current_digest_and_the_sent_ones_are_not_chased():
@@ -1422,6 +1437,51 @@ def test_a_new_item_that_names_the_sent_one_as_superseded_allows_the_edit(ob, re
     commit(repo, {SENT_ITEM: item_text(body="### A finding\nReworded.\n"), f"{OUTBOX_DIR}/20261022-the-successor.md": successor},
            "supersede it\n\nDoctrine-Export: outbox\n")
     assert _check_commits(ob, repo, base, ledger) == 0
+
+
+def test_the_superseding_item_is_read_through_the_guarded_item_reader(ob, repo, tmp_path, monkeypatch):
+    """Sibling of adversary A2 (adversary-73733db2.json), found by the r5 class sweep: check_sent_item_edits read the NEW
+    item's `supersedes:` line with a plain `git show`, so it honoured replace refs and could lazy-fetch, outside the one
+    guarded item read. It now reads through git_show_item_text: committed bytes, no lazy fetch, the old-git guard."""
+    ledger = tmp_path / "sent.jsonl"
+    _record_sent(ob, repo, ledger)
+    base = git(repo, "rev-parse", "HEAD")
+    successor_rel = f"{OUTBOX_DIR}/20261022-the-successor.md"
+    successor = item_text(body=f"### The successor\nsupersedes: {SENT_ITEM} (its wording)\n")
+    commit(repo, {SENT_ITEM: item_text(body="### A finding\nReworded.\n"), successor_rel: successor},
+           "supersede it\n\nDoctrine-Export: outbox\n")
+    real = subprocess.run
+    reads: list[dict] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "show" in cmd and any(str(c).endswith(successor_rel) for c in cmd):
+            env = kwargs.get("env") or {}
+            reads.append({"lazy": env.get("GIT_NO_LAZY_FETCH"), "replace": env.get("GIT_NO_REPLACE_OBJECTS")})
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    assert _check_commits(ob, repo, base, ledger) == 0
+    assert reads and all(r == {"lazy": "1", "replace": "1"} for r in reads), reads
+
+
+def test_a_sent_item_edit_whose_read_is_refused_is_not_silently_allowed(ob, repo, tmp_path, monkeypatch, capsys):
+    """Adversary A1 (adversary-3144d818.json): on an old git in a partial clone the guarded item read is refused (rc 128),
+    and _item_key turned that refusal into None, "not a valid item", so check_sent_item_edits skipped the edit and passed it.
+    A modified path exists at both revisions, so a failed read there is a read failure, never absence: it now raises, and
+    check-commits fails closed (exit 2) naming the guard's code."""
+    ledger = tmp_path / "sent.jsonl"
+    key = _record_sent(ob, repo, ledger)
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, {SENT_ITEM: item_text(body="### A finding\nWhat happened and a different fix.\n")},
+                  "edit the sent card\n\nDoctrine-Export: none maintenance changes with no new lesson\n")
+    assert ob.check_sent_item_edits(repo, head, {key}) != []   # control: a readable edit is named
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(repo, "config", "remote.review.promisor", "true")
+    with pytest.raises(ob.GitError) as caught:
+        ob.check_sent_item_edits(repo, head, {key})
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
+    assert _check_commits(ob, repo, base, ledger) == 2
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in capsys.readouterr().err
 
 
 def test_a_new_item_that_does_not_name_the_sent_one_does_not_excuse_the_edit(ob, repo, tmp_path, capsys):

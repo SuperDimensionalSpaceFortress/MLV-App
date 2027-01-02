@@ -12,6 +12,7 @@ Named mutations (each turns the named test red, then is reverted):
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import re
@@ -1057,6 +1058,791 @@ def test_outbox_trailer_needs_an_item_added_in_the_range_that_passes_validation(
     reasons = sorted(p.split(":")[0] for ps in failures.values() for p in ps)
     assert reasons == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID", "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE",
                        "DOCTRINE_EXPORT_OUTBOX_NEEDS_ITEM_FILE"]
+
+
+EDIT_ITEM = "doctrine-outbox/20261202-edited-on-the-branch.md"
+EDIT_TRAILER = "Doctrine-Export: outbox 20261202-edited-on-the-branch.md"
+
+
+def _pushed_branch_repo(tmp_path, target_at_base: bool = True):
+    """DOCTRINE-EXPORT-TRAILER-EDIT-OF-ADDED-ITEM-1: a PR branch off the target (`ob.DEFAULT_REF`) whose first commit
+    ADDED an outbox item and was pushed (refs/remotes/fork/feature), so a lane's later range no longer holds the add."""
+    src, base = _range_repo(tmp_path)
+    if target_at_base:
+        git(src, "update-ref", ob.DEFAULT_REF, base)
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {"agents/a.md": "a\n", EDIT_ITEM: item_text()}, f"add the item\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", "refs/remotes/fork/feature", "HEAD")
+    return src, base
+
+
+def _reasons(failures: dict) -> list[str]:
+    return sorted(p.split(":")[0] for ps in failures.values() for p in ps)
+
+
+@pytest.mark.parametrize("rng", ["refs/remotes/fork/feature..HEAD", "BASE..HEAD"])
+def test_an_outbox_trailer_on_an_edit_of_an_item_this_branch_added_passes(tmp_path, rng):
+    """#835/#887/#895: the lane guard judged `refs/remotes/fork/<branch>..HEAD`, which no longer holds the commit that
+    ADDED the item, so an edit under the same trailer read DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n", EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")},
+            f"edit the item\n\n{EDIT_TRAILER}")
+    assert ob.check_commits(src, rng.replace("BASE", base), []) == {}
+
+
+def test_an_edit_of_an_item_this_branch_added_is_still_screened(tmp_path):
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### h\nmail x@example.com\n")}, f"leaky edit\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
+
+
+@pytest.mark.parametrize("how", ["edit", "add"])
+def test_an_item_is_screened_from_its_committed_bytes_never_a_replacement_blob(tmp_path, how):
+    """Adversary A1 (adversary-e0564249.json): the admission read the history as committed, but the screen read the
+    item through `git show`, which honours replace refs, so refs/replace/<leaky blob> -> <valid blob> screened the valid
+    bytes and admitted a commit whose committed item leaks an address. The item text is read as committed too. `add` is
+    the same read on the long-standing path (a range that holds the commit adding the item)."""
+    src, base = _pushed_branch_repo(tmp_path)
+    valid_blob = git(src, "rev-parse", f"HEAD:{EDIT_ITEM}")
+    if how == "edit":
+        rng = "refs/remotes/fork/feature..HEAD"
+    else:
+        git(src, "checkout", "-q", "-b", "fresh", base)
+        rng = f"{base}..HEAD"
+    leaky = item_text(body="### Example finding\nmail x@example.com\n")
+    _commit(src, {EDIT_ITEM: leaky}, f"leaky {how}\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, rng, [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
+    git(src, "replace", git(src, "rev-parse", f"HEAD:{EDIT_ITEM}"), valid_blob)
+    assert git(src, "show", f"HEAD:{EDIT_ITEM}") != leaky.strip()   # git itself now shows the valid bytes
+    assert _reasons(ob.check_commits(src, rng, [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
+
+
+@pytest.mark.parametrize("what", ["message", "tree"])
+def test_a_commit_is_judged_by_its_committed_message_and_tree_never_a_replacement_commit(tmp_path, what):
+    """Adversary A1 (adversary-b78eb760.json): check_commit read the message (`git show -s`) and the touched paths
+    (`diff-tree`) with replace refs honoured, so refs/replace/<S> -> R, R carrying S's tree and parent plus an outbox
+    trailer, supplied the trailer S never had, and the branch-item admission then accepted S. `tree`: R carries the
+    parent's tree, so S's touch of agents/ disappears. Both are read from the committed commit object now."""
+    src, base = _pushed_branch_repo(tmp_path)
+    s = _commit(src, {"agents/b.md": "b\n", EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")},
+                "edit the item\n")
+    rng = "refs/remotes/fork/feature..HEAD"
+    assert _reasons(ob.check_commits(src, rng, [])) == ["MISSING_DOCTRINE_EXPORT"]
+    if what == "message":
+        r = git(src, "commit-tree", f"{s}^{{tree}}", "-p", f"{s}^", "-m", f"edit the item\n\n{EDIT_TRAILER}")
+    else:
+        r = git(src, "commit-tree", f"{s}^^{{tree}}", "-p", f"{s}^", "-m", "edit the item\n")
+    git(src, "replace", s, r)
+    assert git(src, "show", "-s", "--format=%T %B", s) != git(src, "--no-replace-objects", "show", "-s", "--format=%T %B", s)
+    assert _reasons(ob.check_commits(src, rng, [])) == ["MISSING_DOCTRINE_EXPORT"]
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_an_old_git_could_lazy_fetch_in_a_partial_clone(tmp_path, monkeypatch):
+    """Adversary A2 (adversary-e0564249.json): the admission's reads set GIT_NO_LAZY_FETCH, which a git older than 2.44
+    ignores, so in a promisor (partial) clone a target tree the repository lacks was fetched mid-check instead of the read
+    failing. The admission now runs require_no_lazy_fetch_honoured first, as the bus reads do: an old git in a partial
+    clone refuses; an old git in a full clone (nothing to fetch) and a new git judge as before."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+    git(src, "config", "remote.origin.promisor", "true")
+    # Adversary A1 (adversary-af88250e.json): the check's own reads now carry the old-git guard too, so the refusal comes
+    # at the range walk, before the admission is reached: a failed read (GitError, exit 2 at the CLI), still never an admit.
+    with pytest.raises(ob.GitError) as caught:
+        ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0.windows.4\n")
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("override", ["devnull", "empty", "false"])
+def test_a_git_config_variable_does_not_hide_a_promisor_remote_from_the_old_git_guard(tmp_path, monkeypatch, override):
+    """Adversary A1 (adversary-363371e7.json): GIT_CONFIG is read by `git config` ALONE (as if --file were given), so with it
+    set to NUL, an empty file or a file saying promisor=false, the guard's config reads saw no promisor while every object
+    read (show, log, diff-tree) still ran on the repository config, where the promisor remote is, and an old git could
+    lazy-fetch. The guard's config reads drop GIT_CONFIG, so they see the configuration the object reads see."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "config", "remote.origin.promisor", "true")
+    if override == "devnull":
+        monkeypatch.setenv("GIT_CONFIG", os.devnull)
+    else:
+        file = tmp_path / f"override-{override}.gitconfig"
+        file.write_text("" if override == "empty" else "[remote \"origin\"]\n\tpromisor = false\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG", str(file))
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5\n")
+    with pytest.raises(ob.Unknown) as guard:
+        ob.require_no_lazy_fetch_honoured(src)
+    assert guard.value.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+    with pytest.raises(ob.GitError, match="GIT_TOO_OLD_FOR_NO_LAZY_FETCH"):
+        ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+    assert ob.git_show_item_text(src, f"HEAD:{EDIT_ITEM}")[0] == 128
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0\n")   # control: a git that honours the variable
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("value", ["false", "off", "no", "0", "", "0x0", "0k", "0m", "0g", "0K"])
+def test_an_old_git_in_a_full_clone_with_a_false_promisor_setting_still_admits_an_edit(tmp_path, monkeypatch, value):
+    """Adversary A2 (adversary-16d9c475.json): the lazy-fetch guard read the PRESENCE of remote.<name>.promisor as a
+    promisor clone, so `promisor = false` (or off, no, 0, empty) refused a valid edit on an old git. Git's boolean decides.
+    Adversary A1 (adversary-cfcd9dc6.json): the hand parser read only decimal integers, so the git-false spellings 0x0, 0k,
+    0m, 0g and 0K still refused; git itself now normalizes the boolean."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.review.promisor", value)
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("value", ["1k", "0x1", "true", "-1"])
+def test_an_old_git_with_a_true_or_unreadable_promisor_setting_refuses_an_edit(tmp_path, monkeypatch, value):
+    """Controls for adversary A1 (adversary-cfcd9dc6.json): a value git reads as true (1k, 0x1, -1) keeps the old-git
+    refusal. A value git cannot read as a boolean (junk) never reaches the guard here: git's own log dies on it first, which
+    already refuses; the guard's own answer for it (refuse, so unknown never passes) is in the differential row below."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.review.promisor", value)
+    with pytest.raises(ob.GitError) as caught:   # the check's own reads refuse first (adversary A1 of adversary-af88250e.json)
+        ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
+
+
+def _promisor_spellings() -> list[str]:
+    """Generated remote.<name>.promisor spellings: signs, radix prefixes, digits and unit suffixes git's integer reader takes,
+    the boolean words in mixed case, and near-misses git refuses."""
+    numbers = [f"{sign}{radix}{digits}" for sign in ("", "-", "+") for radix in ("", "0x", "0X", "0")
+               for digits in ("0", "1", "00", "10", "ff")]
+    suffixed = [f"{n}{unit}" for n in ("0", "1", "0x0", "07") for unit in ("k", "K", "m", "M", "g", "G", "t", "x")]
+    words = ["false", "FALSE", "No", "oFF", "true", "TRUE", "Yes", "oN", "  0", "0 ", "1 ", "nope", "0.0", "0b0"]
+    return sorted(set(numbers + suffixed + words))
+
+
+def test_the_old_git_promisor_guard_agrees_with_git_on_generated_spellings(tmp_path, monkeypatch):
+    """Differential test against an exact oracle, git itself (adversary A1 of adversary-cfcd9dc6.json was a hand parser that
+    disagreed with git): for every generated spelling, the old-git guard refuses exactly when `git config --bool --get`
+    does not print false (true, or a value git cannot read as a boolean)."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    disagreements = []
+    for value in _promisor_spellings():
+        git(repo, "config", "remote.review.promisor", value)
+        oracle = subprocess.run(["git", "-C", str(repo), "config", "--bool", "--get", "remote.review.promisor"],
+                                capture_output=True, text=True)
+        git_says_promisor = not (oracle.returncode == 0 and oracle.stdout.strip() == "false")
+        try:
+            ob.require_no_lazy_fetch_honoured(repo)
+            refused = False
+        except ob.Unknown as e:
+            assert e.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+            refused = True
+        if refused != git_says_promisor:
+            disagreements.append((value, oracle.returncode, oracle.stdout.strip(), refused))
+    assert not disagreements, disagreements
+
+
+def _set_env_config(monkeypatch, *pairs: tuple[str, str]) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(pairs)))
+    for n, (key, value) in enumerate(pairs):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{n}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{n}", value)
+
+
+@pytest.mark.parametrize("value,admitted", [("false", True), ("true", False)])
+def test_a_carriage_return_in_a_promisor_key_does_not_change_the_old_git_answer(tmp_path, monkeypatch, value, admitted):
+    """Adversary A2 (adversary-ec5df448.json), its literal key: git output read in text mode turned the CR inside the remote
+    name into the newline that ends a key, so the value read was `break.promisor\\nfalse` and a full clone was refused. The
+    config output is read as bytes now. Control: the same key set to true on an old git still refuses."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5\n")
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}   # control: a normal full clone
+    _set_env_config(monkeypatch, ("remote.line\rbreak.promisor", value))
+    if admitted:
+        assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+    else:
+        with pytest.raises(ob.GitError, match="GIT_TOO_OLD_FOR_NO_LAZY_FETCH"):
+            ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+
+
+def test_the_old_git_promisor_guard_agrees_with_git_on_generated_remote_names(tmp_path, monkeypatch):
+    """Differential test against git itself for the KEY half (the spellings test above covers the value half): for every
+    generated remote name git accepts, holding control characters, separators and key look-alikes, the guard refuses
+    exactly when `git config --bool --get <key>` does not print false."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5\n")
+    pieces = ["\r", "\r\r", " ", "\t", "\x0b", "\x0c", "\x1c", "\x1d", "\x7f", "\u0085", " ", "=", ".", "é", "日本",
+              "\rfalse", "false\r", "\rtrue\r", ".promisor", "extensions.partialclone", "\rextensions.partialclone"]
+    names = [f"{head}{piece}{tail}" for piece in pieces for head, tail in (("a", "b"), ("a", ""), ("", "b"))]
+    disagreements = []
+    for name in names:
+        for value in ("false", "0x0", "true", "1k", "junk"):
+            key = f"remote.{name}.promisor"
+            _set_env_config(monkeypatch, (key, value))
+            oracle = subprocess.run(["git", "-C", str(repo), "config", "--bool", "--get", key], capture_output=True)
+            git_says_promisor = not (oracle.returncode == 0 and oracle.stdout.strip() == b"false")
+            try:
+                ob.require_no_lazy_fetch_honoured(repo)
+                refused = False
+            except ob.Unknown as e:
+                assert e.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+                refused = True
+            if refused != git_says_promisor:
+                disagreements.append((name, value, oracle.returncode, oracle.stdout, refused))
+    assert not disagreements, disagreements
+
+
+@pytest.mark.parametrize("name", ["plain.md", "a\rb.md", "a\r\nb.md", "end\r", "é\r.md"])
+def test_a_path_list_keeps_a_carriage_return_in_a_path(tmp_path, name):
+    """The sibling sites of the same adversary finding: a path git lists NUL-separated was read in text mode too, so a CR in
+    it became a newline. Built with mktree (Windows cannot hold such a file), read by every path-list helper."""
+    src, base = _range_repo(tmp_path)
+    blob = subprocess.run(["git", "-C", str(src), "hash-object", "-w", "--stdin"], input=b"x\n", capture_output=True, check=True).stdout.strip()
+    entry = b"100644 blob " + blob + b"\t" + name.encode("utf-8") + b"\0"
+    tree = subprocess.run(["git", "-C", str(src), "mktree", "-z"], input=entry, capture_output=True, check=True).stdout.decode().strip()
+    sha = git(src, "commit-tree", tree, "-m", "odd name")
+    assert ob.git_paths(src, "ls-tree", "-r", "--name-only", sha) == [name]
+    assert ob.git_paths_committed(src, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha) == [name]
+    assert ob.path_at(src, sha, name) is True
+    assert ob.path_at(src, base, name) is False
+
+
+@pytest.mark.parametrize("values", [("true", "false"), ("true", "0x0"), ("false", "true")])
+def test_an_overridden_true_promisor_setting_still_lazy_fetches_so_an_old_git_refuses(tmp_path, monkeypatch, values):
+    """DISTINGUISH for adversary A1 of adversary-73733db2.json, which asked that `promisor = true` followed by `promisor =
+    false` be read by its LAST value (as `git config --get` prints it). Git's lazy fetch does not: its promisor-remote list
+    takes a remote on ANY true occurrence and a later false never drops it. Measured here (and in the r5 run dir,
+    probe-multivalue-promisor.txt): such a repository FETCHES a missing object, so the old-git guard must keep refusing it."""
+    src = tmp_path / "src"
+    src.mkdir()
+    git(src, "init", "-q")
+    (src / "f.txt").write_text("probe blob\n", encoding="utf-8")
+    git(src, "add", "f.txt")
+    git(src, "commit", "-q", "-m", "x")
+    oid = git(src, "rev-parse", "HEAD:f.txt")
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(src), str(origin)], check=True, capture_output=True)
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    repo = tmp_path / "local"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "remote", "add", "origin", origin.as_uri())
+    for value in values:
+        git(repo, "config", "--add", "remote.origin.promisor", value)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    with pytest.raises(ob.Unknown) as caught:
+        ob.require_no_lazy_fetch_honoured(repo)
+    assert caught.value.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+    env = {k: v for k, v in os.environ.items() if k != "GIT_NO_LAZY_FETCH"}
+    subprocess.run(["git", "-C", str(repo), "cat-file", "-p", oid], capture_output=True, env=env, timeout=60)
+    listed = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch-all-objects", "--batch-check"], capture_output=True,
+                            text=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=60).stdout
+    assert any(line.split(" ", 1)[0] == oid for line in listed.splitlines()), "git did not lazy-fetch: the guard's premise changed"
+
+
+def test_an_old_git_in_a_partial_clone_refuses_an_item_read_when_the_range_holds_the_add(tmp_path, monkeypatch):
+    """Adversary A2 (adversary-73733db2.json): when the range holds the commit that ADDS the item, check_commit skips
+    edits_branch_item (and its old-git guard), and git_show_item_text read the blob with only GIT_NO_LAZY_FETCH, which a git
+    older than 2.44 ignores, so a partial clone could fetch it. The guard now runs inside git_show_item_text, so every item
+    read of the commit check (check_commit, check_commit_bare, _item_key) refuses on an old git in a partial clone. The drain's
+    read (load_outbox_items) is not a commit check and reads as on master (opus r7 B3)."""
+    src, base = _pushed_branch_repo(tmp_path)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    git(src, "config", "remote.origin.promisor", "true")
+    # The check's own reads (range walk, paths, message) carry the same old-git guard (adversary A1 of
+    # adversary-af88250e.json), so the refusal now comes at the first of them, as a failed read, before any item read.
+    with pytest.raises(ob.GitError) as refused:
+        ob.check_commits(src, f"{base}..HEAD", [])
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(refused.value)
+    assert [i["path"] for i in ob.load_outbox_items(src, "HEAD") if "error" not in i] == [EDIT_ITEM]
+    # adversary A1 (adversary-3144d818.json): a refused read is a read failure, never "not an item" (None skipped the check).
+    with pytest.raises(ob.GitError) as caught:
+        ob._item_key(src, "HEAD", EDIT_ITEM)
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0.windows.4\n")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_an_item_read_on_an_old_git_in_a_partial_clone_starts_no_show_process(tmp_path, monkeypatch):
+    """Adversary A2 (adversary-73733db2.json), at the shared read: the refusal comes BEFORE any `git show`, so old git never
+    gets the chance to fetch; the read reports the guard's code as its error."""
+    src, base = _pushed_branch_repo(tmp_path)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.origin.promisor", "true")
+    real = subprocess.run
+    shows: list[list] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "show" in cmd:
+            shows.append(cmd)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    rc, text, err, lone_cr = ob.git_show_item_text(src, f"HEAD:{EDIT_ITEM}")
+    assert rc != 0 and text == "" and not lone_cr
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in err
+    assert shows == []
+
+
+def test_an_item_is_read_without_lazy_fetch(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-16d9c475.json): after the protected admission, the item blob was read by a `git show`
+    without GIT_NO_LAZY_FETCH, so a promisor clone could fetch the blob instead of the read failing. Every item read
+    (git_show_item_text) now carries it."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    real = subprocess.run
+    seen: list[str | None] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "show" in cmd and any(str(c).endswith(EDIT_ITEM) for c in cmd):
+            seen.append((kwargs.get("env") or {}).get("GIT_NO_LAZY_FETCH"))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+    assert seen and all(v == "1" for v in seen), seen
+
+
+@pytest.mark.parametrize("range_of", ["edit_only", "full"])
+def test_every_git_read_of_the_commit_check_sets_no_lazy_fetch(tmp_path, monkeypatch, range_of):
+    """Adversary A1 (adversary-af88250e.json): the commit check's own reads (range walk, added items, each commit's paths and
+    message, the trailer read) went through git_committed / git_paths_committed, which set GIT_NO_REPLACE_OBJECTS but NOT
+    GIT_NO_LAZY_FETCH, so a promisor clone could fetch A's tree before the admission's own guarded reads ran, and the admission
+    then saw the fetched object. Every git process the check starts now carries GIT_NO_LAZY_FETCH=1 (the `--version` probe
+    excepted: it reads no object)."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n"), "agents/b.md": "b\n"},
+            f"edit the item\n\n{EDIT_TRAILER}")
+    real = subprocess.run
+    seen: list[tuple[str, str | None]] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git" and "--version" not in cmd:
+            seen.append((" ".join(str(c) for c in cmd[3:9]), (kwargs.get("env") or {}).get("GIT_NO_LAZY_FETCH")))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    rev_range = "refs/remotes/fork/feature..HEAD" if range_of == "edit_only" else f"{base}..HEAD"
+    assert ob.check_commits(src, rev_range, []) == {}
+    assert seen, "the spy saw no git process"
+    assert [call for call, lazy in seen if lazy != "1"] == []
+    # With a sent ledger the check also keys the edited item, whose PENDING source commit is another git read (added_in).
+    ledger = tmp_path / "sent.jsonl"
+    ledger.write_text(json.dumps({"key": "0" * 16}) + "\n", encoding="utf-8")
+    seen.clear()
+    assert ob.check_commits(src, rev_range, [], ledger=ledger) == {}
+    assert any(call.endswith("log --diff-filter=A") for call, _lazy in seen), seen
+    assert [call for call, lazy in seen if lazy != "1"] == []
+
+
+def test_the_hook_entries_of_the_commit_check_set_no_lazy_fetch(tmp_path, monkeypatch):
+    """r8 (opus B3) took the setting out of the one launcher, so the reads the hook commands make BEFORE check_commit (the
+    stop hook's range walk, the pre-push base lookup) name it themselves: the commit check still never fetches."""
+    src, base = _pushed_branch_repo(tmp_path)
+    git(src, "update-ref", "refs/remotes/fork/master", base)
+    real = subprocess.run
+    seen: list[tuple[list, str | None]] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git" and "--version" not in cmd:
+            seen.append((cmd, (kwargs.get("env") or {}).get("GIT_NO_LAZY_FETCH")))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    monkeypatch.setattr(ob, "PRE_PUSH_REFS", ("refs/heads/master",))
+    assert ob._remote_default_base(src, "fork", git(src, "rev-parse", "HEAD")) == base
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+    tool_calls = [(cmd, lazy) for cmd, lazy in seen if "core.safecrlf=false" in cmd and "user.name=t" not in cmd]
+    assert tool_calls and [cmd for cmd, lazy in tool_calls if lazy != "1"] == []
+
+
+def _blob_none_clone(tmp_path: Path, origin: Path, name: str) -> Path:
+    """A partial clone that holds commits and trees and NO blob (nothing is checked out, so nothing was fetched)."""
+    git(origin, "config", "uploadpack.allowFilter", "true")
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    clone = tmp_path / name
+    subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", origin.as_uri(), str(clone)], check=True, capture_output=True)
+    return clone
+
+
+def _holds(repo: Path, oid: str) -> bool:
+    """Whether the object store of `repo` holds `oid`, asked so that the question itself cannot fetch it."""
+    listed = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch-all-objects", "--batch-check"], capture_output=True, text=True,
+                            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=60, check=True).stdout
+    return any(line.split(" ", 1)[0] == oid for line in listed.splitlines())
+
+
+def test_a_partial_bus_clone_answers_from_the_published_content_never_absent(tmp_path):
+    """opus r7 B3: r7 set GIT_NO_LAZY_FETCH on EVERY git call, and bus_file_at reads a failed `git show` as "no such file",
+    so on a blob:none bus clone a published item read as "TRAPS.md does not exist". The bus reads fetch, as on master."""
+    bare, hand_sha = _bus_with_hand_entry(tmp_path)
+    clone = _blob_none_clone(tmp_path, bare, "bus-partial")
+    tip = git(clone, "rev-parse", "origin/master")
+    blob = git(clone, "rev-parse", f"{hand_sha}:TRAPS.md")
+    assert not _holds(clone, blob), "the fixture is not a partial clone"
+    item = ob.parse_item(item_text(published_as=hand_sha[:12], body="### Hand written finding\nwritten by hand, no marker\n"))
+    assert ob.verify_published_as(clone, tip, item) is None
+    assert "### Hand written finding" in ob.bus_file_at(clone, tip, "TRAPS.md")
+    assert ob.key_on_bus(clone, tip, "TRAPS.md", "0" * 16) is False
+
+
+def test_a_drain_through_a_partial_bus_clone_publishes_as_on_master(tmp_path):
+    """opus r7 B3, the write half: `git worktree add` checks out blobs a partial clone lacks, and the drain finds the
+    marker of an item already on the bus. Neither may fail or answer "absent" for want of a fetch."""
+    bare, _seed = init_bus(tmp_path)
+    src = init_source(tmp_path)
+    add_item(src, "20261203-through-a-partial-clone.md", body="### Through a partial clone\nbody\n")
+    report = ob.drain(src, _blob_none_clone(tmp_path, bare, "bus-partial"), "HEAD", tmp_path / "sent-1.jsonl", [], push=True)
+    assert report["pushed"] is True and len(report["published"]) == 1 and report["refused"] == []
+    again = ob.drain(src, _blob_none_clone(tmp_path, bare, "bus-partial-2"), "HEAD", tmp_path / "sent-2.jsonl", [], push=True)
+    assert again["published"] == [] and len(again["already_sent"]) == 1
+
+
+@pytest.mark.parametrize("range_of", ["edit_only", "full"])
+def test_the_commit_check_never_fetches_in_a_partial_clone_and_the_drain_read_does(tmp_path, range_of):
+    """Control for the same change, by behaviour and not only by environment: in a blob:none clone of the project the check
+    refuses on the item blob it lacks and leaves it missing; the drain's item read (not a commit check) reads it, as on master."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n"), "agents/b.md": "b\n"},
+            f"edit the item\n\n{EDIT_TRAILER}")
+    origin = tmp_path / "project.git"
+    subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(src), str(origin)], check=True, capture_output=True)
+    pushed = git(src, "rev-parse", "refs/remotes/fork/feature")
+    clone = _blob_none_clone(tmp_path, origin, "project-partial")
+    git(clone, "update-ref", ob.DEFAULT_REF, base)
+    blob = git(clone, "rev-parse", f"HEAD:{EDIT_ITEM}")
+    assert not _holds(clone, blob), "the fixture is not a partial clone"
+    try:
+        refused = ob.check_commits(clone, f"{pushed if range_of == 'edit_only' else base}..HEAD", []) != {}
+    except ob.GitError:
+        refused = True
+    assert refused and not _holds(clone, blob)
+    assert [i["path"] for i in ob.load_outbox_items(clone, "HEAD") if "error" not in i] == [EDIT_ITEM]
+    assert _holds(clone, blob)
+
+
+def test_the_commit_check_reads_refuse_on_an_old_git_in_a_partial_clone(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-af88250e.json), the old-git half: a git older than 2.44 ignores GIT_NO_LAZY_FETCH, so the
+    commit check's own reads carry the same old-git guard as the item read; they refuse (GitError naming the code) before any
+    git process starts, never answering from a lazily fetched object."""
+    src, base = _pushed_branch_repo(tmp_path)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.origin.promisor", "true")
+    real = subprocess.run
+    started: list[list] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git":
+            started.append(cmd)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    for call in (lambda: ob.git_paths_committed(src, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"),
+                 lambda: ob.git_committed(src, "show", "-s", "--format=%B", "HEAD")):
+        with pytest.raises(ob.GitError) as caught:
+            call()
+        assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
+    assert [c for c in started if "config" not in c] == []
+
+
+def test_an_outbox_trailer_on_a_commit_that_does_not_touch_the_branch_item_is_still_refused(tmp_path):
+    """In the EDIT-ONLY range (it starts at the pushed branch). A full range holding the add admits it: see
+    test_a_full_range_that_holds_the_add_admits_an_untouched_citation."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n"}, f"does not touch the item\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_a_full_range_that_holds_the_add_admits_an_untouched_citation(tmp_path):
+    """Sol r1 B1: the refusal above is scoped to the edit-only range. A range that also holds the commit ADDING the item
+    judges a citation by range membership (pre-existing; this card does not change it), so the handoff card says so. If a
+    later card closes this, this test and the card's scope sentence change together."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n"}, f"does not touch the item\n\n{EDIT_TRAILER}")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_outbox_trailer_naming_an_item_absent_from_the_branch_is_still_refused(tmp_path):
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n"}, "cites nothing\n\nDoctrine-Export: outbox 20261202-not-on-the-branch.md")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_outbox_trailer_on_an_edit_of_an_item_already_on_the_target_is_still_refused(tmp_path):
+    """Editing published doctrine is not an edit of the PR's own item: the item is present at the merge-base."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text()}, f"landed earlier\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    landed = git(src, "rev-parse", "HEAD")
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit published\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, f"{landed}..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_outbox_trailer_on_an_edit_of_an_item_the_target_also_holds_is_still_refused(tmp_path):
+    """The branch added the item, but the target (moved on since the branch left it) holds the same path too."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "checkout", "-b", "target-side", base)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nLanded elsewhere.\n")}, f"landed on the target\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "feature")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_edit_of_a_branch_item_judges_one_target_commit_even_when_the_target_moves_mid_check(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-b76eaa00.json): the exception resolved `default_ref` three times (tip check, merge-base,
+    path read), so a target that advanced between the reads mixed two commits' answers. T1 holds the item (refuse); T2,
+    a child of a merge that kept it and then deleted it, does not. The ref moves T1 -> T2 right after the merge-base
+    call. A single resolved commit id reads T1 throughout and refuses; a re-read of the ref reads T2 and admits."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "checkout", "-b", "target-side", base)
+    _commit(src, {EDIT_ITEM: item_text()}, f"landed on the target\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "-b", "merged")
+    git(src, "merge", "--no-edit", "refs/remotes/fork/feature")
+    git(src, "rm", "-q", EDIT_ITEM)
+    git(src, "commit", "-m", "the target later deletes the item")
+    later = git(src, "rev-parse", "HEAD")
+    git(src, "checkout", "feature")
+    real = ob._run_git   # every git read goes through it (git_try, path_at, git_as_committed), so the ref moves whichever one reads
+    moved: list[str] = []
+
+    def moving_run_git(repo, args, *rest, **kwargs):
+        result = real(repo, args, *rest, **kwargs)
+        if "merge-base" in args and not moved:
+            git(src, "update-ref", ob.DEFAULT_REF, later)
+            moved.append(later)
+        return result
+
+    monkeypatch.setattr(ob, "_run_git", moving_run_git)
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert moved, "no merge-base read ran, so the target never moved mid-check"
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_any_best_merge_base_holds_it(tmp_path):
+    """Adversary A1 (adversary-85858218.json), a criss-cross history: A adds the item, B (newer) does not, the target T
+    merges both and deletes the item, the pushed branch P merges both and keeps it, and S edits it. A and B are BOTH
+    best merge-bases of T and S; plain `merge-base` names only B, where the item is absent, and admitted an edit of an
+    item the target once held. Every best base must lack it."""
+    src, base = _range_repo(tmp_path)
+
+    def commit_on(branch: str, parent: str, files: dict[str, str], age: int) -> str:
+        git(src, "checkout", "-q", "-b", branch, parent)
+        for rel, content in files.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(content, encoding="utf-8")
+            git(src, "add", rel)
+        git(src, "commit", "-m", branch, env=dated(age))
+        return git(src, "rev-parse", "HEAD")
+
+    a = commit_on("a", base, {EDIT_ITEM: item_text(), "agents/a.md": "a\n"}, 300)
+    commit_on("b", base, {"agents/b.md": "b\n"}, 100)
+    git(src, "checkout", "-q", "-b", "t", "b")
+    git(src, "merge", "--no-commit", "--no-ff", "a")
+    git(src, "rm", "-q", "-f", EDIT_ITEM)
+    git(src, "commit", "-m", "t: merges a and b, deletes the item", env=dated(60))
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "-q", "-b", "p", a)
+    git(src, "merge", "--no-commit", "--no-ff", "b")
+    git(src, "commit", "-m", "p: merges b and a, keeps the item", env=dated(50))
+    git(src, "update-ref", "refs/remotes/fork/feature", "HEAD")
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    assert len(git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split()) == 2
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+@pytest.mark.parametrize("hide", ["shallow", "replace", "grafts", "env-replace-base", "env-graft-file", "env-shallow-file"])
+def test_an_edit_of_a_branch_item_is_refused_when_the_history_is_truncated_or_rewritten(tmp_path, monkeypatch, hide):
+    """Adversary A1 (adversary-c8bc4279.json): O lacks the item, A adds it, C (parent A) deletes it, B (parent O) is
+    unrelated, the target T merges C and B, the pushed branch is A, and S (parent A) edits the item. With the whole history
+    A is the best merge-base of T and S and holds the item. A shallow boundary at C, a replace ref or a graft that gives C no
+    parent hides A, so merge-base answers O (item absent) and the edit was admitted. A history git does not read in
+    full proves nothing: the refusal stands. The control asserts the full history refuses first."""
+    src, base = _range_repo(tmp_path)
+
+    def commit_on(branch: str, parent: str, files: dict[str, str], age: int) -> str:
+        git(src, "checkout", "-q", "-b", branch, parent)
+        for rel, content in files.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(content, encoding="utf-8")
+            git(src, "add", rel)
+        git(src, "commit", "-m", branch, env=dated(age))
+        return git(src, "rev-parse", "HEAD")
+
+    a = commit_on("a", base, {EDIT_ITEM: item_text()}, 300)
+    git(src, "checkout", "-q", "-b", "c", a)
+    git(src, "rm", "-q", "-f", EDIT_ITEM)
+    git(src, "commit", "-m", "c: deletes the item", env=dated(200))
+    c = git(src, "rev-parse", "HEAD")
+    commit_on("b", base, {"docs/side.md": "side\n"}, 100)
+    git(src, "checkout", "-q", "-b", "t", "b")
+    git(src, "merge", "--no-commit", "--no-ff", "c")
+    git(src, "commit", "-m", "t: merges c and b", env=dated(60))
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "update-ref", "refs/remotes/fork/feature", a)
+    git(src, "checkout", "-q", "-b", "s", a)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    refusal = ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [a]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+    if hide == "shallow":
+        (src / ".git" / "shallow").write_text(c + "\n", encoding="utf-8")
+    elif hide == "replace":
+        git(src, "replace", "--graft", c)
+    elif hide == "grafts":
+        (src / ".git" / "info").mkdir(exist_ok=True)
+        (src / ".git" / "info" / "grafts").write_text(c + "\n", encoding="utf-8")
+    elif hide == "env-replace-base":      # adversary-47c1616d.json: the replace namespace moved off refs/replace/
+        monkeypatch.setenv("GIT_REPLACE_REF_BASE", "refs/adversary-replacements/")
+        git(src, "replace", "--graft", c)
+    elif hide == "env-graft-file":
+        (tmp_path / "grafts-elsewhere").write_text(c + "\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_GRAFT_FILE", str(tmp_path / "grafts-elsewhere"))
+    else:
+        (tmp_path / "shallow-elsewhere").write_text(c + "\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_SHALLOW_FILE", str(tmp_path / "shallow-elsewhere"))
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [base]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+
+
+def _rewritable_history_repo(tmp_path: Path) -> tuple[Path, str, str, str]:
+    """The graph of the truncated-or-rewritten test above, as (src, O, A, C): O lacks the item, A (parent O) adds it, C
+    (parent A) deletes it, B (parent O) is unrelated, the target T merges C and B, the pushed branch is A, and HEAD S
+    (parent A) edits the item. With the history as committed, A is the only best merge-base of T and S and holds the item."""
+    src, base = _range_repo(tmp_path)
+    git(src, "checkout", "-q", "-b", "a", base)
+    (src / EDIT_ITEM).parent.mkdir(parents=True, exist_ok=True)
+    (src / EDIT_ITEM).write_text(item_text(), encoding="utf-8")
+    git(src, "add", EDIT_ITEM)
+    git(src, "commit", "-m", "a: adds the item", env=dated(300))
+    a = git(src, "rev-parse", "HEAD")
+    git(src, "rm", "-q", "-f", EDIT_ITEM)
+    git(src, "commit", "-m", "c: deletes the item", env=dated(200))
+    c = git(src, "rev-parse", "HEAD")
+    git(src, "checkout", "-q", "-b", "b", base)
+    (src / "docs").mkdir(exist_ok=True)
+    (src / "docs" / "side.md").write_text("side\n", encoding="utf-8")
+    git(src, "add", "docs/side.md")
+    git(src, "commit", "-m", "b", env=dated(100))
+    git(src, "merge", "--no-commit", "--no-ff", c)
+    git(src, "commit", "-m", "t: merges c and b", env=dated(60))
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "update-ref", "refs/remotes/fork/feature", a)
+    git(src, "checkout", "-q", "-b", "s", a)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [a]
+    return src, base, a, c
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_an_empty_replace_ref_base_reads_replacements_from_any_ref(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-d5579425.json): an explicitly EMPTY GIT_REPLACE_REF_BASE was skipped as unset, while git
+    reads every ref as a replacement (named by its last path component), so refs/adversary/<C> -> R (C's tree, no parent)
+    hid A, merge-base answered O and the edit was admitted. The ancestry reads ignore replacements altogether now."""
+    src, base, a, c = _rewritable_history_repo(tmp_path)
+    refusal = ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+    root = git(src, "commit-tree", f"{c}^{{tree}}", "-m", "r: c's tree with no parent")
+    git(src, "update-ref", f"refs/adversary/{c}", root)
+    assert git(src, "for-each-ref", "refs/replace/") == ""
+    monkeypatch.setenv("GIT_REPLACE_REF_BASE", "")
+    # git honours the empty base. The env is passed explicitly: on Windows an empty os.environ value may not reach the
+    # inherited block, while ob builds its env dict from os.environ, which holds it.
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD", env={"GIT_REPLACE_REF_BASE": ""}).split() == [base]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+
+
+@pytest.mark.parametrize("before", ["merge-base", "ls-tree"])
+@pytest.mark.parametrize("rewrite", ["replace", "grafts", "shallow"])
+def test_an_edit_of_a_branch_item_is_refused_when_history_is_rewritten_while_the_check_runs(tmp_path, monkeypatch, rewrite, before):
+    """Adversary A2 (adversary-d5579425.json): the completeness probes and the ancestry reads were separate git processes,
+    so a writer that rewrote the history after the probes (a replace ref, a graft file, a shallow file) got an admission.
+    The rewrite here lands right before the first `merge-base` or the first `ls-tree` git runs. Before the merge-base, a
+    boundary at C hides A and the base reads O; before the tree read, `replace A C` gives A C's item-less tree. Each
+    ancestry read now reads the history as committed in its own process, so nothing written meanwhile changes the answer."""
+    src, base, a, c = _rewritable_history_repo(tmp_path)
+    refusal = ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+
+    def install() -> None:   # a graft or shallow boundary cannot change A's own tree, so before ls-tree those two are controls
+        if before == "ls-tree" and rewrite == "replace":
+            git(src, "replace", a, c)
+        elif rewrite == "replace":
+            git(src, "replace", "--graft", c)
+        elif rewrite == "grafts":
+            (src / ".git" / "info").mkdir(exist_ok=True)
+            (src / ".git" / "info" / "grafts").write_text(c + "\n", encoding="utf-8")
+        else:
+            (src / ".git" / "shallow").write_text(c + "\n", encoding="utf-8")
+
+    real = ob._run_git
+    fired: list[list[str]] = []
+
+    def racing_run_git(repo, args, *rest, **kwargs):
+        if not fired and before in args:
+            fired.append(list(args))
+            install()
+        return real(repo, args, *rest, **kwargs)
+
+    monkeypatch.setattr(ob, "_run_git", racing_run_git)
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+    assert fired, f"no `{before}` git call ran, so the rewrite never landed mid-check"
+
+
+def _make_tree_unreadable(repo: Path, rev: str, subdir: str) -> None:
+    """Remove the loose object of `rev:subdir`, so a read of any path under it fails (git exits 128)."""
+    tree = git(repo, "rev-parse", f"{rev}:{subdir}")
+    loose = repo / ".git" / "objects" / tree[:2] / tree[2:]
+    os.chmod(loose, 0o644)  # git writes loose objects read-only; Windows refuses to unlink those
+    loose.unlink()
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_the_target_tree_cannot_be_read(tmp_path):
+    """Adversary A1 (adversary-5f4a0901.json): `cat-file -e` exits non-zero for an unreadable tree too, which read as
+    "absent from the target" and admitted the edit. A failed read proves nothing, so the refusal stands."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "checkout", "-b", "target-side", base)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nLanded elsewhere.\n")}, f"landed on the target\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "feature")
+    _make_tree_unreadable(src, ob.DEFAULT_REF, "doctrine-outbox")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_card_validator_on_bus_is_unknown_when_the_tip_tree_cannot_be_read(tmp_path):
+    """Adversary A2, the sibling: an unreadable tip read as "no validator", so r14_gate skipped the R14.1 refusal."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {ob.CARD_VALIDATOR_REL: "// validator\n"}, "the bus carries the validator")
+    assert ob.card_validator_on_bus(src, "HEAD") is True
+    _make_tree_unreadable(src, "HEAD", ob.CARD_VALIDATOR_REL.rsplit("/", 1)[0])
+    with pytest.raises(ob.Unknown, match="BUS_TIP_UNREADABLE"):
+        ob.card_validator_on_bus(src, "HEAD")
+    assert ob.card_validator_on_bus(src, base) is False
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_the_target_cannot_be_resolved(tmp_path):
+    """No target ref, no merge-base to prove the item is the branch's own: today's refusal stands."""
+    src, base = _pushed_branch_repo(tmp_path, target_at_base=False)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
 
 
 def test_a_garbled_trailer_fails_even_on_a_non_finding_path(tmp_path):
